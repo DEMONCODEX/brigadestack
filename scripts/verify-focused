@@ -1,6 +1,8 @@
 #!/bin/bash
 # Bounded development slices: named tests only, without coverage or full-gate slots.
 # Use during development and before PRs; required CI supplies final full coverage.
+# The environment guard runs first; scripts/verify_focused.py then runs the
+# independent static checks concurrently and replays their output in order.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,13 +13,4 @@ fi
 
 PY=${PY:-.venv/bin}
 "$PY/python" scripts/verify_env.py
-"$PY/ruff" check .
-"$PY/ruff" format --check .
-"$PY/mypy"
-"$PY/python" scripts/version_sync.py --check
-"$PY/python" scripts/managed_snapshot.py --check
-"$PY/python" scripts/template_profile_snapshot.py --check
-"$PY/python" scripts/shipped_file_history.py --check
-# A focused slice never runs the size ratchet on its own; CI does, so run it here too.
-"$PY/pytest" -q tests/test_module_size_ratchet.py
-"$PY/pytest" -q "$@"
+exec "$PY/python" scripts/verify_focused.py "$@"
