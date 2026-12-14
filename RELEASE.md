@@ -12,6 +12,14 @@ python3 scripts/changelog_fragments.py assemble
 
 The `changelog-fragments` CI job treats a diff that adds a version heading as the release commit, the only kind allowed to edit `CHANGELOG.md`, and requires it to leave no fragment behind. If a fragment lands on `main` after the branch was cut, run `assemble` again on the updated branch. Format and rules: [`changelog.d/README.md`](changelog.d/README.md).
 
+Include a `### Contributors` subsection at the end of the new `## [X.Y.Z] - YYYY-MM-DD` section listing every non-merge commit author since the previous release tag:
+
+```bash
+git fetch origin --tags
+prev_tag="$(git describe --tags --abbrev=0 --match 'v*')"
+git shortlog -sn --no-merges "${prev_tag}..HEAD"
+```
+
 ## 1. Version bump
 
 Set the version in `pyproject.toml`, then synchronize every stamped location:

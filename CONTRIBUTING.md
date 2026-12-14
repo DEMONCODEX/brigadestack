@@ -139,7 +139,7 @@ The `changelog-fragments` CI job runs that check and fails a PR that edits `CHAN
 
 An older branch that still has its entry in `CHANGELOG.md` moves that entry into a fragment and restores the file (`git checkout origin/main -- CHANGELOG.md`). `.gitattributes` keeps `/CHANGELOG.md merge=union` so a local merge of such a branch still combines cleanly, but the CI guard is what enforces the fragment rule. Nested `CHANGELOG.md` files are not marked.
 
-The release cut runs `python3 scripts/changelog_fragments.py assemble` to append the fragments to `## [Unreleased]` and delete them, then rolls the changelog and bumps the version in the same commit. Corrections to an entry that already reached `CHANGELOG.md` are made in that commit.
+The release cut runs `python3 scripts/changelog_fragments.py assemble` to append the fragments to `## [Unreleased]` and delete them, then rolls the changelog under the new version heading, adds a `### Contributors` subsection from `git shortlog -sn --no-merges <prev-tag>..HEAD`, and bumps the version in the same commit. Corrections to an entry that already reached `CHANGELOG.md` are made in that commit.
 
 ## Command-path deprecations
 

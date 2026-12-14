@@ -83,3 +83,15 @@ def test_cold_start_guide_does_not_claim_the_caller_pipx_is_used():
 
     assert "uses the caller's pipx environment" not in text
     assert "does not set `PIPX_HOME`" not in text
+
+
+def test_release_checklist_requires_contributors_in_changelog():
+    release_text = (ROOT / "RELEASE.md").read_text(encoding="utf-8")
+    fragments_readme = (ROOT / "changelog.d/README.md").read_text(encoding="utf-8")
+    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+
+    assert "### Contributors" in release_text
+    assert 'git shortlog -sn --no-merges "${prev_tag}..HEAD"' in release_text
+    assert release_text.index("### Contributors") < release_text.index("## 1. Version bump")
+    assert "### Contributors" in fragments_readme
+    assert "### Contributors" in contributing
