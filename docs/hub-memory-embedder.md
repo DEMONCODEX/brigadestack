@@ -1,17 +1,17 @@
 # Hub memory embedder
 
 The native hub reads `[memory]` from `hub.toml` beside its database. Use
-`--memory-config PATH` to select another file. The matching Python runtime
-reads TOML at startup, in isolated mode (`python3 -I`), and only when the
-memory route is native. A missing default file means lexical mode. If the
-default file cannot be read (no `python3`, Python older than 3.11, or bad
-TOML), memory answers as unavailable and the rest of the hub starts. The
-same holds for hybrid settings in the default file that do not validate,
+`--memory-config PATH` to select another file. The hub parses the TOML
+itself at startup, and only when the memory route is native. A missing
+default file means lexical mode. If the default file cannot be read or holds
+invalid TOML, memory answers as unavailable and the rest of the hub starts.
+The same holds for hybrid settings in the default file that do not validate,
 such as a missing token file or an unknown `retrieval` value, and the hub
 log names the reason. A file named with `--memory-config` that cannot be
 read or does not validate stops startup with the cause. The lookup has a
-10 s deadline covering the existence check and the Python child, so a FIFO
-or a stalled mount cannot hold startup. On timeout the child is killed. A
+10 s deadline covering the existence check and the read, which runs off the
+async runtime. On Unix the file is opened nonblocking, so a FIFO or another
+non-regular file is rejected at once instead of holding startup. A
 `retrieval` key that is present must be a string. Only an absent key means
 lexical. Token values stay in the hub process. At startup the hub logs one
 line naming the file it read, how the file was chosen and the retrieval mode.
@@ -49,7 +49,8 @@ query_prefix_version = 1
 
 The token file must be a regular file owned by the hub's effective user with
 mode 0600 or 0400 on Unix. The hub opens it nonblocking, so a FIFO fails
-that check instead of holding startup. A relative path is relative to the configuration
+that check instead of holding startup. A leading `~` expands to the hub
+user's home directory, and a relative path is relative to the configuration
 file. The allowlist names exact URLs.
 Redirects are refused. Plain HTTP resolves once per request and connects
 only to the checked private or loopback address. Public endpoints require
