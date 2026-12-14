@@ -1304,3 +1304,217 @@ def test_xdist_retry_keeps_subprocess_coverage_out_of_first_run_data(tmp_path, m
     assert report["status"] == "recovered"
     assert "first run under subprocess coverage" in report["tests"][0]["first_reason"]
     assert _runs(tmp_path, "coverage") == 2
+
+
+# --- per-nodeid JSONL duration and retry-recovery telemetry --------------------------------
+
+
+def _fake_report(nodeid, when, outcome, duration=0.0):
+    return SimpleNamespace(
+        nodeid=nodeid, when=when, outcome=outcome, duration=duration, longrepr="", passed=outcome == "passed"
+    )
+
+
+def _feed(recorder, nodeid, call_outcome, *, duration=0.25):
+    recorder.pytest_runtest_logreport(_fake_report(nodeid, "setup", "passed", duration))
+    recorder.pytest_runtest_logreport(_fake_report(nodeid, "call", call_outcome, duration))
+    recorder.pytest_runtest_logreport(_fake_report(nodeid, "teardown", "passed", duration))
+
+
+def _events(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_nodeid_event_recorder_records_pass_and_fail_with_summed_duration(tmp_path):
+    path = tmp_path / "events.jsonl"
+    recorder = ci_pytest_shard.NodeidEventRecorder(events_path=path, shard_index=1, shard_count=4)
+    _feed(recorder, "test_probe.py::test_ok", "passed", duration=0.5)
+    _feed(recorder, "test_probe.py::test_bad", "failed", duration=0.25)
+    events = _events(path)
+    assert events == [
+        recorder.events[0],
+        recorder.events[1],
+    ]
+    by_nodeid = {event["nodeid"]: event for event in events}
+    assert by_nodeid["test_probe.py::test_ok"] == {
+        "nodeid": "test_probe.py::test_ok",
+        "outcome": "passed",
+        "duration_seconds": 1.5,
+        "shard_index": 1,
+        "shard_count": 4,
+        "attempt": 1,
+        "recovered_on_retry": False,
+    }
+    assert by_nodeid["test_probe.py::test_bad"]["outcome"] == "failed"
+    assert by_nodeid["test_probe.py::test_bad"]["duration_seconds"] == 0.75
+    assert by_nodeid["test_probe.py::test_bad"]["recovered_on_retry"] is False
+
+
+def test_nodeid_event_recorder_marks_only_a_passing_retry_as_recovered(tmp_path):
+    path = tmp_path / "events.jsonl"
+    recorder = ci_pytest_shard.NodeidEventRecorder(
+        events_path=path,
+        shard_index=2,
+        shard_count=4,
+        attempt=2,
+        recovered_nodeids=frozenset({"test_probe.py::test_flaky"}),
+    )
+    _feed(recorder, "test_probe.py::test_flaky", "passed")
+    _feed(recorder, "test_probe.py::test_other", "passed")
+    events = _events(path)
+    assert [event["recovered_on_retry"] for event in events] == [True, False]
+    assert all(event["attempt"] == 2 for event in events)
+
+
+def test_nodeid_event_recorder_flushes_a_test_that_never_reached_teardown(tmp_path):
+    path = tmp_path / "events.jsonl"
+    recorder = ci_pytest_shard.NodeidEventRecorder(events_path=path, attempt=1)
+    recorder.expected.add("test_probe.py::test_lost")
+    recorder.pytest_runtest_logreport(_fake_report("test_probe.py::test_lost", "call", "failed", 0.1))
+    session = SimpleNamespace(config=SimpleNamespace())
+    recorder.pytest_sessionfinish(session, 1)
+    (event,) = _events(path)
+    assert event["nodeid"] == "test_probe.py::test_lost"
+    assert event["outcome"] == "failed"
+    assert event["duration_seconds"] == 0.1
+
+
+def test_main_forwards_the_nodeid_events_path_to_the_plugin(monkeypatch, tmp_path):
+    recorded = {}
+
+    def fake_main(args):
+        recorded["args"] = args
+        return 0
+
+    monkeypatch.setattr(ci_pytest_shard.pytest, "main", fake_main)
+    events = tmp_path / "events.jsonl"
+    result = ci_pytest_shard.main(
+        ["--shard-index", "0", "--shard-count", "1", "--nodeid-events-out", str(events), "--", "-q"]
+    )
+    assert result == 0
+    assert f"--ci-nodeid-events-out={events.resolve()}" in recorded["args"]
+
+
+def test_clean_run_writes_nodeid_events_and_no_retry_report(tmp_path):
+    _probe(tmp_path, "def test_ok():\n    pass\ndef test_skip():\n    pytest.skip('later')\n")
+    events_path = tmp_path / "events.jsonl"
+    result, report, summary = _run_retry(tmp_path, launcher=["--nodeid-events-out", str(events_path)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert report is None and summary == ""
+    events = {event["nodeid"]: event for event in _events(events_path)}
+    assert set(events) == {"test_probe.py::test_ok", "test_probe.py::test_skip"}
+    assert events["test_probe.py::test_ok"]["outcome"] == "passed"
+    assert events["test_probe.py::test_skip"]["outcome"] == "skipped"
+    assert all(event["attempt"] == 1 and event["recovered_on_retry"] is False for event in events.values())
+    assert all(event["shard_index"] == 0 and event["shard_count"] == 1 for event in events.values())
+    assert all(
+        isinstance(event["duration_seconds"], float) and event["duration_seconds"] >= 0 for event in events.values()
+    )
+
+
+def test_retry_recovered_failure_gets_a_failed_then_recovered_event_pair(tmp_path):
+    _probe(tmp_path, FLAKY + "def test_ok():\n    pass\n")
+    events_path = tmp_path / "events.jsonl"
+    result, report, _ = _run_retry(tmp_path, launcher=["--nodeid-events-out", str(events_path)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert report["status"] == "recovered"
+    events = _events(events_path)
+    flaky = [event for event in events if event["nodeid"] == "test_probe.py::test_flaky"]
+    assert [(event["attempt"], event["outcome"], event["recovered_on_retry"]) for event in flaky] == [
+        (1, "failed", False),
+        (2, "passed", True),
+    ]
+    ok = [event for event in events if event["nodeid"] == "test_probe.py::test_ok"]
+    assert [(event["attempt"], event["outcome"], event["recovered_on_retry"]) for event in ok] == [(1, "passed", False)]
+
+
+def test_failed_retry_is_not_marked_recovered_in_nodeid_events(tmp_path):
+    _probe(tmp_path, "def test_always():\n    attempt('always')\n    assert False\n")
+    events_path = tmp_path / "events.jsonl"
+    result, report, _ = _run_retry(tmp_path, launcher=["--nodeid-events-out", str(events_path)])
+    assert result.returncode == 1
+    assert report["status"] == "retry_failed"
+    events = [event for event in _events(events_path) if event["nodeid"] == "test_probe.py::test_always"]
+    assert [(event["attempt"], event["outcome"], event["recovered_on_retry"]) for event in events] == [
+        (1, "failed", False),
+        (2, "failed", False),
+    ]
+
+
+def test_nodeid_events_under_xdist_are_written_once_by_the_controller(tmp_path):
+    pytest.importorskip("xdist")
+    _probe(tmp_path, "def test_ok():\n    pass\ndef test_ok2():\n    pass\n")
+    events_path = tmp_path / "events.jsonl"
+    result, report, _ = _run_retry(tmp_path, workers="2", launcher=["--nodeid-events-out", str(events_path)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert report is None
+    events = _events(events_path)
+    assert {event["nodeid"] for event in events} == {"test_probe.py::test_ok", "test_probe.py::test_ok2"}
+    assert len(events) == 2
+
+
+def test_cov_context_test_combines_and_reports_with_per_test_contexts(tmp_path):
+    pytest.importorskip("pytest_cov")
+    pytest.importorskip("coverage")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/__init__.py").write_text("def f():\n    return 1\n\ndef g():\n    return 2\n")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "test_a.py").write_text("from pkg import f\n\ndef test_f():\n    assert f() == 1\n")
+    (tmp_path / "test_b.py").write_text("from pkg import g\n\ndef test_g():\n    assert g() == 2\n")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for shard, suite in enumerate(("test_a.py", "test_b.py")):
+        env = dict(os.environ, COVERAGE_FILE=str(data_dir / f".coverage.3.12.{shard}"))
+        run = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "--rootdir",
+                str(tmp_path),
+                "-c",
+                str(tmp_path / "pytest.ini"),
+                "--cov=pkg",
+                "--cov-context=test",
+                "--cov-report=",
+                str(tmp_path / suite),
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+    combine = subprocess.run(
+        [sys.executable, "-m", "coverage", "combine", str(data_dir)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert combine.returncode == 0, combine.stdout + combine.stderr
+    report = subprocess.run(
+        [sys.executable, "-m", "coverage", "report", "--fail-under=78"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert report.returncode == 0, report.stdout + report.stderr
+    assert "pkg/__init__.py" in report.stdout and "100%" in report.stdout
+    from coverage import CoverageData
+
+    data = CoverageData(basename=str(tmp_path / ".coverage"))
+    data.read()
+    contexts = {
+        context
+        for measured in data.measured_files()
+        for values in data.contexts_by_lineno(measured).values()
+        for context in values
+    }
+    assert any(context.startswith("test_a.py::test_f|") for context in contexts)
+    assert any(context.startswith("test_b.py::test_g|") for context in contexts)

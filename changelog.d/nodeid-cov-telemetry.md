@@ -1,0 +1,1 @@
+- CI test shards now record per-test coverage contexts (`--cov-context=test`) and upload per-nodeid JSONL duration and retry-recovery events, and the CI timing report can summarize slowest nodeids and recovered-on-retry counts from those events.

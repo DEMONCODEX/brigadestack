@@ -395,6 +395,68 @@ def aggregate_group(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+NODEID_EVENT_SLOWEST_LIMIT = 10
+
+
+def load_nodeid_events(paths: Sequence[Path | str]) -> list[dict[str, Any]]:
+    """Read JSONL nodeid events from every path, skipping blank and malformed lines."""
+    events: list[dict[str, Any]] = []
+    for path in paths:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict) and isinstance(value.get("nodeid"), str) and value["nodeid"]:
+                events.append(value)
+    return events
+
+
+def summarize_nodeid_events(
+    events: Sequence[dict[str, Any]], *, slowest_limit: int = NODEID_EVENT_SLOWEST_LIMIT
+) -> dict[str, Any]:
+    """Summarize per-nodeid events: recovery counts, outcome/attempt counts, slowest nodeids by total duration."""
+    outcomes: Counter[str] = Counter()
+    attempts: Counter[str] = Counter()
+    recovered_events = 0
+    recovered_nodeids: set[str] = set()
+    totals: dict[str, float] = {}
+    counts: Counter[str] = Counter()
+    total_duration = 0.0
+    for event in events:
+        nodeid = event.get("nodeid")
+        if not isinstance(nodeid, str) or not nodeid:
+            continue
+        outcomes[str(event.get("outcome", "unknown"))] += 1
+        attempts[str(event.get("attempt", "unknown"))] += 1
+        try:
+            duration = max(0.0, float(event.get("duration_seconds") or 0))
+        except (TypeError, ValueError):
+            duration = 0.0
+        totals[nodeid] = totals.get(nodeid, 0.0) + duration
+        counts[nodeid] += 1
+        total_duration += duration
+        if event.get("recovered_on_retry") is True:
+            recovered_events += 1
+            recovered_nodeids.add(nodeid)
+    slowest = [
+        {"nodeid": nodeid, "duration_seconds": round(totals[nodeid], 6), "event_count": counts[nodeid]}
+        for nodeid in sorted(totals, key=lambda n: (-totals[n], n))[:slowest_limit]
+    ]
+    return {
+        "events": sum(counts.values()),
+        "nodeids": len(counts),
+        "recovered_on_retry": recovered_events,
+        "recovered_nodeids": sorted(recovered_nodeids),
+        "outcomes": dict(sorted(outcomes.items())),
+        "attempts": dict(sorted(attempts.items())),
+        "total_duration_seconds": round(total_duration, 6),
+        "slowest_nodeids": slowest,
+    }
+
+
 def aggregate(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Aggregates per event, with successful-only and all-runs views."""
     events = sorted({r["event"] for r in runs})
@@ -633,8 +695,9 @@ def build_report(
     label: str | None,
     repo: str,
     warnings: Sequence[str] = (),
+    nodeid_event_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    report: dict[str, Any] = {
         "schema_version": TIMING_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).strftime(_ISO),
         "repo": repo,
@@ -646,6 +709,9 @@ def build_report(
         "aggregates": aggregate(runs),
         "runs": list(runs),
     }
+    if nodeid_event_summary is not None:
+        report["nodeid_events"] = nodeid_event_summary
+    return report
 
 
 def _fmt(value: Any) -> str:
@@ -711,6 +777,23 @@ def render_markdown(report: dict[str, Any], *, top_families: int = 12) -> str:
                 f"| {_cell(family)} | {_cell(f['runner'])} | {f['runs_with']}/{data['successful']['runs']} "
                 f"| {_fmt(f['median_seconds'])} | {_fmt(f['p90_seconds'])} | {f['max_seconds']} |"
             )
+        lines.append("")
+    nodeid_events = report.get("nodeid_events")
+    if nodeid_events is not None:
+        slowest = nodeid_events.get("slowest_nodeids", [])
+        lines += [
+            "## Per-nodeid events",
+            "",
+            f"- Events: {nodeid_events.get('events', 0)}; distinct nodeids: {nodeid_events.get('nodeids', 0)}; "
+            f"recovered on retry: {nodeid_events.get('recovered_on_retry', 0)}",
+            "",
+            f"Slowest nodeids by total duration, top {len(slowest)}:",
+            "",
+            "| nodeid | total s | events |",
+            "|---|---|---|",
+        ]
+        for row in slowest:
+            lines.append(f"| {_cell(row['nodeid'])} | {_fmt(row['duration_seconds'])} | {row['event_count']} |")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -787,6 +870,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--inventory", action="store_true", help="record test-suite size instead of CI timings")
     p.add_argument("--collect-output", help="saved `pytest --collect-only -q` output (inventory mode)")
     p.add_argument("--root", default=".", help="checkout to measure in inventory mode")
+    p.add_argument(
+        "--nodeid-events",
+        nargs="+",
+        metavar="PATH",
+        help="JSONL per-nodeid event files from ci_pytest_shard.py; summarized into the report (timing mode)",
+    )
     return p
 
 
@@ -794,6 +883,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if args.inventory and args.nodeid_events:
+        build_parser().error("--nodeid-events is only valid in timing mode")
     if args.inventory:
         text = Path(args.collect_output).read_text(encoding="utf-8") if args.collect_output else None
         out.write_text(dumps(collect_inventory(Path(args.root), text)) + "\n", encoding="utf-8")
@@ -815,6 +906,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     warnings = Warnings()
     runs = collect_runs(repo_path, args.workflow, since, until, warnings)
+    nodeid_event_summary = (
+        summarize_nodeid_events(load_nodeid_events(args.nodeid_events)) if args.nodeid_events else None
+    )
     report = build_report(
         runs,
         workflow=args.workflow,
@@ -823,6 +917,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         label=args.label,
         repo=repo,
         warnings=warnings.items(),
+        nodeid_event_summary=nodeid_event_summary,
     )
     stored = {k: v for k, v in report.items() if k != "runs"} if args.aggregates_only else report
     out.write_text(dumps(stored) + "\n", encoding="utf-8")

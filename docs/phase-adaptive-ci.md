@@ -594,6 +594,15 @@ python3 scripts/ci_timing_report.py --workflow ci.yml \
 ```
 
 `--repo owner/name` overrides the repository taken from the working directory.
+Pass `--nodeid-events <path>...` (timing mode) to fold the per-nodeid JSONL
+events uploaded by the `test-shards` job (`nodeid-events-<python>-<shard>`)
+into the report as `nodeid_events`: event and distinct-nodeid counts, outcomes
+and attempts, `recovered_on_retry` counts, and the slowest nodeids by total
+duration. The shard job writes those events with
+`scripts/ci_pytest_shard.py --nodeid-events-out <path>` (one event per executed
+nodeid and attempt, including a retry-recovered failure) and, on the coverage
+shards, collects coverage with `--cov-context=test` so combined coverage keeps
+per-test contexts.
 The 14 hour strict window takes about five minutes and the four day extended window about ten (jobs are fetched four at a time).
 For a long window add `--aggregates-only` to keep the JSON small. Run it twice
 and diff the files (ignoring `generated_at`) when you publish a number.
