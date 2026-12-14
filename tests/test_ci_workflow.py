@@ -2326,7 +2326,9 @@ def test_hub_suite_split_runs_in_parallel_and_both_jobs_stay_required_by_the_gat
     # The Rust suite no longer waits for the release build; only the Python
     # job builds the binary it drives, so the two jobs run in parallel.
     assert "cargo build --locked --release" not in rust
-    assert "      - run: cargo build --locked --release\n" in python
+    assert "Build debug brigade-hub" not in rust
+    assert "      - name: Build debug brigade-hub\n        run: cargo build --locked\n" in python
+    assert "      - name: Build release brigade-hub\n        run: cargo build --locked --release\n" in python
 
 
 def test_hub_rust_tests_pin_nextest_and_keep_doctest_coverage():
@@ -3305,6 +3307,30 @@ def test_s18_round2_hub_filter_tracks_scan_inputs(path):
     assert "on:\n  workflow_call:\n" in workflow
     assert "Memory scan bundle" in workflow
     assert "Missing memory scanner fails closed" in workflow
+
+
+def test_hub_python_job_builds_both_debug_and_release_binaries_before_python_steps():
+    """Most Python integration scripts default to the debug brigade-hub binary.
+
+    The old single `hub` job got the debug build from `cargo test`; the split
+    `hub-python` job must build it explicitly alongside the release binary
+    (#3569, CI run 49394782267 failed in tests/lazy_schema.py without it).
+    """
+    workflow = (ROOT / ".github/workflows/hub.yml").read_text(encoding="utf-8")
+    section = _workflow_job_section(workflow, "hub-python")
+
+    debug = "      - name: Build debug brigade-hub\n        run: cargo build --locked\n"
+    release = "      - name: Build release brigade-hub\n        run: cargo build --locked --release\n"
+    first_python_step = "      - name: Ops authentication and shadow housekeeping"
+    assert debug in section
+    assert release in section
+    debug_at = section.index(debug)
+    release_at = section.index(release)
+    python_at = section.index(first_python_step)
+    assert debug_at < release_at < python_at
+
+    # The explicit BRIGADE_HUB_BINARY steps keep driving the release binary.
+    assert "BRIGADE_HUB_BINARY: ${{ github.workspace }}/engines/hub/target/release/brigade-hub" in section
 
 
 def test_shadow_selection_jobs_are_pull_request_only_and_outside_the_required_gate():

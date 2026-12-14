@@ -89,7 +89,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: engines/hub
-      - run: cargo build --locked --release
+      # Most Python integration scripts default to the debug brigade-hub
+      # binary (engines/hub/target/debug/brigade-hub), while the explicit
+      # BRIGADE_HUB_BINARY steps and contract runs drive the release one. The
+      # old single `hub` job built both as a side effect of `cargo test`, so
+      # keep both builds here now that the Rust tests moved out (#3569).
+      - name: Build debug brigade-hub
+        run: cargo build --locked
+      - name: Build release brigade-hub
+        run: cargo build --locked --release
       - name: Ops authentication and shadow housekeeping
         run: python tests/ops.py
       - name: Development load harness unit tests

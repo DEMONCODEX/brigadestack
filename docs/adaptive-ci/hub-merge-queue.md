@@ -138,11 +138,12 @@ promise that the source still compiles on the oldest supported toolchain.
 
 - `hub.yml` takes a `msrv_full` input, default `false`.
 - With the default, which `ci.yml` uses for pull requests, pushes and merge
-  groups, the `hub` job runs the suite on stable only. A new `hub-msrv` job,
+  groups, the split `hub-rust-tests` and `hub-python` jobs run the suite on
+  stable only. A new `hub-msrv` job,
   `hub (Rust 1.85.0 compile)`, runs clippy with warnings denied, builds every
   test target and the binary (`cargo test --locked --no-run`) and checks the
   build without the memory scanner (`cargo check --no-default-features`).
-- `hub-nightly.yml` passes `msrv_full: true`. The `hub` job then runs the
+- `hub-nightly.yml` passes `msrv_full: true`. The split jobs then run the
   whole suite on both toolchains and `hub-msrv` is skipped. The matrix sets
   `fail-fast: false`, so a failure on stable does not cancel the 1.85.0 leg,
   which is now the only run of the suite on that toolchain.
@@ -150,9 +151,9 @@ promise that the source still compiles on the oldest supported toolchain.
 ```mermaid
 flowchart TD
   A[hub.yml called] --> B{msrv_full?}
-  B -- "false: ci.yml" --> C[hub: full suite on stable]
+  B -- "false: ci.yml" --> C["hub-rust-tests + hub-python: full suite on stable"]
   B -- "false: ci.yml" --> D[hub-msrv: clippy, build test targets, check on 1.85.0]
-  B -- "true: hub-nightly.yml" --> E[hub: full suite on stable and 1.85.0]
+  B -- "true: hub-nightly.yml" --> E["hub-rust-tests + hub-python: full suite on stable and 1.85.0"]
   A --> F[hub-arm64: release build and acceptance]
 ```
 
@@ -193,8 +194,11 @@ parallel jobs:
 - `hub-rust-tests` runs `cargo fmt --check`, clippy, the Rust tests through
   `cargo nextest`, `cargo test --doc` (nextest does not run doctests), the
   memory scan bundle check and the missing-scanner check.
-- `hub-python` builds the release binary and runs every Python integration
-  step, including the contract, storage-parity and memory profile runs.
+- `hub-python` builds both the debug and release brigade-hub binaries and
+  runs every Python integration step, including the contract, storage-parity
+  and memory profile runs. The debug binary is what most integration scripts
+  default to; the release one is what the explicit `BRIGADE_HUB_BINARY` steps
+  and contract runs drive.
 
 Both jobs use the same toolchain matrix, so the nightly still runs the whole
 suite on stable and 1.85.0. `hub-msrv` and `hub-arm64` are unchanged.
