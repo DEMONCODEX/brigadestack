@@ -2139,3 +2139,108 @@ def test_owned_cleanup_removes_descendant_links_without_touching_targets(tmp_pat
     windows_pytest._remove_owned_temp_root(root)
     assert not root.exists()
     assert sentinel.read_text() == "preserved"
+
+
+def _skip_allowlisted_main(tmp_path, monkeypatch, *, allowlisted, discovered, results, extra=()):
+    allowlist = tmp_path / "allowlist.json"
+    allowlist.write_text(json.dumps({"known_failures": allowlisted, "known_timeouts": []}), encoding="utf-8")
+    record = tmp_path / "record.json"
+    temp_root = tmp_path / "outside"
+    temp_root.mkdir(exist_ok=True)
+    monkeypatch.setattr(windows_pytest, "is_windows", lambda: True)
+    monkeypatch.setattr(windows_pytest, "install_console_handler", lambda: None)
+    monkeypatch.setattr(windows_pytest, "discover_files", lambda repo: list(discovered))
+    monkeypatch.setattr(windows_pytest, "make_temp_root", lambda repo: temp_root)
+    runs = []
+
+    def run_files(**kwargs):
+        runs.append(kwargs["files"])
+        return results
+
+    monkeypatch.setattr(windows_pytest, "run_files", run_files)
+    code = windows_pytest.main(
+        ["--repo", str(tmp_path), "--allowlist", str(allowlist), "--record", str(record), *extra]
+    )
+    return code, json.loads(record.read_text(encoding="utf-8")), runs
+
+
+def test_skip_allowlisted_runs_and_gates_only_non_allowlisted_files(tmp_path, monkeypatch, capsys):
+    code, payload, runs = _skip_allowlisted_main(
+        tmp_path,
+        monkeypatch,
+        allowlisted=["test_known.py"],
+        discovered=["test_healthy.py", "test_known.py"],
+        results=[_result("test_healthy.py", "passed")],
+        extra=["--skip-allowlisted"],
+    )
+
+    assert code == 0
+    assert runs == [["test_healthy.py"]]
+    assert payload["status"] == "complete"
+    assert payload["expected_files"] == ["test_healthy.py"]
+    assert payload["skipped_allowlisted"] == ["test_known.py"]
+    assert "skipped_allowlisted=1" in capsys.readouterr().out
+
+
+def test_skip_allowlisted_still_fails_a_non_allowlisted_regression(tmp_path, monkeypatch):
+    code, payload, _ = _skip_allowlisted_main(
+        tmp_path,
+        monkeypatch,
+        allowlisted=["test_known.py"],
+        discovered=["test_healthy.py", "test_known.py"],
+        results=[_result("test_healthy.py", "failed")],
+        extra=["--skip-allowlisted"],
+    )
+
+    assert code == 1
+    assert payload["status"] == "complete"
+    assert [row["name"] for row in payload["results"]] == ["test_healthy.py"]
+
+
+def test_without_skip_allowlisted_every_file_runs_and_the_record_is_unchanged(tmp_path, monkeypatch):
+    code, payload, runs = _skip_allowlisted_main(
+        tmp_path,
+        monkeypatch,
+        allowlisted=["test_known.py"],
+        discovered=["test_healthy.py", "test_known.py"],
+        results=[_result("test_healthy.py", "passed"), _result("test_known.py", "failed")],
+    )
+
+    assert code == 0
+    assert runs == [["test_healthy.py", "test_known.py"]]
+    assert payload["expected_files"] == ["test_healthy.py", "test_known.py"]
+    assert "skipped_allowlisted" not in payload
+
+
+def test_skip_allowlisted_counts_only_selected_files_from_files_from(tmp_path, monkeypatch):
+    selected = tmp_path / "selected.txt"
+    selected.write_text("test_healthy.py\ntest_known.py\n", encoding="utf-8")
+    _, payload, runs = _skip_allowlisted_main(
+        tmp_path,
+        monkeypatch,
+        allowlisted=["test_known.py", "test_not_selected.py"],
+        discovered=["test_healthy.py", "test_known.py", "test_not_selected.py"],
+        results=[_result("test_healthy.py", "passed")],
+        extra=["--skip-allowlisted", "--files-from", str(selected)],
+    )
+
+    assert runs == [["test_healthy.py"]]
+    assert payload["skipped_allowlisted"] == ["test_known.py"]
+
+
+def test_skip_allowlisted_error_before_discovery_still_reports_the_driver_error(tmp_path, monkeypatch):
+    allowlist = tmp_path / "allowlist.json"
+    allowlist.write_text(json.dumps({"known_failures": [], "known_timeouts": []}), encoding="utf-8")
+    record = tmp_path / "record.json"
+    monkeypatch.setattr(windows_pytest, "is_windows", lambda: True)
+    monkeypatch.setattr(windows_pytest, "install_console_handler", lambda: None)
+    monkeypatch.setattr(windows_pytest, "discover_files", lambda repo: (_ for _ in ()).throw(TypeError("bad config")))
+
+    code = windows_pytest.main(
+        ["--repo", str(tmp_path), "--allowlist", str(allowlist), "--record", str(record), "--skip-allowlisted"]
+    )
+
+    assert code == 2
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    assert payload["driver_error"] == "bad config"
+    assert "skipped_allowlisted" not in payload

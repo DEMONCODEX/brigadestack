@@ -779,6 +779,7 @@ def write_record(
     status: str = "running",
     retained_temp_root: Path | None = None,
     aggregate_deadline_exceeded: bool = False,
+    skipped_allowlisted: Sequence[str] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, object] = {
@@ -791,6 +792,8 @@ def write_record(
         "accounted_count": len(results),
         "results": [asdict(result) for result in results],
     }
+    if skipped_allowlisted is not None:
+        payload["skipped_allowlisted"] = list(skipped_allowlisted)
     if driver_error is not None:
         payload["driver_error"] = driver_error
     if retained_temp_root is not None:
@@ -832,6 +835,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "check allowlist growth without running tests (requires --base-ref); a valid base commit without an "
             f"allowlist permits initial creation up to {INITIAL_ALLOWLIST_ENTRIES} historical entries"
         ),
+    )
+    parser.add_argument(
+        "--skip-allowlisted",
+        action="store_true",
+        default=False,
+        help="skip allowlisted known-failing files; non-allowlisted files still run and may fail",
     )
     parser.add_argument("--files-from", type=Path, help="newline-separated portable file names relative to tests/")
     parser.add_argument(
@@ -885,9 +894,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     temp_root: Path | None = None
     driver_error: str | None = None
     files: list[str] | None = None
+    gate_files: list[str] | None = None
     allowlist: set[str] = set()
     status = "running"
     aggregate_deadline_exceeded = False
+    # Initialized before the try so every error path can report it.
+    skipped_allowlisted: list[str] = []
 
     def record_progress(snapshot: list[FileResult]) -> None:
         partial_results[:] = snapshot
@@ -928,22 +940,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         unknown_serial = sorted(serial.difference(files))
         if unknown_serial:
             raise ValueError("serial selectors not discovered: " + ", ".join(unknown_serial))
+        selected_files = files
         if args.files_from is not None:
-            files = load_selected_files(args.files_from, files, keep_order=args.keep_order)
-            serial.intersection_update(files)
+            selected_files = load_selected_files(args.files_from, files, keep_order=args.keep_order)
+        if args.skip_allowlisted:
+            skipped_allowlisted = sorted(set(selected_files).intersection(allowlist))
+            running_files = [name for name in selected_files if name not in allowlist]
+        else:
+            running_files = selected_files
+        serial.intersection_update(running_files)
+        # The files this run is expected to account for. Skipped allowlisted
+        # files are excluded so a PR run can still report complete coverage.
+        gate_files = running_files
         record_progress([])
         if args.base_ref:
             check_allowlist_ratchet(allowlist, load_allowlist_from_ref(repo, args.base_ref, args.allowlist))
         if time.monotonic() >= deadline:
             aggregate_deadline_exceeded = True
-            results = [_deadline_failure(name, args.record.parent, unstarted=True) for name in files]
+            results = [_deadline_failure(name, args.record.parent, unstarted=True) for name in gate_files or []]
         else:
             temp_root = make_temp_root(repo)
             if not files:
                 _remove_owned_temp_root(temp_root)
                 raise RuntimeError("no test files discovered")
             results = run_files(
-                files=files,
+                files=running_files,
                 serial=serial,
                 repo=repo,
                 python=args.python,
@@ -963,7 +984,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise RuntimeError("no test files discovered")
         status = (
             "complete"
-            if {result.name for result in results} == set(files)
+            if {result.name for result in results} == set(gate_files or [])
             and not infrastructure_results(results)
             and not aggregate_deadline_exceeded
             else "incomplete"
@@ -979,17 +1000,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.record,
             results=results,
             driver_error=driver_error,
-            expected_files=files,
+            expected_files=gate_files if gate_files is not None else files,
             status=status,
             retained_temp_root=temp_root if temp_root is not None and temp_root.exists() else None,
             aggregate_deadline_exceeded=aggregate_deadline_exceeded,
+            skipped_allowlisted=skipped_allowlisted or None,
         )
     except OSError as exc:
         print(f"windows pytest driver error: unable to write record: {exc}", file=sys.stderr)
         return 2
     failures = regressions(results, allowlist)
     infra = infrastructure_results(results)
-    missing_count = len(set(files or []).difference(result.name for result in results))
+    expected_names = set(gate_files if gate_files is not None else (files or []))
+    missing_count = len(expected_names.difference(result.name for result in results))
     allowlisted_failures = [
         result for result in results if result.status in {"failed", "timeout"} and result.name in allowlist
     ]
@@ -998,10 +1021,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"windows pytest: files={len(results)} regressions={len(failures)} removal_candidates={len(removal_candidates)} "
         f"infrastructure_incomplete={len(infra) + missing_count + int(aggregate_deadline_exceeded)} "
         f"allowlisted_failures={len(allowlisted_failures)} "
+        f"skipped_allowlisted={len(skipped_allowlisted)} "
         f"driver_errors={int(driver_error is not None)} status={status}"
     )
     if removal_candidates:
         print("allowlist removal candidates: " + ", ".join(removal_candidates))
+    if skipped_allowlisted:
+        print("skipped allowlisted: " + ", ".join(skipped_allowlisted))
     if driver_error is not None:
         print(f"windows pytest driver error: {driver_error}", file=sys.stderr)
         return 2

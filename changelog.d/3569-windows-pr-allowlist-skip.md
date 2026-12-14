@@ -1,0 +1,1 @@
+- Skip allowlisted Windows tests on pull requests, leaving them out of shard planning too, and isolate serial Windows test files on their own shards once a selection needs more than one runner, cutting the Windows PR tail.

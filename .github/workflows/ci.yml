@@ -548,7 +548,9 @@ jobs:
             exit 1
           fi
           base=$(git rev-parse HEAD^1)
-          python3 scripts/windows_affected_tests.py --base "$base" --head HEAD \
+          # This job runs only for pull requests, so allowlisted known failures
+          # do not need to consume shard weight here.
+          python3 scripts/windows_affected_tests.py --base "$base" --head HEAD --skip-allowlisted \
             --output "$RUNNER_TEMP/windows-affected-files.txt" --plan "$RUNNER_TEMP/windows-affected-plan.json"
           {
             echo "base=$base"
@@ -615,6 +617,7 @@ jobs:
           --job-started-at $env:WINDOWS_PYTEST_JOB_STARTED_AT
           --job-limit 2700 --startup-reserve 120 --finalize-reserve 300
           --job-timeout 2280 --serial test_runs_serve.py --serial test_aboyeur.py
+          ${{ github.event_name == 'pull_request' && '--skip-allowlisted' || '' }}
       - name: Upload affected Windows results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
