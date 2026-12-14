@@ -402,7 +402,11 @@ def load_nodeid_events(paths: Sequence[Path | str]) -> list[dict[str, Any]]:
     """Read JSONL nodeid events from every path, skipping blank and malformed lines."""
     events: list[dict[str, Any]] = []
     for path in paths:
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as exc:
+            raise OSError(f"cannot read nodeid events file {path}: {exc}") from exc
+        for line in lines:
             if not line.strip():
                 continue
             try:
@@ -895,6 +899,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     since, until = parse_ts(args.since), parse_ts(args.until)
     if since >= until:
         build_parser().error("--since must be before --until")
+    nodeid_event_summary: dict[str, Any] | None = None
+    if args.nodeid_events:
+        try:
+            nodeid_event_summary = summarize_nodeid_events(load_nodeid_events(args.nodeid_events))
+        except OSError as exc:
+            build_parser().error(f"--nodeid-events: {exc}")
     repo_path = f"repos/{args.repo}" if args.repo else "repos/{owner}/{repo}"
     repo = (
         args.repo
@@ -906,9 +916,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     warnings = Warnings()
     runs = collect_runs(repo_path, args.workflow, since, until, warnings)
-    nodeid_event_summary = (
-        summarize_nodeid_events(load_nodeid_events(args.nodeid_events)) if args.nodeid_events else None
-    )
     report = build_report(
         runs,
         workflow=args.workflow,

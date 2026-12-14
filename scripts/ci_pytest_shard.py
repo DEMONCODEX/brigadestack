@@ -403,7 +403,15 @@ class NodeidEventRecorder:
         )
         self.events.append(event)
         if self.events_path is not None:
-            write_nodeid_event(self.events_path, event)
+            try:
+                write_nodeid_event(self.events_path, event)
+            except OSError as exc:
+                # Telemetry is ancillary: a failed write must not turn a green shard
+                # into an internal pytest error.
+                print(
+                    f"warning: failed to write nodeid telemetry event for {nodeid} to {self.events_path}: {exc}",
+                    file=sys.stderr,
+                )
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:

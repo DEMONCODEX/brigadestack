@@ -1379,6 +1379,22 @@ def test_nodeid_event_recorder_flushes_a_test_that_never_reached_teardown(tmp_pa
     assert event["duration_seconds"] == 0.1
 
 
+def test_nodeid_event_recorder_warns_instead_of_raising_when_telemetry_write_fails(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "events.jsonl"
+
+    def failing_write(_path, _event):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ci_pytest_shard, "write_nodeid_event", failing_write)
+    recorder = ci_pytest_shard.NodeidEventRecorder(events_path=path)
+    _feed(recorder, "test_probe.py::test_ok", "passed")
+    assert recorder.events[0]["nodeid"] == "test_probe.py::test_ok"
+    err = capsys.readouterr().err
+    assert "warning: failed to write nodeid telemetry event" in err
+    assert "test_probe.py::test_ok" in err
+    assert "disk full" in err
+
+
 def test_main_forwards_the_nodeid_events_path_to_the_plugin(monkeypatch, tmp_path):
     recorded = {}
 

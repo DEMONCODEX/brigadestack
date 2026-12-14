@@ -698,3 +698,27 @@ def test_markdown_reports_nodeid_recovery_and_slowest_nodeids():
 def test_parser_accepts_nodeid_event_files():
     args = report.build_parser().parse_args(["--output", "out.json", "--nodeid-events", "a.jsonl", "b.jsonl"])
     assert args.nodeid_events == ["a.jsonl", "b.jsonl"]
+
+
+def test_main_rejects_missing_nodeid_events_file_with_cli_error(tmp_path, capsys):
+    missing = tmp_path / "missing.jsonl"
+    with pytest.raises(SystemExit) as excinfo:
+        report.main(
+            [
+                "--output",
+                str(tmp_path / "out.json"),
+                "--since",
+                "2026-11-09T00:00:00Z",
+                "--until",
+                "2026-11-10T00:00:00Z",
+                "--repo",
+                "owner/repo",
+                "--nodeid-events",
+                str(missing),
+            ]
+        )
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "--nodeid-events" in err
+    assert str(missing) in err
+    assert "Traceback" not in err
