@@ -23,6 +23,32 @@ def _workspace(tmp_path: Path) -> Path:
     return workspace
 
 
+def test_minimal_profile_is_short_pointer_without_command_tables():
+    body = harness_profiles.managed_instruction_text(profile="minimal")
+    lines = [line for line in body.splitlines() if line.strip()]
+    assert len(lines) <= 15
+    assert "Work loop protocol" not in body
+    assert "| Command |" not in body
+    assert "brigade work brief" in body
+    assert "Memory Handoff" in body
+    assert body == brief_sections.render_static_instruction("minimal")
+
+
+def test_full_profile_uses_same_sections_as_brief_renderer():
+    full = harness_profiles.managed_instruction_text(profile="full")
+    assert full == brief_sections.render_sections(brief_sections.FULL_SECTIONS)
+    assert "## Session close" in full
+    assert "Work loop protocol" in full
+    assert "Brigade Stack is the local work loop" in full
+    assert "active harness's available skills" in full
+    assert "applicable installed workflow skills" in full
+    assert "If Superpowers is installed, use its `using-superpowers` entrypoint." in full
+    assert "Invoke the `using-skillet` skill" not in full
+    assert "Route worker-sized or parallelizable implementation through `brigade run`" in full
+    for item in brief_sections.session_close_items():
+        assert item in full
+
+
 def _shared_file_profiles(monkeypatch, shared: Path) -> None:
     def _profiles(*, harness: str, home: Path, workspace: Path):
         selected = ("claude", "codex") if harness == "all" else (harness,)
