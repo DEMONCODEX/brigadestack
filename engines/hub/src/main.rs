@@ -1597,12 +1597,8 @@ async fn start_and_serve(
     let memory = match modes.configured("memory") {
         None => None,
         Some(brigade_hub::modes::Mode::Native) => Some({
-            let loaded = memory_config::load(
-                &std::env::var("BRIGADE_HUB_PYTHON").unwrap_or_else(|_| "python3".into()),
-                &memory_config_path,
-                config.memory_config.is_some(),
-            )
-            .await?;
+            let loaded =
+                memory_config::load(&memory_config_path, config.memory_config.is_some()).await?;
             if let Ok(table) = &loaded {
                 // Names the file, so a hub reading another hub.toml than the
                 // one its setup wrote shows in the log.
