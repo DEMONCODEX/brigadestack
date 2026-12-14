@@ -7,6 +7,10 @@ use std::{path::Path, time::Duration};
 /// writer or a stalled mount cannot hold startup past this.
 pub const LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Maximum `hub.toml` size read into memory (1 MiB). Prevents an oversized
+/// regular file or pseudo-file from exhausting hub memory at startup.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
 /// `Ok(Ok(table))` to open memory with, `Ok(Err(reason))` when memory should
 /// answer as unavailable, or `Err` when the operator named the file with
 /// `--memory-config` and it cannot be read, which stops startup.
@@ -83,7 +87,7 @@ fn read_blocking(path: &Path) -> Result<Value, String> {
         // instead of holding open(2), and no thread is left holding it.
         open.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = open
+    let file = open
         .open(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let meta = file
@@ -92,16 +96,31 @@ fn read_blocking(path: &Path) -> Result<Value, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{} exceeds the {MAX_CONFIG_BYTES} byte size limit",
+            path.display()
+        ));
+    }
     let mut text = String::new();
     use std::io::Read;
-    file.read_to_string(&mut text)
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{} exceeds the {MAX_CONFIG_BYTES} byte size limit",
+            path.display()
+        ));
+    }
     parse(&text, path)
 }
 
 fn parse(text: &str, path: &Path) -> Result<Value, String> {
-    let document: toml::Table =
-        toml::from_str(text).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+    // Use `e.message()` rather than `Display` so parse errors never echo
+    // raw lines from `hub.toml` into startup output or hub logs.
+    let document: toml::Table = toml::from_str(text)
+        .map_err(|e| format!("invalid TOML in {}: {}", path.display(), e.message()))?;
     let Some(memory) = document.get("memory") else {
         return Ok(json!({}));
     };
@@ -307,12 +326,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversized_config_file_is_rejected() {
+        let d = dir();
+        let huge = "#".repeat(MAX_CONFIG_BYTES as usize + 1);
+        let toml = config(&d, &huge);
+        let reason = load(&toml, false).await.unwrap().unwrap_err();
+        assert!(reason.contains("size limit"), "{reason}");
+        let error = load(&toml, true).await.unwrap_err();
+        assert!(
+            error.contains("could not be read") && error.contains("size limit"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[tokio::test]
     async fn unreadable_toml_reports_memory_unavailable() {
         let d = dir();
-        let toml = config(&d, "[memory\n");
+        let toml = config(&d, "[memory\nsecret = \"do-not-echo\"\n");
         let reason = load(&toml, false).await.unwrap().unwrap_err();
         assert!(reason.contains("invalid TOML"), "{reason}");
         assert!(!reason.contains("Python"), "{reason}");
+        assert!(!reason.contains("do-not-echo"), "{reason}");
         assert!(load(&toml, true).await.is_err());
         std::fs::write(&toml, "[memory]\nretrieval = \"lexical\"\n").unwrap();
         assert_eq!(
