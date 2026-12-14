@@ -102,7 +102,7 @@ def _job_admitted(text, name, *, docs="false", cancelled=False, dependency="succ
 @pytest.mark.parametrize("dependency", ["success", "failure", "skipped"])
 def test_aggregate_and_shadow_job_guards_preserve_failures_and_honor_cancellation(dependency):
     text = (ROOT / ".github/workflows/ci.yml").read_text()
-    for job in ("test", "ci-gate", "pr-tier-shadow"):
+    for job in ("test", "ci-gate"):
         assert _job_admitted(text, job, dependency=dependency)
         assert not _job_admitted(text, job, dependency=dependency, cancelled=True)
 
@@ -133,7 +133,6 @@ def test_docs_classification_gates_every_runtime_job_without_implicit_success():
                 "windows-affected-plan",
                 "windows-affected-shard",
                 "windows-affected-tests",
-                "pr-tier-shadow",
                 "shadow-plan",
                 "shadow-selection",
             }
@@ -1886,7 +1885,6 @@ def test_ci_migration_preserves_existing_job_names_and_hosted_routing():
         "windows-affected-plan",
         "windows-affected-shard",
         "windows-affected-tests",
-        "pr-tier-shadow",
         "shadow-plan",
         "shadow-selection",
         "hub-rust",

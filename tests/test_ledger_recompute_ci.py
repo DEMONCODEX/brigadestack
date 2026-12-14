@@ -336,7 +336,7 @@ def test_changelog_guard_on_dispatch_uses_the_merge_base_with_main(branch_clone)
 def test_dispatch_does_not_change_which_jobs_the_pull_request_only_guards_admit():
     from tests.test_ci_workflow import _job_admitted
 
-    for name in ("windows-affected-plan", "pr-tier-shadow", "shadow-plan", "shadow-selection"):
+    for name in ("windows-affected-plan", "shadow-plan", "shadow-selection"):
         assert not _job_admitted(CI, name, event="workflow_dispatch"), name
     for name in ("lint", "test-shards", "ci-gate", "ledger-recompute"):
         assert _job_admitted(CI, name, event="workflow_dispatch"), name

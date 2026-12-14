@@ -29,7 +29,7 @@ from typing import Sequence
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-# Re-exported: scripts/pr_tier_selection.py and the tests import these names from here.
+# Re-exported: the tests import these names from here.
 from scripts.ci_selection_core import discover_tests, imports_changed, module_name  # noqa: F401
 
 # The allowlist format is owned by the Windows driver; read it through its loader.

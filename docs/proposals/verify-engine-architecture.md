@@ -102,13 +102,12 @@ daemon removes both the duplicate planning and the duplicate hashing.
 
 ### 2.2 Selection quality
 
-Five separate selectors exist today, each with its own fallback behavior:
+Four separate selectors exist today, each with its own fallback behavior:
 
 | Selector | Location | Role |
 | --- | --- | --- |
 | Local plan (required check) | `src/brigade/work_cmd/verify_required.py` | Selects test files for the local gate; falls back to the basic check when the plan is full, exceeds 20 files, or has no planner ([verify-gate.md](../verify-gate.md#the-local-verify-gate)) |
 | CI test selection | `scripts/ci_test_selection.py`, `scripts/ci_selection_core.py` | Chooses shards for hosted CI |
-| PR tier selection | `scripts/pr_tier_selection.py`, `scripts/pr_tier_shadow.py` | Shadow-tier gating for PRs |
 | Windows affected tests | `scripts/windows_affected_tests.py` | Parent-package import rule over `src/brigade` ([windows-tail.md](../adaptive-ci/windows-tail.md#why-selections-get-large)) |
 | Hub CI selection | `scripts/ci_hub_select.py` | Decides when the Hub jobs run |
 
@@ -402,10 +401,10 @@ failed but was not selected); (c) selection includes a random canary sample
 escape probability. The target is an escape rate below 0.1% of nightly failures
 that TIA missed, measured, not asserted.
 
-**What this retires.** All five legacy selectors of section 2.2: the local
+**What this retires.** All four legacy selectors of section 2.2: the local
 file-level planner with its 20-file selective-plan cap and full-plan fallback,
-`ci_test_selection.py`, `pr_tier_selection.py` shadow logic, the Windows
-parent-package rule, and `ci_hub_select.py` heuristics. The 50% full-mode
+`ci_test_selection.py`, the Windows parent-package rule, and
+`ci_hub_select.py` heuristics. The 50% full-mode
 fallback and 100% median selection are properties of file-granularity planning
 with whole-tree invalidation; nodeid TIA with per-test closures does not have
 them.
@@ -610,7 +609,6 @@ dead verification code is a dual-maintenance liability with security surface.
 | Directory-of-receipts store (`.brigade/work/verify-*` JSON files, 128-file scan cap, `push-gate prune` retention machinery) | Phase 1 (projection reader kept through Phase 2) | Indexed SQLite receipt store in daemon (3.1) |
 | Whole-tree receipt reuse (`reused_from` copying entire runs) | Phase 3 | Per-nodeid CAS (3.5) |
 | `scripts/ci_test_selection.py`, `scripts/ci_selection_core.py` | Phase 2 | TIA-driven CI selection (3.4) |
-| `scripts/pr_tier_selection.py`, `scripts/pr_tier_shadow.py` | Phase 2 | TIA + changed-line gate (3.4, 3.6) |
 | `scripts/windows_affected_tests.py` parent-package rule and `scripts/windows_test_weights.json` weight table | Phase 2 (rule), Phase 1 (weights) | Observed closures (3.4); persisted durations (3.3) |
 | `scripts/ci_hub_select.py` heuristics | Phase 2 | Ownership rules + TIA (3.4) |
 | Serial `scripts/verify-focused` checklist | Phase 1 | Cached parallel DAG nodes (3.7) |

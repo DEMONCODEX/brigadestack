@@ -28,8 +28,6 @@ CLI_ARGS = ["--repo", "example/project", "--pr", "42"]
         ".github/actions/setup/action.yml",
         "scripts/ci_docs_only.py",
         "scripts/ledger_recompute.py",
-        "scripts/pr_test_tiers.json",
-        "scripts/pr_tier_selection.py",
         "scripts/workflow_guard.py",
         "scripts/verify_focused.py",
         "scripts/workflow_approval_digest.py",
@@ -993,8 +991,6 @@ TRANSITIVE_INPUTS = {
         "src/brigade/guard/memory-rules.json",
         "src/brigade/memory_content_scan.py",
     ),
-    "scripts/pr_tier_selection.py": ("scripts/pr_test_tiers.json", "scripts/windows_affected_tests.py"),
-    "scripts/pr_tier_shadow.py": ("scripts/pr_tier_selection.py",),
     "scripts/retired_engine_names.py": (
         "src/brigade/__init__.py",
         "tests/fixtures/retired-engine-names-allowlist.json",
