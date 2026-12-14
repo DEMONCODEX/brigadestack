@@ -1521,7 +1521,8 @@ def test_cov_context_test_combines_and_reports_with_per_test_contexts(tmp_path):
         timeout=60,
     )
     assert report.returncode == 0, report.stdout + report.stderr
-    assert "pkg/__init__.py" in report.stdout and "100%" in report.stdout
+    normalized = report.stdout.replace("\\", "/")
+    assert "pkg/__init__.py" in normalized and "100%" in normalized
     from coverage import CoverageData
 
     data = CoverageData(basename=str(tmp_path / ".coverage"))
