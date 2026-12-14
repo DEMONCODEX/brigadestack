@@ -787,7 +787,7 @@ jobs:
           # Shadow test selection records per-test results on pull requests only.
           # An argument, not PYTEST_ADDOPTS, so tests that spawn pytest cannot overwrite it.
           SHADOW_JUNIT: ${{ github.event_name == 'pull_request' && format('--junitxml=shadow-junit-{0}.xml -o junit_family=xunit1', matrix.shard) || '' }}
-        run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 4 -- -q -n 4 --dist=worksteal $SHADOW_JUNIT --cov="$PWD/src/brigade" --cov-context=test --cov-report=
+        run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 4 -- -q -n 4 --dist=worksteal $SHADOW_JUNIT --cov="$PWD/src/brigade" --cov-report=
       - name: Assert connector MCP tests run without skips
         if: matrix.python == '3.12' && matrix.shard == 0
         run: |
