@@ -2290,16 +2290,55 @@ def test_ci_runs_the_rust_hub_suite_through_the_gate_via_the_reusable_workflow()
     assert "  workflow_call:\n" in header
     assert "push:" not in header
     assert "pull_request:" not in header
-    # `hub` runs the suite; `hub-msrv` compiles on 1.85.0; `hub-arm64` builds
-    # the release's second Linux target.
+    # `hub-rust-tests` and `hub-python` run the suite in parallel; `hub-msrv`
+    # compiles on 1.85.0; `hub-arm64` builds the release's second Linux target.
     assert re.findall(r"^  ([a-z0-9-]+):$", reusable.split("jobs:\n", 1)[1], re.MULTILINE) == [
-        "hub",
+        "hub-rust-tests",
+        "hub-python",
         "hub-msrv",
         "hub-arm64",
     ]
     _assert_hub_msrv_split(reusable)
     # ci.yml takes the default: the suite on stable, a compile on 1.85.0.
     assert "with:" not in hub
+
+
+def test_hub_suite_split_runs_in_parallel_and_both_jobs_stay_required_by_the_gate():
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    gate = _workflow_job_section(text, "ci-gate")
+    needs_block = gate.split("    needs:\n", 1)[1].split("    runs-on:", 1)[0]
+    assert "      - hub-rust\n" in needs_block
+    caller = _workflow_job_section(text, "hub-rust")
+    # One caller job aggregates every job in the reusable workflow, so a
+    # failure in either split job fails ci-gate's required hub-rust context.
+    assert "uses: ./.github/workflows/hub.yml" in caller
+    assert "needs.changes.outputs.hub == 'true'" in caller
+    assert "continue-on-error" not in caller
+    reusable = (ROOT / ".github/workflows/hub.yml").read_text()
+    rust = _workflow_job_section(reusable, "hub-rust-tests")
+    python = _workflow_job_section(reusable, "hub-python")
+    for section in (rust, python):
+        # No job-level needs or if: the caller's hub-select gate is the only
+        # selector, and neither job can skip itself or tolerate a failure.
+        assert "\n    needs:" not in section
+        assert "\n    if:" not in section
+        assert "continue-on-error" not in section
+    # The Rust suite no longer waits for the release build; only the Python
+    # job builds the binary it drives, so the two jobs run in parallel.
+    assert "cargo build --locked --release" not in rust
+    assert "      - run: cargo build --locked --release\n" in python
+
+
+def test_hub_rust_tests_pin_nextest_and_keep_doctest_coverage():
+    reusable = (ROOT / ".github/workflows/hub.yml").read_text()
+    rust = _workflow_job_section(reusable, "hub-rust-tests")
+    assert "uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1" in rust
+    assert "          tool: nextest@0.9.143\n" in rust
+    assert "      - name: Rust tests (nextest)\n        run: cargo nextest run --locked\n" in rust
+    # nextest skips doctests; the explicit cargo test --doc keeps them covered.
+    assert "      - name: Rust doctests\n" in rust
+    assert "run: cargo test --locked --doc\n" in rust
+    assert "cargo test --locked\n" not in rust
 
 
 @pytest.mark.parametrize("event", ["pull_request", "push", "merge_group"])
@@ -2344,11 +2383,18 @@ def _assert_hub_msrv_split(reusable):
     header = reusable.split("jobs:\n", 1)[0]
     assert "      msrv_full:\n" in header
     assert "        type: boolean\n        default: false\n" in header
-    suite = _workflow_job_section(reusable, "hub")
-    assert 'toolchain: ${{ fromJSON(inputs.msrv_full && \'["stable", "1.85.0"]\' || \'["stable"]\') }}' in suite
-    assert "\n    if:" not in suite
-    # A stable failure in the nightly must not cancel the only 1.85.0 suite run.
-    assert "    strategy:\n" in suite and "      fail-fast: false\n" in suite
+    # Both suite jobs run the same matrix: the parallel split must not change
+    # which toolchains get the whole suite.
+    matrix = 'toolchain: ${{ fromJSON(inputs.msrv_full && \'["stable", "1.85.0"]\' || \'["stable"]\') }}'
+    for name in ("hub-rust-tests", "hub-python"):
+        suite = _workflow_job_section(reusable, name)
+        assert matrix in suite, name
+        assert "\n    if:" not in suite, name
+        # A stable failure in the nightly must not cancel the only 1.85.0 suite run.
+        assert "    strategy:\n" in suite and "      fail-fast: false\n" in suite, name
+        # Only the caller's hub-select gate may skip a suite job; a job-level
+        # skip or a tolerated failure would let ci-gate pass with half the suite.
+        assert "continue-on-error" not in suite, name
     msrv = _workflow_job_section(reusable, "hub-msrv")
     assert "    if: ${{ !inputs.msrv_full }}\n" in msrv
     assert "          toolchain: '1.85.0'\n" in msrv
@@ -2389,7 +2435,7 @@ def test_hub_nightly_runs_the_full_reusable_hub_suite_on_main():
     reusable = (ROOT / ".github/workflows/hub.yml").read_text()
     _assert_hub_msrv_split(reusable)
     # A calling job cannot set timeout-minutes, so every hub.yml job does.
-    for name in ("hub", "hub-msrv", "hub-arm64"):
+    for name in ("hub-rust-tests", "hub-python", "hub-msrv", "hub-arm64"):
         assert re.search(r"^    timeout-minutes: \d+$", _workflow_job_section(reusable, name), re.MULTILINE), name
 
 

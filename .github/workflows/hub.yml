@@ -12,8 +12,12 @@ on:
 permissions:
   contents: read
 jobs:
-  hub:
-    name: hub (Rust ${{ matrix.toolchain }})
+  hub-rust-tests:
+    # Split from the old single `hub` job (#3569): the Rust suite and the
+    # Python hub integration suite ran back to back on one runner, about 5 and
+    # 8.5 minutes of a 13.5-minute critical path. They now run in parallel and
+    # the caller job still aggregates both, so ci-gate requires both.
+    name: hub (Rust ${{ matrix.toolchain }} tests)
     runs-on: ubuntu-latest
     # A caller job that uses a reusable workflow cannot set timeout-minutes,
     # so the limits live here. Measured 2026-11-05 to 11-09: max 15.2 min.
@@ -42,14 +46,50 @@ jobs:
           workspaces: engines/hub
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked --release
+      # Pinned action and pinned nextest version: a moving installer or tool
+      # could change how the Rust suite runs without a workflow change.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest@0.9.143
+      - name: Rust tests (nextest)
+        run: cargo nextest run --locked
+      - name: Rust doctests
+        # nextest does not run doctests, so keep the cargo test coverage for them.
+        run: cargo test --locked --doc
       - name: Memory scan bundle matches the guard and connector rules
         run: python ../../scripts/memory_scan_bundle.py --check
       - name: Missing memory scanner fails closed
         run: |
           CARGO_TARGET_DIR=/tmp/hub-no-scan cargo build --locked --no-default-features
           BRIGADE_HUB_BINARY=/tmp/hub-no-scan/debug/brigade-hub python tests/memory_scan_unavailable.py
+
+  hub-python:
+    # The Python hub integration suite, split from `hub-rust-tests` (#3569).
+    # It builds the release binary it drives; the shared rust-cache restores
+    # the same workspace cache in both jobs.
+    name: hub (Python integration ${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ${{ fromJSON(inputs.msrv_full && '["stable", "1.85.0"]' || '["stable"]') }}
+    defaults:
+      run:
+        working-directory: engines/hub
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e ../..
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engines/hub
+      - run: cargo build --locked --release
       - name: Ops authentication and shadow housekeeping
         run: python tests/ops.py
       - name: Development load harness unit tests
@@ -147,7 +187,7 @@ jobs:
         run: cargo check --locked --no-default-features
 
   hub-arm64:
-    # The release ships brigade-hub for linux-amd64 (the job above) and
+    # The release ships brigade-hub for linux-amd64 (the jobs above) and
     # linux-arm64. Build the second target on its own runner and run the
     # pre-publication acceptance there, as the release job does.
     name: hub (linux-arm64)

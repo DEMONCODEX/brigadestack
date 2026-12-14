@@ -183,6 +183,31 @@ longer one (932 against 756), so a run like that now finishes about 3 minutes
 sooner. The first nightly with `msrv_full: true` had not run when this was
 written.
 
+## Parallel suite jobs (2026-12-14)
+
+`hub.yml` ran the whole suite for a toolchain in one `hub` job: `cargo test`
+took about 5 minutes and the Python hub integration steps about 8.5 minutes,
+for a critical path of about 13.5 minutes (#3569). The job is now two
+parallel jobs:
+
+- `hub-rust-tests` runs `cargo fmt --check`, clippy, the Rust tests through
+  `cargo nextest`, `cargo test --doc` (nextest does not run doctests), the
+  memory scan bundle check and the missing-scanner check.
+- `hub-python` builds the release binary and runs every Python integration
+  step, including the contract, storage-parity and memory profile runs.
+
+Both jobs use the same toolchain matrix, so the nightly still runs the whole
+suite on stable and 1.85.0. `hub-msrv` and `hub-arm64` are unchanged.
+`ci.yml` still calls `hub.yml` as one `hub-rust` job, and a reusable workflow
+caller job fails when any called job fails, so `ci-gate` requires both split
+jobs. The caller's hub selector remains the only skip: `ci-gate` accepts a
+skipped `hub-rust` only when `changes.hub` is exactly `'false'`.
+
+`cargo nextest` is installed by `taiki-e/install-action`, pinned to a commit,
+at nextest 0.9.143. Hub tests use per-process temporary directories and
+ephemeral ports, so process-per-test isolation is safe; the ignored manual
+benchmarks stay ignored.
+
 ## Coverage of the path list
 
 `tests/test_ci_hub_selection.py` checks two things statically:
