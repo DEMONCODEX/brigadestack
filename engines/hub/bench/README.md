@@ -107,7 +107,7 @@ telemetry is never estimated from client timing or WAL file size. Raw metrics
 remain available for interpreting future counters without changing columns.
 
 Run tests through Brigade with `python -m unittest discover -s engines/hub/bench
--p 'test_*.py'`, and run `tests/test_v2_plan_consistency.py`. No dependencies are
+-p 'test_*.py'`. No dependencies are
 installed by this harness.
 
 ## S6 native heartbeat comparison

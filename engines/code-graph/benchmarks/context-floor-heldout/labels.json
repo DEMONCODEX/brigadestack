@@ -2631,10 +2631,6 @@
      "file_path": "tests/test_run_journal_qualification.py"
     },
     {
-     "qualified_name": "test_phase_4a_compatibility_and_archive_policy_is_tracked",
-     "file_path": "tests/test_release_metadata.py"
-    },
-    {
      "qualified_name": "test_parse_beta_dev_version_accepts_only_exact_0_28_daily_form",
      "file_path": "tests/test_update_cmd.py"
     },
@@ -4685,10 +4681,6 @@
    "title": "release: bump pyproject and BETA_PREVIEW_BASE to 0.28.0 right after the v0.27.0 tag so the beta lane keeps advancing",
    "relevant": [],
    "judged": [
-    {
-     "qualified_name": "test_release_checklist_bumps_then_verifies_then_tags",
-     "file_path": "tests/test_release_checklist.py"
-    },
     {
      "qualified_name": "test_release_resolution_dereferences_annotated_tags_to_their_commit",
      "file_path": "tests/test_update_cmd.py"

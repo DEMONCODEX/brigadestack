@@ -913,7 +913,6 @@ WORKFLOW_PATH_EXEMPTIONS = {
     "tests/test_fleet_claim_loss_cancellation.py": "Windows containment pytest selector.",
     "tests/test_nt_private_storage.py": "Windows containment pytest selector.",
     "tests/test_proc.py": "Windows containment pytest selector.",
-    "tests/test_readme_brand_header.py": "Repository metadata pytest selector.",
     "tests/test_retired_connector_review.py": "Repository metadata pytest selector.",
     "tests/test_run_journal.py": "Windows journal locking pytest selector.",
     "tests/test_skills_state_windows.py": "Windows containment pytest selector.",
