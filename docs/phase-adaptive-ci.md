@@ -594,6 +594,26 @@ python3 scripts/ci_timing_report.py --workflow ci.yml \
 ```
 
 `--repo owner/name` overrides the repository taken from the working directory.
+Pass `--nodeid-events <path>...` (timing mode) to fold the per-nodeid JSONL
+events uploaded by the `test-shards` job (`nodeid-events-<python>-<shard>`)
+into the report as `nodeid_events`: event and distinct-nodeid counts, outcomes
+and attempts, `recovered_on_retry` counts, and the slowest nodeids by total
+duration. The shard job writes those events with
+`scripts/ci_pytest_shard.py --nodeid-events-out <path>` (one event per executed
+nodeid and attempt, including a retry-recovered failure). Those append-only
+JSONL events are active on the hot PR `test-shards` path, with negligible
+overhead and no SQLite locking. On the coverage shards the hot PR path collects
+plain `--cov="$PWD/src/brigade" --cov-report=` as before.
+
+`--cov-context=test` is deliberately kept off the hot PR `test-shards` path.
+CI run 49400942915 showed that enabling it directly in the
+`-n 4 --dist=worksteal` job (68,517 tests) crashed shard 3 with
+`coverage.exceptions.DataError: Couldn't use data file ...: database is locked`
+during xdist teardown and forked worker flushes (3,513 errors), and slowed
+shards 0, 1, and 2 from about 8.5 minutes to over 13 minutes (over +4 minutes
+per shard on the PR critical path). Per-test coverage contexts are therefore to
+be collected off the PR critical path, in a dedicated nightly/scheduled
+collector or in Phase 1 `engines/verify`, not on PR shards.
 The 14 hour strict window takes about five minutes and the four day extended window about ten (jobs are fetched four at a time).
 For a long window add `--aggregates-only` to keep the JSON small. Run it twice
 and diff the files (ignoring `generated_at`) when you publish a number.

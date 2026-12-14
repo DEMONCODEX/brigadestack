@@ -579,3 +579,146 @@ def test_markdown_escapes_pipes_in_table_cells():
     assert "- Warning: a warning" in text
     row = next(line for line in text.splitlines() if line.startswith("| build"))
     assert row.replace("\\|", "").count("|") == 7
+
+
+# --------------------------------------------------------------------------
+# Per-nodeid event summaries
+# --------------------------------------------------------------------------
+
+
+def _nodeid_event(nodeid, outcome, duration, *, attempt=1, recovered=False):
+    return {
+        "nodeid": nodeid,
+        "outcome": outcome,
+        "duration_seconds": duration,
+        "shard_index": 0,
+        "shard_count": 4,
+        "attempt": attempt,
+        "recovered_on_retry": recovered,
+    }
+
+
+def test_load_nodeid_events_skips_blank_malformed_and_non_object_lines(tmp_path):
+    good = tmp_path / "a.jsonl"
+    good.write_text(
+        "\n".join(
+            [
+                json.dumps(_nodeid_event("tests/test_a.py::test_one", "passed", 1.5)),
+                "",
+                "not json",
+                json.dumps(["a", "list"]),
+                json.dumps({"outcome": "passed"}),
+                json.dumps(_nodeid_event("tests/test_a.py::test_two", "failed", 2.0)),
+            ]
+        )
+        + "\n"
+    )
+    other = tmp_path / "b.jsonl"
+    other.write_text(
+        json.dumps(_nodeid_event("tests/test_a.py::test_two", "passed", 0.5, attempt=2, recovered=True)) + "\n"
+    )
+    events = report.load_nodeid_events([good, other])
+    assert [event["nodeid"] for event in events] == [
+        "tests/test_a.py::test_one",
+        "tests/test_a.py::test_two",
+        "tests/test_a.py::test_two",
+    ]
+
+
+def test_summarize_nodeid_events_counts_recovery_and_ranks_slowest_by_total_duration():
+    events = [
+        _nodeid_event("tests/test_a.py::test_slow", "failed", 3.0),
+        _nodeid_event("tests/test_a.py::test_slow", "passed", 2.0, attempt=2, recovered=True),
+        _nodeid_event("tests/test_a.py::test_fast", "passed", 4.0),
+        _nodeid_event("tests/test_a.py::test_mid", "skipped", 1.0),
+        {"nodeid": "", "outcome": "passed", "duration_seconds": 99},
+        {"outcome": "passed"},
+    ]
+    summary = report.summarize_nodeid_events(events)
+    assert summary["events"] == 4
+    assert summary["nodeids"] == 3
+    assert summary["recovered_on_retry"] == 1
+    assert summary["recovered_nodeids"] == ["tests/test_a.py::test_slow"]
+    assert summary["outcomes"] == {"failed": 1, "passed": 2, "skipped": 1}
+    assert summary["attempts"] == {"1": 3, "2": 1}
+    assert summary["total_duration_seconds"] == 10.0
+    assert summary["slowest_nodeids"] == [
+        {"nodeid": "tests/test_a.py::test_slow", "duration_seconds": 5.0, "event_count": 2},
+        {"nodeid": "tests/test_a.py::test_fast", "duration_seconds": 4.0, "event_count": 1},
+        {"nodeid": "tests/test_a.py::test_mid", "duration_seconds": 1.0, "event_count": 1},
+    ]
+    limited = report.summarize_nodeid_events(events, slowest_limit=1)
+    assert limited["slowest_nodeids"] == [summary["slowest_nodeids"][0]]
+
+
+def test_summarize_nodeid_events_handles_no_events_and_bad_durations():
+    assert report.summarize_nodeid_events([]) == {
+        "events": 0,
+        "nodeids": 0,
+        "recovered_on_retry": 0,
+        "recovered_nodeids": [],
+        "outcomes": {},
+        "attempts": {},
+        "total_duration_seconds": 0.0,
+        "slowest_nodeids": [],
+    }
+    summary = report.summarize_nodeid_events([_nodeid_event("t.py::test_x", "passed", "bad")])
+    assert summary["total_duration_seconds"] == 0.0
+    assert summary["slowest_nodeids"][0]["duration_seconds"] == 0.0
+
+
+def test_build_report_includes_nodeid_events_only_when_supplied():
+    run = report.summarize_run(_run(1), [_job("lint", "ubuntu-latest", "00:00", "01:00")])
+    summary = report.summarize_nodeid_events([_nodeid_event("t.py::test_x", "passed", 1.0, attempt=2, recovered=True)])
+    with_events = report.build_report(
+        [run], workflow="ci.yml", since="a", until="b", label=None, repo="o/r", nodeid_event_summary=summary
+    )
+    assert with_events["nodeid_events"] == summary
+    without = report.build_report([run], workflow="ci.yml", since="a", until="b", label=None, repo="o/r")
+    assert "nodeid_events" not in without
+
+
+def test_markdown_reports_nodeid_recovery_and_slowest_nodeids():
+    run = report.summarize_run(_run(1), [_job("lint", "ubuntu-latest", "00:00", "01:00")])
+    summary = report.summarize_nodeid_events(
+        [
+            _nodeid_event("tests/test_a.py::test_flaky|pipe", "failed", 3.0),
+            _nodeid_event("tests/test_a.py::test_flaky|pipe", "passed", 2.0, attempt=2, recovered=True),
+        ]
+    )
+    doc = report.build_report(
+        [run], workflow="ci.yml", since="a", until="b", label=None, repo="o/r", nodeid_event_summary=summary
+    )
+    text = report.render_markdown(doc)
+    assert "## Per-nodeid events" in text
+    assert "recovered on retry: 1" in text
+    assert "| tests/test_a.py::test_flaky\\|pipe | 5.0 | 2 |" in text
+
+
+def test_parser_accepts_nodeid_event_files():
+    args = report.build_parser().parse_args(["--output", "out.json", "--nodeid-events", "a.jsonl", "b.jsonl"])
+    assert args.nodeid_events == ["a.jsonl", "b.jsonl"]
+
+
+def test_main_rejects_missing_nodeid_events_file_with_cli_error(tmp_path, capsys):
+    missing = tmp_path / "missing.jsonl"
+    with pytest.raises(SystemExit) as excinfo:
+        report.main(
+            [
+                "--output",
+                str(tmp_path / "out.json"),
+                "--since",
+                "2026-11-09T00:00:00Z",
+                "--until",
+                "2026-11-10T00:00:00Z",
+                "--repo",
+                "owner/repo",
+                "--nodeid-events",
+                str(missing),
+            ]
+        )
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "--nodeid-events" in err
+    assert str(missing) in err
+    assert "Traceback" not in err

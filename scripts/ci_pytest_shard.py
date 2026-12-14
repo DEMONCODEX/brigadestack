@@ -110,16 +110,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--ci-shard-index", type=int, default=None)
     group.addoption("--ci-shard-count", type=int, default=None)
     group.addoption("--ci-shard-result-json", default=None)
+    group.addoption("--ci-nodeid-events-out", default=None)
 
 
 def pytest_configure(config: pytest.Config) -> None:
     index = config.getoption("ci_shard_index")
     count = config.getoption("ci_shard_count")
-    if index is None or count is None:
-        return
-    result_json = config.getoption("ci_shard_result_json")
-    plugin = ShardPlugin(index=index, count=count, result_path=Path(result_json) if result_json else None)
-    config.pluginmanager.register(plugin, PLUGIN_NAME)
+    events_out = config.getoption("ci_nodeid_events_out")
+    if index is not None and count is not None:
+        result_json = config.getoption("ci_shard_result_json")
+        plugin = ShardPlugin(index=index, count=count, result_path=Path(result_json) if result_json else None)
+        config.pluginmanager.register(plugin, PLUGIN_NAME)
+    if events_out:
+        recorder = NodeidEventRecorder(
+            events_path=Path(events_out),
+            shard_index=index if index is not None else 0,
+            shard_count=count if count is not None else 1,
+            enabled=not _is_xdist_worker(config),
+        )
+        config.pluginmanager.register(recorder, f"{PLUGIN_NAME}-nodeid-events")
 
 
 # --- Bounded retry of a few failed tests (opt in with --retry-report) -------------------
@@ -185,6 +194,14 @@ def _markdown_text(text: str) -> str:
     return "".join(out)
 
 
+def _report_phase_outcome(report: pytest.TestReport) -> str:
+    if hasattr(report, "wasxfail"):
+        return "xpassed" if report.passed else "xfailed"
+    if report.outcome == "failed" and "[XPASS(strict)]" in str(report.longrepr):
+        return "xpassed_strict"
+    return report.outcome
+
+
 class OutcomeRecorder:
     """Records per-test phase outcomes and anything that makes a run untrustworthy.
 
@@ -228,12 +245,7 @@ class OutcomeRecorder:
             # xdist reports a crashed worker's test with when="???".
             self.problems.append("worker or infrastructure report")
             return
-        if hasattr(report, "wasxfail"):
-            outcome = "xpassed" if report.passed else "xfailed"
-        elif report.outcome == "failed" and "[XPASS(strict)]" in str(report.longrepr):
-            outcome = "xpassed_strict"
-        else:
-            outcome = report.outcome
+        outcome = _report_phase_outcome(report)
         self.phases.setdefault(report.nodeid, {})[report.when] = outcome
         if outcome in ("failed", "xpassed_strict") and report.nodeid not in self.reasons:
             self.reasons[report.nodeid] = _first_line(report)
@@ -272,6 +284,143 @@ class OutcomeRecorder:
         return True, STATUS_RECOVERED
 
 
+# Environment carried into the retry child so it appends attempt-2 events to the same file.
+NODEID_EVENTS_ENV = "BRIGADE_NODEID_EVENTS_OUT"
+NODEID_SHARD_INDEX_ENV = "BRIGADE_NODEID_SHARD_INDEX"
+NODEID_SHARD_COUNT_ENV = "BRIGADE_NODEID_SHARD_COUNT"
+
+
+def make_nodeid_event(
+    nodeid: str,
+    outcome: str,
+    duration_seconds: float,
+    *,
+    shard_index: int,
+    shard_count: int,
+    attempt: int,
+    recovered_on_retry: bool,
+) -> dict[str, Any]:
+    return {
+        "nodeid": nodeid,
+        "outcome": outcome,
+        "duration_seconds": round(max(0.0, float(duration_seconds)), 6),
+        "shard_index": shard_index,
+        "shard_count": shard_count,
+        "attempt": attempt,
+        "recovered_on_retry": bool(recovered_on_retry),
+    }
+
+
+def _event_outcome(phases: dict[str, str]) -> str:
+    values = [phases.get(phase) for phase in PHASES]
+    if "failed" in values:
+        return OUTCOME_FAILED
+    if any(value in ("xpassed", "xpassed_strict") for value in values):
+        return OUTCOME_XPASS
+    if "xfailed" in values:
+        return OUTCOME_XFAIL
+    if "skipped" in values:
+        return OUTCOME_SKIPPED
+    if values == ["passed", "passed", "passed"]:
+        return OUTCOME_PASSED
+    return OUTCOME_ERROR
+
+
+def write_nodeid_event(path: Path, event: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event, sort_keys=True) + "\n")
+
+
+class NodeidEventRecorder:
+    """Writes one JSONL event per executed nodeid, at teardown (or session end if never reached).
+
+    Registered in the controller, so xdist workers forward reports here and only the
+    controller writes. The retry child registers a second recorder with attempt 2 appending
+    to the same file; a passing retry event is marked recovered_on_retry.
+    """
+
+    def __init__(
+        self,
+        *,
+        events_path: Path | None = None,
+        shard_index: int = 0,
+        shard_count: int = 1,
+        attempt: int = 1,
+        recovered_nodeids: frozenset[str] | None = None,
+        enabled: bool = True,
+    ) -> None:
+        self.events_path = events_path
+        self.shard_index = shard_index
+        self.shard_count = shard_count
+        self.attempt = attempt
+        self.recovered_nodeids = recovered_nodeids
+        self.enabled = enabled
+        self.phases: dict[str, dict[str, str]] = {}
+        self.durations: dict[str, float] = {}
+        self.expected: set[str] = set()
+        self.emitted: set[str] = set()
+        self.events: list[dict[str, Any]] = []
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        self.expected.update(item.nodeid for item in session.items)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_node_collection_finished(self, node, ids) -> None:
+        self.expected.update(ids)
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if not self.enabled or report.when not in PHASES:
+            return
+        self.phases.setdefault(report.nodeid, {})[report.when] = _report_phase_outcome(report)
+        try:
+            self.durations[report.nodeid] = self.durations.get(report.nodeid, 0.0) + float(
+                getattr(report, "duration", 0) or 0
+            )
+        except (TypeError, ValueError):
+            pass
+        if report.when == "teardown":
+            self._emit(report.nodeid)
+
+    def _emit(self, nodeid: str) -> None:
+        if nodeid in self.emitted:
+            return
+        self.emitted.add(nodeid)
+        outcome = _event_outcome(self.phases.get(nodeid, {}))
+        recovered = bool(
+            outcome == OUTCOME_PASSED
+            and self.attempt > 1
+            and (self.recovered_nodeids is None or nodeid in self.recovered_nodeids)
+        )
+        event = make_nodeid_event(
+            nodeid,
+            outcome,
+            self.durations.get(nodeid, 0.0),
+            shard_index=self.shard_index,
+            shard_count=self.shard_count,
+            attempt=self.attempt,
+            recovered_on_retry=recovered,
+        )
+        self.events.append(event)
+        if self.events_path is not None:
+            try:
+                write_nodeid_event(self.events_path, event)
+            except OSError as exc:
+                # Telemetry is ancillary: a failed write must not turn a green shard
+                # into an internal pytest error.
+                print(
+                    f"warning: failed to write nodeid telemetry event for {nodeid} to {self.events_path}: {exc}",
+                    file=sys.stderr,
+                )
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        if not self.enabled or _is_xdist_worker(session.config):
+            return
+        for nodeid in sorted((self.expected | set(self.phases)) - self.emitted):
+            self._emit(nodeid)
+
+
 def _retry_args(pytest_args: Sequence[str], positional: Sequence[str], scratch: Path) -> list[str]:
     """Rebuild the first run's arguments for a serial run that cannot clobber its artifacts.
 
@@ -291,10 +440,22 @@ def _retry_args(pytest_args: Sequence[str], positional: Sequence[str], scratch: 
     return args
 
 
-def _retry_env(scratch: Path) -> dict[str, str]:
+def _retry_env(
+    scratch: Path,
+    *,
+    nodeid_events_out: Path | None = None,
+    shard_index: int = 0,
+    shard_count: int = 1,
+) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
     env.pop("COVERAGE_PROCESS_START", None)
     env.pop("COVERAGE_PROCESS_CONFIG", None)
+    for key in (NODEID_EVENTS_ENV, NODEID_SHARD_INDEX_ENV, NODEID_SHARD_COUNT_ENV):
+        env.pop(key, None)
+    if nodeid_events_out is not None:
+        env[NODEID_EVENTS_ENV] = str(nodeid_events_out)
+        env[NODEID_SHARD_INDEX_ENV] = str(shard_index)
+        env[NODEID_SHARD_COUNT_ENV] = str(shard_count)
     env["COVERAGE_FILE"] = str(scratch / ".coverage.retry")
     return env
 
@@ -587,7 +748,16 @@ def _stop_supervised(supervised: _Supervised) -> None:
     supervised.close()
 
 
-def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout: float) -> dict[str, str]:
+def _run_retry(
+    nodeids: list[str],
+    retry_args: list[str],
+    scratch: Path,
+    timeout: float,
+    *,
+    nodeid_events_out: Path | None = None,
+    shard_index: int = 0,
+    shard_count: int = 1,
+) -> dict[str, str]:
     """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one.
 
     `timeout` is one absolute cap over starting, supervising and running the retry. POSIX: a
@@ -613,16 +783,19 @@ def _run_retry(nodeids: list[str], retry_args: list[str], scratch: Path, timeout
     outcomes = {nodeid: OUTCOME_MISSING for nodeid in nodeids}
     cancel = _Cancel()
     previous = _install_cancel_handlers(cancel)
+    retry_env = _retry_env(
+        scratch, nodeid_events_out=nodeid_events_out, shard_index=shard_index, shard_count=shard_count
+    )
     process: subprocess.Popen[bytes] | None = None
     supervised: _Supervised | None = None
     try:
         if _IS_WINDOWS:
             isolation = {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-            process = subprocess.Popen(command, env=_retry_env(scratch), **isolation)  # noqa: S603
+            process = subprocess.Popen(command, env=retry_env, **isolation)  # noqa: S603
             finished = _wait_for_child(process, cancel, deadline - time.monotonic())
         else:
             try:
-                supervised = _spawn_supervisor(command, _retry_env(scratch))
+                supervised = _spawn_supervisor(command, retry_env)
                 finished = _await_group(supervised, deadline, cancel)
             except (OSError, _StartupFailed):
                 # Fail closed: no retry ran, so the first failing run stands.
@@ -699,7 +872,15 @@ def _write_summary(status: str, shard: str, rows: list[dict[str, str]], failures
 
 
 def run_with_retry(
-    pytest_args: list[str], shard_args: list[str], report_path: Path, shard: str, timeout: float = RETRY_TIMEOUT_SECONDS
+    pytest_args: list[str],
+    shard_args: list[str],
+    report_path: Path,
+    shard: str,
+    timeout: float = RETRY_TIMEOUT_SECONDS,
+    *,
+    nodeid_events_out: Path | None = None,
+    shard_index: int = 0,
+    shard_count: int = 1,
 ) -> int:
     recorder = OutcomeRecorder()
     positional: list[str] = []
@@ -721,7 +902,15 @@ def run_with_retry(
         print(f"CI retry: re-running {len(failed)} failed test(s) once in a fresh pytest process", flush=True)
         with tempfile.TemporaryDirectory(prefix="ci-pytest-retry-") as scratch_dir:
             scratch = Path(scratch_dir)
-            outcomes = _run_retry(failed, _retry_args(pytest_args, positional, scratch), scratch, timeout)
+            outcomes = _run_retry(
+                failed,
+                _retry_args(pytest_args, positional, scratch),
+                scratch,
+                timeout,
+                nodeid_events_out=nodeid_events_out,
+                shard_index=shard_index,
+                shard_count=shard_count,
+            )
         passed = all(outcomes[nodeid] == OUTCOME_PASSED for nodeid in failed)
         status = STATUS_RECOVERED if passed else STATUS_RETRY_FAILED
     rows = [
@@ -751,7 +940,25 @@ def run_with_retry(
 
 def run_retry_child(results_path: Path | str, pytest_args: list[str]) -> int:
     recorder = OutcomeRecorder(results_path=Path(results_path))
-    return int(pytest.main(pytest_args, plugins=[recorder]))
+    plugins: list[Any] = [recorder]
+    events_out = os.environ.get(NODEID_EVENTS_ENV)
+    if events_out:
+
+        def _env_int(key: str, default: int) -> int:
+            try:
+                return int(os.environ.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        plugins.append(
+            NodeidEventRecorder(
+                events_path=Path(events_out),
+                shard_index=_env_int(NODEID_SHARD_INDEX_ENV, 0),
+                shard_count=_env_int(NODEID_SHARD_COUNT_ENV, 1),
+                attempt=2,
+            )
+        )
+    return int(pytest.main(pytest_args, plugins=plugins))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -767,6 +974,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--shard-index", type=int, required=True)
     parser.add_argument("--shard-count", type=int, required=True)
     parser.add_argument("--result-json", type=Path, help="Write shard selection and pytest outcome counts")
+    parser.add_argument(
+        "--nodeid-events-out",
+        type=Path,
+        help="Append one JSONL event per executed nodeid (outcome, duration, shard, attempt, retry recovery)",
+    )
     parser.add_argument(
         "--retry-report",
         nargs="?",
@@ -792,6 +1004,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     if parsed.result_json is not None:
         shard_args.append(f"--ci-shard-result-json={parsed.result_json.resolve()}")
+    nodeid_events_out = parsed.nodeid_events_out.resolve() if parsed.nodeid_events_out is not None else None
+    if nodeid_events_out is not None:
+        shard_args.append(f"--ci-nodeid-events-out={nodeid_events_out}")
     # The flag alone is not enough: only pull requests and the merge queue retry.
     if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
         return run_with_retry(
@@ -799,6 +1014,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard_args,
             parsed.retry_report.resolve(),
             f"{parsed.shard_index + 1}/{parsed.shard_count}",
+            nodeid_events_out=nodeid_events_out,
+            shard_index=parsed.shard_index,
+            shard_count=parsed.shard_count,
         )
     return int(pytest.main([*shard_args, *pytest_args]))
 

@@ -781,7 +781,7 @@ jobs:
           python -m pip install -e ".[dev,connector]"
       - name: Pytest shard
         if: matrix.python != '3.12'
-        run: python scripts/ci_pytest_shard.py --retry-report --shard-index "${{ matrix.shard }}" --shard-count 4 -- -q -n 4 --dist=worksteal
+        run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 4 -- -q -n 4 --dist=worksteal
       - name: Pytest shard with coverage
         if: matrix.python == '3.12'
         env:
@@ -790,7 +790,7 @@ jobs:
           # Shadow test selection records per-test results on pull requests only.
           # An argument, not PYTEST_ADDOPTS, so tests that spawn pytest cannot overwrite it.
           SHADOW_JUNIT: ${{ github.event_name == 'pull_request' && format('--junitxml=shadow-junit-{0}.xml -o junit_family=xunit1', matrix.shard) || '' }}
-        run: python scripts/ci_pytest_shard.py --retry-report --shard-index "${{ matrix.shard }}" --shard-count 4 -- -q -n 4 --dist=worksteal $SHADOW_JUNIT --cov="$PWD/src/brigade" --cov-report=
+        run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 4 -- -q -n 4 --dist=worksteal $SHADOW_JUNIT --cov="$PWD/src/brigade" --cov-report=
       - name: Assert connector MCP tests run without skips
         if: matrix.python == '3.12' && matrix.shard == 0
         run: |
@@ -830,6 +830,16 @@ jobs:
         with:
           name: shadow-junit-${{ matrix.shard }}
           path: shadow-junit-${{ matrix.shard }}.xml
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+      - name: Upload nodeid events
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: nodeid-events-${{ matrix.python }}-${{ matrix.shard }}
+          path: nodeid-events-${{ matrix.shard }}.jsonl
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7

@@ -738,6 +738,7 @@ def test_ci_workflow_combines_python312_coverage_and_preserves_required_checks()
     protected = _workflow_job_section(text, "test")
     assert "COVERAGE_FILE: .coverage.${{ matrix.python }}.${{ matrix.shard }}" in shards
     assert '--cov="$PWD/src/brigade" --cov-report=\n' in shards
+    assert "--cov-context=test" not in shards
     assert "--cov-report=term" not in shards
     assert "--cov-branch" not in shards
     assert "uses: actions/upload-artifact@v7" in shards
@@ -1903,8 +1904,19 @@ def test_ci_migration_preserves_existing_job_names_and_hosted_routing():
         assert re.findall(r"^    runs-on: (.+)$", section, re.MULTILINE) == [runner], job
         assert "self-hosted" not in section
         if job == "test-shards":
-            # The one non-blocking step: a shadow-junit upload outage must not fail a required shard.
-            section = section.replace(_workflow_step_section(text, job, "Upload shadow junit"), "")
+            # The two non-blocking steps are artifact uploads only: a shadow-junit or
+            # nodeid-events upload outage must not fail a required shard, and neither
+            # step may run tests (which would mask a test failure as still passing).
+            for step_name in ("Upload shadow junit", "Upload nodeid events"):
+                step = _workflow_step_section(text, job, step_name)
+                assert "continue-on-error: true" in step, step_name
+                assert "uses: actions/upload-artifact@v7" in step, step_name
+                assert "run:" not in step, step_name
+                assert "pytest" not in step, step_name
+                if step_name == "Upload nodeid events":
+                    assert "path: nodeid-events-${{ matrix.shard }}.jsonl" in step
+                    assert "if-no-files-found: ignore" in step
+                section = section.replace(step, "")
         assert "continue-on-error" not in section
 
 
