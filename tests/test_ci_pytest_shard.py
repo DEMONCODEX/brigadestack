@@ -1479,8 +1479,11 @@ def test_cov_context_test_combines_and_reports_with_per_test_contexts(tmp_path):
     (tmp_path / "test_b.py").write_text("from pkg import g\n\ndef test_g():\n    assert g() == 2\n")
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    # Strip the outer pytest --cov session's coverage env vars: leaking COV_CORE_*/COVERAGE_*
+    # would redirect this test's inner coverage data to the outer shard's datafile.
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith(("COV_CORE_", "COVERAGE_"))}
     for shard, suite in enumerate(("test_a.py", "test_b.py")):
-        env = dict(os.environ, COVERAGE_FILE=str(data_dir / f".coverage.3.12.{shard}"))
+        env = {**clean_env, "COVERAGE_FILE": str(data_dir / f".coverage.3.12.{shard}")}
         run = subprocess.run(
             [
                 sys.executable,
@@ -1505,9 +1508,11 @@ def test_cov_context_test_combines_and_reports_with_per_test_contexts(tmp_path):
             timeout=120,
         )
         assert run.returncode == 0, run.stdout + run.stderr
+    combine_env = {**clean_env, "COVERAGE_FILE": str(tmp_path / ".coverage")}
     combine = subprocess.run(
         [sys.executable, "-m", "coverage", "combine", str(data_dir)],
         cwd=tmp_path,
+        env=combine_env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -1516,6 +1521,7 @@ def test_cov_context_test_combines_and_reports_with_per_test_contexts(tmp_path):
     report = subprocess.run(
         [sys.executable, "-m", "coverage", "report", "--fail-under=78"],
         cwd=tmp_path,
+        env=combine_env,
         capture_output=True,
         text=True,
         timeout=60,
