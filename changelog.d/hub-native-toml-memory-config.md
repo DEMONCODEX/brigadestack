@@ -1,1 +1,1 @@
-- The native hub now parses `[memory]` from `hub.toml` in Rust instead of spawning `python3`, so memory configuration no longer needs a Python interpreter and a planted module cannot run at startup.
+- The native hub now parses `[memory]` from `hub.toml` in Rust instead of spawning `python3`, so memory configuration parsing no longer needs a Python interpreter.

@@ -55,26 +55,53 @@ enum Lookup {
 }
 
 async fn lookup(path: &Path) -> Lookup {
-    // `tokio::fs` runs the stat off the runtime, so the deadline covers it. A
-    // missing file needs no read.
-    if matches!(tokio::fs::try_exists(path).await, Ok(false)) {
+    let path = path.to_path_buf();
+    // Run existence check and read on a dedicated OS thread rather than
+    // Tokio's blocking pool, so a stalled mount that times out cannot hold
+    // Tokio runtime shutdown indefinitely.
+    match run_detached(move || lookup_blocking(&path)).await {
+        Ok(result) => result,
+        Err(reason) => Lookup::Failed(reason),
+    }
+}
+
+fn lookup_blocking(path: &Path) -> Lookup {
+    if matches!(path.try_exists(), Ok(false)) {
         return Lookup::Missing;
     }
-    match read(path).await {
+    match read_blocking_path(path) {
         Ok(table) => Lookup::Found(table),
         Err(reason) => Lookup::Failed(reason),
     }
 }
 
+#[cfg(test)]
 async fn read(path: &Path) -> Result<Value, String> {
+    let path = path.to_path_buf();
+    run_detached(move || read_blocking_path(&path)).await?
+}
+
+async fn run_detached<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("hub-memory-config".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(|e| format!("starting hub.toml reader thread failed: {e}"))?;
+    rx.await
+        .map_err(|_| "hub.toml reader thread exited without a result".to_string())
+}
+
+fn read_blocking_path(path: &Path) -> Result<Value, String> {
     // The file existed a moment ago, so one gone by the time it is opened is a
     // read failure, not lexical mode.
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    // Open, check and read on the blocking pool, so a FIFO or stalled mount
-    // cannot occupy an async worker. `load_within` bounds the wait.
-    tokio::task::spawn_blocking(move || read_blocking(&path))
-        .await
-        .map_err(|e| format!("reading hub.toml failed: {e}"))?
+    read_blocking(&path)
 }
 
 fn read_blocking(path: &Path) -> Result<Value, String> {
