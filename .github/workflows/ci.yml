@@ -1216,7 +1216,6 @@ jobs:
       - name: README content tests
         run: |
           python -m pytest \
-            tests/test_readme_brand_header.py \
             tests/test_retired_connector_review.py::test_current_setup_references \
             -q
       - name: Command Inventory

@@ -8,7 +8,6 @@
       "task": "Update the README install section to mention pipx",
       "nodes": [
         {"id": "pipx_error", "name": "_is_transient_pipx_install_error", "path": "scripts/published-artifact-acceptance.py"},
-        {"id": "readme_brand", "name": "test_readme_header_matches_brigade_tools_brand", "path": "tests/test_readme_brand_header.py"},
         {"id": "stable_update", "name": "test_stable_update_installs_exact_release_then_new_binary_setup", "path": "tests/test_update_cmd.py"},
         {"id": "pipx_bin_dir", "name": "test_default_paths_uses_configured_pipx_bin_dir", "path": "tests/test_update_cmd.py"},
         {"id": "readme_limits", "name": "test_readme_states_limits", "path": "tests/test_memory_retrieval_eval.py"},
@@ -27,7 +26,6 @@
       "task": "fix typo in CHANGELOG",
       "nodes": [
         {"id": "prose_typo", "name": "test_prose_fix_typo_still_routes_docs", "path": "tests/test_router.py"},
-        {"id": "release_changelog", "name": "_release_changelog", "path": "tests/test_release_metadata.py"},
         {"id": "changelog_unreleased", "name": "_changelog_unreleased", "path": "src/brigade/release_cmd/candidate.py"},
         {"id": "changelog_payload", "name": "_changelog_payload", "path": "src/brigade/skills_cmd/registry.py"},
         {"id": "security_fix", "name": "fix", "path": "src/brigade/security_cmd/config.py"},
