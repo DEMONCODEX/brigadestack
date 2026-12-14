@@ -61,6 +61,7 @@ PROTECTED_PATTERNS = (
     "scripts/verify-rust-guard",
     "scripts/verify_component_manifest_provenance.py",
     "scripts/verify_env.py",
+    "scripts/verify_focused.py",
     "scripts/verify_version_check_endpoint.py",
     "scripts/version_sync.py",
     "scripts/windows-native-acceptance.ps1",

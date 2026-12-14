@@ -57,7 +57,11 @@ def static_checks() -> list[tuple[str, list[str]]]:
 def stop_process_group(process: subprocess.Popen, *, kill: bool = False) -> None:
     try:
         if os.name == "posix":
-            os.killpg(process.pid, signal.SIGKILL if kill else signal.SIGTERM)
+            # Only signal the group while its leader is still unreaped. Once
+            # wait() (or poll()) reaps the leader, its process-group id may be
+            # reused by an unrelated group, so killpg could hit the wrong group.
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL if kill else signal.SIGTERM)
         elif process.poll() is None:
             if kill:
                 process.kill()
@@ -96,6 +100,14 @@ def run_static_wave(checks: list[tuple[str, list[str]]]) -> int:
             for index, (_label, command) in enumerate(checks):
                 log_path = work / f"check-{index}.log"
                 logs.append(log_path)
+                # Block cancellation signals until the child is registered in
+                # pending, so _Cancelled cannot orphan a just-spawned leader
+                # that the cleanup in finally would never see.
+                blocked_signals = (
+                    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+                    if hasattr(signal, "pthread_sigmask")
+                    else None
+                )
                 try:
                     with log_path.open("w+b") as log:
                         process = subprocess.Popen(
@@ -106,18 +118,20 @@ def run_static_wave(checks: list[tuple[str, list[str]]]) -> int:
                             stdin=subprocess.DEVNULL,
                             start_new_session=(os.name == "posix"),
                         )
+                    processes[index] = process
+                    pending.add(process)
                 except OSError as exc:
-                    with log_path.open("ab") as log:
-                        log.write(f"{command[0]}: {exc}\n".encode())
+                    with log_path.open("ab") as error_log:
+                        error_log.write(f"{command[0]}: {exc}\n".encode())
                     results[index] = 127
                     continue
-                processes[index] = process
-                pending.add(process)
+                finally:
+                    if blocked_signals is not None:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, blocked_signals)
             for index, process in processes.items():
                 status = process.wait()
-                # Do not retain a reaped leader's group id while later checks run.
-                stop_process_group(process)
-                stop_process_group(process, kill=True)
+                # The leader is reaped now; do not signal its former group id,
+                # which may be reused. Discard it so later checks cannot see it.
                 pending.discard(process)
                 results[index] = _exit_code(status)
             for index, (label, _command) in enumerate(checks):
@@ -144,10 +158,11 @@ def run_static_wave(checks: list[tuple[str, list[str]]]) -> int:
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
+                # Still live and unreaped here, so signalling its group is safe.
                 stop_process_group(process, kill=True)
                 process.wait()
-            # The check may have exited before a child. Reap the entire group.
-            stop_process_group(process, kill=True)
+            # Once wait() has reaped the leader, do not signal its former
+            # group id: it may be reused by an unrelated process group.
         signal.signal(signal.SIGINT, previous_int)
         signal.signal(signal.SIGTERM, previous_term)
 
