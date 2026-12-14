@@ -1,0 +1,15 @@
+# nextest configuration for the hub workspace (engines/hub).
+#
+# The retrieval eval tests seed live history and then judge it, so each one
+# drives the hub authority lock and SQLite hard. nextest runs every test in
+# its own process concurrently, and when several of these run at once the hub
+# answers 503 `authority-lock-timeout` ("hub busy") even though every test
+# passes on its own. Serialize just this lock-heavy group; a blanket retry
+# would hide genuine lock bugs instead.
+
+[test-groups.hub-heavy-lock]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'test(memory::retrieval_eval_tests::)'
+test-group = 'hub-heavy-lock'
