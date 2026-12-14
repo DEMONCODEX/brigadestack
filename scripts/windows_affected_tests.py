@@ -32,6 +32,9 @@ if __package__ in (None, ""):
 # Re-exported: scripts/pr_tier_selection.py and the tests import these names from here.
 from scripts.ci_selection_core import discover_tests, imports_changed, module_name  # noqa: F401
 
+# The allowlist format is owned by the Windows driver; read it through its loader.
+from scripts.windows_pytest import DEFAULT_ALLOWLIST, load_allowlist
+
 BROAD_SAMPLE_SIZE = 24
 SHARED_PATHS = {
     "pyproject.toml",
@@ -111,6 +114,10 @@ def plan_shards(selected: Sequence[str], weights: dict[str, float], default: flo
 
     Longest-processing-time assignment. Each shard lists its heaviest files
     first, which is the order the driver starts them with --keep-order.
+
+    Serial files run alone, so once a selection needs more than one runner each
+    serial file gets a dedicated shard and parallel files pack into the rest.
+    A small selection that fits one runner is never split.
     """
     if not selected:
         return []
@@ -118,13 +125,31 @@ def plan_shards(selected: Sequence[str], weights: dict[str, float], default: flo
     cost = {name: seconds[name] if name in SERIAL_FILES else seconds[name] / PARALLEL_SPEEDUP for name in selected}
     # Never more shards than files: an empty shard would fail the driver.
     count = min(shard_count(cost), len(selected))
-    loads = [0.0] * count
-    shards: list[list[str]] = [[] for _ in range(count)]
-    for name in sorted(selected, key=lambda name: (-cost[name], name)):
-        index = min(range(count), key=lambda i: (loads[i], i))
-        loads[index] += cost[name]
-        shards[index].append(name)
-    return [sorted(shard, key=lambda name: (-seconds[name], name)) for shard in shards]
+
+    def pack(names: Sequence[str], shards: list[list[str]]) -> None:
+        loads = [0.0] * len(shards)
+        for name in sorted(names, key=lambda name: (-cost[name], name)):
+            index = min(range(len(shards)), key=lambda i: (loads[i], i))
+            loads[index] += cost[name]
+            shards[index].append(name)
+
+    serial = sorted((name for name in selected if name in SERIAL_FILES), key=lambda name: (-cost[name], name))
+    parallel = [name for name in selected if name not in SERIAL_FILES]
+    shards: list[list[str]]
+    if count >= 2 and serial:
+        # Keep at least one shard for parallel files when any are selected, so
+        # no runner starves while a serial file runs.
+        serial_shards = min(len(serial), count - 1 if parallel else count)
+        shards = [[] for _ in range(serial_shards)]
+        for index, name in enumerate(serial):
+            shards[index % serial_shards].append(name)
+        parallel_shards = [[] for _ in range(count - serial_shards)]
+        pack(parallel, parallel_shards)
+        shards += parallel_shards
+    else:
+        shards = [[] for _ in range(count)]
+        pack(selected, shards)
+    return [sorted(shard, key=lambda name: (-seconds[name], name)) for shard in shards if shard]
 
 
 def build_weights(summaries: Sequence[Path], threshold: float = WEIGHT_THRESHOLD_SECONDS) -> dict[str, object]:
@@ -165,6 +190,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
+    parser.add_argument("--allowlist", type=Path, default=DEFAULT_ALLOWLIST)
+    parser.add_argument(
+        "--skip-allowlisted",
+        action="store_true",
+        help="leave allowlisted known-failing files out of the plan and its shard weights",
+    )
     parser.add_argument(
         "--plan",
         type=Path,
@@ -180,9 +211,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         timeout=60,
     )
     selected = select_tests(args.repo, [path for path in diff.stdout.split("\0") if path])
+    skipped = 0
+    if args.skip_allowlisted:
+        allowlisted = load_allowlist(args.allowlist)
+        skipped = sum(name in allowlisted for name in selected)
+        selected = [name for name in selected if name not in allowlisted]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("".join(name + "\n" for name in selected), encoding="utf-8")
-    print(f"windows affected tests: files={len(selected)}")
+    print(f"windows affected tests: files={len(selected)} skipped_allowlisted={skipped}")
     for name in selected:
         print(name)
     if args.plan is not None:

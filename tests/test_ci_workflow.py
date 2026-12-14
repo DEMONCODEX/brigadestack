@@ -3373,3 +3373,17 @@ def test_powershell_attestation_verifier_requires_the_certificate_to_name_the_re
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip().splitlines()[-1] == f"code={expected}", result.stdout
+
+
+def test_windows_pr_lanes_skip_allowlisted_only_on_pull_requests():
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    shard = _workflow_job_section(text, "windows-affected-shard")
+    # The flag is injected by the pull_request expression, never passed bare,
+    # so a scheduled, dispatched or push run keeps the allowlist ratchet.
+    assert "${{ github.event_name == 'pull_request' && '--skip-allowlisted' || '' }}" in shard
+    assert shard.count("--skip-allowlisted") == 1
+    plan = _workflow_job_section(text, "windows-affected-plan")
+    assert "github.event_name == 'pull_request'" in plan
+    assert "--skip-allowlisted" in plan
+    observe = (ROOT / ".github/workflows/windows-observe.yml").read_text()
+    assert "--skip-allowlisted" not in observe
