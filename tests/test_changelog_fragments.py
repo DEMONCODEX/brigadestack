@@ -322,15 +322,33 @@ def _fetch_trusted_main(clone: Path) -> None:
     )
 
 
-def _origin_with_pull_request(tmp_path: Path, edit, *, prepare=None) -> tuple[Path, str, str]:
-    """A base commit on main and a feature branch that applies ``edit``."""
+def _fresh_origin(tmp_path: Path, changelog: str = CHANGELOG) -> Path:
+    """An origin repo on main with a changelog, matching CI fetch assumptions."""
     origin = tmp_path / "origin"
     origin.mkdir()
     _git(origin, "init", "-b", "main")
-    # The job fetches parents by object id; GitHub serves reachable objects.
     _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-    _repo(origin)
+    _repo(origin, changelog)
     _write(origin, "README.md", "docs\n")
+    return origin
+
+
+def _ci_clone(
+    tmp_path: Path, origin: Path, base: str, head: str, *, fetch_parents: bool = False, fetch_main: bool = False
+) -> Path:
+    """Build the test merge, shallow-check it out, and optionally fetch CI inputs."""
+    _test_merge(origin, base, head)
+    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
+    if fetch_parents:
+        _fetch_head_parents(clone, head)
+    if fetch_main:
+        _fetch_trusted_main(clone)
+    return clone
+
+
+def _origin_with_pull_request(tmp_path: Path, edit, *, prepare=None) -> tuple[Path, str, str]:
+    """A base commit on main and a feature branch that applies ``edit``."""
+    origin = _fresh_origin(tmp_path)
     if prepare is not None:
         prepare(origin)
     _commit(origin, "base")
@@ -348,24 +366,23 @@ def _origin_with_released_main_and_integration_branch(
     post_release_fragment: str | None = None,
     advance_base: bool = False,
     changelog_extra: str | None = None,
+    linked: bool = False,
 ) -> tuple[Path, str, str]:
     """main with a release, and an integration branch that merges that release.
 
     Returns ``(origin, base, head)``: ``base`` is the branch tip GitHub merges
     into and ``head`` is the pull request head, a merge of the released main.
     """
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-b", "main")
-    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-    _repo(origin)
-    _write(origin, "README.md", "docs\n")
+    if linked:
+        # main releases 1.1.0 and rewrites the [Unreleased] compare link (#2560).
+        post_release_fragment = post_release_fragment or "20.md"
+    origin = _fresh_origin(tmp_path, LINKED if linked else CHANGELOG)
     _write(origin, "10.md", "- Released entry.\n")
     (origin / "src.py").write_text("x = 1\n")
     _commit(origin, "base")
     seed = _git_text(origin, "rev-parse", "HEAD").strip()
     (origin / "changelog.d" / "10.md").unlink()
-    (origin / "CHANGELOG.md").write_text(RELEASED)
+    (origin / "CHANGELOG.md").write_text(RELEASED_LINKED if linked else RELEASED)
     _commit(origin, "release")
     if post_release_fragment:
         _write(origin, post_release_fragment, "- After the release.\n")
@@ -394,45 +411,9 @@ def _origin_with_released_main_and_integration_branch(
     return origin, base, head
 
 
-def _origin_with_linked_release_and_integration_branch(tmp_path: Path) -> tuple[Path, str, str]:
-    """main releases 1.1.0 and rewrites the [Unreleased] compare link (#2560).
-
-    Returns ``(origin, base, head)``: ``base`` is the integration branch tip
-    GitHub merges into and ``head`` is the pull request head, a merge of the
-    released main whose changelog replaces the base's stale compare link.
-    """
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-b", "main")
-    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-    _repo(origin, LINKED)
-    _write(origin, "README.md", "docs\n")
-    _write(origin, "10.md", "- Released entry.\n")
-    _commit(origin, "base")
-    seed = _git_text(origin, "rev-parse", "HEAD").strip()
-    (origin / "changelog.d" / "10.md").unlink()
-    (origin / "CHANGELOG.md").write_text(RELEASED_LINKED)
-    _commit(origin, "release")
-    _write(origin, "20.md", "- After the release.\n")
-    _commit(origin, "post release")
-    _git(origin, "checkout", "-q", "-b", "overhaul", seed)
-    _write(origin, "overhaul-1.md", "- Branch entry.\n")
-    (origin / "feature.py").write_text("y = 1\n")
-    _commit(origin, "overhaul work")
-    _git(origin, "merge", "--no-edit", "main")
-    head = _git_text(origin, "rev-parse", "HEAD").strip()
-    base = _git_text(origin, "rev-parse", "HEAD^1").strip()
-    return origin, base, head
-
-
 def _origin_with_base_advancement_and_release_pr(tmp_path: Path) -> tuple[Path, str, str]:
     """A release branch, and a base that gained a fragment after it forked."""
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-b", "main")
-    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-    _repo(origin)
-    _write(origin, "README.md", "docs\n")
+    origin = _fresh_origin(tmp_path)
     _commit(origin, "base")
     _git(origin, "checkout", "-q", "-b", "release")
     (origin / "CHANGELOG.md").write_text(RELEASED)
@@ -455,9 +436,7 @@ def test_guard_rejects_a_release_commit_with_a_preexisting_fragment_at_ci_checko
         (origin / "CHANGELOG.md").write_text(RELEASED)
 
     origin, base, head = _origin_with_pull_request(tmp_path, edit, prepare=prepare)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True)
     # Neither the pre-correction invocation handed the synthetic test merge nor
     # the corrected one that names the pull request head may relax here.
     for arguments in (("HEAD^1",), ("HEAD^1", "HEAD^2")):
@@ -468,8 +447,7 @@ def test_guard_rejects_a_release_commit_with_a_preexisting_fragment_at_ci_checko
 
 def test_guard_accepts_an_integration_merge_only_with_upstream_evidence_at_ci_checkout_depth(tmp_path):
     origin, base, head = _origin_with_released_main_and_integration_branch(tmp_path)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
+    clone = _ci_clone(tmp_path, origin, base, head)
     # Fail closed: until the job fetches the head's parents, the release cannot
     # be attributed to an upstream, so the base branch's fragment still fails.
     problems = cf.guard(clone, "HEAD^1", "HEAD^2")
@@ -491,8 +469,7 @@ def test_guard_rejects_a_direct_changelog_edit_at_ci_checkout_depth(tmp_path):
         changelog.write_text(changelog.read_text() + "\n## [Notes]\n\n- Not a release.\n")
 
     origin, base, head = _origin_with_pull_request(tmp_path, edit)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
+    clone = _ci_clone(tmp_path, origin, base, head)
     problems = cf.guard(clone, "HEAD^1", "HEAD^2")
     assert len(problems) == 1
     assert "changelog.d/<pr-number-or-slug>.md" in problems[0]
@@ -504,8 +481,7 @@ def test_guard_rejects_a_dirty_release_commit_at_ci_checkout_depth(tmp_path):
         _write(origin, "9.md", "- Never assembled.\n")
 
     origin, base, head = _origin_with_pull_request(tmp_path, edit)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
+    clone = _ci_clone(tmp_path, origin, base, head)
     problems = cf.guard(clone, "HEAD^1", "HEAD^2")
     assert len(problems) == 1
     assert "changelog.d/9.md" in problems[0]
@@ -513,10 +489,7 @@ def test_guard_rejects_a_dirty_release_commit_at_ci_checkout_depth(tmp_path):
 
 def test_guard_covers_upstream_post_release_fragments_at_ci_checkout_depth(tmp_path):
     origin, base, head = _origin_with_released_main_and_integration_branch(tmp_path, post_release_fragment="20.md")
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
-    _fetch_trusted_main(clone)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True, fetch_main=True)
     # overhaul-1.md came from the base branch and 20.md from the merged
     # upstream; neither is this change's fragment.
     assert cf.guard(clone, "HEAD^1", "HEAD^2", "refs/remotes/origin/main") == []
@@ -524,8 +497,7 @@ def test_guard_covers_upstream_post_release_fragments_at_ci_checkout_depth(tmp_p
 
 def test_guard_covers_an_advanced_base_at_ci_checkout_depth(tmp_path):
     origin, base, head = _origin_with_released_main_and_integration_branch(tmp_path, advance_base=True)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
+    clone = _ci_clone(tmp_path, origin, base, head)
     # Without the fetched parents the advanced base keeps the strict rule.
     assert cf.guard(clone, "HEAD^1", "HEAD^2")
     _fetch_head_parents(clone, head)
@@ -536,10 +508,7 @@ def test_guard_covers_an_advanced_base_at_ci_checkout_depth(tmp_path):
 
 def test_guard_rejects_a_base_advanced_fragment_at_ci_checkout_depth(tmp_path):
     origin, base, head = _origin_with_base_advancement_and_release_pr(tmp_path)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
-    _fetch_trusted_main(clone)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True, fetch_main=True)
     # The release branch never saw 5.md, but the post-merge result carries it.
     # Its head is not a merge, so there is no inherited release to exempt.
     problems = cf.guard(clone, "HEAD^1", "HEAD^2", "refs/remotes/origin/main")
@@ -554,10 +523,7 @@ def test_guard_rejects_an_unverified_provenance_at_ci_checkout_depth(tmp_path):
     _git(origin, "merge", "--no-edit", "-m", "decoy merge", "main")
     decoy = _git_text(origin, "rev-parse", "HEAD").strip()
     assert decoy != head
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
-    _fetch_trusted_main(clone)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True, fetch_main=True)
     _git(clone, "fetch", "-q", "--no-tags", "--depth=1", "origin", decoy)
     problems = cf.guard(clone, "HEAD^1", decoy, "refs/remotes/origin/main")
     assert problems and "changelog.d/overhaul-1.md" in problems[0]
@@ -567,10 +533,7 @@ def test_guard_rejects_unrelated_changelog_edits_at_ci_checkout_depth(tmp_path):
     origin, base, head = _origin_with_released_main_and_integration_branch(
         tmp_path, changelog_extra="- Hand written entry."
     )
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
-    _fetch_trusted_main(clone)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True, fetch_main=True)
     # A merged release heading does not excuse a changelog that is not exactly
     # the trusted upstream content.
     problems = cf.guard(clone, "HEAD^1", "HEAD^2", "refs/remotes/origin/main")
@@ -579,8 +542,7 @@ def test_guard_rejects_unrelated_changelog_edits_at_ci_checkout_depth(tmp_path):
 
 def test_guard_keeps_the_strict_rule_for_a_merge_group_shape(tmp_path):
     origin, base, head = _origin_with_released_main_and_integration_branch(tmp_path)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
+    clone = _ci_clone(tmp_path, origin, base, head)
     # Merge groups pass no change head, so the release is never attributed.
     problems = cf.guard(clone, "HEAD^1")
     assert problems and "changelog.d/overhaul-1.md" in problems[0]
@@ -594,10 +556,7 @@ def test_guard_rejects_a_fragment_added_by_a_merge_of_a_released_main(tmp_path):
     _write(origin, "extra.md", "- Added by the merge.\n")
     _commit(origin, "merge main")
     head = _git_text(origin, "rev-parse", "HEAD").strip()
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
-    _fetch_trusted_main(clone)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True, fetch_main=True)
     problems = cf.guard(clone, "HEAD^1", "HEAD^2", "refs/remotes/origin/main")
     # The fragment that was already on the base branch is not the change's.
     assert len(problems) == 1
@@ -607,9 +566,8 @@ def test_guard_rejects_a_fragment_added_by_a_merge_of_a_released_main(tmp_path):
 def test_guard_accepts_a_released_upstream_that_rewrites_the_unreleased_link(tmp_path):
     # #2560 merged released main into overhaul. The merge legitimately replaced
     # the branch's [Unreleased] compare link and kept no line the release dropped.
-    origin, base, head = _origin_with_linked_release_and_integration_branch(tmp_path)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
+    origin, base, head = _origin_with_released_main_and_integration_branch(tmp_path, linked=True)
+    clone = _ci_clone(tmp_path, origin, base, head)
     # Fail closed before the job fetches the parents and trusted main.
     assert cf.guard(clone, "HEAD^1", "HEAD^2")
     _fetch_head_parents(clone, head)
@@ -625,7 +583,7 @@ def test_guard_accepts_a_released_upstream_that_rewrites_the_unreleased_link(tmp
 def test_guard_rejects_the_previous_multiset_union_of_base_and_upstream(tmp_path):
     # The old rule accepted the multiset union of the base and upstream lines,
     # which keeps the stale compare link beside the rewritten one.
-    origin, base, _head = _origin_with_linked_release_and_integration_branch(tmp_path)
+    origin, base, _head = _origin_with_released_main_and_integration_branch(tmp_path, linked=True)
     _git(origin, "checkout", "-q", "--detach", base)
     _git(origin, "merge", "--no-commit", "main")
     upstream_text = _git_text(origin, "show", "main:CHANGELOG.md")
@@ -637,10 +595,7 @@ def test_guard_rejects_the_previous_multiset_union_of_base_and_upstream(tmp_path
     (origin / "CHANGELOG.md").write_text(union)
     _commit(origin, "union merge")
     head = _git_text(origin, "rev-parse", "HEAD").strip()
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
-    _fetch_trusted_main(clone)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True, fetch_main=True)
     problems = cf.guard(clone, "HEAD^1", "HEAD^2", "refs/remotes/origin/main")
     assert problems
     assert any("must assemble and delete every fragment" in problem for problem in problems)
@@ -649,12 +604,7 @@ def test_guard_rejects_the_previous_multiset_union_of_base_and_upstream(tmp_path
 def test_guard_rejects_a_release_parent_that_is_not_on_trusted_main(tmp_path):
     # A pull request can name a parent it wrote itself. That parent carries the
     # release heading, but it is not reachable from the trusted main ref.
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-b", "main")
-    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-    _repo(origin)
-    _write(origin, "README.md", "docs\n")
+    origin = _fresh_origin(tmp_path)
     _commit(origin, "base")
     seed = _git_text(origin, "rev-parse", "HEAD").strip()
     _git(origin, "checkout", "-q", "-b", "side-release")
@@ -667,10 +617,7 @@ def test_guard_rejects_a_release_parent_that_is_not_on_trusted_main(tmp_path):
     _git(origin, "merge", "--no-edit", "side-release")
     head = _git_text(origin, "rev-parse", "HEAD").strip()
     base = _git_text(origin, "rev-parse", "HEAD^1").strip()
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
-    _fetch_trusted_main(clone)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True, fetch_main=True)
     assert RELEASE_HEADING in _git_text(clone, "show", f"{release}:CHANGELOG.md")
     # The merged changelog is exactly the release's, so only provenance blocks it.
     assert _git_text(clone, "show", "HEAD:CHANGELOG.md") == _git_text(clone, "show", f"{release}:CHANGELOG.md")
@@ -680,9 +627,7 @@ def test_guard_rejects_a_release_parent_that_is_not_on_trusted_main(tmp_path):
 
 def test_guard_rejects_an_unknown_trusted_ref(tmp_path):
     origin, base, head = _origin_with_released_main_and_integration_branch(tmp_path)
-    _test_merge(origin, base, head)
-    clone = _shallow_ci_checkout(origin, tmp_path / "clone")
-    _fetch_head_parents(clone, head)
+    clone = _ci_clone(tmp_path, origin, base, head, fetch_parents=True)
     problems = cf.guard(clone, "HEAD^1", "HEAD^2", "refs/remotes/origin/does-not-exist")
     assert problems and "changelog.d/overhaul-1.md" in problems[0]
 

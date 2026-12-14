@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import ast
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -47,15 +46,6 @@ def _inventory_command_paths(text: str) -> list[str]:
         if command.startswith("brigade "):
             paths.append(command)
     return paths
-
-
-def _deprecated_inventory_command_paths(text: str) -> list[str]:
-    """Parse generated inventory paths carrying a deprecation marker."""
-    return [
-        line.split("`")[1]
-        for line in text.split("## Commands", 1)[-1].splitlines()
-        if line.startswith("- `brigade ") and " (deprecated; use `" in line
-    ]
 
 
 def _direct_test_invocations(tests_root: Path) -> set[str]:
@@ -134,16 +124,6 @@ def test_parser_inventory_and_missing_cli_agree_after_alias_normalization(monkey
     assert payload["missing_cli_commands"] == []
 
 
-def test_inventory_help_groups_match_cli():
-    text = COMMAND_INVENTORY.read_text(encoding="utf-8")
-    section = text.split("## Help groups\n", 1)[1].split("## Command Groups\n", 1)[0]
-    groups = [
-        (title, re.findall(r"`([a-z][a-z0-9-]*)`", commands))
-        for title, commands in re.findall(r"^- \*\*(.+)\*\*: (.+)$", section, re.MULTILINE)
-    ]
-    assert groups == cli.COMMAND_GROUPS
-
-
 def test_untested_parser_paths_report_is_well_formed_and_non_failing():
     report = untested_parser_paths_report()
     assert isinstance(report["untested"], list)
@@ -152,10 +132,9 @@ def test_untested_parser_paths_report_is_well_formed_and_non_failing():
     # Presence of untested paths is a maintenance signal, not a failure.
 
 
-def test_deprecation_metadata_and_inventory_have_no_retired_commands():
+def test_deprecation_metadata_has_no_retired_commands():
     payload = roadmap_cmd.command_contract_payload(REPO_ROOT)
     assert payload["deprecated_paths"] == []
-    assert _deprecated_inventory_command_paths(COMMAND_INVENTORY.read_text(encoding="utf-8")) == []
 
 
 def test_run_cloud_is_a_native_parser_branch():

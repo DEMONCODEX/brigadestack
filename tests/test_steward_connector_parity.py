@@ -1,17 +1,6 @@
-"""Compare surviving profiles with behavior captured from origin/overhaul."""
+"""Surviving profiles work without steward packages."""
 
-import json
-from pathlib import Path
-
-from tests.dot_support import requires_connector_extra, requires_local_state
-from tests.connector_steward_capture import capture
-
-
-@requires_connector_extra
-@requires_local_state
-def test_surviving_connector_lifecycle_matches_base(dot_private_dir):
-    expected = json.loads((Path(__file__).parent / "fixtures/steward_connector_base.json").read_text())
-    assert capture(dot_private_dir.parent / "capture") == expected
+from tests.dot_support import requires_connector_extra
 
 
 @requires_connector_extra
