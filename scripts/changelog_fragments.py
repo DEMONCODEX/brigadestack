@@ -23,7 +23,9 @@ commit, that commit is the post-merge's second parent, the added release heading
 is in one of its parents, that parent is reachable from an independently fetched
 trusted main ref, and the post-merge changelog is exactly the upstream changelog,
 including its rewritten ``[Unreleased]`` compare link. Without that evidence the
-strict rule applies.
+strict rule applies. The one other allowed edit is appending a ``### Contributors``
+avatar block to the end of an already released section, leaving every other byte
+of the changelog and every other section unchanged.
 """
 
 from __future__ import annotations
@@ -45,6 +47,12 @@ IGNORED_NAMES = frozenset({"README.md", ".gitkeep"})
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
 UNRELEASED_RE = re.compile(r"^## \[Unreleased\]\s*$")
 RELEASE_HEADING_RE = re.compile(r"^## \[\d+\.\d+\.\d+[^\]]*\] - \d{4}-\d{2}-\d{2}\s*$")
+CONTRIBUTORS_HEADING = "### Contributors"
+CONTRIBUTORS_ROW_RE = re.compile(
+    r'^  <a href="https://github\.com/(?P<user>[A-Za-z0-9-]+)">'
+    r'<img src="https://github\.com/(?P=user)\.png\?size=128" width="64" height="64" alt="(?P=user)"></a>$'
+)
+CHANGELOG_SECTION_RE = re.compile(r"(?m)^(?=## )")
 
 
 # Git for Windows cannot check out these device names, with or without an extension.
@@ -317,8 +325,38 @@ def _verified_inheritance(
     return None
 
 
+def _is_contributors_block(text: str) -> bool:
+    """Return True when ``text`` is one appended ``### Contributors`` avatar block."""
+    lines = text.rstrip("\n").splitlines()
+    if len(lines) < 5 or lines[0] != CONTRIBUTORS_HEADING or lines[1] != "" or lines[2] != "<p>" or lines[-1] != "</p>":
+        return False
+    rows = lines[3:-1]
+    return all(CONTRIBUTORS_ROW_RE.fullmatch(row) for row in rows)
+
+
+def _contributors_backfill_only(base_text: str, head_text: str) -> bool:
+    """Allow only appending avatar blocks to already released changelog sections."""
+    base_sections = CHANGELOG_SECTION_RE.split(base_text)
+    head_sections = CHANGELOG_SECTION_RE.split(head_text)
+    if len(base_sections) != len(head_sections):
+        return False
+    changed = False
+    for base_section, head_section in zip(base_sections, head_sections, strict=True):
+        if base_section == head_section:
+            continue
+        heading = base_section.splitlines()[0] if base_section.splitlines() else ""
+        if not RELEASE_HEADING_RE.match(heading) or not base_section.endswith("\n\n"):
+            return False
+        if not head_section.startswith(base_section):
+            return False
+        if not _is_contributors_block(head_section[len(base_section) :]):
+            return False
+        changed = True
+    return changed
+
+
 def guard(root: Path, base: str, provenance: str | None = None, trusted_ref: str | None = None) -> list[str]:
-    """Reject a CHANGELOG.md edit that is not part of a release commit.
+    """Reject a CHANGELOG.md edit that is not a release commit or contributor backfill.
 
     The checked tree is always ``HEAD``, GitHub's post-merge result, compared
     with the current base. ``provenance`` names the change's own commit, the
@@ -335,10 +373,15 @@ def guard(root: Path, base: str, provenance: str | None = None, trusted_ref: str
     added = _changelog_additions(diff)
     release_headings = [line for line in added if RELEASE_HEADING_RE.match(line)]
     if not release_headings:
+        base_text = _changelog_text(root, base_commit)
+        head_text = _changelog_text(root, head_commit)
+        if base_text is not None and head_text is not None and _contributors_backfill_only(base_text, head_text):
+            return []
         return [
             f"{CHANGELOG}: pull requests do not edit the changelog. Add a fragment as "
             f"{FRAGMENT_DIR}/<pr-number-or-slug>.md instead (see {FRAGMENT_DIR}/README.md). "
-            "Only a release commit, which adds a '## [X.Y.Z] - YYYY-MM-DD' heading, may edit it."
+            "Only a release commit, which adds a '## [X.Y.Z] - YYYY-MM-DD' heading, may edit it, "
+            "or a PR appending a '### Contributors' avatar block to an already released section."
         ]
     at_head = _fragment_blobs(root, head_commit)
     # A change that merged an already released upstream inherits its release

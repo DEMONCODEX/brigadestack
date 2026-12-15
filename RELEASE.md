@@ -10,7 +10,7 @@ Pull requests record changelog entries as `changelog.d/*.md` fragments and never
 python3 scripts/changelog_fragments.py assemble
 ```
 
-The `changelog-fragments` CI job treats a diff that adds a version heading as the release commit, the only kind allowed to edit `CHANGELOG.md`, and requires it to leave no fragment behind. If a fragment lands on `main` after the branch was cut, run `assemble` again on the updated branch. Format and rules: [`changelog.d/README.md`](changelog.d/README.md).
+The `changelog-fragments` CI job treats a diff that adds a version heading as the release commit, the only kind allowed to edit `CHANGELOG.md` except a PR that only appends a `### Contributors` avatar block to the end of an already released section, and requires it to leave no fragment behind. If a fragment lands on `main` after the branch was cut, run `assemble` again on the updated branch. Format and rules: [`changelog.d/README.md`](changelog.d/README.md).
 
 Include a `### Contributors` subsection at the end of the new `## [X.Y.Z] - YYYY-MM-DD` section listing every non-merge commit author since the previous release tag:
 

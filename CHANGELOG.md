@@ -83,6 +83,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reject negative `--limit` values for `brigade work plans` with exit code 2 instead of silently hiding the last plan. Zero remains valid.
 - On Windows, the npm launcher now retries a file rename that fails with `EPERM`, `EBUSY` or `EACCES` while it writes its first-run files, up to five attempts, instead of failing on the first error.
 
+### Contributors
+
+<p>
+  <a href="https://github.com/solomonneas"><img src="https://github.com/solomonneas.png?size=128" width="64" height="64" alt="solomonneas"></a>
+  <a href="https://github.com/trippusultan"><img src="https://github.com/trippusultan.png?size=128" width="64" height="64" alt="trippusultan"></a>
+  <a href="https://github.com/Mazen-alshryfy"><img src="https://github.com/Mazen-alshryfy.png?size=128" width="64" height="64" alt="Mazen-alshryfy"></a>
+  <a href="https://github.com/chenxiaokeng666-prog"><img src="https://github.com/chenxiaokeng666-prog.png?size=128" width="64" height="64" alt="chenxiaokeng666-prog"></a>
+  <a href="https://github.com/radouane-tamouss"><img src="https://github.com/radouane-tamouss.png?size=128" width="64" height="64" alt="radouane-tamouss"></a>
+  <a href="https://github.com/mangeshraut712"><img src="https://github.com/mangeshraut712.png?size=128" width="64" height="64" alt="mangeshraut712"></a>
+  <a href="https://github.com/PRCSM"><img src="https://github.com/PRCSM.png?size=128" width="64" height="64" alt="PRCSM"></a>
+  <a href="https://github.com/lb1192176991-lab"><img src="https://github.com/lb1192176991-lab.png?size=128" width="64" height="64" alt="lb1192176991-lab"></a>
+  <a href="https://github.com/jseiden12"><img src="https://github.com/jseiden12.png?size=128" width="64" height="64" alt="jseiden12"></a>
+  <a href="https://github.com/Mugunth007"><img src="https://github.com/Mugunth007.png?size=128" width="64" height="64" alt="Mugunth007"></a>
+  <a href="https://github.com/abhijitshyamal005"><img src="https://github.com/abhijitshyamal005.png?size=128" width="64" height="64" alt="abhijitshyamal005"></a>
+  <a href="https://github.com/AbhiDream"><img src="https://github.com/AbhiDream.png?size=128" width="64" height="64" alt="AbhiDream"></a>
+  <a href="https://github.com/Abdulrehman1978"><img src="https://github.com/Abdulrehman1978.png?size=128" width="64" height="64" alt="Abdulrehman1978"></a>
+  <a href="https://github.com/akshatsi"><img src="https://github.com/akshatsi.png?size=128" width="64" height="64" alt="akshatsi"></a>
+  <a href="https://github.com/aravkek"><img src="https://github.com/aravkek.png?size=128" width="64" height="64" alt="aravkek"></a>
+  <a href="https://github.com/kumari-arya"><img src="https://github.com/kumari-arya.png?size=128" width="64" height="64" alt="kumari-arya"></a>
+  <a href="https://github.com/mir-ashiq"><img src="https://github.com/mir-ashiq.png?size=128" width="64" height="64" alt="mir-ashiq"></a>
+  <a href="https://github.com/iblamedee"><img src="https://github.com/iblamedee.png?size=128" width="64" height="64" alt="iblamedee"></a>
+  <a href="https://github.com/Furox-Art"><img src="https://github.com/Furox-Art.png?size=128" width="64" height="64" alt="Furox-Art"></a>
+  <a href="https://github.com/haseemajaz"><img src="https://github.com/haseemajaz.png?size=128" width="64" height="64" alt="haseemajaz"></a>
+  <a href="https://github.com/isyanpcr"><img src="https://github.com/isyanpcr.png?size=128" width="64" height="64" alt="isyanpcr"></a>
+  <a href="https://github.com/dev-sarthi"><img src="https://github.com/dev-sarthi.png?size=128" width="64" height="64" alt="dev-sarthi"></a>
+  <a href="https://github.com/md1qamar"><img src="https://github.com/md1qamar.png?size=128" width="64" height="64" alt="md1qamar"></a>
+  <a href="https://github.com/Tarun160706"><img src="https://github.com/Tarun160706.png?size=128" width="64" height="64" alt="Tarun160706"></a>
+  <a href="https://github.com/Boarreto"><img src="https://github.com/Boarreto.png?size=128" width="64" height="64" alt="Boarreto"></a>
+  <a href="https://github.com/Wahhaj007"><img src="https://github.com/Wahhaj007.png?size=128" width="64" height="64" alt="Wahhaj007"></a>
+  <a href="https://github.com/ianuj4231"><img src="https://github.com/ianuj4231.png?size=128" width="64" height="64" alt="ianuj4231"></a>
+  <a href="https://github.com/lumen482"><img src="https://github.com/lumen482.png?size=128" width="64" height="64" alt="lumen482"></a>
+</p>
+
 ## [0.36.1] - 2026-12-05
 
 - `brigade learn closeout --help` now names the statuses `--status` accepts, including `accepted-risk` where it used to say `accepted`.

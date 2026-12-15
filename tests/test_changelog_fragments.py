@@ -232,6 +232,63 @@ def test_guard_rejects_a_changelog_edit_that_only_adds_a_non_release_heading(git
     assert len(cf.guard(git_repo, "HEAD~1")) == 1
 
 
+CONTRIBUTORS_BLOCK = (
+    "### Contributors\n\n<p>\n"
+    '  <a href="https://github.com/octocat">'
+    '<img src="https://github.com/octocat.png?size=128" width="64" height="64" alt="octocat"></a>\n'
+    "</p>\n"
+)
+BACKFILL_BASE = CHANGELOG.replace(
+    "## [1.0.0] - 2026-01-01\n\n### Added\n\n- Old entry.\n",
+    "## [1.0.0] - 2026-01-01\n\n### Added\n\n- Old entry.\n\n## [0.9.0] - 2025-01-01\n\n- Older.\n",
+)
+
+
+def _with_contributors(base: str = BACKFILL_BASE) -> str:
+    return base.replace("## [0.9.0]", CONTRIBUTORS_BLOCK + "\n## [0.9.0]")
+
+
+def test_guard_accepts_a_contributors_backfill_on_an_already_released_section(git_repo):
+    (git_repo / "CHANGELOG.md").write_text(BACKFILL_BASE)
+    _commit(git_repo, "released changelog")
+    (git_repo / "CHANGELOG.md").write_text(_with_contributors())
+    _write(git_repo, "7.md", "- Document the change.\n")
+    _commit(git_repo, "backfill contributors")
+    assert cf.guard(git_repo, "HEAD~1") == []
+
+
+def test_guard_rejects_contributors_on_unreleased(git_repo):
+    (git_repo / "CHANGELOG.md").write_text(CHANGELOG.replace("## [1.0.0]", CONTRIBUTORS_BLOCK + "\n## [1.0.0]"))
+    _commit(git_repo, "backfill unreleased")
+    assert len(cf.guard(git_repo, "HEAD~1")) == 1
+
+
+def test_guard_rejects_a_contributors_backfill_that_also_changes_the_section(git_repo):
+    (git_repo / "CHANGELOG.md").write_text(BACKFILL_BASE)
+    _commit(git_repo, "released changelog")
+    changed = _with_contributors().replace("- Old entry.", "- Rewritten entry.")
+    (git_repo / "CHANGELOG.md").write_text(changed)
+    _commit(git_repo, "backfill and edit")
+    assert len(cf.guard(git_repo, "HEAD~1")) == 1
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        CONTRIBUTORS_BLOCK.replace("size=128", "size=64"),
+        CONTRIBUTORS_BLOCK.replace('href="https://github.com/octocat"', 'href="https://github.com/someone-else"'),
+        CONTRIBUTORS_BLOCK.replace("</p>\n", "- Extra bullet.\n</p>\n"),
+        CONTRIBUTORS_BLOCK.replace("<p>\n", "<p>\n  Example text.\n"),
+    ],
+)
+def test_guard_rejects_malformed_contributors_blocks(git_repo, block):
+    (git_repo / "CHANGELOG.md").write_text(BACKFILL_BASE)
+    _commit(git_repo, "released changelog")
+    (git_repo / "CHANGELOG.md").write_text(BACKFILL_BASE.replace("## [0.9.0]", block + "\n## [0.9.0]"))
+    _commit(git_repo, "bad contributors")
+    assert len(cf.guard(git_repo, "HEAD~1")) == 1
+
+
 RELEASED = CHANGELOG.replace(
     "## [Unreleased]\n\n- Existing one.\n- Existing two.\n",
     "## [Unreleased]\n\n## [1.1.0] - 2026-02-01\n\n- Existing one.\n- Existing two.\n",
