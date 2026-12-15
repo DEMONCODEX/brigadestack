@@ -1,5 +1,10 @@
 """`brigade fleet serve --engine rust`: the Rust hub in front of the Python hub (S10).
 
+`--engine auto` selects this engine only on Linux, when a verified
+`brigade-hub` is installed or `BRIGADE_HUB_BINARY` names one, and otherwise
+serves with the Python hub. `--engine python` always forces the Python hub, so
+it is the instant rollback.
+
 `brigade-hub` takes the port, starts the Python hub as its managed loopback
 upstream and keeps every flag `fleet serve` already has. This module:
 
@@ -17,11 +22,12 @@ upstream and keeps every flag `fleet serve` already has. This module:
 
 If `brigade-hub` exits for any reason, this process exits with its status, so
 the service manager sees a crash as a crash. Rollback to the Python engine is
-removing `--engine rust`: both engines serve the same database file.
+`--engine python`: both engines serve the same database file.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import http.client
 import ipaddress
@@ -45,6 +51,7 @@ from .fleet_host_resolver import resolve_host as resolve_host
 from .fleet_host_resolver import resolve_with_deadline
 
 COMPONENT = "brigade-hub"
+ENGINE_LOG = "brigade fleet hub engine:"
 STARTED = "brigade fleet hub listening on"
 STOPPED = "brigade fleet hub stopped cleanly"
 POLL_SECONDS = 0.25
@@ -79,10 +86,22 @@ def resolve_binary(
     """The `brigade-hub` to run and the checksum it must match.
 
     A container image records the checksum of the binary it built in a file,
-    which `--hub-sha256-file` names.
+    which `--hub-sha256-file` names. With no binary flag, `BRIGADE_HUB_BINARY`
+    names one, and its checksum comes from `--hub-sha256`, `--hub-sha256-file`,
+    or the `<binary>.sha256` file the pre-release layout keeps beside it.
     """
     if hub_sha256 is not None and hub_sha256_file is not None:
         raise EngineError("--hub-sha256 and --hub-sha256-file cannot be used together")
+    environ = os.environ if env is None else env
+    source = "--hub-binary"
+    if hub_binary is None and hub_sha256 is None and hub_sha256_file is None:
+        named = environ.get("BRIGADE_HUB_BINARY")
+        if named:
+            hub_binary = Path(named).expanduser()
+            source = "BRIGADE_HUB_BINARY"
+            sidecar = hub_binary.with_name(f"{hub_binary.name}.sha256")
+            if sidecar.is_file():
+                hub_sha256_file = sidecar
     if hub_sha256_file is not None:
         try:
             hub_sha256 = Path(hub_sha256_file).read_text(encoding="ascii").split()[0]
@@ -94,7 +113,7 @@ def resolve_binary(
         digest = hub_sha256.strip().lower()
         if not _SHA256.fullmatch(digest):
             raise EngineError("--hub-sha256 must be 64 hexadecimal characters")
-        return Binary(Path(hub_binary).expanduser().absolute(), digest, "--hub-binary")
+        return Binary(Path(hub_binary).expanduser().absolute(), digest, source)
     from . import component_install, component_paths, component_state
 
     roots = component_install.resolve_roots(env=env)
@@ -149,6 +168,34 @@ def open_binary(binary: Binary) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def select_engine(args: argparse.Namespace, *, environ: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """The engine `fleet serve` runs, and the startup line for an automatic choice.
+
+    An explicit `python` or `rust` is returned unchanged with no line. `auto`
+    picks `rust` only on Linux, and only when a brigade-hub binary resolves
+    (installed state or `BRIGADE_HUB_BINARY`), verifies against its recorded
+    SHA-256, and passes `open_binary`; every other case falls back to `python`
+    with the reason, so a broken install still serves.
+    """
+    engine = getattr(args, "engine", "python")
+    if engine != "auto":
+        return engine, ""
+    environ = os.environ if environ is None else environ
+    if not sys.platform.startswith("linux"):
+        return "python", f"{ENGINE_LOG} auto chose python: brigade-hub runs on Linux only (this is {sys.platform})"
+    try:
+        binary = resolve_binary(
+            getattr(args, "hub_binary", None),
+            getattr(args, "hub_sha256", None),
+            hub_sha256_file=getattr(args, "hub_sha256_file", None),
+            env=environ,
+        )
+        os.close(open_binary(binary))
+    except EngineError as exc:
+        return "python", f"{ENGINE_LOG} auto chose python: {exc}"
+    return "rust", f"{ENGINE_LOG} auto chose rust: {binary.path} ({binary.source})"
 
 
 def hub_argv(

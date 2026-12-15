@@ -679,11 +679,96 @@ def test_the_memory_config_reaches_the_hub_and_the_parser_takes_the_flag(tmp_pat
     assert args.memory_config == config
 
 
-def test_default_engine_is_python(tmp_path, monkeypatch):
+def test_engine_python_runs_the_python_hub(tmp_path, monkeypatch):
     seen: dict[str, object] = {}
     monkeypatch.setattr(fleet_hub, "run", lambda **kwargs: seen.update(kwargs) or 0)
     assert fleet_cli._dispatch_serve(_serve_args(tmp_path), environ={}) == 0
     assert seen["host"] == "127.0.0.1"
+
+
+def test_default_engine_is_python():
+    parser = argparse.ArgumentParser()
+    fleet_cli.register(parser.add_subparsers(dest="command"))
+    assert parser.parse_args(["fleet", "serve", "--host", "127.0.0.1"]).engine == "python"
+
+
+def _empty_env(tmp_path: Path) -> dict[str, str]:
+    return {
+        "HOME": str(tmp_path / "home"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "LOCALAPPDATA": str(tmp_path / "localappdata"),
+    }
+
+
+@linux_only
+def test_auto_runs_rust_when_the_installed_hub_verifies(tmp_path, monkeypatch, capsys):
+    hub, _ = _fake_hub(tmp_path, "sys.exit(0)\n")
+    env = _install_state(tmp_path, version=brigade.__version__, components={"brigade-hub": hub})
+    monkeypatch.setattr(fleet_hub_engine, "run", lambda **_kwargs: 0)
+    monkeypatch.setattr(fleet_hub, "run", lambda **_kwargs: pytest.fail("the Python hub started"))
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="auto"), environ=env) == 0
+    assert f"auto chose rust: {hub}" in capsys.readouterr().out
+
+
+def test_auto_falls_back_to_python_without_an_installed_hub(tmp_path, monkeypatch, capsys):
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(fleet_hub, "run", lambda **kwargs: seen.update(kwargs) or 0)
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="auto"), environ=_empty_env(tmp_path)) == 0
+    out = capsys.readouterr().out
+    assert "auto chose python" in out
+    assert "brigade setup --component brigade-hub" in out
+    assert seen["host"] == "127.0.0.1"
+
+
+def test_auto_falls_back_to_python_off_linux(tmp_path, monkeypatch, capsys):
+    hub, _ = _fake_hub(tmp_path, "sys.exit(0)\n")
+    env = _install_state(tmp_path, version=brigade.__version__, components={"brigade-hub": hub})
+    monkeypatch.setattr(fleet_hub_engine.sys, "platform", "darwin")
+    monkeypatch.setattr(fleet_hub, "run", lambda **_kwargs: 0)
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="auto"), environ=env) == 0
+    assert "brigade-hub runs on Linux only" in capsys.readouterr().out
+
+
+def test_auto_falls_back_when_the_installed_hub_does_not_verify(tmp_path, monkeypatch, capsys):
+    hub, _ = _fake_hub(tmp_path, "sys.exit(0)\n")
+    env = _install_state(tmp_path, version=brigade.__version__, components={"brigade-hub": hub})
+    hub.write_text(hub.read_text() + "# changed after install\n")
+    monkeypatch.setattr(fleet_hub, "run", lambda **_kwargs: 0)
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="auto"), environ=env) == 0
+    assert "does not match the checksum" in capsys.readouterr().out
+
+
+def test_explicit_python_wins_over_an_installed_hub(tmp_path, monkeypatch):
+    hub, _ = _fake_hub(tmp_path, "sys.exit(0)\n")
+    env = _install_state(tmp_path, version=brigade.__version__, components={"brigade-hub": hub})
+    monkeypatch.setattr(fleet_hub_engine, "run", lambda **_kwargs: pytest.fail("the Rust hub started"))
+    monkeypatch.setattr(fleet_hub, "run", lambda **_kwargs: 0)
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="python"), environ=env) == 0
+
+
+def test_explicit_rust_without_a_hub_fails_closed(tmp_path, capsys):
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="rust"), environ=_empty_env(tmp_path)) == 2
+    assert "brigade setup --component brigade-hub" in capsys.readouterr().err
+
+
+def test_resolve_binary_reads_brigade_hub_binary_and_its_sidecar(tmp_path):
+    hub, digest = _fake_hub(tmp_path, "sys.exit(0)\n")
+    (tmp_path / "brigade-hub.sha256").write_text(f"{digest}  brigade-hub\n")
+    binary = fleet_hub_engine.resolve_binary(None, None, env={"BRIGADE_HUB_BINARY": str(hub)})
+    assert (binary.path, binary.sha256, binary.source) == (hub, digest, "BRIGADE_HUB_BINARY")
+    with pytest.raises(fleet_hub_engine.EngineError, match="needs --hub-sha256"):
+        fleet_hub_engine.resolve_binary(None, None, env={"BRIGADE_HUB_BINARY": str(tmp_path / "other-hub")})
+
+
+@linux_only
+def test_auto_runs_a_named_binary_with_its_sidecar_checksum(tmp_path, monkeypatch, capsys):
+    hub, digest = _fake_hub(tmp_path, "sys.exit(0)\n")
+    (tmp_path / "brigade-hub.sha256").write_text(f"{digest}  brigade-hub\n")
+    env = {**_empty_env(tmp_path), "BRIGADE_HUB_BINARY": str(hub)}
+    monkeypatch.setattr(fleet_hub_engine, "run", lambda **_kwargs: 0)
+    monkeypatch.setattr(fleet_hub, "run", lambda **_kwargs: pytest.fail("the Python hub started"))
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="auto"), environ=env) == 0
+    assert "auto chose rust" in capsys.readouterr().out
 
 
 def _supervise(argv):
