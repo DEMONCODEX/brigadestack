@@ -10,7 +10,7 @@ import time as time_mod
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
-from .. import dogfood_cmd, git_status_snapshot, localio
+from .. import git_status_snapshot, localio
 from ..selection import Selection
 from . import constants
 
@@ -215,6 +215,8 @@ def _checkout_hint(target: Path) -> str | None:
 
 
 def _dogfood_snapshot(target: Path) -> dict[str, Any]:
+    from .. import dogfood_cmd
+
     try:
         effective_target, artifacts_dir, cfg = dogfood_cmd._load_effective_paths(target)
     except (FileNotFoundError, ValueError) as exc:
@@ -361,6 +363,8 @@ def _session_info(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handoff_inbox(target: Path, payload: dict[str, Any], override: Path | None) -> Path:
+    from .. import dogfood_cmd
+
     if override is not None:
         return override.expanduser()
     dogfood = payload.get("end", {}).get("dogfood", {})

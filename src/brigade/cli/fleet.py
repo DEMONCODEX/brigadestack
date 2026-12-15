@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -12,9 +13,6 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-from .. import fleet_admin_stats_collector
-from ..fleet_claim_release import _print_claim_failure, _release_claim, _workspace_from_run_dir  # noqa: F401
 
 from .removed_commands import REMOVED_IN
 
@@ -86,42 +84,38 @@ def _format_age(ts: object, *, now: datetime | None = None) -> str:
     return _format_duration(seconds)
 
 
-# The work-sync modules import the ``brigade.work_cmd`` facade, so they load
-# when a sync command runs, not on every ``brigade fleet`` invocation.
-_LAZY_MODULES = frozenset({"worklore_brigade_sync", "worklore_github_sync"})
+# Lazy-loaded to avoid pulling work_cmd/stats/claim-release on ``brigade fleet --help``.
+_LAZY_MODULES = frozenset({"worklore_brigade_sync", "worklore_github_sync", "fleet_admin_stats_collector"})
+_LAZY_CLAIM_RELEASE = frozenset({"_print_claim_failure", "_release_claim", "_workspace_from_run_dir"})
 
 
 def __getattr__(name: str):
     if name in _LAZY_MODULES:
-        import importlib
+        value = importlib.import_module(f"..{name}", __package__)
+    elif name in _LAZY_CLAIM_RELEASE:
+        from .. import fleet_claim_release
 
-        module = importlib.import_module(f"..{name}", __package__)
-        globals()[name] = module
-        return module
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        value = getattr(fleet_claim_release, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 
 def register(sub: argparse._SubParsersAction) -> None:
-    p_fleet = sub.add_parser(
-        "fleet",
-        help="Fleet sync: report run events to a central hub over Tailscale.",
-    )
+    p_fleet = sub.add_parser("fleet", help="Fleet sync: report run events to a central hub over Tailscale.")
     fleet_sub = p_fleet.add_subparsers(dest="fleet_command", metavar="<fleet-command>")
     fleet_sub.required = True
-    fleet_admin_stats_collector.register(fleet_sub)
-    from .fleet_dot import register as register_dot
-    from .fleet_actions import register as register_actions
-    from .fleet_events import register as register_events
-    from .fleet_campaign import register as register_campaign
-    from .fleet_ci import register as register_ci
-    from .fleet_backup import register as register_backup
-
-    register_dot(fleet_sub)
-    register_actions(fleet_sub)
-    register_events(fleet_sub)
-    register_campaign(fleet_sub)
-    register_ci(fleet_sub)
-    register_backup(fleet_sub)
+    for mod in (
+        "..fleet_admin_stats_collector",
+        ".fleet_dot",
+        ".fleet_actions",
+        ".fleet_events",
+        ".fleet_campaign",
+        ".fleet_ci",
+        ".fleet_backup",
+    ):
+        importlib.import_module(mod, __package__).register(fleet_sub)
 
     p_serve = fleet_sub.add_parser(
         "serve",
@@ -990,6 +984,7 @@ def _acquire_session(
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _print_claim_failure
 
     if not harness or not session:
         print("error: --acquire requires --harness and --session", file=sys.stderr)
@@ -1043,6 +1038,7 @@ def _heartbeat_session(target: str, *, holder: str | None, ttl: int | None, as_j
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _print_claim_failure
 
     if not holder:
         print("error: --heartbeat requires --holder", file=sys.stderr)
@@ -1088,6 +1084,7 @@ def _release_session(
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _print_claim_failure
 
     if outcome is not None and (not harness or not session):
         print("error: --outcome requires --harness and --session", file=sys.stderr)
@@ -1148,6 +1145,7 @@ def _dispatch_claims(args: argparse.Namespace) -> int:
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _release_claim
 
     actions = [name for name in ("acquire", "heartbeat", "release") if getattr(args, name) is not None]
     if len(actions) > 1:

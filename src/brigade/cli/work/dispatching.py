@@ -9,11 +9,19 @@ import sys
 from pathlib import Path
 
 from ... import extras as _extras_mod
-from ...dogfood_cmd import DEFAULT_TIMEOUT_SECONDS
 from ...work_cmd import TASK_PRIORITIES, TASK_TYPES
 from .. import extras as _extras_cli
 
 _HELP_FLAGS = frozenset({"-h", "--help"})
+
+
+def _timeout_seconds(args) -> float:
+    """Resolve the ``--timeout-seconds`` default (None) at dispatch time."""
+    if args.timeout_seconds is not None:
+        return args.timeout_seconds
+    from ...dogfood_cmd import DEFAULT_TIMEOUT_SECONDS
+
+    return DEFAULT_TIMEOUT_SECONDS
 
 
 def work_verify_run_help_requested(argv: list[str]) -> bool:
@@ -56,7 +64,7 @@ def _dispatch_impl(args) -> int:
             handoff=not args.no_handoff,
             inspect=not args.no_inspect,
             native_read_only_sandbox=args.native_read_only_sandbox,
-            timeout_seconds=args.timeout_seconds,
+            timeout_seconds=_timeout_seconds(args),
             update_gitignore=not args.no_gitignore,
         )
     if args.work_command == "rebind-authority":
@@ -981,7 +989,7 @@ def _dispatch_impl(args) -> int:
             dogfood_handoff=args.dogfood_handoff,
             inspect=not args.no_inspect,
             native_read_only_sandbox=args.native_read_only_sandbox,
-            timeout_seconds=args.timeout_seconds,
+            timeout_seconds=_timeout_seconds(args),
             recap_limit=args.recap_limit,
             queue_next=args.queue_next,
         )

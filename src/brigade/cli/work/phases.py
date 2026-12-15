@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 
 from ... import extras as _extras_mod
-from ...dogfood_cmd import DEFAULT_TIMEOUT_SECONDS
 from ...work_cmd import TASK_PRIORITIES, TASK_TYPES
 from .. import extras as _extras_cli
 
