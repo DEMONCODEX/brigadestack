@@ -195,6 +195,37 @@ def terminal_for_phases(phases: dict[str, str], reasons: dict[str, str]) -> tupl
     return "error", detail
 
 
+def make_terminal_event(
+    nodeid: str,
+    kind: str,
+    reason: str,
+    duration_s: float | None,
+    retry: int,
+    *,
+    touched: list[str] | None = None,
+    covered: list[list[Any]] | None = None,
+    shard: str | None = None,
+) -> dict[str, Any]:
+    """One RFC terminal event. ``duration_s`` is always present, including
+    ``0.0``: a fast skip on a coarse timer rounds to exactly 0.0, and
+    omitting the field there made terminal events shape-inconsistent for
+    consumers (the Rust reader accepts a missing duration on skip, but
+    downstream duration consumers should not have to special-case it).
+    """
+    event: dict[str, Any] = {"event": kind, "nodeid": nodeid}
+    if shard is not None:
+        event["shard"] = shard
+    event["retry"] = retry
+    event["duration_s"] = round(max(0.0, float(duration_s)), 6) if duration_s is not None else 0.0
+    if kind == "skip":
+        event["reason"] = reason or "skipped"
+    if touched:
+        event["touched"] = touched
+    if covered:
+        event["covered"] = covered
+    return event
+
+
 def _harness_files() -> tuple[Path, ...]:
     """Observation-harness modules whose own frames must never be attributed
     to the test under observation: this plugin and its CI-shard sibling,
@@ -481,20 +512,17 @@ class VerifyEventsPlugin:
             phases = self.phases.pop(nodeid, {})
             reasons = self.reasons.pop(nodeid, {})
             kind, reason = terminal_for_phases(phases, reasons)
-            event = self._base(item.config, kind, nodeid)
-            event["retry"] = self.retry
-            if kind == "skip":
-                event["reason"] = reason or "skipped"
-                if duration > 0:
-                    event["duration_s"] = duration
-            else:
-                event["duration_s"] = duration
-            if capture is not None:
-                touched, covered = capture.payload()
-                if touched:
-                    event["touched"] = touched
-                if covered:
-                    event["covered"] = covered
+            touched, covered = capture.payload() if capture is not None else ([], [])
+            event = make_terminal_event(
+                nodeid,
+                kind,
+                reason,
+                duration,
+                self.retry,
+                touched=touched or None,
+                covered=covered or None,
+                shard=self.shard,
+            )
             self._write(item.config, event)
         return outcome
 

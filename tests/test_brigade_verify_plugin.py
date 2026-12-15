@@ -85,6 +85,21 @@ def test_terminal_mapping_distinguishes_fail_error_skip_and_strict_xpass():
     assert t({"setup": "passed"}, {})[0] == "error"
 
 
+def test_terminal_event_always_carries_duration_including_zero():
+    # Regression (windows-affected-shard CI): a fast skip rounded to
+    # duration 0.0 and the skip branch omitted duration_s entirely.
+    skip_zero = plugin.make_terminal_event("t.py::test_s", "skip", "later", 0.0, 0)
+    assert skip_zero["duration_s"] == 0.0
+    assert skip_zero["reason"] == "later"
+    skip_none = plugin.make_terminal_event("t.py::test_s", "skip", "", None, 0)
+    assert skip_none["duration_s"] == 0.0
+    assert skip_none["reason"] == "skipped"
+    passed = plugin.make_terminal_event("t.py::test_p", "pass", "", -1.5, 2, shard="0/1")
+    assert passed["duration_s"] == 0.0
+    assert passed["retry"] == 2 and passed["shard"] == "0/1"
+    assert "reason" not in passed
+
+
 def test_covered_payload_compresses_consecutive_lines():
     covered = plugin.covered_payload({"b.py": {5, 6, 7, 9}, "a.py": {1}})
     assert covered == [["a.py", 1, 1], ["b.py", 5, 7], ["b.py", 9, 9]]
