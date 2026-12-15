@@ -10,7 +10,23 @@ recipe runs the Rust engine once its pinned Brigade has it
 
 Both engines serve the same `fleet-hub.db`. The Python hub stays the schema
 owner and runs on as the Rust hub's managed loopback upstream, so a rollback
-is a restart without `--engine rust`, on the same file.
+is a restart with `--engine python`, on the same file.
+
+`--engine auto` runs the Rust hub on Linux when a verified `brigade-hub` is
+installed (or `BRIGADE_HUB_BINARY` names one with its checksum), and otherwise
+serves with the Python hub, logging which it chose. `--engine python` (the
+default) always forces the Python hub, and `--engine rust` always requires the
+Rust one, failing closed when it is missing or unverified.
+
+## What `--engine auto` does
+
+`auto` is opt-in. It runs the Rust engine only when all of these hold: this is
+Linux; a `brigade-hub` resolves from the installed state or
+`BRIGADE_HUB_BINARY`; its SHA-256 matches the recorded checksum; and the file
+passes the ownership and mode checks. Otherwise it runs the Python hub and
+prints one `brigade fleet hub engine: auto chose python: <reason>` line. A
+broken install therefore keeps serving on Python. Name `--engine rust` when a
+broken Rust hub must stop startup instead.
 
 ## What `--engine rust` does
 
@@ -47,10 +63,11 @@ service manager restarts both.
 
 | Setting | Where | Meaning |
 |---|---|---|
-| `--engine rust` | `ExecStart` | Run `brigade-hub` in front. Without it, the Python hub serves alone. |
+| `--engine auto|rust|python` | `ExecStart` | `auto` runs `brigade-hub` when a verified one is installed, else Python. `rust` requires it and fails closed. `python` (default) always forces the Python hub. |
 | `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health` and `metrics` default to `native` and every other family defaults to `proxy`. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `registration`, `heartbeat`, `claims`, `messages` and `memory` accept `native` or `proxy`. `cold` and `browser` accept `proxy` only. `shadow` is refused for every family but `health`. |
 | `--memory-config PATH` | `ExecStart` | The `hub.toml` that `brigade-hub` reads `[memory]` from, instead of the one beside the database. A file named here that cannot be read or does not validate stops startup. The hub log names the file it read. |
 | `--hub-binary PATH` with `--hub-sha256 HEX` or `--hub-sha256-file PATH` | `ExecStart` | Run this binary instead of the one `brigade setup --component brigade-hub` installed. The checksum file may be `sha256sum` output. |
+| `BRIGADE_HUB_BINARY` | unit `Environment=` | A `brigade-hub` to use instead of the installed one, verified with `--hub-sha256`, `--hub-sha256-file`, or the `<binary>.sha256` beside it. |
 | `--port 0` | `ExecStart` | Any free port. The watchdog and the listening line use the address `brigade-hub` reports binding. |
 | `XDG_DATA_HOME` | unit `Environment=` and the setup command | Where `brigade setup` records the installed binary. Use the same value for both. |
 | `BRIGADE_HUB_PYTHON` | unit `Environment=` | The managed Python hub's interpreter. Defaults to the interpreter running `fleet serve`, so both engines come from one install. |
@@ -144,11 +161,15 @@ One family: change its `--route-mode` back to `proxy` (or remove it), then
 The whole Rust hub, on the same files:
 
 ```bash
-systemctl revert brigade-fleet.service   # or remove --engine rust and every --route-mode from the drop-in
+systemctl revert brigade-fleet.service   # or set --engine python and remove every --route-mode from the drop-in
 systemctl daemon-reload
 systemctl restart brigade-fleet.service
 curl --fail --silent --show-error http://127.0.0.1:3774/health
 ```
+
+With `--engine auto` in the unit, removing `--engine rust` is not a rollback
+on a host where `brigade-hub` is installed: auto selects it again. Name
+`--engine python` to force the Python hub.
 
 The Python hub opens the file the Rust hub left, live `-wal` and `-shm`
 files included. During the rollback the Python hub answers 404 on
@@ -161,7 +182,7 @@ running file must not be reused:
 1. Fence: `systemctl stop brigade-fleet.service`. Nothing writes from here.
 2. Take the final online backup:
    `brigade fleet backup --db /var/lib/brigade/fleet-hub.db --dest <BACKUP_DIR>`.
-3. Start the pinned Python hub (no `--engine rust`) on that copy, check
+3. Start the pinned Python hub (`--engine python`) on that copy, check
    `/health` and the S29 probe on its loopback port, then move the name.
 
 Never start a rollback hub on a scheduled backup: it misses every write

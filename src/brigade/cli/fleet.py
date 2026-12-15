@@ -158,11 +158,11 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_serve.add_argument("--require-sealed", action="store_true", help="Refuse plaintext message sends.")
     p_serve.add_argument(
         "--engine",
-        choices=("python", "rust"),
+        choices=("auto", "python", "rust"),
         default="python",
         help=(
-            "Hub engine. `rust` runs the installed brigade-hub in front of this Python hub, on the same "
-            "database (Linux; `brigade setup --component brigade-hub`). Default python."
+            "Hub engine. `auto` runs brigade-hub when a verified one is installed (Linux), else Python. "
+            "`rust` requires it; `python` (the default) always serves Python."
         ),
     )
     p_serve.add_argument(
@@ -599,10 +599,12 @@ def register(sub: argparse._SubParsersAction) -> None:
 
 
 def _dispatch_serve(args: argparse.Namespace, *, environ: Mapping[str, str] | None = None) -> int:
-    from .. import fleet_command_deck, fleet_hub
+    from .. import fleet_command_deck, fleet_hub, fleet_hub_engine
 
     db_path = args.db if args.db is not None else (Path.home() / DEFAULT_DB_REL_PATH)
-    engine = getattr(args, "engine", "python")
+    engine, notice = fleet_hub_engine.select_engine(args, environ=environ)
+    if notice:
+        print(notice, flush=True)
     rust_only = [
         flag
         for flag, value in (
@@ -615,8 +617,6 @@ def _dispatch_serve(args: argparse.Namespace, *, environ: Mapping[str, str] | No
         if value
     ]
     if engine == "rust":
-        from .. import fleet_hub_engine
-
         return fleet_hub_engine.run(
             host=args.host,
             port=args.port,
@@ -636,9 +636,8 @@ def _dispatch_serve(args: argparse.Namespace, *, environ: Mapping[str, str] | No
             hub_sha256_file=getattr(args, "hub_sha256_file", None),
             env=environ,
         )
-    if rust_only:
-        print(f"error: {', '.join(rust_only)} requires --engine rust", file=sys.stderr)
-        return 2
+    if (code := fleet_hub_engine.python_fallback(getattr(args, "engine", "python"), rust_only)) is not None:
+        return code
     return fleet_hub.run(
         host=args.host,
         port=args.port,
