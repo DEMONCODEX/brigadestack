@@ -9,12 +9,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .. import fleet_campaign as campaign
-from .. import fleet_campaign_authority as authority
-from ..repos_cmd.constants import RepoEntry
-from ..repos_cmd.sweeps import _select_sweep_entries
+if TYPE_CHECKING:
+    from ..repos_cmd.constants import RepoEntry
 
 
 def register(fleet_sub: argparse._SubParsersAction) -> None:
@@ -53,6 +51,10 @@ def register(fleet_sub: argparse._SubParsersAction) -> None:
 
 
 def _inspect(args: argparse.Namespace) -> int:
+    from .. import fleet_campaign as campaign
+    from .. import fleet_campaign_authority as authority
+    from ..repos_cmd.sweeps import _select_sweep_entries
+
     try:
         campaign.opaque_key(args.campaign_id)
         ids = None
@@ -83,6 +85,8 @@ def _inspect(args: argparse.Namespace) -> int:
 
 
 def _read_input(path: Path) -> object:
+    from .. import fleet_campaign as campaign
+
     try:
         with path.open("rb") as stream:
             raw = stream.read(campaign.MAX_INPUT_BYTES + 1)
@@ -94,6 +98,9 @@ def _read_input(path: Path) -> object:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+    from .. import fleet_campaign as campaign
+    from ..repos_cmd.sweeps import _select_sweep_entries
+
     try:
         campaign.opaque_key(args.campaign_id)
         ids = None
@@ -236,6 +243,8 @@ def _hub_failure(args: argparse.Namespace, exc: Exception) -> int:
 
 
 def _read_text(path: Path, limit: int) -> str:
+    from .. import fleet_campaign as campaign
+
     try:
         with path.open("rb") as stream:
             raw = stream.read(limit + 1)
@@ -248,6 +257,7 @@ def _read_text(path: Path, limit: int) -> str:
 
 def _identity(entry: RepoEntry) -> str:
     """Canonical ``owner/repo`` for a selected entry; the worktree suffix is never part of it."""
+    from .. import fleet_campaign as campaign
     from .. import fleet_claim_target
     from ..worklore_campaigns import canonical_identity
 
@@ -267,6 +277,9 @@ def _identity(entry: RepoEntry) -> str:
 
 
 def _members(args: argparse.Namespace) -> list[dict[str, str]]:
+    from .. import fleet_campaign as campaign
+    from ..repos_cmd.sweeps import _select_sweep_entries
+
     ids = None
     if args.repos is not None:
         ids = args.repos.split(",")
@@ -300,6 +313,8 @@ def _members(args: argparse.Namespace) -> list[dict[str, str]]:
 
 
 def _request_body(args: argparse.Namespace) -> dict[str, Any]:
+    from .. import fleet_campaign as campaign
+
     key = campaign.opaque_key(args.campaign_id)
     body: dict[str, Any] = {
         "campaign_key": key,
@@ -400,6 +415,7 @@ def _create_acknowledged(result: object, body: dict[str, Any]) -> bool:
 
 
 def _create(args: argparse.Namespace) -> int:
+    from .. import fleet_campaign as campaign
     from .. import worklore_client
 
     try:
@@ -606,6 +622,9 @@ def _complete(args: argparse.Namespace) -> int:
 
 def _local_repos(target: Path) -> tuple[dict[str, Path], list[dict[str, str]]]:
     """Return resolvable checkouts and safe diagnostics for entries that were dropped."""
+    from .. import fleet_campaign as campaign
+    from ..repos_cmd.sweeps import _select_sweep_entries
+
     entries, errors, loaded = _select_sweep_entries(target, repo_ids=None)
     if not loaded or errors:
         raise campaign.PreviewError("repository_selection_refused")
@@ -622,6 +641,7 @@ def _local_repos(target: Path) -> tuple[dict[str, Path], list[dict[str, str]]]:
 def _consume(args: argparse.Namespace) -> int:
     from functools import partial
 
+    from .. import fleet_campaign as campaign
     from .. import fleet_client, worklore_client
     from .. import fleet_campaign_consume as consumer
 

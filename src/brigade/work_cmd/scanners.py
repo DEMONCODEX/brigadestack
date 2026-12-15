@@ -22,7 +22,6 @@ from .. import proc as proc_mod
 from .. import dirfd as dirfd_mod
 from ..install import apply_gitignore
 from . import constants, helpers, inbox_lock, ledger as ledger_mod, config as config_mod, scanner_errors
-from . import sweeps as sweeps_mod
 from .inbox_lock import inbox_writer_lock as _scanner_inbox_writer_lock
 from .inbox_lock import scanner_inbox_run_lock as _scanner_inbox_run_lock
 from .inbox_lock import verify_inbox_lock as _verify_scanner_inbox_run_lock
@@ -2525,6 +2524,12 @@ def _scanner_health(target: Path) -> dict[str, Any]:
 
 
 def _scanner_sweep_health(target: Path) -> dict[str, Any]:
+    # ``work_cmd.sweeps`` on the package is the historical callable, not
+    # this submodule, and scanners/sweeps import each other. Load the
+    # module object directly so the binding survives the circular import.
+    import importlib
+
+    sweeps_mod = importlib.import_module(".sweeps", __package__)
     target = target.expanduser().resolve()
     checks: list[dict[str, Any]] = []
     latest = _scanner_latest_sweep(target)

@@ -15,7 +15,20 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import fleet_admin_stats as stats, fleet_client
+
+def __getattr__(name: str):
+    # ``stats`` and ``fleet_client`` stay importable as module attributes
+    # (tests patch through them) without loading their import chains when
+    # this module is registered for ``brigade fleet --help``.
+    if name == "stats":
+        from . import fleet_admin_stats as value
+    elif name == "fleet_client":
+        from . import fleet_client as value
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
 
 # These statements return aggregates only. Dates are database expressions, never CLI SQL.
 QUERIES = {
@@ -227,6 +240,8 @@ def _d1(settings: dict[str, Any], query: str) -> list[dict[str, Any]]:
 
 
 def _analytics(settings: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    from . import fleet_admin_stats as stats
+
     key = settings.get("analytics_token_env")
     token = os.environ.get(key, "") if isinstance(key, str) else ""
     if not token:
@@ -388,6 +403,8 @@ def cloudflare_status(settings: dict[str, Any], *, now: datetime | None = None) 
     Each configured resource is read on its own, so one failed read leaves only its
     own cells unknown. No Worker and no database configured means no observation.
     """
+    from . import fleet_admin_stats as stats
+
     if settings.get("status_panel") is not True:
         return None
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -454,6 +471,8 @@ def cloudflare_status(settings: dict[str, Any], *, now: datetime | None = None) 
 
 def collect(settings: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
     """Unavailable providers stay unknown. Successful empty queries never imply zero."""
+    from . import fleet_admin_stats as stats
+
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     sources = []
     weeks: list[dict[str, Any]] = []
@@ -522,6 +541,8 @@ def collect(settings: dict[str, Any], *, now: datetime | None = None) -> dict[st
 
 
 def _histogram(rows: list[dict[str, Any]] | None, week: str, *, upgrades: bool) -> list[dict[str, Any]] | None:
+    from . import fleet_admin_stats as stats
+
     # A global query limit can omit cells even in a small per-week histogram.
     if rows is None or len(rows) >= (12000 if upgrades else 6000):
         return None
@@ -545,12 +566,16 @@ def _histogram(rows: list[dict[str, Any]] | None, week: str, *, upgrades: bool) 
 
 
 def _release(version: str) -> tuple[int, ...]:
+    from . import fleet_admin_stats as stats
+
     stats._version(version)
     release = tuple(int(part) for part in re.match(r"[0-9.]+", version).group().rstrip(".").split("."))  # type: ignore[union-attr]
     return release + (0,) * (4 - len(release))
 
 
 def publish(value: dict[str, Any]) -> None:
+    from . import fleet_admin_stats as stats, fleet_client
+
     stats.validate(value)
     settings = fleet_client.load_fleet_settings()
     hub, token = settings["hub_url"], settings["node_token"]
@@ -583,6 +608,8 @@ def register(sub: argparse._SubParsersAction) -> None:
 
 
 def dispatch(args: argparse.Namespace) -> int:
+    from . import fleet_admin_stats as stats, fleet_client
+
     try:
         value = collect(stats.config())
         if not value["source_set"]:

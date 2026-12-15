@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -160,3 +161,69 @@ def test_memory_search_skips_the_work_command_facade(tmp_path):
     loaded = _loaded_modules(["memory", "search", "x", "--target", str(tmp_path)], tmp_path)
     assert "brigade.cli.memory" in loaded
     assert "brigade.work_cmd" not in loaded
+
+
+@pytest.mark.parametrize("argv", [["--version"], ["-V"]])
+def test_version_fast_path_imports_no_heavy_modules(argv, tmp_path):
+    loaded = _loaded_modules(argv, tmp_path)
+    families = {f"brigade.cli.{entry.module}" for entry in _index.COMMANDS}
+    assert not loaded & families
+    assert "brigade.work_cmd" not in loaded
+    assert "brigade.dogfood_cmd" not in loaded
+    assert "brigade.care_cmd" not in loaded
+
+
+def test_guard_help_imports_only_the_guard_family(tmp_path):
+    loaded = _loaded_modules(["guard", "--help"], tmp_path)
+    families = {f"brigade.cli.{entry.module}" for entry in _index.COMMANDS}
+    assert loaded & families == {"brigade.cli.guard"}
+    assert "brigade.cli.fleet" not in loaded
+    assert "brigade.care_cmd" not in loaded
+    assert "brigade.dogfood_cmd" not in loaded
+
+
+def test_work_help_does_not_import_dogfood_cmd(tmp_path):
+    loaded = _loaded_modules(["work", "--help"], tmp_path)
+    assert "brigade.cli.work" in loaded
+    assert "brigade.dogfood_cmd" not in loaded
+
+
+_WORK_CMD_PROBE = r"""
+import json, sys
+import brigade.work_cmd as work_cmd
+before = sorted(m for m in sys.modules if m.startswith("brigade.work_cmd."))
+now = work_cmd._now
+after = sorted(m for m in sys.modules if m.startswith("brigade.work_cmd."))
+print(json.dumps({"before": before, "after": after, "sweeps_callable": callable(work_cmd.sweeps),
+                  "now_ok": callable(now), "ok": work_cmd.OK}))
+"""
+
+
+def test_work_cmd_package_import_loads_no_submodules(tmp_path):
+    env = {**os.environ, "HOME": str(tmp_path), "PYTHONPATH": os.pathsep.join(sys.path)}
+    result = subprocess.run(
+        [sys.executable, "-c", _WORK_CMD_PROBE],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+        cwd=tmp_path,
+    )
+    payload = json.loads(result.stdout)
+    assert payload["before"] == []
+    assert "brigade.work_cmd.helpers" in payload["after"]
+    assert payload["sweeps_callable"] is True
+    assert payload["now_ok"] is True
+    assert payload["ok"] == "ok"
+
+
+def test_work_timeout_default_resolves_at_dispatch():
+    dispatching = importlib.import_module("brigade.cli.work.dispatching")
+    parser = cli._build_parser_for(["work", "bootstrap"])
+    args = parser.parse_args(["work", "bootstrap"])
+    assert args.timeout_seconds is None
+    from brigade.dogfood_cmd import DEFAULT_TIMEOUT_SECONDS
+
+    assert dispatching._timeout_seconds(args) == DEFAULT_TIMEOUT_SECONDS
+    explicit = parser.parse_args(["work", "bootstrap", "--timeout-seconds", "5"])
+    assert dispatching._timeout_seconds(explicit) == 5.0

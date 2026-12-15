@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 from . import constants, helpers, inbox_lock, ledger as ledger_mod, config as config_mod
 from . import scanners as scanners_mod
-from . import sweeps as sweeps_mod
 from .ledger import import_model
 from ..card_identity import IdentityIndex, card_identity, valid_card_id
 
@@ -593,6 +592,12 @@ def _import_hygiene_issue(status: str, name: str, detail: str, items: list[str] 
 
 
 def _inbox_hygiene_payload(target: Path) -> dict[str, Any]:
+    # ``work_cmd.sweeps`` on the package is the historical callable, not
+    # this submodule, and services/sweeps import each other. Load the
+    # module object directly so the binding survives the circular import.
+    import importlib
+
+    sweeps_mod = importlib.import_module(".sweeps", __package__)
     target = target.expanduser().resolve()
     imports = [item for item in ledger_mod._read_imports(target) if isinstance(item, dict)]
     scanner_sources = scanners_mod._scanner_source_map(target)

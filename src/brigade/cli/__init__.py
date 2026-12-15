@@ -5,10 +5,8 @@ from __future__ import annotations
 import argparse
 import importlib
 import sys
-import traceback
 
 from .. import __version__
-from .. import extras as _extras_mod
 
 # Shared parser helpers live in cli._common. COMMAND_GROUPS is re-exported here
 # so it stays on the public surface (tests reference cli.COMMAND_GROUPS).
@@ -86,11 +84,13 @@ def _assemble_parser(*, full: bool, selected: str | None = None) -> argparse.Arg
         description=_START_HERE,
         formatter_class=_TopLevelHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version=f"brigade {__version__}")
+    parser.add_argument("--version", "-V", action="version", version=f"brigade {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="<command>")
     sub.required = True
 
-    extras_enabled = _extras_mod.enabled()
+    from .. import extras as extras_mod
+
+    extras_enabled = extras_mod.enabled()
     selected_entry = COMMANDS_BY_NAME.get(selected) if selected is not None else None
 
     for entry in COMMANDS:
@@ -150,6 +150,12 @@ def _peel_passthrough_engine_args(argv: list[str]) -> tuple[list[str], list[str]
 
 def main(argv=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv in (["--version"], ["-V"]):
+        # Fast path: identical output and SystemExit(0) to the argparse
+        # version action, without building the parser or importing any
+        # command family.
+        print(f"brigade {__version__}")
+        raise SystemExit(0)
     push_gate_run = ["work", "verify", "push-gate", "run"]
     if raw_argv in (push_gate_run, [*push_gate_run, "--hook-v2"]):
         # Git starts this leaf on every gated push. Keep it local and
@@ -209,6 +215,8 @@ def main(argv=None) -> int:
     try:
         exit_code = func(args)
     except SystemExit as exc:
+        import traceback
+
         usage_error = exc.code == 2 and any(
             frame.f_code is argparse.ArgumentParser.error.__code__ for frame, _ in traceback.walk_tb(exc.__traceback__)
         )

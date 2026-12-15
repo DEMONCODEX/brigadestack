@@ -10,7 +10,6 @@ from pathlib import Path
 
 from ... import extras as _extras_mod
 from ...claude_hooks.package import MANAGED_EVENTS as _CLAUDE_HOOK_EVENTS
-from ...dogfood_cmd import DEFAULT_TIMEOUT_SECONDS
 from ...work_cmd import IMPORT_KINDS, TASK_PRIORITIES, TASK_SEAT_CLASSES, TASK_TYPES
 from ...work_cmd.verify_ci import DEFAULT_CHECK_NAME
 from .. import extras as _extras_cli
@@ -60,7 +59,13 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Use Codex's native read-only sandbox for dogfood runs.",
     )
     p_work_bootstrap.add_argument(
-        "--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS, help="Per-agent timeout."
+        # Default None resolves to dogfood_cmd.DEFAULT_TIMEOUT_SECONDS at
+        # dispatch, so building this parser (``work --help``) does not
+        # import dogfood_cmd and its chains.
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="Per-agent timeout.",
     )
     p_work_bootstrap.add_argument("--no-gitignore", action="store_true", help="Do not update the target .gitignore.")
     p_work_rebind_authority = work_sub.add_parser(
@@ -1158,7 +1163,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Use Codex's native read-only sandbox for the underlying dogfood run.",
     )
-    p_work_run.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS, help="Per-agent timeout.")
+    p_work_run.add_argument("--timeout-seconds", type=float, default=None, help="Per-agent timeout.")
     p_work_run.add_argument(
         "--recap-limit", type=int, default=1, help="Maximum sessions to include in the final recap."
     )

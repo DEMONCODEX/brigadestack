@@ -13,9 +13,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .. import fleet_admin_stats_collector
-from ..fleet_claim_release import _print_claim_failure, _release_claim, _workspace_from_run_dir  # noqa: F401
-
 from .removed_commands import REMOVED_IN
 
 DEFAULT_PORT = 3774
@@ -98,7 +95,16 @@ def __getattr__(name: str):
         module = importlib.import_module(f"..{name}", __package__)
         globals()[name] = module
         return module
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name == "fleet_admin_stats_collector":
+        from .. import fleet_admin_stats_collector as value
+    elif name in {"_print_claim_failure", "_release_claim", "_workspace_from_run_dir"}:
+        from .. import fleet_claim_release
+
+        value = getattr(fleet_claim_release, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 
 def register(sub: argparse._SubParsersAction) -> None:
@@ -108,6 +114,8 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     fleet_sub = p_fleet.add_subparsers(dest="fleet_command", metavar="<fleet-command>")
     fleet_sub.required = True
+    from .. import fleet_admin_stats_collector
+
     fleet_admin_stats_collector.register(fleet_sub)
     from .fleet_dot import register as register_dot
     from .fleet_actions import register as register_actions
@@ -990,6 +998,7 @@ def _acquire_session(
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _print_claim_failure
 
     if not harness or not session:
         print("error: --acquire requires --harness and --session", file=sys.stderr)
@@ -1043,6 +1052,7 @@ def _heartbeat_session(target: str, *, holder: str | None, ttl: int | None, as_j
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _print_claim_failure
 
     if not holder:
         print("error: --heartbeat requires --holder", file=sys.stderr)
@@ -1088,6 +1098,7 @@ def _release_session(
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _print_claim_failure
 
     if outcome is not None and (not harness or not session):
         print("error: --outcome requires --harness and --session", file=sys.stderr)
@@ -1148,6 +1159,7 @@ def _dispatch_claims(args: argparse.Namespace) -> int:
     import json as _json
 
     from .. import fleet_client
+    from ..fleet_claim_release import _release_claim
 
     actions = [name for name in ("acquire", "heartbeat", "release") if getattr(args, name) is not None]
     if len(actions) > 1:
