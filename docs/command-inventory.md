@@ -72,7 +72,7 @@ These groups follow the order in `brigade --help`.
 - `brigade roadmap` (extras): 4 command path(s)
 - `brigade roster`: 5 command path(s)
 - `brigade route`: 1 command path(s)
-- `brigade run`: 48 command path(s)
+- `brigade run`: 46 command path(s)
 - `brigade runbook` (extras): 5 command path(s)
 - `brigade runs`: 30 command path(s)
 - `brigade scrub`: 1 command path(s)
