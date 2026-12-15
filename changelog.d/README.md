@@ -30,7 +30,9 @@ python3 scripts/changelog_fragments.py check
 
 CI runs the same check, plus a guard that fails a PR that edits `CHANGELOG.md`
 outside a release commit. Corrections to an entry that already reached
-`CHANGELOG.md` are made during the release cut.
+`CHANGELOG.md` are made during the release cut. The guard also allows a PR that
+only appends a `### Contributors` avatar block to the end of an already released
+section.
 
 ## Release cut
 
