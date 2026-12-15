@@ -101,9 +101,10 @@ recovery without operator approval.
 
 ## Local checks
 
-The unit suite uses only the Node.js built-in test runner and runs offline:
+The unit suite uses only the Node.js built-in test runner and runs offline.
+Node.js 24 or newer runs the TypeScript sources directly:
 
 ```sh
-node --test workers/github-webhook-relay/test/worker.test.js
-node --check workers/github-webhook-relay/src/index.js
+node --test workers/github-webhook-relay/test/worker.test.ts
+npx tsc -p workers/github-webhook-relay
 ```

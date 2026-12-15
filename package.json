@@ -1,0 +1,13 @@
+{
+  "name": "brigadestack-js-surfaces",
+  "private": true,
+  "type": "module",
+  "description": "Type checking for the JavaScript surfaces: webhook relay worker, npm launcher, and OpenClaw hook.",
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2"
+  },
+  "scripts": {
+    "typecheck": "tsc -p workers/github-webhook-relay && tsc -p distribution/escoffier-labs-brigade/npm && tsc -p plugins/brigade"
+  }
+}

@@ -3,11 +3,47 @@ import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
+interface BootstrapFile {
+  name?: string;
+  path?: string;
+  missing?: boolean;
+  content?: string;
+}
+
+interface AgentEntry {
+  id?: string;
+  workspace?: string;
+  default?: boolean;
+  [key: string]: unknown;
+}
+
+interface AgentsConfig {
+  entries?: Record<string, AgentEntry>;
+  list?: AgentEntry[];
+  defaults?: { workspace?: string };
+  ownership?: string;
+}
+
+interface BriefEvent {
+  type?: string;
+  action?: string;
+  context?: {
+    workspaceDir?: string;
+    bootstrapFiles?: BootstrapFile[];
+    sessionKey?: string;
+    agentId?: string;
+    cfg?: {
+      session?: { mainKey?: string };
+      agents?: AgentsConfig;
+    };
+  };
+}
+
 const run = promisify(execFile);
 const briefName = "BRIGADE-BRIEF.md";
-const routingMarkers = new Set(["agent", "channel", "cron", "direct", "dm", "group", "subagent", "unknown"]);
+const routingMarkers = new Set<string>(["agent", "channel", "cron", "direct", "dm", "group", "subagent", "unknown"]);
 
-function isDirectSession(sessionKey, mainKey) {
+function isDirectSession(sessionKey: unknown, mainKey: string | undefined): boolean {
   if (typeof sessionKey !== "string") return false;
   const [scope, agent, ...route] = sessionKey.split(":");
   if (scope !== "agent" || !/^[a-z0-9_-]+$/.test(agent ?? "")) return false;
@@ -21,7 +57,7 @@ function isDirectSession(sessionKey, mainKey) {
 }
 
 // Match OpenClaw's roster lookup normalization for configured IDs.
-function normalizeRosterId(id) {
+function normalizeRosterId(id: unknown): string | undefined {
   if (typeof id !== "string") return;
   const trimmed = id.trim();
   const lowercase = trimmed.toLowerCase();
@@ -29,7 +65,7 @@ function normalizeRosterId(id) {
   return lowercase.replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "main";
 }
 
-function configuredWorkspace(agents, agentId) {
+function configuredWorkspace(agents: AgentsConfig | undefined, agentId: string | undefined): string | undefined {
   if (!agents) return;
   const { entries, list, defaults, ownership } = agents;
   if (entries === undefined && list === undefined) {
@@ -52,7 +88,7 @@ function configuredWorkspace(agents, agentId) {
     defaultOwners[0] === agent)) return defaults?.workspace;
 }
 
-async function readBrief(workspaceDir, deadlineAt) {
+async function readBrief(workspaceDir: string, deadlineAt: number): Promise<string> {
   if (await realpath(workspaceDir) !== workspaceDir) return "";
   const brigadeDir = join(workspaceDir, ".brigade");
   if (!(await lstat(brigadeDir)).isDirectory()) return "";
@@ -73,11 +109,12 @@ async function readBrief(workspaceDir, deadlineAt) {
   return stdout.split(/\r?\n/, 40).join("\n").trimEnd();
 }
 
-export default async function brigadeBrief(event) {
+export default async function brigadeBrief(event: BriefEvent): Promise<void> {
   if (event.type !== "agent" || event.action !== "bootstrap") return;
 
   const { workspaceDir, bootstrapFiles, sessionKey, agentId, cfg } = event.context ?? {};
   if (typeof workspaceDir !== "string" || !isAbsolute(workspaceDir) || !Array.isArray(bootstrapFiles)) return;
+  if (typeof sessionKey !== "string") return;
   if (!isDirectSession(sessionKey, cfg?.session?.mainKey)) return;
   if (agentId !== sessionKey.split(":")[1]) return;
 
@@ -92,13 +129,13 @@ export default async function brigadeBrief(event) {
     resolve(primary) !== workspaceDir) return;
 
   const path = join(workspaceDir, briefName);
-  const hasBrief = () => bootstrapFiles.some((file) => file?.path === path);
+  const hasBrief = (): boolean => bootstrapFiles.some((file) => file?.path === path);
   if (hasBrief()) return;
 
   const timeoutMs = 5_000;
   const deadlineAt = performance.now() + timeoutMs;
-  let timer;
-  const deadline = new Promise((resolve) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<string>((resolve) => {
     timer = setTimeout(() => resolve(""), timeoutMs);
   });
 

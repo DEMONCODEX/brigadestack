@@ -18,6 +18,8 @@
     "brigadestack": "0.33.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
     "test": "node --test launcher.test.cjs"
   },
   "homepage": "https://brigadestack.com",
