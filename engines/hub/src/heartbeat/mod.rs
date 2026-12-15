@@ -292,9 +292,15 @@ impl Heartbeat {
 /// Resolve the same startup-frozen deck setting as the Python schema owner.
 pub async fn stale_after(flag: Option<&str>) -> std::result::Result<i64, String> {
     let script = "import os,sys; from brigade import fleet_command_deck as d; p=d.resolve_config_path(sys.argv[1] or None,os.environ); print((d.load_config(p) if p else d.DeckConfig()).stale_history_after_seconds)";
-    let interpreter = std::env::var("BRIGADE_HUB_PYTHON").unwrap_or_else(|_| "python3".into());
-    let output = tokio::process::Command::new(&interpreter)
+    let interpreter = crate::python_interpreter();
+    // `flag` (and the `BRIGADE_FLEET_DECK_CONFIG` environment fallback the
+    // script reads) were absolutized against the original working directory
+    // in `main` before any child ran, so the hardened `-I` + `/` cwd used by
+    // `python_command` cannot change which file they name. Passing a
+    // relative path here would resolve it under `/` instead.
+    let output = tokio::process::Command::from(crate::python_command(&interpreter))
         .args(["-c", script, flag.unwrap_or("")])
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|_| "heartbeat configuration unavailable")?;

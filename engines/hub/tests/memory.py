@@ -271,11 +271,7 @@ class Memory(unittest.TestCase):
             (state / "json.py").write_text(planted)
             (state / "hub.toml").write_text('[memory]\nretrieval = "lexical"\n')
 
-        # Heartbeat stays proxy: native heartbeat resolves its deck config
-        # through a plain interpreter call at startup, which would import
-        # the planted module from the working directory. This test isolates
-        # the memory and managed-upstream Python processes.
-        hub = self.run_hub("planted", "--route-mode memory=native --route-mode heartbeat=proxy", prepare)
+        hub = self.run_hub("planted", "--route-mode memory=native", prepare)
         response = status(hub)
         self.assertEqual(response.status, 200, response)
         self.assertEqual(response.json["retrieval"]["mode"], "lexical")

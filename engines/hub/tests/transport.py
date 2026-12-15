@@ -256,11 +256,7 @@ class Transport(unittest.TestCase):
                     )
                     self.assertNotEqual(probe.returncode, 0, event)
                     self.assertIn("real home storage is forbidden", probe.stderr, event)
-            # Heartbeat is proxy here: native heartbeat resolves its deck
-            # config through a plain interpreter call at startup, which this
-            # wrapper (isolated-mode only) deliberately refuses; the test is
-            # about home resolution and checkpoint ownership, not heartbeat.
-            with front(default_db=True, planted=True, extra=("--route-mode", "heartbeat=proxy"),
+            with front(default_db=True, planted=True,
                        env_overrides={"HOME": None, "BRIGADE_HUB_PYTHON": str(wrapper)}) as (_, port):
                 database = root / ".brigade/fleet-hub.db"
                 self.assertNotEqual(database, forbidden / "fleet-hub.db")
@@ -586,21 +582,18 @@ class Transport(unittest.TestCase):
                 worker.join(3)
 
     def test_python_children_ignore_working_directory(self):
-        # Covers limits re-exec, database lookup, key generation and upstream.
-        # Heartbeat stays proxy: native heartbeat resolves its deck config
-        # through a plain interpreter call that would import the planted
-        # modules from this working directory, which is not what this test
-        # isolates (the managed and external Python children).
-        with front(relative_db=True, planted=True, extra=("--route-mode", "heartbeat=proxy")) as (_, port):
+        # Covers limits re-exec, database lookup, key generation, upstream
+        # and the native heartbeat deck-config lookup.
+        with front(relative_db=True, planted=True) as (_, port):
             self.assertEqual(request(port, "/health")[0], 200)
         with tempfile.NamedTemporaryFile(mode="w") as clock:
             clock.write(str(time.time()))
             clock.flush()
-            with front(relative_db=True, planted=True, extra=("--test-clock-file", clock.name, "--route-mode", "heartbeat=proxy")) as (_, port):
+            with front(relative_db=True, planted=True, extra=("--test-clock-file", clock.name)) as (_, port):
                 self.assertEqual(request(port, "/health")[0], 200)
         # External validation has a separate launch path.
         with refused_port() as port:
-            with front(port, ("--route-mode", "heartbeat=proxy"), relative_db=True, planted=True) as (_, front_port):
+            with front(port, relative_db=True, planted=True) as (_, front_port):
                 self.assertEqual(request(front_port, "/health")[0], 200)
 
     @unittest.skipUnless(Path("/proc").exists(), "child discovery requires procfs")
