@@ -1,8 +1,9 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A/1B of epic #3569: a shadow-mode incremental test planner, SQLite
-receipt index, structured per-nodeid JSONL protocol ingestion, and shared
-shadow verdict core in Rust, alongside `engines/hub/` and
+Phase 1A/1B/1C of epic #3569: a shadow-mode incremental test planner, SQLite
+receipt index, structured per-nodeid JSONL protocol ingestion, shared
+shadow verdict core in Rust, and the Python pytest plugin that emits the
+protocol with dynamic `touched`/`covered` edges, alongside `engines/hub/` and
 `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.3, 3.4,
 and the Phase 1 gate in section 6).
@@ -72,6 +73,42 @@ crate exists to produce.
   the SQLite index (`--db/--id/--head`), keyed by head commit like every
   other receipt.
 
+## What Phase 1C adds
+
+- **Python pytest plugin** (`scripts/brigade_verify_plugin.py`): emits the
+  RFC 3.3 shape (`start`/`pass`/`fail`/`error`/`skip`/`meta`) with retry
+  lineage, `touched` files (opened during the test, via an audit hook) and
+  `covered` line ranges (via `sys.settrace` for the test protocol, threads
+  included; subprocesses are not traced). Load it with
+  `-p brigade_verify_plugin --brigade-verify-events-out PATH` and optional
+  `--brigade-verify-root`, `--brigade-verify-attempt N`,
+  `--brigade-verify-shard LABEL`, `--brigade-verify-no-trace`. Only
+  repo-relative paths are emitted, because the Rust reader rejects
+  absolute/escaping paths for a whole batch. Under xdist each worker
+  writes a part file and the controller merges them at session finish, so
+  one file carries every worker's events. Do not combine the tracer with
+  `pytest-cov` in the same run; when another trace function is installed
+  the plugin skips line capture instead of fighting over `sys.settrace`.
+  The `meta` event deliberately carries no `collected` count: per-process
+  counts do not sum to the merged distinct-terminal count across xdist
+  shards and retries, and a wrong count would make `evaluate`
+  indeterminate for a healthy run.
+- **CI shard forwarding** (`scripts/ci_pytest_shard.py`):
+  `--verify-events-out PATH` on the launcher registers the plugin for the
+  shard (and, through the same `-p` module, in xdist workers) and carries
+  attempt 2 lineage into the bounded retry child, so a recovered failure
+  is `fail` (retry 0) then `pass` (retry 1) in one merged stream the Rust
+  aggregator folds into a recorded recovery. Legacy `--nodeid-events-out`
+  behavior is unchanged when the new flag is absent. No workflow job runs
+  it yet: wiring a nightly shadow-observe job is the follow-up below, and
+  the per-test tracer cost measured in the Phase 1C probe (tens of
+  milliseconds of protocol time on trivial tests under tracing) is why it
+  stays off the PR critical path.
+- **End-to-end coverage**: `tests/test_brigade_verify_plugin.py` (plugin
+  run, xdist merge, CI forwarding, retry lineage) and Rust
+  `engines/verify/tests/phase1c.rs` (real pytest subprocess, then
+  `edges`/`plan --dynamic`/`evaluate` over its output).
+
 ## CLI
 
 ```text
@@ -101,7 +138,7 @@ brigade-verify evaluate <same plan flags> \
   # stored receipts carry status shadow_<verdict> and mode "shadow"
   # in the payload, so they can never be mistaken for gate receipts
   # exit 0 pass, 4 fail, 5 indeterminate (shadow measurement only;
-  # the Python gate still decides in Phase 1B)
+  # the Python gate still decides in Phase 1)
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
@@ -125,14 +162,16 @@ and resolvable `..`) before any comparison, on both the changed side and
 the edge side. Inputs must be repo-relative: absolute paths are kept
 absolute by normalization and will not match repo-relative edges.
 
-## What remains after Phase 1B
+## What remains after Phase 1C
 
-- Daemon (`brigade-verify serve`) with stat-cached snapshot (RFC Phase 1/4),
-  and a Python pytest plugin emitting the RFC event shape (with `touched`
-  and `covered`) instead of the legacy telemetry shape.
-- Wiring `edges`/`evaluate` into nightly CI so escape rates and shadow
-  verdict agreement are measured over consecutive days (RFC Phase 1 exit
-  gate: 100% agreement on non-indeterminate cases over 7 days).
+- Daemon (`brigade-verify serve`) with stat-cached snapshot (RFC Phase 1/4).
+- Wiring `edges`/`evaluate` into nightly CI (the plugin plus a nightly
+  shadow-observe job running `ci_pytest_shard.py --verify-events-out`, then
+  `brigade-verify edges`/`evaluate` over the merged artifacts) so escape
+  rates and shadow verdict agreement are measured over consecutive days
+  (RFC Phase 1 exit gate: 100% agreement on non-indeterminate cases over
+  7 days; Phase 2 gate: escape rate over 14 consecutive days). Legacy
+  selectors keep deciding until those gates pass.
 - Hermetic snapshot execution and Verifier Principal signing (RFC Phase 2).
 - Per-nodeid CAS result cache and changed-line/mutation/quarantine signals
   (RFC Phase 3).

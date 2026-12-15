@@ -74,6 +74,7 @@ Thumbs.db
 !/scripts/measure_work_store.py
 !/scripts/measure_dispatch_exclusions.py
 !/scripts/ci_pytest_shard.py
+!/scripts/brigade_verify_plugin.py
 !/scripts/ci_timing_report.py
 !/scripts/ci_selection_core.py
 !/scripts/ci_test_selection.py
