@@ -30,6 +30,7 @@ jobs:
       docs_reason: ${{ steps.docs.outputs.reason }}
       code_graph: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.code_graph }}
       evidence_ledger: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.evidence_ledger }}
+      verify_engine: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.verify_engine }}
       notify: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.notify }}
       fleet_hub_container: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.fleet_hub_container }}
       # Fail closed: only exactly 'false' skips the hub suite. Merge groups take
@@ -265,6 +266,9 @@ jobs:
               - 'engines/evidence-ledger/**'
               - 'src/brigade/templates/components/manifest-v1.json'
               - '.github/workflows/ci.yml'
+            verify_engine:
+              - 'engines/verify/**'
+              - '.github/workflows/ci.yml'
             notify:
               - 'stations/notify/**'
               - 'src/brigade/templates/components/manifest-v1.json'
@@ -377,6 +381,70 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engines/code-graph
+      - name: Test locked default features
+        run: cargo test --locked
+
+  verify-engine-msrv:
+    name: verify MSRV (Rust 1.85)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.verify_engine == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engines/verify
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.85.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/verify
+      - name: Check locked build
+        run: cargo check --locked --all-features
+
+  verify-engine-build-and-test:
+    name: verify build-and-test
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.verify_engine == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engines/verify
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/verify
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-features
+      - name: Build (release)
+        run: cargo build --release --locked
+
+  verify-engine-windows:
+    name: verify Windows (stable, default features)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.verify_engine == 'true' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: engines/verify
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/verify
       - name: Test locked default features
         run: cargo test --locked
 
@@ -1033,6 +1101,9 @@ jobs:
       - code-graph-build-and-test
       - code-graph-feature-configurations
       - code-graph-windows
+      - verify-engine-msrv
+      - verify-engine-build-and-test
+      - verify-engine-windows
       - component-manifest-provenance
       - engine-rename-installer
       - content-guard
@@ -1059,7 +1130,11 @@ jobs:
               "code-graph-msrv", "code-graph-build-and-test",
               "code-graph-feature-configurations", "code-graph-windows",
           }
-          mandatory = code_graph_jobs | {
+          verify_engine_jobs = {
+              "verify-engine-msrv", "verify-engine-build-and-test",
+              "verify-engine-windows",
+          }
+          mandatory = code_graph_jobs | verify_engine_jobs | {
               "changes", "lint", "test", "test-shards", "coverage",
               "cosign-integration", "fleet-hub-container", "hub-rust", "component-manifest-provenance", "engine-rename-installer",
               "content-guard", "repo-metadata", "changelog-fragments", "ledger-recompute", "install-from-source",
@@ -1077,7 +1152,7 @@ jobs:
           if docs_flag not in {"true", "false"}:
               errors.append("changes: required success, got missing/invalid docs classification")
           docs_only = changes.get("result") == "success" and docs_flag == "true"
-          docs_skips = code_graph_jobs | {
+          docs_skips = code_graph_jobs | verify_engine_jobs | {
               "lint", "test", "test-shards", "coverage", "cosign-integration",
               "fleet-hub-container", "hub-rust", "component-manifest-provenance", "engine-rename-installer", "install-from-source",
               "quickstart-smoke", "windows-native-acceptance",
@@ -1101,6 +1176,11 @@ jobs:
               and changes.get("outputs", {}).get("code_graph") == "false"
               and os.environ["EVENT_NAME"] in {"pull_request", "push"}
           )
+          verify_engine_skip_allowed = (
+              changes.get("result") == "success"
+              and changes.get("outputs", {}).get("verify_engine") == "false"
+              and os.environ["EVENT_NAME"] in {"pull_request", "push"}
+          )
           for name in sorted(mandatory):
               result = needs.get(name, {}).get("result")
               if docs_only and name in docs_skips and result == "skipped":
@@ -1110,6 +1190,8 @@ jobs:
               if name == "hub-rust" and result == "skipped" and hub_skip_allowed:
                   continue
               if name in code_graph_jobs and result == "skipped" and code_graph_skip_allowed:
+                  continue
+              if name in verify_engine_jobs and result == "skipped" and verify_engine_skip_allowed:
                   continue
               if result != "success":
                   errors.append(f"{name}: required success, got {result!r}")
