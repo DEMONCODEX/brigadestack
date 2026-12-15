@@ -35,10 +35,17 @@ controller merges the parts at session finish, so the merged file holds one
 is the 1-based attempt number of this run (retry children pass 2, which the
 wire encodes as ``retry: 1``).
 
-Limitations, stated honestly: tracing is per-process and main-thread driven
-(threading.settrace covers new threads, not pre-existing pool threads);
-files read by subprocesses the test spawns are not observed; a test that
-installs its own trace function mid-run replaces ours until it restores it.
+Limitations, stated honestly: tracing is per-process (threading.settrace
+covers threads started during the test, not pre-existing pool threads, for
+``covered``; ``touched`` opens are recorded from any thread while a test's
+capture is active); files read by subprocesses the test spawns are not
+observed; a test that installs its own trace function mid-run replaces ours
+until it restores it, and a tracer left installed by an earlier test
+disables line capture (with a warning) for later tests. The harness
+modules themselves (this plugin, ``ci_pytest_shard.py``), ``site-packages``
+trees and hidden top-level trees (``.venv``, ``.git``) are never attributed
+to a test. A fresh attempt-1 run truncates its events file and clears
+stale worker parts; attempt 2+ appends (the CI retry child).
 """
 
 from __future__ import annotations
@@ -53,7 +60,7 @@ import re
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, TypeGuard
 
 import pytest
 
@@ -162,7 +169,10 @@ def terminal_for_phases(phases: dict[str, str], reasons: dict[str, str]) -> tupl
     A failed call phase is ``fail``; a failed setup/teardown (or a strict
     xpass, which pytest reports as a failure with a distinguishable marker)
     is ``error``. Lax xpass arrives passed with ``wasxfail`` and is a pass.
-    Anything incomplete is ``error``, never a guessed pass.
+    An expected failure (``xfailed``, which pytest reports as a skipped
+    call with ``wasxfail``) and a plain skip are ``skip``, matching the
+    legacy telemetry mapper and the Rust reader. Anything incomplete is
+    ``error``, never a guessed pass.
     """
     call = phases.get("call")
     if call == "failed":
@@ -172,8 +182,10 @@ def terminal_for_phases(phases: dict[str, str], reasons: dict[str, str]) -> tupl
             return "error", reasons.get(phase, "") or f"{phase} failed"
     if call == "xpassed_strict":
         return "error", reasons.get("call", "") or "strict xpass"
-    if "skipped" in phases.values():
+    if "xfailed" in phases.values() or "skipped" in phases.values():
         for phase in PHASES:
+            if phases.get(phase) == "xfailed":
+                return "skip", reasons.get(phase, "") or "expected failure (xfail)"
             if phases.get(phase) == "skipped":
                 return "skip", reasons.get(phase, "") or f"skipped in {phase}"
     if phases.get("setup") == "passed" and call in ("passed", "xpassed") and phases.get("teardown") == "passed":
@@ -183,30 +195,56 @@ def terminal_for_phases(phases: dict[str, str], reasons: dict[str, str]) -> tupl
     return "error", detail
 
 
+def _harness_files() -> tuple[Path, ...]:
+    """Observation-harness modules whose own frames must never be attributed
+    to the test under observation: this plugin and its CI-shard sibling,
+    whose hooks run inside every test's capture window."""
+    here = Path(__file__).resolve()
+    return (here, (here.parent / "ci_pytest_shard.py").resolve())
+
+
+def _is_excluded_rel(rel: str) -> bool:
+    """Paths that are never a test's dynamic edge: vendored environments
+    (``site-packages`` anywhere) and hidden top-level trees (``.venv``,
+    ``.git``), whose contents would attribute every test to them."""
+    parts = rel.split("/")
+    return "site-packages" in parts or parts[0].startswith(".")
+
+
 class _Capture:
-    """Per-test observation state, filled by the tracer and the audit hook."""
+    """Per-test observation state, filled by the tracer and the audit hook.
+
+    The audit hook dispatches opens from *any* thread to the active
+    capture: files a test's own threads open count as touched by that test,
+    exactly as their executed lines count as covered. A long-lived thread
+    from an earlier test that opens a file during a later test would be
+    misattributed to the later one; pytest runs one test at a time per
+    process, so the capture active at open time is the only candidate.
+    """
 
     def __init__(self, root: Path, events_path: Path) -> None:
         self.root = root
-        self.owner_thread = threading.get_ident()
         self.touched: set[str] = set()
         self.covered: dict[str, set[int]] = {}
         self._events_resolved = events_path.resolve()
+        self._parts_dir_resolved = (events_path.parent / (events_path.name + ".parts")).resolve()
+        self._harness_rel = {rel for rel in (_repo_relative(str(p), root) for p in _harness_files()) if rel is not None}
+
+    def _acceptable(self, rel: str | None) -> TypeGuard[str]:
+        return rel is not None and rel not in self._harness_rel and not _is_excluded_rel(rel)
 
     def note_open(self, raw_path: object) -> None:
-        if threading.get_ident() != self.owner_thread:
-            return
         rel = _repo_relative(raw_path, self.root)
-        if rel is None or rel.endswith((".pyc", ".pyo")):
+        if not self._acceptable(rel) or rel.endswith((".pyc", ".pyo")):
             return
         candidate = (self.root / rel).resolve()
-        if candidate == self._events_resolved or ".parts" in candidate.parts:
+        if candidate == self._events_resolved or candidate.parent == self._parts_dir_resolved:
             return
         self.touched.add(rel)
 
     def note_line(self, filename: str, lineno: int) -> None:
         rel = _repo_relative(filename, self.root)
-        if rel is not None and rel.endswith(".py") and lineno > 0:
+        if self._acceptable(rel) and rel.endswith(".py") and lineno > 0:
             self.covered.setdefault(rel, set()).add(lineno)
 
     def payload(self) -> tuple[list[str], list[list[Any]]]:
@@ -216,17 +254,17 @@ class _Capture:
 
 
 # Audit hooks cannot be unregistered, so one process-wide hook dispatches to
-# whichever capture is active on the calling thread. Registration is guarded
-# so nested pytest runs in one process do not stack duplicate hooks.
+# every active capture (in practice one per process: pytest runs a single
+# test at a time per worker). Registration is guarded so nested pytest runs
+# in one process do not stack duplicate hooks.
 _AUDIT_REGISTERED = False
-_ACTIVE_CAPTURES: dict[int, _Capture] = {}
+_ACTIVE_CAPTURES: set[_Capture] = set()
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     if event != "open" or not args:
         return
-    capture = _ACTIVE_CAPTURES.get(threading.get_ident())
-    if capture is not None:
+    for capture in tuple(_ACTIVE_CAPTURES):
         capture.note_open(args[0])
 
 
@@ -259,8 +297,16 @@ class VerifyEventsPlugin:
         self.reasons: dict[str, dict[str, str]] = {}
         self._capture: _Capture | None = None
         self._previous_trace: Any = None
+        self._previous_thread_trace: Any = None
+        self._trace_active = False
+        self._trace_warned = False
         self._meta_emitted = False
+        self._reset_done = False
         _ensure_audit_hook()
+
+    @property
+    def trace_warned(self) -> bool:
+        return self._trace_warned
 
     # -- output ----------------------------------------------------------
 
@@ -273,6 +319,35 @@ class VerifyEventsPlugin:
         if _is_xdist_worker(config):
             return self._part_path(config)
         return self.events_path
+
+    def _reset_once(self, config: pytest.Config) -> None:
+        """Fresh attempt-1 runs own their output file.
+
+        Truncates this process's output (the events file, or the worker's
+        part file) and, on the controller, deletes stale worker parts from
+        a killed earlier run. Attempt 2+ (the CI retry child) appends to
+        the first attempt's file instead of truncating it. Without this,
+        reusing a path merges yesterday's failures into today's evidence
+        as same-retry conflicts.
+        """
+        if self._reset_done or self.attempt != 1:
+            return
+        self._reset_done = True
+        target = self._output_path(config)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"")
+        except OSError as exc:
+            print(f"warning: failed to reset brigade-verify events file {target}: {exc}", file=sys.stderr)
+            return
+        if not _is_xdist_worker(config):
+            parts_dir = self.events_path.parent / (self.events_path.name + ".parts")
+            try:
+                for stale in parts_dir.glob("*.jsonl"):
+                    stale.unlink()
+                parts_dir.rmdir()
+            except OSError:
+                pass
 
     def _write(self, config: pytest.Config, event: dict[str, Any]) -> None:
         path = self._output_path(config)
@@ -293,6 +368,7 @@ class VerifyEventsPlugin:
     def _emit_meta(self, config: pytest.Config, collected: int | None = None) -> None:
         if self._meta_emitted:
             return
+        self._reset_once(config)
         self._meta_emitted = True
         event: dict[str, Any] = {
             "event": "meta",
@@ -300,6 +376,11 @@ class VerifyEventsPlugin:
             "env_fingerprint": env_fingerprint(),
             "pid": os.getpid(),
             "worker_id": _worker_id(config),
+            # Observation honesty for whole-run consumers: false means this
+            # process emitted touched-only evidence (trace disabled here or
+            # another tracer owned sys.settrace). The Rust reader ignores
+            # unknown meta fields today.
+            "trace": self.trace_enabled and sys.gettrace() is None,
         }
         if collected is not None:
             event["collected"] = collected
@@ -325,27 +406,52 @@ class VerifyEventsPlugin:
 
     def _start_capture(self, item: pytest.Item) -> None:
         self._capture = _Capture(self.root, self.events_path)
-        _ACTIVE_CAPTURES[threading.get_ident()] = self._capture
+        _ACTIVE_CAPTURES.add(self._capture)
         path = getattr(item, "path", None)
         if path is not None:
             self._capture.note_open(str(path))
-        if not self.trace_enabled or sys.gettrace() is not None:
+        if not self.trace_enabled:
+            return
+        if sys.gettrace() is not None:
+            # Another tracer (coverage.py, a debugger, a test that installed
+            # its own) owns sys.settrace. Skip line capture for this test
+            # and say so once, instead of silently emitting touched-only
+            # evidence that looks like "tests cover nothing".
+            if not self._trace_warned:
+                self._trace_warned = True
+                print(
+                    "warning: brigade-verify covered capture disabled: another trace function is installed",
+                    file=sys.stderr,
+                )
             return
         self._previous_trace = sys.gettrace()
+        self._previous_thread_trace = threading.gettrace() if hasattr(threading, "gettrace") else None
         sys.settrace(self._global_tracer)
         threading.settrace(self._global_tracer)
+        self._trace_active = True
 
     def _stop_capture(self) -> _Capture | None:
         capture = self._capture
         self._capture = None
-        _ACTIVE_CAPTURES.pop(threading.get_ident(), None)
-        if sys.gettrace() == self._global_tracer:
+        if capture is not None:
+            _ACTIVE_CAPTURES.discard(capture)
+        if self._trace_active and sys.gettrace() == self._global_tracer:
             sys.settrace(self._previous_trace)
-            threading.settrace(self._previous_trace)
+            threading.settrace(self._previous_thread_trace)
+        self._trace_active = False
         self._previous_trace = None
+        self._previous_thread_trace = None
         return capture
 
     # -- pytest hooks ------------------------------------------------------
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        # Reset here, not at session finish: on the xdist controller this
+        # runs before workers are brought up, so clearing stale part files
+        # cannot delete parts this run has already produced (the
+        # controller's collection_finish does not reliably fire under
+        # xdist, and a finish-time reset would do exactly that).
+        self._reset_once(session.config)
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         # No "collected" count on meta: per-process counts do not sum to the
@@ -393,10 +499,17 @@ class VerifyEventsPlugin:
         return outcome
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        if report.when not in PHASES:
+        if report.when not in PHASES or self._capture is None:
+            # No capture means this process is not running the test (the
+            # xdist controller receives every forwarded report). Recording
+            # phases here would accumulate an entry per nodeid for the
+            # whole run and never be read.
             return
         self.phases.setdefault(report.nodeid, {})[report.when] = _phase_outcome(report)
-        if report.outcome != "passed":
+        wasxfail = getattr(report, "wasxfail", None)
+        if wasxfail:
+            self.reasons.setdefault(report.nodeid, {})[report.when] = _clean_reason(wasxfail)
+        elif report.outcome != "passed":
             self.reasons.setdefault(report.nodeid, {})[report.when] = _report_reason(report)
 
     @pytest.hookimpl(trylast=True)

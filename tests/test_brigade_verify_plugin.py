@@ -75,6 +75,12 @@ def test_terminal_mapping_distinguishes_fail_error_skip_and_strict_xpass():
     assert t({**passed, "setup": "failed"}, {"setup": "nope"}) == ("error", "nope")
     assert t({**passed, "call": "xpassed_strict"}, {}) == ("error", "strict xpass")
     assert t({**passed, "call": "xpassed"}, {}) == ("pass", "")
+    # pytest reports an expected failure as a skipped call with wasxfail;
+    # _phase_outcome renders it "xfailed", which must map to skip (the Rust
+    # evaluate core counts error as fail, so xfail-as-error would corrupt
+    # every shadow verdict on suites containing xfail tests).
+    assert t({**passed, "call": "xfailed"}, {"call": "known bug"}) == ("skip", "known bug")
+    assert t({**passed, "call": "xfailed"}, {}) == ("skip", "expected failure (xfail)")
     assert t({**passed, "call": "skipped"}, {"call": "Skipped: no db"}) == ("skip", "Skipped: no db")
     assert t({"setup": "passed"}, {})[0] == "error"
 
@@ -117,6 +123,8 @@ def test_plugin_run_emits_rfc_events_with_dynamic_edges(tmp_path):
     for row in terminals.values():
         for path in row.get("touched", []):
             assert not path.startswith("/") and ".." not in Path(path).parts
+        for path, _start, _end in row.get("covered", []):
+            assert not path.startswith("/") and ".." not in Path(path).parts
     starts = [row for row in rows if row["event"] == "start"]
     assert {row["nodeid"] for row in starts} == set(terminals)
 
@@ -156,6 +164,8 @@ def test_plugin_under_xdist_merges_worker_parts_once(tmp_path):
         "test_probe.py::test_fail",
     }
     assert len(terminals) == 3
+    worker_ids = {row["worker_id"] for row in rows if row["event"] == "meta"}
+    assert worker_ids and worker_ids <= {"gw0", "gw1"}
     assert not (tmp_path / "events.jsonl.parts").exists()
 
 
@@ -222,3 +232,137 @@ def test_ci_shard_verify_events_end_to_end_with_retry_lineage(tmp_path):
         if row["event"] == "skip":
             assert row["reason"]
     assert "pkg/__init__.py" in next(row for row in terminals if row["nodeid"].endswith("test_f"))["touched"]
+
+
+def test_plugin_maps_xfail_and_xpass_variants_in_a_real_run(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "test_probe.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.xfail(reason='known bug')\n"
+        "def test_xf():\n    assert False\n\n"
+        "@pytest.mark.xfail\n"
+        "def test_lax_xpass():\n    pass\n\n"
+        "@pytest.mark.xfail(strict=True)\n"
+        "def test_strict_xpass():\n    pass\n"
+    )
+    events = tmp_path / "events.jsonl"
+    result = _run_plugin(tmp_path, events)
+    # Strict xpass fails the run; xfail and lax xpass do not.
+    assert result.returncode == 1, result.stdout + result.stderr
+    terminals = {row["nodeid"]: row for row in _lines(events) if row["event"] in ("pass", "fail", "error", "skip")}
+    assert terminals["test_probe.py::test_xf"]["event"] == "skip"
+    assert terminals["test_probe.py::test_xf"]["reason"]
+    assert terminals["test_probe.py::test_lax_xpass"]["event"] == "pass"
+    assert terminals["test_probe.py::test_strict_xpass"]["event"] == "error"
+
+
+def test_plugin_touched_includes_files_opened_by_test_threads(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "data.txt").write_text("payload")
+    (tmp_path / "test_probe.py").write_text(
+        "import threading\n\n"
+        "def test_thread_reads():\n"
+        "    seen = []\n"
+        "    t = threading.Thread(target=lambda: seen.append(open('data.txt').read()))\n"
+        "    t.start(); t.join()\n"
+        "    assert seen == ['payload']\n"
+    )
+    events = tmp_path / "events.jsonl"
+    result = _run_plugin(tmp_path, events)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (terminal,) = [row for row in _lines(events) if row["event"] == "pass"]
+    assert "data.txt" in terminal["touched"]
+
+
+def test_plugin_never_attributes_itself_or_ci_shard_to_a_test(tmp_path):
+    # Copy the harness modules inside the root, the exact layout the CI
+    # forwarding uses (scripts/ in-tree), and assert neither is attributed.
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("brigade_verify_plugin.py", "ci_pytest_shard.py"):
+        (scripts / name).write_text((ROOT / "scripts" / name).read_text(encoding="utf-8"))
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "test_probe.py").write_text("def test_ok():\n    pass\n")
+    events = tmp_path / "events.jsonl"
+    env = {**os.environ, "PYTHONPATH": str(scripts)}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "brigade_verify_plugin",
+            "-p",
+            "ci_pytest_shard",
+            f"--ci-nodeid-events-out={tmp_path / 'legacy.jsonl'}",
+            f"--ci-verify-events-out={events}",
+            "--ci-shard-index=0",
+            "--ci-shard-count=1",
+            "--rootdir",
+            str(tmp_path),
+            str(tmp_path / "test_probe.py"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    (terminal,) = [row for row in _lines(events) if row["event"] == "pass"]
+    for harness in ("scripts/brigade_verify_plugin.py", "scripts/ci_pytest_shard.py"):
+        assert harness not in terminal.get("touched", []), terminal
+        assert all(row[0] != harness for row in terminal.get("covered", [])), terminal
+
+
+def test_plugin_fresh_run_discards_stale_events_and_parts(tmp_path):
+    _probe(tmp_path)
+    events = tmp_path / "events.jsonl"
+    events.write_text('{"event":"fail","nodeid":"stale.py::test_old","duration_s":1,"retry":0}\n')
+    parts = tmp_path / "events.jsonl.parts"
+    parts.mkdir()
+    (parts / "gw9-999.jsonl").write_text('{"event":"pass","nodeid":"stale.py::test_part","duration_s":1,"retry":0}\n')
+    result = _run_plugin(tmp_path, events)
+    assert result.returncode == 1, result.stdout + result.stderr
+    nodeids = {row.get("nodeid") for row in _lines(events)}
+    assert "stale.py::test_old" not in nodeids and "stale.py::test_part" not in nodeids
+
+
+def test_plugin_no_trace_mode_emits_touched_only(tmp_path):
+    _probe(tmp_path)
+    events = tmp_path / "events.jsonl"
+    result = _run_plugin(tmp_path, events, "--brigade-verify-no-trace")
+    assert result.returncode == 1, result.stdout + result.stderr
+    rows = _lines(events)
+    assert rows[0]["trace"] is False
+    for row in rows:
+        assert "covered" not in row
+
+
+def test_plugin_survives_a_test_that_leaves_a_tracer_installed(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "test_probe.py").write_text(
+        "import sys\n\n"
+        "def test_leaves_tracer():\n"
+        "    sys.settrace(lambda frame, event, arg: None)\n\n"
+        "def test_after():\n"
+        "    assert True\n"
+    )
+    events = tmp_path / "events.jsonl"
+    result = _run_plugin(tmp_path, events)
+    # The leaked tracer disables line capture for later tests; the run and
+    # the later test's terminal event still succeed (touched-only).
+    assert result.returncode == 0, result.stdout + result.stderr
+    terminals = {row["nodeid"]: row for row in _lines(events) if row["event"] == "pass"}
+    assert set(terminals) == {"test_probe.py::test_leaves_tracer", "test_probe.py::test_after"}
+
+
+def test_retry_env_carries_verify_root(monkeypatch, tmp_path):
+    events = tmp_path / "verify.jsonl"
+    root = tmp_path / "root"
+    env = ci_pytest_shard._retry_env(tmp_path, verify_events_out=events, verify_root=root)
+    assert env[ci_pytest_shard.VERIFY_ROOT_ENV] == str(root)
+    monkeypatch.setenv(ci_pytest_shard.VERIFY_ROOT_ENV, str(root))
+    plain = ci_pytest_shard._retry_env(tmp_path)
+    assert ci_pytest_shard.VERIFY_ROOT_ENV not in plain

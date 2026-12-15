@@ -143,9 +143,9 @@ def pytest_configure(config: pytest.Config) -> None:
                 "brigade_verify_plugin is not importable; put scripts/ on sys.path (ci_pytest_shard.main does)"
             ) from exc
         shard_label = f"{index}/{count}" if index is not None and count is not None else None
-        plugin = brigade_verify_plugin.make_plugin(
-            Path(verify_events_out), root=Path(str(config.rootpath)), shard=shard_label
-        )
+        global _VERIFY_PLUGIN_ROOT
+        _VERIFY_PLUGIN_ROOT = Path(str(config.rootpath))
+        plugin = brigade_verify_plugin.make_plugin(Path(verify_events_out), root=_VERIFY_PLUGIN_ROOT, shard=shard_label)
         config.pluginmanager.register(plugin, f"{PLUGIN_NAME}-verify-events")
 
 
@@ -309,6 +309,11 @@ NODEID_SHARD_COUNT_ENV = "BRIGADE_NODEID_SHARD_COUNT"
 VERIFY_EVENTS_ENV = "BRIGADE_VERIFY_EVENTS_OUT"
 VERIFY_ATTEMPT_ENV = "BRIGADE_VERIFY_ATTEMPT"
 VERIFY_SHARD_ENV = "BRIGADE_VERIFY_SHARD"
+VERIFY_ROOT_ENV = "BRIGADE_VERIFY_ROOT"
+# Set by pytest_configure from config.rootpath so the retry child registers
+# the verify plugin with the same root the first run used, even when the
+# process cwd differs from the rootdir.
+_VERIFY_PLUGIN_ROOT: Path | None = None
 
 
 def make_nodeid_event(
@@ -468,6 +473,7 @@ def _retry_env(
     shard_index: int = 0,
     shard_count: int = 1,
     verify_events_out: Path | None = None,
+    verify_root: Path | None = None,
 ) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
     env.pop("COVERAGE_PROCESS_START", None)
@@ -479,6 +485,7 @@ def _retry_env(
         VERIFY_EVENTS_ENV,
         VERIFY_ATTEMPT_ENV,
         VERIFY_SHARD_ENV,
+        VERIFY_ROOT_ENV,
     ):
         env.pop(key, None)
     if nodeid_events_out is not None:
@@ -489,6 +496,8 @@ def _retry_env(
         env[VERIFY_EVENTS_ENV] = str(verify_events_out)
         env[VERIFY_ATTEMPT_ENV] = "2"
         env[VERIFY_SHARD_ENV] = f"{shard_index}/{shard_count}"
+        if verify_root is not None:
+            env[VERIFY_ROOT_ENV] = str(verify_root)
     env["COVERAGE_FILE"] = str(scratch / ".coverage.retry")
     return env
 
@@ -791,6 +800,7 @@ def _run_retry(
     shard_index: int = 0,
     shard_count: int = 1,
     verify_events_out: Path | None = None,
+    verify_root: Path | None = None,
 ) -> dict[str, str]:
     """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one.
 
@@ -823,6 +833,7 @@ def _run_retry(
         shard_index=shard_index,
         shard_count=shard_count,
         verify_events_out=verify_events_out,
+        verify_root=verify_root,
     )
     process: subprocess.Popen[bytes] | None = None
     supervised: _Supervised | None = None
@@ -950,6 +961,7 @@ def run_with_retry(
                 shard_index=shard_index,
                 shard_count=shard_count,
                 verify_events_out=verify_events_out,
+                verify_root=_VERIFY_PLUGIN_ROOT,
             )
         passed = all(outcomes[nodeid] == OUTCOME_PASSED for nodeid in failed)
         status = STATUS_RECOVERED if passed else STATUS_RETRY_FAILED
@@ -1002,9 +1014,11 @@ def run_retry_child(results_path: Path | str, pytest_args: list[str]) -> int:
     if verify_events_out:
         import brigade_verify_plugin
 
+        verify_root = os.environ.get(VERIFY_ROOT_ENV)
         plugins.append(
             brigade_verify_plugin.make_plugin(
                 Path(verify_events_out),
+                root=Path(verify_root) if verify_root else None,
                 attempt=_env_int(VERIFY_ATTEMPT_ENV, 2),
                 shard=os.environ.get(VERIFY_SHARD_ENV) or None,
             )

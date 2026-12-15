@@ -51,13 +51,14 @@ fn pytest_plugin_events_feed_edges_planner_and_evaluate() {
 
     let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
     let events = root.join("events.jsonl");
-    let pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
-    let joined = if pythonpath.is_empty() {
-        scripts.to_string_lossy().into_owned()
-    } else {
-        format!("{};{}", scripts.display(), pythonpath)
-    };
-    let out = std::process::Command::new(&python)
+    let mut pythonpath_entries = vec![scripts];
+    if let Ok(existing) = std::env::var("PYTHONPATH") {
+        pythonpath_entries.extend(std::env::split_paths(&existing));
+    }
+    let joined =
+        std::env::join_paths(&pythonpath_entries).expect("PYTHONPATH entries must be valid paths");
+    let mut probe = std::process::Command::new(&python);
+    probe
         .args([
             "-m",
             "pytest",
@@ -69,13 +70,16 @@ fn pytest_plugin_events_feed_edges_planner_and_evaluate() {
             &root.join("test_probe.py").to_string_lossy(),
         ])
         .current_dir(root)
-        .env("PYTHONPATH", joined)
-        // The plugin must never inherit a coverage tracer from the outer
-        // environment: shadow observation runs untraced by pytest-cov.
-        .env_remove("COVERAGE_FILE")
-        .env_remove("COVERAGE_PROCESS_START")
-        .output()
-        .unwrap();
+        .env("PYTHONPATH", joined);
+    // The plugin must never inherit a coverage tracer from the outer
+    // environment: shadow observation runs untraced by pytest-cov.
+    for (key, _) in std::env::vars_os() {
+        let key_text = key.to_string_lossy();
+        if key_text.starts_with("COV_CORE_") || key_text.starts_with("COVERAGE_") {
+            probe.env_remove(&key);
+        }
+    }
+    let out = probe.output().unwrap();
     assert!(
         out.status.success(),
         "pytest probe failed: {}",

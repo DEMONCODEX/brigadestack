@@ -77,9 +77,13 @@ crate exists to produce.
 
 - **Python pytest plugin** (`scripts/brigade_verify_plugin.py`): emits the
   RFC 3.3 shape (`start`/`pass`/`fail`/`error`/`skip`/`meta`) with retry
-  lineage, `touched` files (opened during the test, via an audit hook) and
-  `covered` line ranges (via `sys.settrace` for the test protocol, threads
-  included; subprocesses are not traced). Load it with
+  lineage, `touched` files (opened during the test, via an audit hook, from
+  any thread while the test's capture is active; covered files are unioned
+  into `touched` downstream) and `covered` line ranges (via `sys.settrace`
+  for the test protocol, including threads started during the test;
+  subprocesses are not traced). The harness modules themselves,
+  `site-packages` trees and hidden top-level trees (`.venv`, `.git`) are
+  never attributed to a test. Load it with
   `-p brigade_verify_plugin --brigade-verify-events-out PATH` and optional
   `--brigade-verify-root`, `--brigade-verify-attempt N`,
   `--brigade-verify-shard LABEL`, `--brigade-verify-no-trace`. Only
@@ -88,7 +92,10 @@ crate exists to produce.
   writes a part file and the controller merges them at session finish, so
   one file carries every worker's events. Do not combine the tracer with
   `pytest-cov` in the same run; when another trace function is installed
-  the plugin skips line capture instead of fighting over `sys.settrace`.
+  the plugin skips line capture for that test (one stderr warning, and the
+  `meta` event records `"trace": false`) instead of fighting over
+  `sys.settrace`. A fresh attempt-1 run truncates its events file and
+  clears stale worker parts; attempt 2+ appends.
   The `meta` event deliberately carries no `collected` count: per-process
   counts do not sum to the merged distinct-terminal count across xdist
   shards and retries, and a wrong count would make `evaluate`
@@ -96,14 +103,14 @@ crate exists to produce.
 - **CI shard forwarding** (`scripts/ci_pytest_shard.py`):
   `--verify-events-out PATH` on the launcher registers the plugin for the
   shard (and, through the same `-p` module, in xdist workers) and carries
-  attempt 2 lineage into the bounded retry child, so a recovered failure
-  is `fail` (retry 0) then `pass` (retry 1) in one merged stream the Rust
-  aggregator folds into a recorded recovery. Legacy `--nodeid-events-out`
-  behavior is unchanged when the new flag is absent. No workflow job runs
-  it yet: wiring a nightly shadow-observe job is the follow-up below, and
-  the per-test tracer cost measured in the Phase 1C probe (tens of
-  milliseconds of protocol time on trivial tests under tracing) is why it
-  stays off the PR critical path.
+  attempt 2 lineage into the bounded retry child (including the first
+  run's rootpath), so a recovered failure is `fail` (retry 0) then `pass`
+  (retry 1) in one merged stream the Rust aggregator folds into a recorded
+  recovery. Legacy `--nodeid-events-out` behavior is unchanged when the
+  new flag is absent. No workflow job runs it yet: wiring a nightly
+  shadow-observe job is the follow-up below, and per-test tracing stays
+  off the PR critical path until that job measures its cost on the full
+  suite.
 - **End-to-end coverage**: `tests/test_brigade_verify_plugin.py` (plugin
   run, xdist merge, CI forwarding, retry lineage) and Rust
   `engines/verify/tests/phase1c.rs` (real pytest subprocess, then
