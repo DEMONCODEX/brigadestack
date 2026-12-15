@@ -49,15 +49,22 @@ crate exists to produce.
   the engine without a runner change. Unknown events/outcomes, missing
   required fields, and invalid ranges fail loudly with file and line.
   Aggregation folds retry lineage to a final outcome per nodeid (highest
-  retry wins; same-retry conflicts are flagged, not guessed) and unions
+  retry wins; a same-retry conflict at any level is flagged and excluded
+  from verdict buckets, never guessed by line order) and unions
   `touched` plus covered paths into dynamic edges for the planner.
+  `touched`/`covered` paths must be repo-relative; absolute or escaping
+  paths are rejected with file and line instead of silently disabling
+  selection. Legacy `xpass` maps to skip (indeterminate), because the
+  writer cannot distinguish strict from lax xpass. A leading UTF-8 BOM
+  is stripped.
 - **Shared evaluate core, shadow mode** (`src/evaluate.rs`, RFC 3.1):
   `evaluate(plan, evidence) -> verdict` is pure and total. Any final
   fail/error in the evidence is `fail`; otherwise missing, skipped, or
-  conflicted selected nodeids (or empty evidence) are `indeterminate`,
-  never `pass`; otherwise `pass`, with recovered-on-retry passes recorded
-  rather than hidden. The CLI computes this verdict for comparison; the
-  Python gate still decides.
+  conflicted selected nodeids, an empty selection, empty evidence, or a
+  `meta.collected` count disagreeing with the distinct terminal nodeids
+  are `indeterminate`, never `pass`; otherwise `pass`, with
+  recovered-on-retry passes recorded rather than hidden. The CLI computes
+  this verdict for comparison; the Python gate still decides.
 - **Edge export and verdict receipts**: `brigade-verify edges` prints the
   dynamic edges a JSONL batch supports, in the exact format
   `plan --dynamic` consumes, closing the nightly-observe-then-plan loop.
@@ -90,7 +97,9 @@ brigade-verify edges --events run-events.jsonl > dynamic-edges.json
 
 brigade-verify evaluate <same plan flags> \
   --events run-events.jsonl \
-  --db .brigade/verify/receipts.db --id eval-1 --head <sha>
+  --db .brigade/verify/receipts.db --id eval-<sha>-<run> --head <sha>
+  # stored receipts carry status shadow_<verdict> and mode "shadow"
+  # in the payload, so they can never be mistaken for gate receipts
   # exit 0 pass, 4 fail, 5 indeterminate (shadow measurement only;
   # the Python gate still decides in Phase 1B)
 ```

@@ -12,10 +12,16 @@
 //!    `fail` verdict. A pass verdict while the evidence contains a
 //!    failure would be a lie, even for a nodeid outside the plan.
 //! 2. Otherwise, doubt is `indeterminate`, never `pass`: no terminal
-//!    events at all, a selected nodeid with no terminal event, a
-//!    selected nodeid that only skipped, or a same-retry conflict.
+//!    events at all, an empty selection (a plan that selects nothing
+//!    proves nothing), a selected nodeid with no terminal event, a
+//!    selected nodeid that only skipped, a same-retry conflict at any
+//!    retry level, or a `meta.collected` count that disagrees with the
+//!    number of distinct terminal nodeids (truncated evidence).
 //! 3. Otherwise `pass`: every selected nodeid has a final pass outcome
 //!    (a pass on a later retry counts, with the recovery recorded).
+//!
+//! Conflicted nodeids are excluded from the pass/fail buckets entirely,
+//! so the verdict never depends on the order lines appeared in a file.
 //!
 //! Extra terminal nodeids outside the plan never block a pass by
 //! themselves; they are reported as `unexpected` so shadow tooling can
@@ -98,14 +104,18 @@ pub fn evaluate(plan: &Plan, evidence: &Batch) -> Verdict {
                 reasons.insert(format!("missing:{nodeid}"));
             }
             Some(o) => {
+                // Conflicted evidence goes in no bucket: neither passed,
+                // nor failed, nor recovered. The conflict reason below
+                // forces indeterminate.
+                if o.conflict {
+                    continue;
+                }
                 if o.recovered_on_retry && o.outcome == TerminalOutcome::Pass {
                     recovered.push(nodeid.clone());
                 }
                 match o.outcome {
                     TerminalOutcome::Pass => {
-                        if !o.conflict {
-                            passed.push(nodeid.clone());
-                        }
+                        passed.push(nodeid.clone());
                     }
                     TerminalOutcome::Fail => {
                         failed.push(nodeid.clone());
@@ -131,6 +141,9 @@ pub fn evaluate(plan: &Plan, evidence: &Batch) -> Verdict {
             continue;
         }
         unexpected.push(nodeid.clone());
+        if o.conflict {
+            continue;
+        }
         match o.outcome {
             TerminalOutcome::Fail => {
                 unexpected_failed.push(nodeid.clone());
@@ -155,15 +168,33 @@ pub fn evaluate(plan: &Plan, evidence: &Batch) -> Verdict {
     if agg.is_empty() {
         reasons.insert("no_terminal_events".to_string());
     }
+    if selected.is_empty() {
+        reasons.insert("empty_selection".to_string());
+    }
+    // RFC 3.3 cross-check: when runners report how many nodeids they
+    // collected, the distinct terminal nodeids must agree. A mismatch
+    // means truncated or padded evidence; doubt is indeterminate. Sums
+    // over metas so merged per-shard batches balance.
+    let collected: Option<u64> = evidence
+        .metas
+        .iter()
+        .filter_map(|m| m.collected)
+        .reduce(|acc, n| acc.saturating_add(n));
+    let collected_mismatch = collected.is_some_and(|n| n != agg.len() as u64);
+    if let Some(n) = collected {
+        if collected_mismatch {
+            reasons.insert(format!("collected_mismatch:{n}!={}", agg.len()));
+        }
+    }
 
-    let verdict = if !failed.is_empty()
-        || !errors.is_empty()
-        || agg.values().any(|o| {
-            !selected.contains(&o.nodeid)
-                && matches!(o.outcome, TerminalOutcome::Fail | TerminalOutcome::Error)
-        }) {
+    let verdict = if !failed.is_empty() || !errors.is_empty() || !unexpected_failed.is_empty() {
         VerdictKind::Fail
-    } else if !missing.is_empty() || !skipped.is_empty() || !conflicted.is_empty() || agg.is_empty()
+    } else if !missing.is_empty()
+        || !skipped.is_empty()
+        || !conflicted.is_empty()
+        || agg.is_empty()
+        || selected.is_empty()
+        || collected_mismatch
     {
         VerdictKind::Indeterminate
     } else {
@@ -292,6 +323,65 @@ mod tests {
         );
         assert_eq!(v.verdict, VerdictKind::Pass);
         assert_eq!(v.unexpected_nodeids, vec!["z"]);
+    }
+
+    #[test]
+    fn empty_selection_is_indeterminate_never_pass() {
+        let v = evaluate(
+            &plan_with(&[]),
+            &batch("{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n"),
+        );
+        assert_eq!(v.verdict, VerdictKind::Indeterminate);
+        assert!(v.reasons.contains(&"empty_selection".to_string()));
+    }
+
+    #[test]
+    fn collected_count_mismatch_is_indeterminate_and_match_passes() {
+        let mismatch = evaluate(
+            &plan_with(&["a"]),
+            &batch(
+                "{\"event\":\"meta\",\"collected\":400}\n{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n",
+            ),
+        );
+        assert_eq!(mismatch.verdict, VerdictKind::Indeterminate);
+        assert!(
+            mismatch
+                .reasons
+                .contains(&"collected_mismatch:400!=1".to_string()),
+            "{:?}",
+            mismatch.reasons
+        );
+        let match_count = evaluate(
+            &plan_with(&["a"]),
+            &batch(
+                "{\"event\":\"meta\",\"collected\":1}\n{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n",
+            ),
+        );
+        assert_eq!(match_count.verdict, VerdictKind::Pass);
+    }
+
+    #[test]
+    fn conflict_order_does_not_change_the_verdict() {
+        let pass_first = "{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n{\"event\":\"fail\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n";
+        let fail_first = "{\"event\":\"fail\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n";
+        for text in [pass_first, fail_first] {
+            let v = evaluate(&plan_with(&["a"]), &batch(text));
+            assert_eq!(v.verdict, VerdictKind::Indeterminate, "{text}");
+            assert_eq!(v.conflicted_nodeids, vec!["a"]);
+            assert!(v.passed_nodeids.is_empty());
+            assert!(v.failed_nodeids.is_empty());
+            assert!(v.recovered_on_retry_nodeids.is_empty());
+        }
+    }
+
+    #[test]
+    fn start_only_selected_nodeid_is_missing_not_passed() {
+        let v = evaluate(
+            &plan_with(&["a"]),
+            &batch("{\"event\":\"start\",\"nodeid\":\"a\"}\n"),
+        );
+        assert_eq!(v.verdict, VerdictKind::Indeterminate);
+        assert_eq!(v.missing_nodeids, vec!["a"]);
     }
 
     #[test]

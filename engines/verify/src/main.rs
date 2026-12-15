@@ -31,7 +31,7 @@ use brigade_verify_engine::{compare, evaluate, parse_batch, plan};
 #[command(
     name = "brigade-verify",
     version,
-    about = "Brigade verify engine (Phase 1A shadow planner)"
+    about = "Brigade verify engine (Phase 1A/1B shadow planner and evaluator)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -46,7 +46,8 @@ enum Command {
     Shadow(ShadowArgs),
     /// Ingest per-nodeid JSONL events and print their dynamic edges as JSON.
     Edges(EventsArgs),
-    /// Evaluate JSONL evidence against the plan (shadow verdict core).
+    /// Evaluate JSONL evidence against the plan (shadow verdict core;
+    /// shadow only, not a gate - the Python gate still decides).
     /// Exit codes: 0 pass, 4 fail, 5 indeterminate.
     Evaluate(EvaluateArgs),
     /// Work with the SQLite receipt index.
@@ -351,18 +352,23 @@ fn main() -> Result<()> {
             let p = plan(&input);
             let batch = read_events(&args.events.events)?;
             let verdict = evaluate(&p, &batch);
-            println!("{}", serde_json::to_string_pretty(&verdict)?);
+            // Validate and store BEFORE printing anything: a failed
+            // invocation must never leave a readable verdict on stdout.
             match (&args.id, &args.head) {
                 (Some(id), Some(head)) => {
                     let payload = serde_json::json!({
+                        "mode": "shadow",
                         "verdict": verdict,
                         "dynamic_edges": batch.dynamic_edges(),
+                        "changed_files": p.changed_files,
                         "selected": p.selected.iter().map(|s| s.nodeid.as_str()).collect::<Vec<_>>(),
                     });
                     let receipt = Receipt {
                         id: id.clone(),
                         head_sha: head.clone(),
-                        status: verdict.verdict.label().to_string(),
+                        // Shadow receipts can never be mistaken for gate
+                        // receipts in the same index.
+                        status: format!("shadow_{}", verdict.verdict.label()),
                         created_at_unix: now_unix(),
                         payload_json: serde_json::to_string(&payload)?,
                     };
@@ -371,6 +377,7 @@ fn main() -> Result<()> {
                 (None, None) => {}
                 _ => anyhow::bail!("pass --id and --head together to store a receipt"),
             }
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
             // Shadow exit codes let a measurement job record the outcome
             // without parsing JSON, distinct from clap usage errors (2)
             // and shadow escapes (3). The Python gate still decides.

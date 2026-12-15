@@ -14,7 +14,12 @@
 //! a missing required field, a negative or non-finite duration, or an
 //! invalid covered range is an error naming the file and line. Unknown
 //! extra fields are ignored so a newer plugin can add facts without
-//! breaking this reader. Blank lines are skipped.
+//! breaking this reader. Blank lines are skipped, and a leading UTF-8 BOM
+//! (common in PowerShell 5.1 artifacts on Windows) is stripped. Paths must
+//! be repo-relative: an absolute path or an escaping `..` path is rejected
+//! here, because downstream it could never match a repo-relative changed
+//! file yet would still mark the nodeid observed and disable the
+//! planner's unobserved safety net.
 //!
 //! Aggregation folds the event stream into one final outcome per nodeid.
 //! The terminal event with the highest `retry` wins; two different
@@ -99,6 +104,9 @@ pub struct NodeEvent {
     /// Retry lineage: 0 for the first attempt (legacy `attempt` 1).
     pub retry: u32,
     pub shard: Option<String>,
+    /// For RFC `skip` events, the skip reason. For legacy events, the
+    /// legacy outcome string (`"passed"`, `"xpass"`, ...), kept so shadow
+    /// reporting can show the writer's own vocabulary.
     pub reason: Option<String>,
     pub recovered_on_retry: bool,
     pub meta: Option<Meta>,
@@ -177,14 +185,36 @@ impl Batch {
                 continue;
             }
             let max_retry = a.terminals.iter().map(|(r, _, _)| *r).max().unwrap_or(0);
-            let at_max: Vec<TerminalOutcome> = a
+            // A conflict at ANY retry level sticks: a later retry must not
+            // launder two disagreeing terminals at the same level.
+            let mut conflict = false;
+            let mut by_retry: BTreeMap<u32, Vec<TerminalOutcome>> = BTreeMap::new();
+            for (r, o, _) in &a.terminals {
+                by_retry.entry(*r).or_default().push(*o);
+            }
+            for outcomes in by_retry.values() {
+                if outcomes.iter().any(|o| *o != outcomes[0]) {
+                    conflict = true;
+                }
+            }
+            // Deterministic pick among the max-retry terminals, so the
+            // outcome never depends on line order even when conflicted
+            // (evaluate excludes conflicted nodeids from its buckets).
+            fn rank(o: TerminalOutcome) -> u8 {
+                match o {
+                    TerminalOutcome::Error => 3,
+                    TerminalOutcome::Fail => 2,
+                    TerminalOutcome::Skip => 1,
+                    TerminalOutcome::Pass => 0,
+                }
+            }
+            let outcome = a
                 .terminals
                 .iter()
                 .filter(|(r, _, _)| *r == max_retry)
                 .map(|(_, o, _)| *o)
-                .collect();
-            let conflict = at_max.iter().any(|o| *o != at_max[0]);
-            let outcome = at_max[0];
+                .max_by_key(|o| rank(*o))
+                .unwrap_or(TerminalOutcome::Pass);
             let flagged_recovered = a.terminals.iter().any(|(_, _, rec)| *rec);
             let earlier_bad = a
                 .terminals
@@ -217,24 +247,30 @@ impl Batch {
         out
     }
 
-    /// Dynamic coverage edges (`nodeid -> touched`) for the planner.
-    /// Nodeids observed with no touched or covered files produce no
-    /// edge: claiming coverage from an empty observation would under-
-    /// select on the next plan.
+    /// Dynamic coverage edges (`nodeid -> touched`) for the planner,
+    /// built from every event (including `start`-only observations from
+    /// a killed run), not only terminal ones. Nodeids observed with no
+    /// touched or covered files produce no edge: claiming coverage from
+    /// an empty observation would under-select on the next plan.
     pub fn dynamic_edges(&self) -> Vec<Edge> {
-        self.aggregate()
-            .values()
-            .filter(|o| !o.touched.is_empty())
-            .map(|o| Edge {
-                nodeid: o.nodeid.clone(),
-                touched: o.touched.clone(),
+        let mut by_nodeid: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for ev in &self.events {
+            let Some(nodeid) = &ev.nodeid else {
+                continue;
+            };
+            let set = by_nodeid.entry(nodeid.clone()).or_default();
+            set.extend(ev.touched.iter().cloned());
+            set.extend(ev.covered.iter().map(|c| c.path.clone()));
+        }
+        by_nodeid
+            .into_iter()
+            .filter(|(_, files)| !files.is_empty())
+            .map(|(nodeid, files)| Edge {
+                nodeid,
+                touched: files.into_iter().collect(),
                 files: Vec::new(),
             })
             .collect()
-    }
-
-    pub fn terminal_count(&self) -> usize {
-        self.aggregate().len()
     }
 }
 
@@ -292,6 +328,24 @@ fn opt_u64(
     }
 }
 
+/// A normalized path is repo-relative unless it is absolute (leading
+/// `/` or a Windows drive) or escapes the repo (leading `..`).
+fn is_repo_relative(normalized: &str) -> bool {
+    if normalized.starts_with('/') || normalized == ".." || normalized.starts_with("../") {
+        return false;
+    }
+    let b = normalized.as_bytes();
+    !(b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
+}
+
+fn check_repo_relative(path: &str, field: &str, at: &str) -> Result<String> {
+    let n = normalize_path(path);
+    if !is_repo_relative(&n) {
+        bail!("{at}: {field} path {path:?} is not repo-relative");
+    }
+    Ok(n)
+}
+
 fn parse_touched(
     obj: &serde_json::Map<String, serde_json::Value>,
     at: &str,
@@ -306,7 +360,10 @@ fn parse_touched(
                 let s = item
                     .as_str()
                     .with_context(|| format!("{at}: field {key:?} entries must be strings"))?;
-                let n = normalize_path(s);
+                if s.trim().is_empty() {
+                    continue;
+                }
+                let n = check_repo_relative(s, key, at)?;
                 if !n.is_empty() {
                     out.insert(n);
                 }
@@ -363,7 +420,7 @@ fn parse_covered(
         } else {
             bail!("{at}: covered entries must be arrays or objects");
         };
-        let path = normalize_path(&range.0);
+        let path = check_repo_relative(&range.0, "covered", at)?;
         if path.is_empty() || range.1 == 0 || range.2 < range.1 {
             bail!(
                 "{at}: covered range {:?} must name a path and satisfy 1 <= start <= end",
@@ -417,9 +474,17 @@ fn parse_rfc(obj: &serde_json::Map<String, serde_json::Value>, at: &str) -> Resu
     let event = req_str(obj, "event", at)?;
     let touched = parse_touched(obj, at)?;
     let covered = parse_covered(obj, at)?;
-    let retry_raw = opt_u64(obj, "retry", at)?.unwrap_or(0);
-    let retry = u32::try_from(retry_raw)
-        .map_err(|_| anyhow::anyhow!("{at}: field \"retry\" is too large"))?;
+    let retry_opt = opt_u64(obj, "retry", at)?;
+    // RFC 3.3 requires `retry` on terminal pass/fail/error events; without
+    // it, retry lineage silently collapses to retry 0. `start`, `skip`,
+    // and `meta` keep the default of 0.
+    let retry = if matches!(event.as_str(), "pass" | "fail" | "error") {
+        let raw = retry_opt.with_context(|| format!("{at}: {event} requires retry (RFC 3.3)"))?;
+        u32::try_from(raw).map_err(|_| anyhow::anyhow!("{at}: field \"retry\" is too large"))?
+    } else {
+        u32::try_from(retry_opt.unwrap_or(0))
+            .map_err(|_| anyhow::anyhow!("{at}: field \"retry\" is too large"))?
+    };
     let shard = match obj.get("shard") {
         None => None,
         Some(v) => Some(
@@ -496,10 +561,13 @@ fn parse_legacy(obj: &serde_json::Map<String, serde_json::Value>, at: &str) -> R
     let nodeid = req_str(obj, "nodeid", at)?;
     let outcome = req_str(obj, "outcome", at)?;
     let kind = match outcome.as_str() {
-        "passed" | "xpass" | "xpassed" => EventKind::Pass,
+        "passed" => EventKind::Pass,
         "failed" => EventKind::Fail,
         "error" | "timeout" | "missing" => EventKind::Error,
-        "skipped" | "xfail" | "xfailed" => EventKind::Skip,
+        // The legacy writer emits one "xpass" string for both lax xpass
+        // (a pass) and strict xpass (a pytest failure), so doubt maps to
+        // Skip (indeterminate when selected), never Pass.
+        "skipped" | "xfail" | "xfailed" | "xpass" | "xpassed" => EventKind::Skip,
         other => bail!("{at}: unknown legacy outcome {other:?}"),
     };
     let attempt = opt_u64(obj, "attempt", at)?.unwrap_or(1);
@@ -537,6 +605,7 @@ fn parse_legacy(obj: &serde_json::Map<String, serde_json::Value>, at: &str) -> R
 
 /// Parse one JSONL document. `source` names the file in error messages.
 pub fn parse_batch(text: &str, source: &str) -> Result<Batch> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut batch = Batch::default();
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -549,7 +618,9 @@ pub fn parse_batch(text: &str, source: &str) -> Result<Batch> {
         let obj = value
             .as_object()
             .with_context(|| format!("{at}: each line must be a JSON object"))?;
-        let ev = if obj.contains_key("event") {
+        let ev = if obj.contains_key("event") && obj.contains_key("outcome") {
+            bail!("{at}: object carries both RFC \"event\" and legacy \"outcome\" fields");
+        } else if obj.contains_key("event") {
             parse_rfc(obj, &at)?
         } else if obj.contains_key("nodeid") && obj.contains_key("outcome") {
             parse_legacy(obj, &at)?
@@ -611,7 +682,13 @@ mod tests {
     fn strictness_rejects_unknown_and_missing_fields_with_line_numbers() {
         let cases = [
             "{\"event\":\"bogus\",\"nodeid\":\"x\"}\n",
-            "{\"event\":\"pass\",\"nodeid\":\"x\"}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"retry\":0}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":0,\"outcome\":\"failed\"}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":0,\"touched\":[\"/abs/a.py\"]}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":0,\"touched\":[\"C:\\\\repo\\\\a.py\"]}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":0,\"touched\":[\"../outside.py\"]}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":0,\"covered\":[[\"/abs/a.py\",1,2]]}\n",
             "{\"event\":\"pass\",\"duration_s\":1}\n",
             "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":-1}\n",
             "{\"event\":\"skip\",\"nodeid\":\"x\"}\n",
@@ -638,6 +715,45 @@ mod tests {
         let b = parse_batch(text, "f.jsonl").unwrap();
         let o = &b.aggregate()["x"];
         assert!(o.conflict);
+    }
+
+    #[test]
+    fn xpass_and_legacy_error_outcomes_never_become_pass() {
+        let text = concat!(
+            "{\"nodeid\":\"a\",\"outcome\":\"xpass\",\"duration_seconds\":1,\"attempt\":1}\n",
+            "{\"nodeid\":\"b\",\"outcome\":\"error\",\"duration_seconds\":1,\"attempt\":1}\n",
+            "{\"nodeid\":\"c\",\"outcome\":\"timeout\",\"duration_seconds\":1,\"attempt\":1}\n",
+            "{\"nodeid\":\"d\",\"outcome\":\"missing\",\"duration_seconds\":1,\"attempt\":1}\n",
+        );
+        let b = parse_batch(text, "f.jsonl").unwrap();
+        let agg = b.aggregate();
+        assert_eq!(agg["a"].outcome, TerminalOutcome::Skip);
+        assert_eq!(agg["b"].outcome, TerminalOutcome::Error);
+        assert_eq!(agg["c"].outcome, TerminalOutcome::Error);
+        assert_eq!(agg["d"].outcome, TerminalOutcome::Error);
+    }
+
+    #[test]
+    fn lower_retry_conflict_survives_a_later_retry_and_bom_is_stripped() {
+        let text = concat!(
+            "\u{feff}",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"fail\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"x\",\"duration_s\":1,\"retry\":1}\n",
+        );
+        let b = parse_batch(text, "f.jsonl").unwrap();
+        let o = &b.aggregate()["x"];
+        assert!(o.conflict, "lower-retry conflict must not be laundered");
+    }
+
+    #[test]
+    fn start_only_observation_still_produces_an_edge() {
+        let text = "{\"event\":\"start\",\"nodeid\":\"x\",\"touched\":[\"src/a.py\"]}\n";
+        let b = parse_batch(text, "f.jsonl").unwrap();
+        assert!(b.aggregate().is_empty());
+        let edges = b.dynamic_edges();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].touched, vec!["src/a.py"]);
     }
 
     #[test]

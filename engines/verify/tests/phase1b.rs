@@ -116,8 +116,9 @@ fn cli_evaluate_exit_codes_and_receipt_storage() {
 
     let idx = ReceiptIndex::open(&db).unwrap();
     let stored = idx.get("eval-1").unwrap().expect("receipt stored");
-    assert_eq!(stored.status, "fail");
+    assert_eq!(stored.status, "shadow_fail");
     let payload: serde_json::Value = serde_json::from_str(&stored.payload_json).unwrap();
+    assert_eq!(payload["mode"], "shadow");
     assert_eq!(payload["verdict"]["verdict"], "fail");
     assert_eq!(
         payload["verdict"]["failed_nodeids"][0],
@@ -166,6 +167,64 @@ fn cli_evaluate_pass_exits_zero_and_missing_exits_five() {
     assert_eq!(missing.status.code(), Some(5));
     let stdout = String::from_utf8_lossy(&missing.stdout);
     assert!(stdout.contains("indeterminate"), "{stdout}");
+}
+
+#[test]
+fn cli_edges_merges_multiple_event_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("shard1.jsonl");
+    let f2 = dir.path().join("shard2.jsonl");
+    std::fs::write(
+        &f1,
+        "{\"event\":\"fail\",\"nodeid\":\"tests/test_a.py::test_x\",\"duration_s\":1,\"retry\":0,\"touched\":[\"src/a.py\"]}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &f2,
+        "{\"event\":\"pass\",\"nodeid\":\"tests/test_a.py::test_x\",\"duration_s\":1,\"retry\":1,\"touched\":[\"src/b.py\"]}\n{\"event\":\"pass\",\"nodeid\":\"tests/test_a.py::test_y\",\"duration_s\":1,\"retry\":0,\"touched\":[\"src/c.py\"]}\n",
+    )
+    .unwrap();
+    let out = run_cli(&[
+        "edges",
+        "--events",
+        f1.to_str().unwrap(),
+        "--events",
+        f2.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[0]["touched"], serde_json::json!(["src/a.py", "src/b.py"]));
+}
+
+#[test]
+fn cli_evaluate_id_without_head_emits_no_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    std::fs::write(
+        &events,
+        "{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n",
+    )
+    .unwrap();
+    let out = run_cli(&[
+        "evaluate",
+        "--known",
+        events.to_str().unwrap(),
+        "--events",
+        events.to_str().unwrap(),
+        "--id",
+        "eval-1",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no verdict on failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }
 
 #[test]
