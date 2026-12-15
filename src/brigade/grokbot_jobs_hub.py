@@ -4,56 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .grokbot_job_validation import (
-    WORKER_LABEL_RE,
-    GrokbotJobError,
-)
-
-
-def _hub_unavailable_row() -> dict[str, Any]:
-    return {
-        "job_id": "grokbot-hub-unavailable",
-        "label": "Grok Bot hub unavailable",
-        "task_hash": None,
-        "state": "unavailable",
-        "created_at": None,
-        "updated_at": None,
-        "queued_at": None,
-        "artifact": {"kind": "report"},
-        "degraded": True,
-        "classification": "needs-investigation",
-        "source": "grokbot-hub",
-    }
-
-
-def _hub_tracker_artifact(job: dict[str, Any], kind: object) -> dict[str, Any]:
-    artifact: dict[str, Any] = {"kind": kind}
-    if kind == "draft-pr" and job.get("artifact_ref"):
-        artifact["url"] = job["artifact_ref"]
-    elif kind == "branch":
-        if job.get("artifact_ref"):
-            artifact["branch"] = job["artifact_ref"]
-        if job.get("artifact_digest"):
-            artifact["commit"] = job["artifact_digest"]
-    elif kind == "report":
-        if job.get("artifact_digest"):
-            artifact["sha256"] = job["artifact_digest"]
-        if job.get("artifact_size") is not None:
-            artifact["size"] = job["artifact_size"]
-        if job.get("private_snapshot_id"):
-            artifact["private_snapshot_id"] = job["private_snapshot_id"]
-    else:
-        return {}
-    return artifact if len(artifact) > 1 else {}
-
-
-def _hub_jobs(*, role: str | None = None, include_all: bool = False) -> list[dict[str, Any]]:
-    from . import fleet_client_grokbot
-
-    decision = fleet_client_grokbot.list_jobs(role=role, include_all=include_all)
-    if not decision.granted or decision.jobs is None:
-        raise GrokbotJobError(decision.reason, action="list")
-    return [_hub_projection_job(job) for job in decision.jobs]
+from .grokbot_job_validation import WORKER_LABEL_RE
 
 
 def _default_queue_ttl_seconds() -> int:

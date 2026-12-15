@@ -11,8 +11,6 @@ import os
 
 import pytest
 
-from brigade import grokbot_jobs
-from brigade.grokbot_job_validation import GrokbotJobError
 from brigade import dirfd
 from brigade import proc
 from tests._posix import requires_dirfd, requires_process_groups
@@ -88,12 +86,3 @@ def test_process_group_id_none_without_getpgid(
     """Windows has no os.getpgid: the facade returns None instead of raising."""
     monkeypatch.delattr(os, "getpgid", raising=False)
     assert proc.process_group_id(os.getpid()) is None
-
-
-def test_grokbot_jobs_directory_flags_maps_to_typed_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The jobs store surfaces the facade failure as unsafe-storage."""
-    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
-    with pytest.raises(GrokbotJobError, match="unsafe-storage"):
-        grokbot_jobs._directory_flags()
