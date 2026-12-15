@@ -21,13 +21,16 @@ def __getattr__(name: str):
     # (tests patch through them) without loading their import chains when
     # this module is registered for ``brigade fleet --help``.
     if name == "stats":
-        from . import fleet_admin_stats as value
-    elif name == "fleet_client":
-        from . import fleet_client as value
-    else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    globals()[name] = value
-    return value
+        from . import fleet_admin_stats as stats_mod
+
+        globals()[name] = stats_mod
+        return stats_mod
+    if name == "fleet_client":
+        from . import fleet_client as fleet_client_mod
+
+        globals()[name] = fleet_client_mod
+        return fleet_client_mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # These statements return aggregates only. Dates are database expressions, never CLI SQL.
