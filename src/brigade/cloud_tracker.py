@@ -14,7 +14,7 @@ from typing import Any, ContextManager
 from uuid import uuid4
 
 from . import localio
-from . import claude_cloud_routine, cloud_observation, codex_cloud_capability
+from . import claude_cloud_routine, cloud_observation
 from .claude_cloud_identity import normalize_claude_cloud_identity
 from .cloud_observation import ProviderObservation as ProviderObservation
 from .inbox_lock import held_file_lock
@@ -30,14 +30,14 @@ PRESERVED_RETENTION_REASONS = ("active", "ambiguous", "orphaned", "needs-investi
 
 DEFAULT_STALE_READY_HOURS = 6
 MISSING_INVENTORY_HOURS = 6
-CLOUD_BRANCH_PREFIXES = ("codex/", "cursor/", "claude/")
+CLOUD_BRANCH_PREFIXES = ("cursor/", "claude/")
 # The work brief's GitHub observation shares this budget across its reads and
 # fits inside the brief's own section deadline.
 BRIEF_GITHUB_BUDGET_SECONDS = 4.0
-TRACKER_PROVIDERS = frozenset({"codex-cloud", "cursor-cloud", "claude-cloud"})
+TRACKER_PROVIDERS = frozenset({"cursor-cloud", "claude-cloud"})
 # Legacy provider names remain readable so historical registry rows still render.
-_LEGACY_READ_BRANCH_PREFIXES = ("grokbot/",)
-_LEGACY_READ_PROVIDERS = frozenset({"grokbot-cloud"})
+_LEGACY_READ_BRANCH_PREFIXES = ("grokbot/", "codex/")
+_LEGACY_READ_PROVIDERS = frozenset({"grokbot-cloud", "codex-cloud"})
 _READABLE_PROVIDERS = TRACKER_PROVIDERS | _LEGACY_READ_PROVIDERS
 
 READY_STATES = frozenset({"ready", "completed", "succeeded", "applied"})
@@ -339,12 +339,9 @@ def register(
     issue: str | None = None,
     session_url: str | None = None,
     observed_status: str | None = None,
-    launch_tag: str | None = None,
-    launch_lease_id: str | None = None,
-    launch_repo: str | None = None,
 ) -> dict[str, Any]:
     if provider not in TRACKER_PROVIDERS:
-        raise ValueError("provider must be one of: codex-cloud, cursor-cloud, claude-cloud")
+        raise ValueError("provider must be one of: cursor-cloud, claude-cloud")
     if not label.strip():
         raise ValueError("label must not be empty")
     binding = None
@@ -367,9 +364,7 @@ def register(
         )
         task_id = binding["task_id"]
         source = "adopt-session"
-    if launch_tag is not None and (provider != "codex-cloud" or source != "dispatch" or task_id is not None):
-        raise ValueError("Codex Cloud launch intents require an unassigned dispatch")
-    if source == "dispatch" and not task_id and launch_tag is None:
+    if source == "dispatch" and not task_id:
         raise ValueError("dispatch registration requires task_id")
     entry: dict[str, Any] = {
         "id": _new_id(),
@@ -391,14 +386,6 @@ def register(
                 entry[key] = value
     if isinstance(lease_holder, str) and lease_holder:
         entry["lease_holder"] = lease_holder
-    if launch_tag is not None:
-        entry.update(
-            launch_tag=launch_tag,
-            launch_state="needs-reconcile",
-            launch_lease_id=launch_lease_id,
-            launch_requires_lease=launch_lease_id is not None,
-            launch_repo=launch_repo,
-        )
     if binding is not None:
         entry.update(binding)
         digest = hashlib.sha256(f"claude-cloud\0{entry['session_id']}".encode()).hexdigest()[:24]
@@ -408,17 +395,6 @@ def register(
         if binding is not None:
             entry = _register_claude_binding(registry, entry)
         else:
-            if provider == "codex-cloud" and task_id:
-                matches = [
-                    row
-                    for row in registry["entries"]
-                    if row.get("provider") == provider
-                    and (row.get("task_id") == task_id or row.get("launch_candidate_id") == task_id)
-                ]
-                if len(matches) > 1:
-                    raise ValueError("Codex Cloud task not uniquely registered")
-                if matches:
-                    return matches[0]
             if provider == "claude-cloud":
                 sessions = _claude_session_ids(entry)
                 if len(sessions) > 1:
@@ -558,7 +534,7 @@ def _classify_entry(
     provider = str(entry.get("provider") or "")
     task_id = entry.get("task_id")
     branch = entry.get("branch") if isinstance(entry.get("branch"), str) else None
-    launch_state = entry.get("launch_state") if provider == "codex-cloud" else None
+    launch_state = entry.get("launch_state") if isinstance(entry.get("launch_state"), str) else None
     if launch_state in ("needs-reconcile", "not-launched"):
         branch = None
     observation = provider_observations.get(provider) if provider_observations else None
@@ -865,11 +841,9 @@ def _orphan_branch_rows(
 
 
 def _provider_for_branch(branch: str) -> str:
-    if branch.startswith("cursor/"):
-        return "cursor-cloud"
     if branch.startswith("claude/"):
         return "claude-cloud"
-    return "codex-cloud"
+    return "cursor-cloud"
 
 
 def status_payload(
@@ -881,8 +855,6 @@ def status_payload(
     cursor_wired: bool = False,
     provider_observations: dict[str, ProviderObservation] | None = None,
 ) -> dict[str, Any]:
-    from . import codex_cloud_land
-
     observed = now or datetime.now(timezone.utc)
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
@@ -905,7 +877,6 @@ def status_payload(
         for entry in registry["entries"]
         if entry.get("provider") in _READABLE_PROVIDERS
     ]
-    codex_cloud_land.add_landing_commands(target, entries, registry["entries"])
     entries.extend(
         _orphan_branch_rows(
             registry_entries=registry["entries"],
@@ -915,7 +886,6 @@ def status_payload(
     )
 
     sources: dict[str, dict[str, Any]] = {
-        "codex-cloud": {"wired": True, "authority": "best-effort"},
         "cursor-cloud": {
             "wired": bool(cursor_wired),
             "authority": "best-effort" if cursor_wired else "unwired",
@@ -952,11 +922,7 @@ def status_payload(
             if provider == "claude-cloud":
                 source["detail"] = claude_cloud_routine.SOURCE_DETAIL
             elif observation.reason is not None:
-                source["detail"] = (
-                    codex_cloud_capability.UNAVAILABLE_DETAIL
-                    if observation.reason == codex_cloud_capability.UNAVAILABLE
-                    else observation.reason
-                )
+                source["detail"] = observation.reason
             elif "detail" in source:
                 source["detail"] = None
 
@@ -996,7 +962,6 @@ def _record_inventory(
     target: Path,
     observations: dict[str, ProviderObservation],
     observed: datetime,
-    reconciled_codex_tasks: frozenset[str],
 ) -> None:
     """Persist sightings and confirmed absences in one registry transaction."""
     timestamp = _now_iso(observed)
@@ -1010,7 +975,7 @@ def _record_inventory(
                 observation is None
                 or observation.capability_failed
                 or not task_id
-                or entry.get("provider") not in {"codex-cloud", "cursor-cloud"}
+                or entry.get("provider") != "cursor-cloud"
             ):
                 continue
             previous = _parse_time(entry.get("inventory_observed_at"))
@@ -1019,16 +984,12 @@ def _record_inventory(
                 entry["last_seen_at"] = timestamp
                 entry.pop("missing_since", None)
                 entry.pop("missing_confirmed", None)
-            elif observation.reason == codex_cloud_capability.UNAVAILABLE:
-                continue
             elif previous is None and dispatched is not None and dispatched > observed:
                 continue
             elif previous is not None and previous > observed:
                 # Restart the clock baseline without counting this sample as an absence.
                 if not entry.get("missing_confirmed"):
                     entry.pop("missing_since", None)
-            elif entry["provider"] == "codex-cloud" and task_id in reconciled_codex_tasks:
-                continue
             elif (
                 observation.configured and observation.reachable and observation.complete and observation.reason is None
             ):
@@ -1053,7 +1014,6 @@ def sync_payload(
     cursor_wired: bool = False,
     provider_observations: dict[str, ProviderObservation] | None = None,
     hub_leases: list[dict[str, Any]] | None = None,
-    reconciled_codex_tasks: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Reconcile registry observations with hub leases without secrets.
 
@@ -1069,7 +1029,7 @@ def sync_payload(
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
     if provider_observations:
-        _record_inventory(target, provider_observations, observed, reconciled_codex_tasks)
+        _record_inventory(target, provider_observations, observed)
     status = status_payload(
         target,
         now=observed,
@@ -1079,15 +1039,7 @@ def sync_payload(
         provider_observations=provider_observations,
     )
     hub_leases = hub_leases if isinstance(hub_leases, list) else []
-    codex_observation = (provider_observations or {}).get("codex-cloud")
     lease_providers = _READABLE_PROVIDERS
-    if codex_observation is not None:
-        if codex_observation.capability_failed:
-            # Restore Cursor upkeep while keeping the other providers observational.
-            lease_providers = frozenset({"cursor-cloud"})
-            hub_leases = [lease for lease in hub_leases if lease.get("provider") == "cursor"]
-        elif not codex_observation.reachable:
-            lease_providers = lease_providers - {"codex-cloud"}
 
     active: list[dict[str, Any]] = []
     terminal: list[dict[str, Any]] = []
@@ -1185,12 +1137,9 @@ def sync_payload(
 
 def stale_entries_for_brief(target: Path, *, now: datetime | None = None) -> dict[str, Any]:
     """Best-effort stale summary for work brief; fail-open on observe errors."""
-    from . import codex_cloud
-
     try:
         observations, github = observe_provider_details(
             target,
-            codex_max_items=codex_cloud.MAX_LIST_LIMIT,
             github_budget_seconds=BRIEF_GITHUB_BUDGET_SECONDS,
             cursor_budget_seconds=cloud_observation.BRIEF_CURSOR_BUDGET_SECONDS,
         )
@@ -1409,119 +1358,6 @@ def _run_text(command: list[str], *, cwd: Path | None = None, timeout: float = 3
     return completed.returncode, completed.stdout or "", completed.stderr or ""
 
 
-def _parse_codex_cloud_list(stdout: str) -> dict[str, Any]:
-    """Best-effort adapter for `codex cloud list` / status-shaped text."""
-    tasks: dict[str, Any] = {}
-    # JSON array or object with tasks
-    text = stdout.strip()
-    if text.startswith("{") or text.startswith("["):
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            data = None
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict) and item.get("id"):
-                    tasks[str(item["id"])] = {
-                        "state": _normalize_provider_state(item.get("status") or item.get("state")),
-                        "ready_at": item.get("ready_at") or item.get("updated_at"),
-                    }
-            return tasks
-        if isinstance(data, dict):
-            raw_tasks = data.get("tasks")
-            items = raw_tasks if isinstance(raw_tasks, list) else [data]
-            for item in items:
-                if isinstance(item, dict) and item.get("id"):
-                    tasks[str(item["id"])] = {
-                        "state": _normalize_provider_state(item.get("status") or item.get("state")),
-                        "ready_at": item.get("ready_at") or item.get("updated_at"),
-                    }
-            return tasks
-    # Line adapter: task_id <id> ... [READY] / Status: ready
-    current_id: str | None = None
-    for line in text.splitlines():
-        id_match = re.search(r"\b(task_[A-Za-z0-9-]{4,})\b", line)
-        if id_match:
-            current_id = id_match.group(1)
-            tasks.setdefault(current_id, {"state": None, "ready_at": None})
-        bracket = re.search(r"\[([A-Za-z_ -]+)\]", line)
-        status_line = re.search(r"(?i)\bstatus\b\s*[:=]\s*([A-Za-z_ -]+)", line)
-        state = None
-        if bracket:
-            state = _normalize_provider_state(bracket.group(1))
-        elif status_line:
-            state = _normalize_provider_state(status_line.group(1))
-        if state and current_id:
-            tasks[current_id]["state"] = state
-    return tasks
-
-
-def _observe_missing_codex_tasks(
-    target: Path, tasks: dict[str, Any], *, bounded: bool = False, deadline: float | None = None
-) -> None:
-    from . import cloud_codex_probes
-
-    cloud_codex_probes.observe_missing_tasks(
-        load_registry(target)["entries"], tasks, run_text=_run_text, cwd=target, bounded=bounded, deadline=deadline
-    )
-
-
-def _codex_tasks(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {row["id"]: {"state": row.get("state"), "ready_at": None} for row in rows if isinstance(row.get("id"), str)}
-
-
-def _codex_cloud_observation(
-    target: Path,
-    *,
-    codex_max_items: int | None = None,
-    deadline: float | None = None,
-    publish: Callable[[ProviderObservation], None] | None = None,
-) -> ProviderObservation:
-    from . import cloud_codex_probes, codex_cloud
-
-    if deadline is None:
-        budget = (
-            cloud_observation.CODEX_BUDGET_SECONDS
-            if codex_max_items is None
-            else cloud_codex_probes.BRIEF_CODEX_BUDGET_SECONDS
-        )
-        deadline = time.monotonic() + budget
-
-    def report(rows: list[dict[str, Any]], complete: bool) -> None:
-        if publish is not None:
-            publish(ProviderObservation(True, True, None, _codex_tasks(rows), complete))
-
-    try:
-        inventory = codex_cloud.list_tasks(
-            cwd=target,
-            max_items=codex_max_items,
-            max_pages=None if codex_max_items is None else 1,
-            deadline=deadline,
-            on_page=report if publish is not None else None,
-        )
-        tasks = _codex_tasks(inventory.tasks)
-    except Exception:  # noqa: BLE001 - observation must stay bounded
-        return ProviderObservation(True, False, "transport-failure", {})
-    reason = inventory.reason
-    unavailable = reason in {codex_cloud_capability.UNAVAILABLE, "provider-missing", "provider-unavailable"}
-    if not unavailable and not inventory.capability_failed and (codex_max_items is not None or not tasks):
-        _observe_missing_codex_tasks(target, tasks, bounded=codex_max_items is not None, deadline=deadline)
-    if not inventory.ok:
-        return ProviderObservation(
-            not unavailable,
-            False,
-            reason or "provider-error",
-            tasks,
-            capability_failed=inventory.capability_failed or reason == codex_cloud_capability.UNAVAILABLE,
-        )
-    return ProviderObservation(True, True, None, tasks, inventory.complete)
-
-
-def observe_codex_cloud_tasks(target: Path) -> dict[str, Any]:
-    """Compatibility wrapper returning only Codex Cloud inventory rows."""
-    return _codex_cloud_observation(target).tasks
-
-
 def observe_github(
     target: Path, *, budget_seconds: float | None = None, publish: Callable[[dict[str, Any]], None] | None = None
 ) -> dict[str, Any]:
@@ -1701,13 +1537,10 @@ def observe_provider(
     provider: str,
     target: Path,
     *,
-    codex_max_items: int | None = None,
     deadline: float | None = None,
     publish: Callable[[ProviderObservation], None] | None = None,
 ) -> ProviderObservation:
     """Observe exactly one provider without exposing credentials or bodies."""
-    if provider == "codex-cloud":
-        return _codex_cloud_observation(target, codex_max_items=codex_max_items, deadline=deadline, publish=publish)
     if provider == "cursor-cloud":
         return _cursor_cloud_observation(target, deadline=deadline, publish=publish)
     if provider == "claude-cloud":
@@ -1720,22 +1553,11 @@ def observe_provider(
 def observe_provider_details(
     target: Path,
     *,
-    codex_max_items: int | None = None,
     github_budget_seconds: float | None = None,
     cursor_budget_seconds: float | None = None,
     **_kwargs: Any,
 ) -> tuple[dict[str, ProviderObservation], dict[str, Any]]:
     """Start independently timed provider reads before collecting any result."""
-    from .cloud_codex_probes import BRIEF_CODEX_BUDGET_SECONDS
-
-    codex = cloud_observation.start_observation(
-        "codex",
-        cloud_observation.CODEX_BUDGET_SECONDS if codex_max_items is None else BRIEF_CODEX_BUDGET_SECONDS,
-        lambda deadline, publish: observe_provider(
-            "codex-cloud", target, codex_max_items=codex_max_items, deadline=deadline, publish=publish
-        ),
-        lambda reason, progress: ProviderObservation(True, False, reason, progress.tasks if progress else {}),
-    )
     cursor = cloud_observation.start_observation(
         "cursor",
         cloud_observation.CURSOR_BUDGET_SECONDS if cursor_budget_seconds is None else cursor_budget_seconds,
@@ -1757,7 +1579,6 @@ def observe_provider_details(
         },
     )
     return {
-        "codex-cloud": codex(),
         "cursor-cloud": cursor(),
         "claude-cloud": observe_provider("claude-cloud", target),
     }, github()
@@ -1765,7 +1586,7 @@ def observe_provider_details(
 
 def _legacy_provider_tasks(observations: dict[str, ProviderObservation]) -> dict[str, Any]:
     tasks: dict[str, Any] = {}
-    for provider in ("codex-cloud", "cursor-cloud"):
+    for provider in ("cursor-cloud",):
         tasks.update(observations.get(provider, ProviderObservation(False, False, None, {})).tasks)
     return tasks
 
@@ -1773,7 +1594,6 @@ def _legacy_provider_tasks(observations: dict[str, ProviderObservation]) -> dict
 def observe_providers(
     target: Path,
     *,
-    codex_max_items: int | None = None,
     github_budget_seconds: float | None = None,
     cursor_budget_seconds: float | None = None,
     **_kwargs: Any,
@@ -1781,7 +1601,6 @@ def observe_providers(
     """Compatibility wrapper for callers that only accept a flattened inventory."""
     observations, github = observe_provider_details(
         target,
-        codex_max_items=codex_max_items,
         github_budget_seconds=github_budget_seconds,
         cursor_budget_seconds=cursor_budget_seconds,
     )

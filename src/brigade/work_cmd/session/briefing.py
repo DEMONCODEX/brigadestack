@@ -1272,10 +1272,6 @@ def _render_brief_text(*, target: Path, limit: int, emit: Any) -> int:
 
     raw_cloud = payload.get("cloud_tracker")
     cloud: dict[str, Any] = raw_cloud if isinstance(raw_cloud, dict) else {}
-    sources = cloud.get("sources") or {}
-    codex_source = sources.get("codex-cloud") or {}
-    if codex_source.get("reason") == "codex-cloud-unavailable":
-        print(f"cloud_tracker: {brief_values.name(codex_source.get('detail'))}")
     if cloud.get("stale_count"):
         print(
             f"cloud_stale: {cloud.get('stale_count')} ready beyond "

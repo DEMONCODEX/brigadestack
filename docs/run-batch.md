@@ -34,7 +34,7 @@ Synthesis defaults to off (omit it or use `null`). When present, it must specify
 non-empty `text` and a `seat`, and the seat must pass the same admission a task
 seat passes: a declared roster seat that is not the orchestrator seat, with an
 allowed CLI and hard read-only enforcement. It must also be a seat the runtime
-orchestrator call accepts, so a `codex-cloud:` seat or an unusable provider
+orchestrator call accepts, so an unusable provider
 configuration refuses the batch. An inadmissible seat refuses the whole batch
 with `invalid-seat` before any task launches.
 Only the documented fields are accepted. Each task requires `task_id`, `text`,
@@ -123,8 +123,7 @@ refuse for that task is dropped:
 1. the direct-worker rule (unknown seat, orchestrator seat, no CLI adapter, a
    CLI outside `limits.allow_models`, or a read-only-incapable seat for a
    `read_only` task);
-2. read-only enforcement, and the mutating `codex-cloud` refusal for a read-only
-   task;
+2. read-only enforcement;
 3. the same Fleet Hub model-policy admission the batch applies to a named seat,
    when a policy snapshot applies.
 
@@ -192,7 +191,7 @@ one-writable-owner rule.
 A task that declares `read_only: true` is dispatched through the existing
 worker read-only path, so its prompt and CLI invocation carry the same
 read-only rules and capability checks as `brigade run --read-only`. A seat that
-cannot enforce read-only, including a mutating `codex-cloud` seat, is refused as
+cannot enforce read-only is refused as
 an invalid seat, exactly as a read-only run does today. An all-read-only batch
 also launches the run itself with `--read-only`, so its receipt records the mode.
 
@@ -920,7 +919,7 @@ is durable, which means `unknown` now implies a granted launch permission.
 A prepared attempt with no claim stays `queued` and is still never relaunched.
 
 The batch records `provider_task_id` on the task observation using the
-codex-cloud task ID or the local Codex or Claude session ID when available.
+provider task ID or the local Codex or Claude session ID when available.
 Original run and result IDs stay empty until a transport documents them.
 Opted-in batches record [coordinator verification](#coordinator-verification)
 in the local task result sidecar.
@@ -965,7 +964,7 @@ seat, never the orchestrator. A batch never calls the planner.
 
 The synthesis seat passes the same admission before any task launches. Beyond
 the task-seat rules above, it must be a seat the runtime orchestrator call
-accepts: an allowed CLI, not a `codex-cloud:` seat (those are workers only), and
+accepts: an allowed CLI, and
 no provider-config refusal such as a Cloudflare AI Gateway route with missing
 environment variables. A seat that fails any of these refuses the whole batch
 with `invalid-seat` before a task wave starts, so a task is never spent on a

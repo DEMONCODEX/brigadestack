@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from brigade import cli, cloud_tracker, codex_cloud, cursor_cloud, fleet_client
+from brigade import cli, cloud_tracker, cursor_cloud, fleet_client
 from brigade.cli import run_cloud
 
 
@@ -30,7 +30,6 @@ def _isolate_hosted_providers(monkeypatch) -> None:
     """Keep observe_providers tests off the host's live Cursor/Codex inventory."""
     for key in ("CURSOR_API_KEY", "CURSOR_CLOUD_API_KEY", "BG_AGENT_API_KEY"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(codex_cloud, "list_tasks", lambda **kwargs: codex_cloud.ListTasksResult([]))
     monkeypatch.setattr(cloud_tracker, "observe_github", lambda *args, **kwargs: {"branches": [], "prs": []})
 
 
@@ -52,7 +51,7 @@ def _grokbot_spec() -> dict[str, object]:
 def test_register_persists_entry_without_prompt_text(tmp_path: Path):
     entry = cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task_abc123",
         label="issue-890",
         prompt_hash=_prompt_hash("secret prompt text"),
@@ -61,7 +60,7 @@ def test_register_persists_entry_without_prompt_text(tmp_path: Path):
         branch=None,
         dispatched_at=_iso(NOW),
     )
-    assert entry["provider"] == "codex-cloud"
+    assert entry["provider"] == "cursor-cloud"
     assert entry["task_id"] == "task_abc123"
     assert "prompt" not in entry
     assert entry["prompt_hash"].startswith("sha256:")
@@ -75,7 +74,7 @@ def test_register_persists_entry_without_prompt_text(tmp_path: Path):
 def test_adopt_task_and_orphaned_branch(tmp_path: Path):
     task_entry = cloud_tracker.adopt(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task_running",
         label="already-running",
         prompt_hash=_prompt_hash("x"),
@@ -304,7 +303,7 @@ def test_sweep_writes_report_receipt_and_does_not_delete(tmp_path: Path, monkeyp
     branch_dir_marker.mkdir()
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="t-sweep",
         label="sweep-me",
         prompt_hash=_prompt_hash("x"),
@@ -381,7 +380,7 @@ def test_stale_entries_surface_in_work_brief(tmp_path: Path, monkeypatch):
 def test_cli_run_cloud_status_json_contract(tmp_path: Path, capsys, monkeypatch):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="t-cli",
         label="cli-status",
         prompt_hash=_prompt_hash("x"),
@@ -391,7 +390,7 @@ def test_cli_run_cloud_status_json_contract(tmp_path: Path, capsys, monkeypatch)
         provider: cloud_tracker.ProviderObservation(False, False, None, {})
         for provider in cloud_tracker.TRACKER_PROVIDERS
     }
-    observations["codex-cloud"] = cloud_tracker.ProviderObservation(True, True, None, {"t-cli": {"state": "running"}})
+    observations["cursor-cloud"] = cloud_tracker.ProviderObservation(True, True, None, {"t-cli": {"state": "running"}})
     monkeypatch.setattr(
         cloud_tracker,
         "observe_provider_details",
@@ -402,7 +401,7 @@ def test_cli_run_cloud_status_json_contract(tmp_path: Path, capsys, monkeypatch)
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema"] == cloud_tracker.STATUS_SCHEMA
     assert payload["entries"][0]["classification"] == "pending"
-    assert payload["sources"]["cursor-cloud"]["wired"] is False
+    assert payload["sources"]["cursor-cloud"]["wired"] is True
 
 
 @pytest.mark.parametrize("command", ["status", "sweep"])
@@ -452,7 +451,7 @@ def test_current_observer_fixture_controls_cli_without_transport(
         provider: cloud_tracker.ProviderObservation(False, False, None, {})
         for provider in cloud_tracker.TRACKER_PROVIDERS
     }
-    observations["codex-cloud"] = cloud_tracker.ProviderObservation(True, True, None, {"t-cli": {"state": "running"}})
+    observations["cursor-cloud"] = cloud_tracker.ProviderObservation(True, True, None, {"t-cli": {"state": "running"}})
     observations["cursor-cloud"] = cloud_tracker.ProviderObservation(cursor_configured, cursor_configured, None, {})
     monkeypatch.setattr(
         cloud_tracker,
@@ -461,7 +460,7 @@ def test_current_observer_fixture_controls_cli_without_transport(
     )
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="t-cli",
         label="fixture-proof",
         prompt_hash="sha256:" + hashlib.sha256(b"synthetic prompt").hexdigest(),
@@ -487,7 +486,7 @@ def test_cli_run_cloud_register_and_adopt(tmp_path: Path, capsys):
             "--target",
             str(tmp_path),
             "--provider",
-            "codex-cloud",
+            "cursor-cloud",
             "--task-id",
             "task_reg_1",
             "--label",
@@ -519,73 +518,12 @@ def test_cli_run_cloud_register_and_adopt(tmp_path: Path, capsys):
     assert json.loads(capsys.readouterr().out)["source"] == "adopt-branch"
 
 
-def test_register_on_dispatch_from_codex_cloud(tmp_path: Path, monkeypatch):
-    from brigade import codex_cloud, proc
-
-    def fake_run(command, timeout, cwd=None, process_registry=None, env=None):
-        if command == ["codex", "--help"]:
-            return proc.Result(0, "Commands:\n  exec  Run Codex\n  cloud  Browse tasks\n  login  Manage login\n", "")
-        if command[:3] == ["codex", "cloud", "exec"]:
-            (intent,) = cloud_tracker.load_registry(tmp_path)["entries"]
-            assert intent["provider"] == "codex-cloud"
-            assert intent["task_id"] is None
-            assert intent["launch_state"] == "needs-reconcile"
-            assert "do the thing" not in json.dumps(intent)
-            return proc.Result(code=0, stdout="task_id: task_dispatch_99\n", stderr="")
-        if command[:3] == ["codex", "cloud", "status"]:
-            return proc.Result(code=0, stdout="Status: completed\n", stderr="")
-        if command[:3] == ["codex", "cloud", "diff"]:
-            return proc.Result(code=0, stdout="diff --git a/x b/x\n", stderr="")
-        return proc.Result(code=1, stdout="", stderr="unexpected")
-
-    monkeypatch.setattr(codex_cloud.proc, "run", fake_run)
-    result = codex_cloud.run_cloud_task(
-        "do the thing",
-        env_id="env-1",
-        timeout=60,
-        cwd=tmp_path,
-        label="dispatch-label",
-        register_target=tmp_path,
-    )
-    assert result.ok
-    (entry,) = cloud_tracker.load_registry(tmp_path)["entries"]
-    assert entry["task_id"] == "task_dispatch_99"
-    assert entry["provider"] == "codex-cloud"
-    assert entry["launch_state"] == "tracked"
-    assert "prompt" not in entry
-
-
-def test_codex_observer_uses_bounded_structured_inventory(tmp_path: Path, monkeypatch):
-    from brigade import codex_cloud
-
-    monkeypatch.setattr(
-        codex_cloud,
-        "list_tasks",
-        lambda **kwargs: codex_cloud.ListTasksResult(
-            [
-                {"id": "task_e_structured01", "state": "running", "environment_id": "env-private"},
-                {"id": "task_e_structured02", "state": "completed"},
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        cloud_tracker,
-        "_run_text",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("legacy parser should not run")),
-    )
-
-    assert cloud_tracker.observe_codex_cloud_tasks(tmp_path) == {
-        "task_e_structured01": {"state": "running", "ready_at": None},
-        "task_e_structured02": {"state": "completed", "ready_at": None},
-    }
-
-
 def test_center_cloud_card_uses_registry_rows(tmp_path: Path):
     from brigade.center_cmd.dashboard.views import agent_activity as view
 
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="t-center",
         label="center-row",
         prompt_hash=_prompt_hash("z"),
@@ -622,7 +560,7 @@ def test_classic_brigade_run_task_still_parses(tmp_path: Path, monkeypatch, caps
 
 
 def test_provider_normalization_contract_accepts_active_cloud_providers(tmp_path: Path):
-    for provider in ("codex-cloud", "cursor-cloud", "claude-cloud"):
+    for provider in ("cursor-cloud", "claude-cloud"):
         entry = cloud_tracker.register(
             tmp_path,
             provider=provider,
@@ -679,7 +617,7 @@ def test_cloud_registration_commands_reject_legacy_provider(command, capsys):
 def test_new_grokbot_provider_row_is_rejected(tmp_path: Path):
     with pytest.raises(
         ValueError,
-        match="^provider must be one of: codex-cloud, cursor-cloud, claude-cloud$",
+        match="^provider must be one of: cursor-cloud, claude-cloud$",
     ):
         cloud_tracker.register(
             tmp_path,
@@ -727,7 +665,6 @@ def test_github_only_branch_is_orphaned_recovery_never_active_capacity(tmp_path:
         provider_tasks={},
         github={
             "branches": [
-                {"name": "codex/orphan"},
                 {"name": "cursor/orphan"},
                 {"name": "claude/orphan"},
                 {"name": "grokbot/orphan"},
@@ -738,7 +675,6 @@ def test_github_only_branch_is_orphaned_recovery_never_active_capacity(tmp_path:
     )
     orphans = [e for e in status["entries"] if e["classification"] == "orphaned"]
     assert {o["branch"] for o in orphans} == {
-        "codex/orphan",
         "cursor/orphan",
         "claude/orphan",
     }
@@ -748,7 +684,7 @@ def test_github_only_branch_is_orphaned_recovery_never_active_capacity(tmp_path:
 def test_sync_command_exists_and_is_non_mutating(tmp_path: Path, capsys, monkeypatch):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task-sync",
         label="sync-task",
         prompt_hash="sha256:bb",
@@ -758,7 +694,7 @@ def test_sync_command_exists_and_is_non_mutating(tmp_path: Path, capsys, monkeyp
         provider: cloud_tracker.ProviderObservation(False, False, "unconfigured", {})
         for provider in cloud_tracker.TRACKER_PROVIDERS
     }
-    observations["codex-cloud"] = cloud_tracker.ProviderObservation(
+    observations["cursor-cloud"] = cloud_tracker.ProviderObservation(
         True,
         True,
         None,
@@ -783,7 +719,7 @@ def test_sync_payload_releases_terminal_row_when_hub_lease_matches(tmp_path: Pat
 
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task-sync",
         label="sync-task",
         prompt_hash="sha256:bb",
@@ -815,7 +751,7 @@ def test_sync_payload_releases_terminal_row_when_hub_lease_matches(tmp_path: Pat
 def test_sync_payload_uses_private_holder_and_surfaces_release_refusal(tmp_path: Path, monkeypatch):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task-fenced",
         label="fenced-task",
         prompt_hash="sha256:bb",
@@ -834,7 +770,7 @@ def test_sync_payload_uses_private_holder_and_surfaces_release_refusal(tmp_path:
         now=NOW,
         provider_tasks={"task-fenced": {"state": "completed"}},
         github={"branches": [], "prs": []},
-        cursor_wired=False,
+        cursor_wired=True,
         hub_leases=[{"lease_id": "lease-fenced", "provider_task_id": "task-fenced"}],
     )
 
@@ -847,7 +783,7 @@ def test_sync_payload_uses_private_holder_and_surfaces_release_refusal(tmp_path:
 def test_sync_payload_renews_active_fenced_lease(tmp_path: Path, monkeypatch):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task-active",
         label="active-task",
         prompt_hash="sha256:bb",
@@ -877,7 +813,7 @@ def test_sync_payload_renews_active_fenced_lease(tmp_path: Path, monkeypatch):
 def test_sync_payload_does_not_invent_needs_you_when_no_hub_lease_matches(tmp_path: Path):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task-sync",
         label="sync-task",
         prompt_hash="sha256:bb",
@@ -1020,38 +956,6 @@ def test_provider_auth_failures_are_configured_but_not_reachable(monkeypatch, tm
         False,
         "auth-failure",
     )
-
-
-def test_codex_failed_inventory_keeps_health_and_bounded_status_evidence(monkeypatch, tmp_path: Path):
-    from brigade import codex_cloud
-
-    cloud_tracker.register(
-        tmp_path,
-        provider="codex-cloud",
-        task_id="task_registered01",
-        label="registered",
-        prompt_hash=_prompt_hash("x"),
-        dispatched_at=_iso(NOW),
-    )
-    monkeypatch.setattr(
-        codex_cloud,
-        "list_tasks",
-        lambda **kwargs: codex_cloud.ListTasksResult([], ok=False, reason="auth-failure"),
-    )
-    monkeypatch.setattr(
-        cloud_tracker,
-        "_run_text",
-        lambda *args, **kwargs: (0, "[COMPLETED] registered", ""),
-    )
-
-    observation = cloud_tracker.observe_provider("codex-cloud", tmp_path)
-
-    assert (observation.configured, observation.reachable, observation.reason) == (
-        True,
-        False,
-        "auth-failure",
-    )
-    assert observation.tasks == {"task_registered01": {"state": "completed", "ready_at": None}}
 
 
 def test_local_claude_session_cannot_make_claude_cloud_registry_row_active(monkeypatch, tmp_path: Path):
@@ -1410,7 +1314,7 @@ def test_cloud_dispatch_and_status_leave_checkout_registry_checksum_and_mtime_un
     )
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task-isolated",
         label="isolated-dispatch",
         prompt_hash=_prompt_hash("never write this prompt to checkout"),
@@ -2159,7 +2063,7 @@ def test_cli_run_cloud_compact_json_contract(tmp_path: Path, capsys, monkeypatch
         provider: cloud_tracker.ProviderObservation(False, False, "unconfigured", {})
         for provider in cloud_tracker.TRACKER_PROVIDERS
     }
-    observations["codex-cloud"] = cloud_tracker.ProviderObservation(
+    observations["cursor-cloud"] = cloud_tracker.ProviderObservation(
         True,
         True,
         None,
@@ -2235,7 +2139,7 @@ def test_cli_run_cloud_launch_cursor_rejects_no_plan_approval(tmp_path: Path, ca
 
 def test_unsupported_stored_provider_is_ignored_without_rewriting_registry(tmp_path):
     supported = cloud_tracker.register(
-        tmp_path, provider="codex-cloud", task_id="task-current", label="current", prompt_hash="sha256:aa"
+        tmp_path, provider="cursor-cloud", task_id="task-current", label="current", prompt_hash="sha256:aa"
     )
     registry = cloud_tracker.load_registry(tmp_path)
     registry["entries"].append(
@@ -2264,17 +2168,15 @@ def test_observations_run_in_parallel_with_independent_deadlines(tmp_path, monke
 
     cursor_started = Event()
     github_started = Event()
-    release_codex = Event()
+    release_cursor = Event()
 
     def observe(provider, target, **kwargs):
-        if provider == "codex-cloud":
-            kwargs["publish"](cloud_tracker.ProviderObservation(True, True, None, {"codex-id": {}}, complete=True))
-            release_codex.wait(5)
-            return cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)
         if provider == "cursor-cloud":
             cursor_started.set()
             assert github_started.wait(2)
-            return cloud_tracker.ProviderObservation(True, True, None, {"cursor-id": {}}, complete=True)
+            kwargs["publish"](cloud_tracker.ProviderObservation(True, True, None, {"cursor-id": {}}, complete=True))
+            release_cursor.wait(5)
+            return cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)
         return cloud_tracker.ProviderObservation(False, False, "conductor-routed", {})
 
     def github(target, **kwargs):
@@ -2282,23 +2184,22 @@ def test_observations_run_in_parallel_with_independent_deadlines(tmp_path, monke
         assert cursor_started.wait(2)
         return {"complete": True, "branches": [], "prs": []}
 
-    monkeypatch.setattr(cloud_observation, "CODEX_BUDGET_SECONDS", 0.1)
+    monkeypatch.setattr(cloud_observation, "CURSOR_BUDGET_SECONDS", 0.1)
     monkeypatch.setattr(cloud_tracker, "observe_provider", observe)
     monkeypatch.setattr(cloud_tracker, "observe_github", github)
     try:
         observations, github_result = cloud_tracker.observe_provider_details(tmp_path)
     finally:
-        release_codex.set()
-    assert observations["codex-cloud"].reason == "observation-timeout"
-    assert not observations["codex-cloud"].complete
-    assert observations["codex-cloud"].tasks == {"codex-id": {}}
-    assert observations["cursor-cloud"].complete
+        release_cursor.set()
+    assert observations["cursor-cloud"].reason == "observation-timeout"
+    assert not observations["cursor-cloud"].complete
+    assert observations["cursor-cloud"].tasks == {"cursor-id": {}}
     assert github_result["complete"]
 
 
 def test_sync_missing_inventory_window_and_later_sighting(tmp_path):
     cloud_tracker.register(
-        tmp_path, provider="codex-cloud", task_id="task_missing", label="task", dispatched_at=_iso(NOW)
+        tmp_path, provider="cursor-cloud", task_id="task_missing", label="task", dispatched_at=_iso(NOW)
     )
 
     github = {"branches": [], "prs": [], "branches_complete": True, "prs_complete": True}
@@ -2310,7 +2211,7 @@ def test_sync_missing_inventory_window_and_later_sighting(tmp_path):
             now=NOW + timedelta(hours=hours),
             github=github,
             provider_observations={
-                "codex-cloud": cloud_tracker.ProviderObservation(True, True, None, tasks, complete=complete),
+                "cursor-cloud": cloud_tracker.ProviderObservation(True, True, None, tasks, complete=complete),
             },
         )
         entry = cloud_tracker.load_registry(tmp_path)["entries"][0]
@@ -2333,7 +2234,7 @@ def test_sync_missing_inventory_window_and_later_sighting(tmp_path):
     (row,) = payload["needs_investigation"]
     assert row["classification"] == "needs-investigation"
     assert row["last_seen_at"] == _iso(NOW)
-    assert payload["sources"]["codex-cloud"]["complete"] is True
+    assert payload["sources"]["cursor-cloud"]["complete"] is True
     assert sync(23, complete=False)[0]["needs_investigation"]
     assert cloud_tracker.status_payload(tmp_path, github=github)["counts"]["needs-investigation"] == 1
 
@@ -2341,7 +2242,7 @@ def test_sync_missing_inventory_window_and_later_sighting(tmp_path):
     assert entry["last_seen_at"] == _iso(NOW + timedelta(hours=24))
     assert not entry.get("missing_since")
     assert not payload["needs_investigation"]
-    assert payload["sources"]["codex-cloud"]["complete"] is False
+    assert payload["sources"]["cursor-cloud"]["complete"] is False
 
 
 def test_github_inventory_keeps_full_pages_and_partial_prs(tmp_path, monkeypatch):
@@ -2373,21 +2274,21 @@ def test_github_inventory_keeps_full_pages_and_partial_prs(tmp_path, monkeypatch
 @pytest.mark.parametrize("already_missing", [False, True])
 def test_failed_complete_inventory_does_not_advance_missing_window(tmp_path, already_missing):
     cloud_tracker.register(
-        tmp_path, provider="codex-cloud", task_id="task_absent", label="task", dispatched_at=_iso(NOW)
+        tmp_path, provider="cursor-cloud", task_id="task_absent", label="task", dispatched_at=_iso(NOW)
     )
     if already_missing:
         cloud_tracker.sync_payload(
             tmp_path,
             now=NOW,
             provider_observations={
-                "codex-cloud": cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)
+                "cursor-cloud": cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)
             },
         )
     cloud_tracker.sync_payload(
         tmp_path,
         now=NOW + timedelta(hours=8),
         provider_observations={
-            "codex-cloud": cloud_tracker.ProviderObservation(True, True, "observation-timeout", {}, complete=True),
+            "cursor-cloud": cloud_tracker.ProviderObservation(True, True, "observation-timeout", {}, complete=True),
         },
     )
 
@@ -2407,13 +2308,13 @@ def test_failed_complete_inventory_does_not_advance_missing_window(tmp_path, alr
 def test_missing_task_with_live_github_artifact_keeps_classification(tmp_path, github):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task_absent",
         label="task",
         branch="codex/active",
         dispatched_at=_iso(NOW),
     )
-    observations = {"codex-cloud": cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)}
+    observations = {"cursor-cloud": cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)}
     cloud_tracker.sync_payload(tmp_path, now=NOW, provider_observations=observations)
     payload = cloud_tracker.sync_payload(
         tmp_path, now=NOW + timedelta(hours=8), provider_observations=observations, github=github
@@ -2448,7 +2349,7 @@ def test_cursor_inventory_budget_is_independent_of_github(tmp_path, monkeypatch)
 @pytest.mark.parametrize("already_missing", [False, True])
 def test_backwards_inventory_clock_restamps_without_counting_absence(tmp_path, already_missing):
     cloud_tracker.register(
-        tmp_path, provider="codex-cloud", task_id="task_shift", label="task", dispatched_at=_iso(NOW)
+        tmp_path, provider="cursor-cloud", task_id="task_shift", label="task", dispatched_at=_iso(NOW)
     )
 
     def sync(hours, *, seen=False):
@@ -2458,7 +2359,7 @@ def test_backwards_inventory_clock_restamps_without_counting_absence(tmp_path, a
             tmp_path,
             now=now,
             provider_observations={
-                "codex-cloud": cloud_tracker.ProviderObservation(True, True, None, tasks, complete=True)
+                "cursor-cloud": cloud_tracker.ProviderObservation(True, True, None, tasks, complete=True)
             },
         )
         (entry,) = cloud_tracker.load_registry(tmp_path)["entries"]
@@ -2475,44 +2376,16 @@ def test_backwards_inventory_clock_restamps_without_counting_absence(tmp_path, a
     assert "missing_confirmed" not in entry
 
 
-def test_sync_skips_missing_window_for_task_bound_by_launch_reconcile(tmp_path, monkeypatch, capsys):
-    task_id = "task_reconciled"
-    tag = "brigade-launch-" + "a" * 32
-    cloud_tracker.register(tmp_path, provider="codex-cloud", label="intent", launch_tag=tag, dispatched_at=_iso(NOW))
-    observations = {
-        "codex-cloud": cloud_tracker.ProviderObservation(True, True, None, {}, complete=True),
-        "cursor-cloud": cloud_tracker.ProviderObservation(False, False, "unconfigured", {}),
-    }
-    monkeypatch.setattr(cloud_tracker, "observe_provider_details", lambda *a, **k: (observations, {}))
-    monkeypatch.setattr(
-        codex_cloud,
-        "list_tasks",
-        lambda **kwargs: codex_cloud.ListTasksResult([{"id": task_id, "launch_tag": tag}]),
-    )
-    monkeypatch.setattr(fleet_client, "fetch_cloud", lambda: {"leases": []})
-
-    args = ["run", "cloud", "sync", "--target", str(tmp_path), "--json"]
-    assert cli.main(args) == 0
-    assert json.loads(capsys.readouterr().out)["launch_intents"][0]["state"] == "tracked"
-    (entry,) = cloud_tracker.load_registry(tmp_path)["entries"]
-    assert entry["task_id"] == task_id
-    assert "missing_since" not in entry
-
-    assert cli.main(args) == 0
-    (entry,) = cloud_tracker.load_registry(tmp_path)["entries"]
-    assert entry["missing_since"]
-
-
 def test_missing_task_with_live_branch_is_pending_when_github_times_out(tmp_path):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task_missing",
         label="task",
         branch="codex/active",
         dispatched_at=_iso(NOW),
     )
-    observations = {"codex-cloud": cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)}
+    observations = {"cursor-cloud": cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)}
     cloud_tracker.sync_payload(
         tmp_path,
         now=NOW,
@@ -2542,7 +2415,7 @@ def test_missing_task_with_live_branch_is_pending_when_github_times_out(tmp_path
 def test_ready_task_without_expected_branch_requires_known_pr_coverage(tmp_path, monkeypatch):
     cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task_ready",
         label="task",
         branch="codex/gone",
@@ -2556,6 +2429,7 @@ def test_ready_task_without_expected_branch_requires_known_pr_coverage(tmp_path,
             now=NOW,
             provider_tasks={"task_ready": {"state": "ready"}},
             github=github,
+            cursor_wired=True,
         )["entries"]
         return row["classification"]
 
@@ -2584,7 +2458,7 @@ def test_ready_task_without_expected_branch_requires_known_pr_coverage(tmp_path,
 
 def test_sighting_clears_missing_state_during_backwards_clock_step(tmp_path):
     cloud_tracker.register(
-        tmp_path, provider="codex-cloud", task_id="task_shift", label="task", dispatched_at=_iso(NOW)
+        tmp_path, provider="cursor-cloud", task_id="task_shift", label="task", dispatched_at=_iso(NOW)
     )
 
     def sync(hours, tasks):
@@ -2592,7 +2466,7 @@ def test_sighting_clears_missing_state_during_backwards_clock_step(tmp_path):
             tmp_path,
             now=NOW + timedelta(hours=hours),
             provider_observations={
-                "codex-cloud": cloud_tracker.ProviderObservation(True, True, None, tasks, complete=True)
+                "cursor-cloud": cloud_tracker.ProviderObservation(True, True, None, tasks, complete=True)
             },
         )
         return cloud_tracker.load_registry(tmp_path)["entries"][0]

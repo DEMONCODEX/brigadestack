@@ -431,23 +431,6 @@ def test_read_only_task_on_incapable_seat_is_refused(setup, capsys):
     assert setup[1] == []
 
 
-def test_read_only_task_on_mutating_cloud_seat_is_refused(setup, capsys):
-    roster = setup[0] / ".brigade" / "roster.toml"
-    with roster.open("a") as stream:
-        stream.write('\n[agents.cloud]\ncli = "codex-cloud:env-123"\nrole = "implement"\n')
-    rc, _, err = invoke(
-        setup,
-        capsys,
-        [
-            task("a", read_only=False),
-            {**task("b", read_only=True, deps=("a",)), "seat": "cloud"},
-        ],
-    )
-    assert rc == 2
-    assert "mutating codex-cloud seat" in err
-    assert setup[1] == []
-
-
 @pytest.mark.parametrize(
     ("agent_block", "limits"),
     [

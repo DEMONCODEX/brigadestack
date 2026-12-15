@@ -38,7 +38,7 @@ from . import (
 from .run_batch import MARKER_NAME, BatchError, read_request_marker
 from .run_batch_capability import read_only_enforcement_error
 from .run_transport import TASK_CANCELLED_STATUS, Assignment, LaunchRefused, WorkerResult
-from .roster import Roster, read_only_cloud_mutation_error
+from .roster import Roster
 
 
 # Written once the batch is accepted into the lifecycle journal, so a deleted journal is detectable.
@@ -438,8 +438,6 @@ class BatchExecution:
         error = artifacts._direct_worker_error(seat, roster, read_only=True)
         agent = roster.agents.get(seat)
         if error is None and agent is not None:
-            error = read_only_cloud_mutation_error(agent)
-        if error is None and agent is not None:
             error = read_only_enforcement_error("synthesis", agent, roster, read_only=True)
         if error is None and agent is not None:
             # Exactly the admission the runtime orchestrator call applies, so a
@@ -461,9 +459,6 @@ class BatchExecution:
             read_only = self.read_only[task["task_id"]]
             error = artifacts._direct_worker_error(task["seat"], roster, read_only=read_only)
             agent = roster.agents.get(task["seat"])
-            if error is None and read_only and agent is not None:
-                # The same refusal a read-only run applies to a mutating cloud seat.
-                error = read_only_cloud_mutation_error(agent)
             if error is None and agent is not None:
                 error = read_only_enforcement_error(task["task_id"], agent, roster, read_only=read_only)
             if error is not None:
@@ -674,7 +669,6 @@ class BatchExecution:
 
         def build_prompt(agent, assignment, **prompt_kwargs):
             task_id = str(assignment.task_id)
-            self.runtime[task_id].cloud = agent.cli.startswith("codex-cloud:")
             # Launch-point fence, independent of the request marker: a task the
             # journal shows as attempted is never invoked again. The request and
             # run locks serialize dispatchers, so this read cannot race a launch.

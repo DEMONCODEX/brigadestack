@@ -425,21 +425,6 @@ def test_stray_synthesis_dispatch_marker_never_reserves_or_calls(
     assert json.loads((run_dir / "batch-synthesis.json").read_text())["reason"] == "marker-invalid"
 
 
-def test_codex_cloud_synthesis_seat_refuses_before_any_task_launches(setup, capsys, monkeypatch):
-    root, calls = setup
-    roster = root / ".brigade" / "roster.toml"
-    roster.write_text(
-        roster.read_text()
-        + '\n[agents.cloud]\ncli = "codex-cloud:task-123"\nrole = "implement"\ncloud_safe_mode = true\n'
-    )
-    rc, result, err = run(setup, capsys, [task("a")], synthesis={"text": "Summarize", "seat": "cloud"})
-    assert rc == 2
-    assert result["error"]["code"] == "invalid-seat"
-    assert "codex-cloud" in result["error"]["message"]
-    assert calls == []
-    assert not list(root.glob(".brigade/runs/*/batch-result-*.json"))
-
-
 def test_unhealthy_synthesis_seat_refuses_before_any_task_launches(setup, capsys, monkeypatch):
     from brigade import seat_health
     from tests.test_aboyeur_orchestrator_health_routing import PerSeatFakeAdapter

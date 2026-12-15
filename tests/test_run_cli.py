@@ -2410,7 +2410,6 @@ raise SystemExit(cli.main([
         ("synthesis", signal.SIGTERM, 128 + signal.SIGTERM, "synthesizing", "chef"),
         ("acpx-preflight", signal.SIGINT, 128 + signal.SIGINT, "dispatching", "composer"),
         ("ollama-preflight", signal.SIGINT, 128 + signal.SIGINT, "dispatching", "coder"),
-        ("codex-cloud-submit", signal.SIGTERM, 128 + signal.SIGTERM, "dispatching", "coder"),
     ],
 )
 @requires_process_groups
@@ -2444,8 +2443,8 @@ role = "code"
         )
         _git(repo, "add", ".brigade/roster.toml")
         _git(repo, "commit", "-m", "test acpx roster")
-    elif phase in {"ollama-preflight", "codex-cloud-submit"}:
-        cli_ref = "ollama:llama3.3" if phase == "ollama-preflight" else "codex-cloud:env-123"
+    elif phase == "ollama-preflight":
+        cli_ref = "ollama:llama3.3"
         (repo / ".brigade" / "roster.toml").write_text(
             f"""
 orchestrator = "chef"
@@ -2506,25 +2505,9 @@ def blocked_ollama(model, executable=None, process_registry=None):
 agents.ollama_model_present = blocked_ollama
 """
         worker_args = ', "--worker", "coder"'
-    elif phase == "codex-cloud-submit":
-        setup = f"""
-agents.resolve_agent_executable = lambda *args, **kwargs: ExecutableIdentity(
-    command="codex", path=sys.executable, kind="native", runnable=True, detail="test"
-)
-def blocked_cloud(prompt, *, env_id, timeout, cwd=None, process_registry=None):
-    proc.run(
-        [sys.executable, "-c", {worker_code!r}],
-        timeout=60,
-        process_registry=process_registry,
-    )
-    return agents.AgentResult(text="done", ok=True)
-codex_cloud.run_cloud_task = blocked_cloud
-"""
-        worker_args = ', "--worker", "coder"'
-
     script = f"""
 import sys
-from brigade import aboyeur, acpx_adapter, agents, cli, codex_cloud, proc
+from brigade import aboyeur, acpx_adapter, agents, cli, proc
 from brigade.proc import ExecutableIdentity
 # The #578 slice A seat-health probe runs before the blocked phase and does real
 # transport work. Seat health is not under test here, so neutralize it for this

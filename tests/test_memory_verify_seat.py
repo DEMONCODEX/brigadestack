@@ -260,7 +260,7 @@ def test_an_alias_or_missing_model_is_not_a_pin(target):
 
 CONNECTOR_SEATS = """
 [agents.cloud]
-cli = "codex-cloud:env-example"
+cli = "ollama:llama3:cloud"
 role = "reviewer"
 
 [agents.hosted]

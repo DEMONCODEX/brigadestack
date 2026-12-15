@@ -347,60 +347,6 @@ def test_default_direct_smoke_is_no_tools_no_write_exact_marker(monkeypatch):
     assert (kwargs["cwd"] / ".git").is_dir() is False  # cleaned after the smoke completes
 
 
-def test_codex_cloud_model_reachability_skips_provider_smoke(monkeypatch):
-    seat = roster.Agent(
-        name="cloud-worker",
-        cli="codex-cloud:configured",
-        role="cloud worker",
-    )
-    roster_value = roster.Roster(
-        orchestrator="chef",
-        agents={
-            "chef": roster.Agent(name="chef", cli="codex", role="plan"),
-            "cloud-worker": seat,
-        },
-    )
-    calls = []
-
-    def fake_run_agent(*args, **kwargs):
-        calls.append((args, kwargs))
-        return agents.AgentResult("should-not-run", True)
-
-    monkeypatch.setattr(seat_health.agents, "run_agent", fake_run_agent)
-
-    def fake_cli(argv, **kwargs):
-        assert argv == ["codex", "--help"]
-        return proc.Result(0, "Commands:\n  exec  Run Codex\n  cloud  Browse tasks\n  login  Manage login\n", "")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(proc, "run", fake_cli)
-        result = SeatHealthProbe().probe(seat, roster_value)
-    check = next(item for item in result.checks if item.name == "model-reachability")
-    assert check.status == "degraded"
-    assert "brigade run cloud canary" in check.detail
-    assert calls == []
-
-    hosted = roster.Agent(
-        name="hosted",
-        cli=None,
-        role="code",
-        endpoint="https://example.test/v1",
-        model="hosted-model",
-    )
-    endpoint_roster = roster.Roster(
-        orchestrator="chef",
-        agents={
-            "chef": roster.Agent(name="chef", cli="codex", role="plan"),
-            "hosted": hosted,
-        },
-    )
-    endpoint_result = SeatHealthProbe().probe(hosted, endpoint_roster, allow_model_smoke=False)
-    liveness = next(item for item in endpoint_result.checks if item.name == "transport-liveness")
-    assert liveness.status == "degraded"
-    assert liveness.cause_code == "probe-incomplete"
-    assert all(item.status == "passed" or item.cause_code == "probe-incomplete" for item in endpoint_result.checks)
-
-
 def test_prompt_free_model_inventory_runs_when_smoke_is_disabled(monkeypatch):
     seat = roster.Agent("worker", "grok", "work", model="grok-4.5")
     value = roster.Roster("chef", {"chef": roster.Agent("chef", "codex", "plan"), "worker": seat})
@@ -792,15 +738,3 @@ def test_model_listing_failure_detail_redacts_seat_ref_value(monkeypatch, tmp_pa
     assert check.status == "degraded"
     assert "listing unavailable: [LISTING_TOKEN]; source=synthetic-source" in check.detail
     assert synthetic_value not in check.detail
-
-
-def test_codex_cloud_provider_config_failure_requires_remediation(monkeypatch):
-    seat = roster.Agent("cloud", "codex-cloud:configured", "worker")
-    roster_value = roster.Roster("primary", {"primary": _roster().agents["primary"], "cloud": seat})
-    monkeypatch.setattr(seat_health.codex_cloud_capability, "probe", lambda **kwargs: "provider-config")
-    result = SeatHealthProbe().probe(seat, roster_value)
-    assert result.status == "unhealthy"
-    assert result.failure is not None
-    assert result.failure.cause_code == "provider-config"
-    assert result.failure.failure_class.value == "configuration-invalid"
-    assert result.failure.retry.value == "after-remediation"

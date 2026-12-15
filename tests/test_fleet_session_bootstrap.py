@@ -652,7 +652,7 @@ def test_unsupported_cloud_is_honest():
                 consumer="brigade-run",
                 provider="openai",
                 model="m",
-                instance_id="codex-cloud:env",
+                instance_id="cursor-cloud:env",
                 version=1,
                 digest=DIGEST,
                 instructions="x",
@@ -660,7 +660,7 @@ def test_unsupported_cloud_is_honest():
                 loaded_at="t",
             )
         ):
-            fleet_session_bootstrap.ensure_prompt("hi", cli_ref="codex-cloud:env", model="m", cwd=None)
+            fleet_session_bootstrap.ensure_prompt("hi", cli_ref="cursor-cloud:env", model="m", cwd=None)
 
 
 def test_training_override_is_denied(tmp_path, monkeypatch):

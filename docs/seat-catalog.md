@@ -177,7 +177,7 @@ evaluate shell syntax.
 
 Overrides apply to the spawned CLI process only, `run.json` records the override names and endpoint host (never values), and a missing referenced variable fails the worker before dispatch. If the CLI echoes any resolved override value, Brigade replaces the exact value with its target name in brackets before worker text, detail, stdout, or stderr can be stored. Direct CLI seats only: acpx and codex-cloud seats manage their own environment.
 
-OpenAI is retiring the legacy Codex Cloud CLI lane. Existing `codex-cloud` seats require a CLI that still advertises the legacy command. Run `brigade run cloud doctor --provider codex-cloud --target . --json` to check support and environment configuration. A missing or retired command reports `codex-cloud-unavailable`.
+The legacy Codex Cloud lane has been removed: `codex-cloud` seats no longer load. Local `codex` seats are unaffected.
 
 The isolated `CLAUDE_CONFIG_DIR` is load-bearing: with the default config directory, the `claude` CLI prefers its subscription OAuth over env auth, the upstream returns 401, and the CLI retries silently, which presents as an indefinite hang.
 

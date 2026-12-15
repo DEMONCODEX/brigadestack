@@ -2394,7 +2394,7 @@ vault refused 33% with the same mix, plus U+034F and U+200C from pasted text.
 - `brigade run` composes no recall into a seat prompt. A local or fleet-node
   Claude seat may get hook recall from the operator's hub under the
   operator's own account, which is inside the boundary. Cloud seats
-  (`codex-cloud`, `cursor-cloud`) get only the composed prompt. They are
+  (`cursor-cloud`) get only the composed prompt. They are
   connector audiences, so any later recall path to them refuses private text.
 - The publication guard does not change. The repository guard, the pre-push
   scanner and evidence redaction read `guard/rules.py`, where these rules keep
