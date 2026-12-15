@@ -76,14 +76,22 @@ def _report(tmp_path, *, summary=None, verdict="fail", shadow=None, codes=None, 
 def test_prepare_writes_known_ground_truth_and_legacy_lists(tmp_path):
     record = prepare(SUMMARY, LEGACY_PLAN, tmp_path)
 
-    assert (tmp_path / "known.txt").read_text().splitlines() == SUMMARY["terminal_nodeids"]
+    # The skipped nodeid is excluded from known: fed to the planner it
+    # would be selected as unobserved and force every verdict
+    # indeterminate, starving the agreement gate.
+    assert (tmp_path / "known.txt").read_text().splitlines() == [
+        "tests/test_a.py::test_x",
+        "tests/test_a.py::test_y",
+        "tests/test_b.py::TestThing::test_z",
+    ]
     assert (tmp_path / "ground-truth.txt").read_text().splitlines() == ["tests/test_a.py::test_y"]
-    # Legacy selection is file-level: nodeids in selected files only.
+    # Legacy selection is file-level: known nodeids in selected files only.
     assert (tmp_path / "legacy.txt").read_text().splitlines() == [
         "tests/test_a.py::test_x",
         "tests/test_a.py::test_y",
     ]
-    assert record["known_count"] == 4
+    assert record["known_count"] == 3
+    assert record["excluded_count"] == 1
     assert record["ground_truth_count"] == 1
     assert record["legacy_count"] == 2
     assert json.loads((tmp_path / "prepare.json").read_text())["legacy_mode"] == "selective"
@@ -244,7 +252,24 @@ def test_main_report_output_write_failure_still_exits_zero(tmp_path):
 def test_prepare_full_legacy_plan_selects_every_known_nodeid(tmp_path):
     full = {"mode": "full", "selected": {"tests/test_a.py": ["full"], "tests/test_b.py": ["full"]}}
     prepare(SUMMARY, full, tmp_path)
-    assert (tmp_path / "legacy.txt").read_text().splitlines() == SUMMARY["terminal_nodeids"]
+    # Full legacy mode selects every known nodeid - known still excludes
+    # the skipped one, so skips are never legacy escapes either.
+    assert (tmp_path / "legacy.txt").read_text().splitlines() == [
+        "tests/test_a.py::test_x",
+        "tests/test_a.py::test_y",
+        "tests/test_b.py::TestThing::test_z",
+    ]
+
+
+def test_prepare_excludes_conflicted_from_known(tmp_path):
+    summary = dict(
+        SUMMARY,
+        passed_nodeids=[],
+        conflicted_nodeids=["tests/test_a.py::test_x"],
+    )
+    record = prepare(summary, LEGACY_PLAN, tmp_path)
+    assert "tests/test_a.py::test_x" not in (tmp_path / "known.txt").read_text().splitlines()
+    assert record["excluded_count"] == 2  # the skip plus the conflict
 
 
 def test_prepare_empty_summary_writes_empty_lists(tmp_path):

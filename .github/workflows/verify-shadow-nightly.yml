@@ -52,8 +52,9 @@ jobs:
           python -m pip install -e ".[dev,connector]"
       # The plugin's sys.settrace capture must not run alongside
       # pytest-cov, so this shard command carries no coverage flags.
-      # A failing shard still uploads its events; the outcome is
-      # recorded by the report job, not hidden and not blocking.
+      # A failing shard still uploads its events; test outcomes ride
+      # in the events themselves (the report job needs no per-shard
+      # step outcome, which a matrix job cannot expose reliably).
       - name: Observe full suite with verify events
         id: observe
         continue-on-error: true
@@ -66,7 +67,7 @@ jobs:
           path: verify-events-${{ matrix.shard }}.jsonl
           if-no-files-found: warn
           overwrite: true
-          retention-days: 30
+          retention-days: 7
 
   verify-report:
     name: verify shadow report
@@ -146,7 +147,12 @@ jobs:
           "$BIN" shadow --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt --legacy verify-shadow-out/legacy.txt --ground-truth verify-shadow-out/ground-truth.txt > verify-shadow-out/shadow.json
           printf 'shadow=%s\n' "$?" >> verify-shadow-out/codes.txt
           shards_found=$(sed -n 's/^shards_found=//p' verify-shadow-out/codes.txt | head -n 1)
-          python3 scripts/ci_verify_shadow_report.py report --events-summary verify-shadow-out/events-summary.json --edges verify-shadow-out/dynamic-edges.json --plan verify-shadow-out/plan.json --evaluate verify-shadow-out/evaluate.json --shadow verify-shadow-out/shadow.json --legacy-plan verify-shadow-out/legacy-plan.json --codes verify-shadow-out/codes.txt --events-dir verify-events-in --shards-expected 6 --shards-found "${shards_found:-0}" --observe-result "$OBSERVE_RESULT" --output verify-shadow-out/verify-shadow-report.json
+          # Run report, record its code, then run it once more so the
+          # report JSON's own codes snapshot includes report=<code>.
+          report_cmd=(python3 scripts/ci_verify_shadow_report.py report --events-summary verify-shadow-out/events-summary.json --edges verify-shadow-out/dynamic-edges.json --plan verify-shadow-out/plan.json --evaluate verify-shadow-out/evaluate.json --shadow verify-shadow-out/shadow.json --legacy-plan verify-shadow-out/legacy-plan.json --codes verify-shadow-out/codes.txt --events-dir verify-events-in --shards-expected 6 --shards-found "${shards_found:-0}" --observe-result "$OBSERVE_RESULT" --output verify-shadow-out/verify-shadow-report.json)
+          "${report_cmd[@]}"
+          printf 'report=%s\n' "$?" >> verify-shadow-out/codes.txt
+          "${report_cmd[@]}" > /dev/null
           printf 'report=%s\n' "$?" >> verify-shadow-out/codes.txt
       - name: Upload shadow report
         if: ${{ always() }}

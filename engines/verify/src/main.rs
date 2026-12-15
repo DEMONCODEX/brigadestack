@@ -102,7 +102,7 @@ struct ShadowArgs {
     ground_truth: PathBuf,
 }
 
-/// JSONL event files shared by `edges` and `evaluate`.
+/// JSONL event files shared by `edges`, `summarize`, and `evaluate`.
 #[derive(Debug, Clone, Args)]
 struct EventsArgs {
     /// Per-nodeid JSONL event file. Repeatable; files are merged in order.

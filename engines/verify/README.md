@@ -139,7 +139,11 @@ crate exists to produce.
   because it may have failed.
 - **Report helper** (`scripts/ci_verify_shadow_report.py`): `prepare`
   writes the known/ground-truth/legacy nodeid lists (legacy expanded
-  from the `ci_test_selection.py` file-level plan), and `report` joins
+  from the `ci_test_selection.py` file-level plan). Skipped and
+  conflicted nodeids are excluded from `known`: a skipped test has no
+  dynamic edge, so the planner would select it as unobserved and every
+  verdict would be indeterminate, starving the agreement gate.
+  `report` joins
   edges, plan, evaluate, shadow, and the recorded exit codes into
   `verify-shadow-report.json` plus a step summary. Verdict agreement
   is `pass` exactly when ground-truth failures are empty;

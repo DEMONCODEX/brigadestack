@@ -88,8 +88,22 @@ def nodeid_file(nodeid: str) -> str:
 
 
 def prepare(events_summary: dict, legacy_plan: dict, out_dir: Path) -> dict:
-    """Write known/ground-truth/legacy nodeid lists for the Rust CLI."""
-    known = _str_list(events_summary.get("terminal_nodeids"))
+    """Write known/ground-truth/legacy nodeid lists for the Rust CLI.
+
+    Skipped and conflicted nodeids are excluded from ``known``: a skipped
+    test executed nothing, so it has no dynamic edge, and feeding it to
+    the planner as known would select it as unobserved - which then
+    forces every evaluate verdict indeterminate (a selected skip is
+    never a pass), starving the agreement gate of non-indeterminate
+    cases. Skips cannot be escapes (they are not failures), and a
+    conflicted nodeid with an edge is still selectable dynamically,
+    while any conflict in the evidence makes evaluate indeterminate
+    regardless of selection.
+    """
+    excluded = set(_str_list(events_summary.get("skipped_nodeids"))) | set(
+        _str_list(events_summary.get("conflicted_nodeids"))
+    )
+    known = [nodeid for nodeid in _str_list(events_summary.get("terminal_nodeids")) if nodeid not in excluded]
     ground_truth = _str_list(events_summary.get("failed_nodeids"))
     legacy_files = legacy_selected_files(legacy_plan)
     legacy = [nodeid for nodeid in known if nodeid_file(nodeid) in legacy_files]
@@ -98,6 +112,7 @@ def prepare(events_summary: dict, legacy_plan: dict, out_dir: Path) -> dict:
     _write_lines(out_dir / "legacy.txt", legacy)
     record = {
         "known_count": len(known),
+        "excluded_count": len(excluded),
         "ground_truth_count": len(ground_truth),
         "legacy_count": len(legacy),
         "legacy_files": len(legacy_files),

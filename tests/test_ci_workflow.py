@@ -3572,7 +3572,9 @@ def test_verify_shadow_observe_job_collects_events_without_coverage():
     assert "if: ${{ always() }}" in upload
     assert "uses: actions/upload-artifact@v7" in upload
     assert "name: verify-events-${{ matrix.shard }}" in upload
-    assert "retention-days: 30" in upload
+    # Raw per-shard events are consumed in the same run; only the joined
+    # report artifact earns the 30-day measurement retention.
+    assert "retention-days: 7" in upload
 
 
 def test_verify_shadow_report_job_measures_without_blocking():
@@ -3617,3 +3619,42 @@ def test_verify_shadow_report_job_measures_without_blocking():
     assert "name: verify-shadow-report" in upload
     assert "path: verify-shadow-out" in upload
     assert "retention-days: 30" in upload
+
+
+def test_verify_shadow_nightly_yaml_parses_and_measure_order_is_pinned():
+    import yaml
+
+    from scripts.ci_verify_shadow_report import EXPECTED_SHARDS
+
+    text = (ROOT / ".github/workflows/verify-shadow-nightly.yml").read_text()
+    parsed = yaml.safe_load(text)
+    # PyYAML reads the bare `on:` key as boolean True (YAML 1.1).
+    triggers = parsed.get("on") or parsed.get(True)
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    assert triggers["schedule"] == [{"cron": "23 6 * * *"}]
+    assert set(parsed["jobs"]) == {"verify-observe", "verify-report"}
+    observe = parsed["jobs"]["verify-observe"]
+    assert observe["strategy"]["matrix"]["shard"] == list(range(EXPECTED_SHARDS))
+
+    # The measure step must derive inputs (prepare) before plan consumes
+    # them, and must record the report exit code before regenerating.
+    measure = _workflow_step_section(text, "verify-report", "Measure shadow verdict and escapes")
+    order = [
+        measure.index(marker)
+        for marker in (
+            '"$BIN" edges',
+            '"$BIN" summarize',
+            "ci_verify_shadow_report.py prepare",
+            '"$BIN" plan ',
+            '"$BIN" evaluate ',
+            '"$BIN" shadow ',
+            "report_cmd=(",
+        )
+    ]
+    assert order == sorted(order)
+
+    # One shard count, checked everywhere it is spelled: matrix, launcher
+    # flag, expected-shards argument, and the helper default.
+    assert f"--shard-count {EXPECTED_SHARDS}" in text
+    assert f"--shards-expected {EXPECTED_SHARDS}" in text
+    assert EXPECTED_SHARDS == 6
