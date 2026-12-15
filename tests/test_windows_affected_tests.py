@@ -254,3 +254,65 @@ def test_weights_command_keeps_heavy_files_and_averages_the_rest(tmp_path):
         "default_seconds": 3.0,
         "seconds": {"test_heavy.py": 150},
     }
+
+
+def test_plan_isolates_serial_files_once_a_selection_needs_multiple_runners():
+    serial = sorted(selector.SERIAL_FILES)
+    parallel = [f"test_{i:02}.py" for i in range(40)]
+    shards = selector.plan_shards([*serial, *parallel], {name: 600.0 for name in serial}, 8.0)
+
+    assert 2 <= len(shards) <= selector.MAX_SHARDS
+    assert sorted(name for shard in shards for name in shard) == sorted([*serial, *parallel])
+    for name in serial:
+        # A serial file runs alone, so no parallel file may wait behind it.
+        assert [name] in shards
+    for shard in shards:
+        if any(name in selector.SERIAL_FILES for name in shard):
+            assert all(name in selector.SERIAL_FILES for name in shard)
+
+
+def test_plan_keeps_a_one_shard_selection_free_of_serial_isolation():
+    serial = sorted(selector.SERIAL_FILES)[0]
+    shards = selector.plan_shards([serial, "test_light.py"], {}, 4.0)
+    assert shards == [[serial, "test_light.py"]] or shards == [["test_light.py", serial]]
+
+
+def test_skip_allowlisted_leaves_files_out_of_the_selection_and_plan(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.email", "contributor@example.com")
+    git("config", "user.name", "Contributor")
+    git("commit", "-qm", "empty base", "--allow-empty")
+    write(tmp_path, "tests/test_known.py")
+    write(tmp_path, "tests/test_healthy.py")
+    git("add", ".")
+    git("commit", "-qm", "head")
+    allowlist = tmp_path / "allowlist.json"
+    allowlist.write_text(json.dumps({"known_failures": ["test_known.py"], "known_timeouts": []}), encoding="utf-8")
+    output = tmp_path / "selected.txt"
+    plan = tmp_path / "plan.json"
+
+    assert (
+        selector.main(
+            [
+                "--repo",
+                str(tmp_path),
+                "--base",
+                "HEAD^",
+                "--head",
+                "HEAD",
+                "--output",
+                str(output),
+                "--plan",
+                str(plan),
+                "--allowlist",
+                str(allowlist),
+                "--skip-allowlisted",
+            ]
+        )
+        == 0
+    )
+    assert output.read_text() == "test_healthy.py\n"
+    assert json.loads(plan.read_text())["count"] == 1

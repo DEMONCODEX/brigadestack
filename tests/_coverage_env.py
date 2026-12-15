@@ -56,8 +56,8 @@ def isolated_coverage_env(
 def scrub_coverage_environ(monkeypatch) -> None:
     """Drop the outer run's coverage variables from this process for in-process launchers.
 
-    For tests that call code which builds a child environment from ``os.environ``
-    (``scripts/pr_tier_shadow.py`` does), so the child starts without them.
+    For tests that call code which builds a child environment from ``os.environ``,
+    so the child starts without them.
     """
     for name in [name for name in os.environ if is_outer_coverage_variable(name)]:
         monkeypatch.delenv(name)

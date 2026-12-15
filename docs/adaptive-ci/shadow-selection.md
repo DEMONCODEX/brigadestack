@@ -250,8 +250,8 @@ this document. Proposed minimum, per policy:
 - Dynamic dependency maps (per-test coverage contexts, as pytest-testmon does)
   would be more precise than static imports. They need a new dependency or
   coverage overhead, so they need the owner's approval first.
-- The earlier `pr-tier-shadow` trial (see `docs/pr-tier-shadow-trial.md`)
-  re-ran selected tests in a second process and scraped job logs. This change
-  reuses the shard run and junit, so it adds no test execution. That trial's
-  window has ended. Removing its job is a separate change.
+- The earlier `pr-tier-shadow` trial re-ran selected tests in a second process
+  and scraped job logs. This change reuses the shard run and junit, so it adds
+  no test execution. That trial's window ended and its job and scripts have been
+  retired.
 - Windows selection is untouched.

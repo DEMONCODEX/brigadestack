@@ -1,0 +1,1 @@
+- Split the hub CI suite into parallel Rust test and Python integration jobs and run the Rust suite with pinned cargo-nextest, shortening the hub critical path.

@@ -1,0 +1,1 @@
+- Retired the expired `pr-tier-shadow` CI trial: its shadow observation job, selector scripts and tests are removed, so pull requests no longer start an inert job.

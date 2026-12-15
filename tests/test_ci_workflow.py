@@ -102,7 +102,7 @@ def _job_admitted(text, name, *, docs="false", cancelled=False, dependency="succ
 @pytest.mark.parametrize("dependency", ["success", "failure", "skipped"])
 def test_aggregate_and_shadow_job_guards_preserve_failures_and_honor_cancellation(dependency):
     text = (ROOT / ".github/workflows/ci.yml").read_text()
-    for job in ("test", "ci-gate", "pr-tier-shadow"):
+    for job in ("test", "ci-gate"):
         assert _job_admitted(text, job, dependency=dependency)
         assert not _job_admitted(text, job, dependency=dependency, cancelled=True)
 
@@ -133,7 +133,6 @@ def test_docs_classification_gates_every_runtime_job_without_implicit_success():
                 "windows-affected-plan",
                 "windows-affected-shard",
                 "windows-affected-tests",
-                "pr-tier-shadow",
                 "shadow-plan",
                 "shadow-selection",
             }
@@ -738,6 +737,7 @@ def test_ci_workflow_combines_python312_coverage_and_preserves_required_checks()
     protected = _workflow_job_section(text, "test")
     assert "COVERAGE_FILE: .coverage.${{ matrix.python }}.${{ matrix.shard }}" in shards
     assert '--cov="$PWD/src/brigade" --cov-report=\n' in shards
+    assert "--cov-context=test" not in shards
     assert "--cov-report=term" not in shards
     assert "--cov-branch" not in shards
     assert "uses: actions/upload-artifact@v7" in shards
@@ -1885,7 +1885,6 @@ def test_ci_migration_preserves_existing_job_names_and_hosted_routing():
         "windows-affected-plan",
         "windows-affected-shard",
         "windows-affected-tests",
-        "pr-tier-shadow",
         "shadow-plan",
         "shadow-selection",
         "hub-rust",
@@ -1903,8 +1902,19 @@ def test_ci_migration_preserves_existing_job_names_and_hosted_routing():
         assert re.findall(r"^    runs-on: (.+)$", section, re.MULTILINE) == [runner], job
         assert "self-hosted" not in section
         if job == "test-shards":
-            # The one non-blocking step: a shadow-junit upload outage must not fail a required shard.
-            section = section.replace(_workflow_step_section(text, job, "Upload shadow junit"), "")
+            # The two non-blocking steps are artifact uploads only: a shadow-junit or
+            # nodeid-events upload outage must not fail a required shard, and neither
+            # step may run tests (which would mask a test failure as still passing).
+            for step_name in ("Upload shadow junit", "Upload nodeid events"):
+                step = _workflow_step_section(text, job, step_name)
+                assert "continue-on-error: true" in step, step_name
+                assert "uses: actions/upload-artifact@v7" in step, step_name
+                assert "run:" not in step, step_name
+                assert "pytest" not in step, step_name
+                if step_name == "Upload nodeid events":
+                    assert "path: nodeid-events-${{ matrix.shard }}.jsonl" in step
+                    assert "if-no-files-found: ignore" in step
+                section = section.replace(step, "")
         assert "continue-on-error" not in section
 
 
@@ -2290,16 +2300,57 @@ def test_ci_runs_the_rust_hub_suite_through_the_gate_via_the_reusable_workflow()
     assert "  workflow_call:\n" in header
     assert "push:" not in header
     assert "pull_request:" not in header
-    # `hub` runs the suite; `hub-msrv` compiles on 1.85.0; `hub-arm64` builds
-    # the release's second Linux target.
+    # `hub-rust-tests` and `hub-python` run the suite in parallel; `hub-msrv`
+    # compiles on 1.85.0; `hub-arm64` builds the release's second Linux target.
     assert re.findall(r"^  ([a-z0-9-]+):$", reusable.split("jobs:\n", 1)[1], re.MULTILINE) == [
-        "hub",
+        "hub-rust-tests",
+        "hub-python",
         "hub-msrv",
         "hub-arm64",
     ]
     _assert_hub_msrv_split(reusable)
     # ci.yml takes the default: the suite on stable, a compile on 1.85.0.
     assert "with:" not in hub
+
+
+def test_hub_suite_split_runs_in_parallel_and_both_jobs_stay_required_by_the_gate():
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    gate = _workflow_job_section(text, "ci-gate")
+    needs_block = gate.split("    needs:\n", 1)[1].split("    runs-on:", 1)[0]
+    assert "      - hub-rust\n" in needs_block
+    caller = _workflow_job_section(text, "hub-rust")
+    # One caller job aggregates every job in the reusable workflow, so a
+    # failure in either split job fails ci-gate's required hub-rust context.
+    assert "uses: ./.github/workflows/hub.yml" in caller
+    assert "needs.changes.outputs.hub == 'true'" in caller
+    assert "continue-on-error" not in caller
+    reusable = (ROOT / ".github/workflows/hub.yml").read_text()
+    rust = _workflow_job_section(reusable, "hub-rust-tests")
+    python = _workflow_job_section(reusable, "hub-python")
+    for section in (rust, python):
+        # No job-level needs or if: the caller's hub-select gate is the only
+        # selector, and neither job can skip itself or tolerate a failure.
+        assert "\n    needs:" not in section
+        assert "\n    if:" not in section
+        assert "continue-on-error" not in section
+    # The Rust suite no longer waits for the release build; only the Python
+    # job builds the binary it drives, so the two jobs run in parallel.
+    assert "cargo build --locked --release" not in rust
+    assert "Build debug brigade-hub" not in rust
+    assert "      - name: Build debug brigade-hub\n        run: cargo build --locked\n" in python
+    assert "      - name: Build release brigade-hub\n        run: cargo build --locked --release\n" in python
+
+
+def test_hub_rust_tests_pin_nextest_and_keep_doctest_coverage():
+    reusable = (ROOT / ".github/workflows/hub.yml").read_text()
+    rust = _workflow_job_section(reusable, "hub-rust-tests")
+    assert "uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1" in rust
+    assert "          tool: nextest@0.9.143\n" in rust
+    assert "      - name: Rust tests (nextest)\n        run: cargo nextest run --locked\n" in rust
+    # nextest skips doctests; the explicit cargo test --doc keeps them covered.
+    assert "      - name: Rust doctests\n" in rust
+    assert "run: cargo test --locked --doc\n" in rust
+    assert "cargo test --locked\n" not in rust
 
 
 @pytest.mark.parametrize("event", ["pull_request", "push", "merge_group"])
@@ -2344,11 +2395,18 @@ def _assert_hub_msrv_split(reusable):
     header = reusable.split("jobs:\n", 1)[0]
     assert "      msrv_full:\n" in header
     assert "        type: boolean\n        default: false\n" in header
-    suite = _workflow_job_section(reusable, "hub")
-    assert 'toolchain: ${{ fromJSON(inputs.msrv_full && \'["stable", "1.85.0"]\' || \'["stable"]\') }}' in suite
-    assert "\n    if:" not in suite
-    # A stable failure in the nightly must not cancel the only 1.85.0 suite run.
-    assert "    strategy:\n" in suite and "      fail-fast: false\n" in suite
+    # Both suite jobs run the same matrix: the parallel split must not change
+    # which toolchains get the whole suite.
+    matrix = 'toolchain: ${{ fromJSON(inputs.msrv_full && \'["stable", "1.85.0"]\' || \'["stable"]\') }}'
+    for name in ("hub-rust-tests", "hub-python"):
+        suite = _workflow_job_section(reusable, name)
+        assert matrix in suite, name
+        assert "\n    if:" not in suite, name
+        # A stable failure in the nightly must not cancel the only 1.85.0 suite run.
+        assert "    strategy:\n" in suite and "      fail-fast: false\n" in suite, name
+        # Only the caller's hub-select gate may skip a suite job; a job-level
+        # skip or a tolerated failure would let ci-gate pass with half the suite.
+        assert "continue-on-error" not in suite, name
     msrv = _workflow_job_section(reusable, "hub-msrv")
     assert "    if: ${{ !inputs.msrv_full }}\n" in msrv
     assert "          toolchain: '1.85.0'\n" in msrv
@@ -2389,7 +2447,7 @@ def test_hub_nightly_runs_the_full_reusable_hub_suite_on_main():
     reusable = (ROOT / ".github/workflows/hub.yml").read_text()
     _assert_hub_msrv_split(reusable)
     # A calling job cannot set timeout-minutes, so every hub.yml job does.
-    for name in ("hub", "hub-msrv", "hub-arm64"):
+    for name in ("hub-rust-tests", "hub-python", "hub-msrv", "hub-arm64"):
         assert re.search(r"^    timeout-minutes: \d+$", _workflow_job_section(reusable, name), re.MULTILINE), name
 
 
@@ -3261,6 +3319,30 @@ def test_s18_round2_hub_filter_tracks_scan_inputs(path):
     assert "Missing memory scanner fails closed" in workflow
 
 
+def test_hub_python_job_builds_both_debug_and_release_binaries_before_python_steps():
+    """Most Python integration scripts default to the debug brigade-hub binary.
+
+    The old single `hub` job got the debug build from `cargo test`; the split
+    `hub-python` job must build it explicitly alongside the release binary
+    (#3569, CI run 49394782267 failed in tests/lazy_schema.py without it).
+    """
+    workflow = (ROOT / ".github/workflows/hub.yml").read_text(encoding="utf-8")
+    section = _workflow_job_section(workflow, "hub-python")
+
+    debug = "      - name: Build debug brigade-hub\n        run: cargo build --locked\n"
+    release = "      - name: Build release brigade-hub\n        run: cargo build --locked --release\n"
+    first_python_step = "      - name: Ops authentication and shadow housekeeping"
+    assert debug in section
+    assert release in section
+    debug_at = section.index(debug)
+    release_at = section.index(release)
+    python_at = section.index(first_python_step)
+    assert debug_at < release_at < python_at
+
+    # The explicit BRIGADE_HUB_BINARY steps keep driving the release binary.
+    assert "BRIGADE_HUB_BINARY: ${{ github.workspace }}/engines/hub/target/release/brigade-hub" in section
+
+
 def test_shadow_selection_jobs_are_pull_request_only_and_outside_the_required_gate():
     text = (ROOT / ".github/workflows/ci.yml").read_text()
     gate = _workflow_job_section(text, "ci-gate")
@@ -3373,3 +3455,17 @@ def test_powershell_attestation_verifier_requires_the_certificate_to_name_the_re
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip().splitlines()[-1] == f"code={expected}", result.stdout
+
+
+def test_windows_pr_lanes_skip_allowlisted_only_on_pull_requests():
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    shard = _workflow_job_section(text, "windows-affected-shard")
+    # The flag is injected by the pull_request expression, never passed bare,
+    # so a scheduled, dispatched or push run keeps the allowlist ratchet.
+    assert "${{ github.event_name == 'pull_request' && '--skip-allowlisted' || '' }}" in shard
+    assert shard.count("--skip-allowlisted") == 1
+    plan = _workflow_job_section(text, "windows-affected-plan")
+    assert "github.event_name == 'pull_request'" in plan
+    assert "--skip-allowlisted" in plan
+    observe = (ROOT / ".github/workflows/windows-observe.yml").read_text()
+    assert "--skip-allowlisted" not in observe

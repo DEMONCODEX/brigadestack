@@ -2718,15 +2718,6 @@
     }
   },
   {
-    "path": "tests/test_release_metadata.py",
-    "kind": "fixture",
-    "reason": "Compatibility or persisted-identity fixture and regression coverage.",
-    "literals": {
-      "graphtrail": 4,
-      "miseledger": 6
-    }
-  },
-  {
     "path": "tests/test_repos_adoption_cmd.py",
     "kind": "fixture",
     "reason": "Compatibility or persisted-identity fixture and regression coverage.",

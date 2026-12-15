@@ -1,0 +1,1 @@
+- The focused verification gate now runs its independent static checks concurrently instead of one after another, so focused test slices start sooner.

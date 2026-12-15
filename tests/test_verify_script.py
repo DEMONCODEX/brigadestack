@@ -1,7 +1,9 @@
 import ast
 import os
 import runpy
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -17,14 +19,22 @@ def _fake_tool_dir(tmp_path: Path) -> tuple[Path, Path]:
     tool_dir = tmp_path / "bin"
     tool_dir.mkdir()
     log_path = tmp_path / "tools.log"
+    # One append per invocation, so concurrent fake tools cannot interleave
+    # a single log line with another tool's line.
     stub = """#!/bin/sh
-printf '%s' "$(basename "$0")" >> "$VERIFY_LOG"
-for arg in "$@"; do printf '\\t%s' "$arg" >> "$VERIFY_LOG"; done
-printf '\\n' >> "$VERIFY_LOG"
+line=$(basename "$0")
+for arg in "$@"; do line=$(printf '%s\\t%s' "$line" "$arg"); done
+printf '%s\\n' "$line" >> "$VERIFY_LOG"
 """
     for name in ("ruff", "mypy", "python", "pytest"):
         path = tool_dir / name
-        path.write_text(stub)
+        text = stub
+        if name == "python":
+            # The focused gate launches its runner through "$PY/python", as a
+            # real interpreter would run it. Delegate only that entrypoint so
+            # the other fake python calls stay log-and-succeed stubs.
+            text += f'if [ "$1" = "scripts/verify_focused.py" ]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
+        path.write_text(text)
         path.chmod(0o755)
     return tool_dir, log_path
 
@@ -128,9 +138,192 @@ def test_verify_focused_stops_when_the_module_size_ratchet_fails(tmp_path, monke
         check=False,
         env=os.environ.copy(),
     )
-    assert completed.returncode != 0
+    assert completed.returncode == 1
     pytest_lines = [line for line in log_path.read_text().splitlines() if line.startswith("pytest\t")]
     assert pytest_lines == ["pytest\t-q\ttests/test_module_size_ratchet.py"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Bash verification entrypoint")
+@pytest.mark.parametrize(
+    "tool,code",
+    [("ruff", 7), ("mypy", 3)],
+)
+def test_verify_focused_returns_failing_static_check_code_and_skips_the_slice(tmp_path, monkeypatch, tool, code):
+    tool_dir, log_path = _fake_tool_dir(tmp_path)
+    failing = tool_dir / tool
+    failing.write_text(failing.read_text() + f"exit {code}\n")
+    monkeypatch.setenv("PY", str(tool_dir))
+    monkeypatch.setenv("VERIFY_LOG", str(log_path))
+    completed = subprocess.run(
+        [str(ROOT / "scripts/verify-focused"), "tests/test_verify_script.py"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ.copy(),
+    )
+    # The first failing check in declared order supplies the exit code, and
+    # the selected slice never runs (the ratchet pytest in the wave may).
+    assert completed.returncode == code
+    pytest_lines = [line for line in log_path.read_text().splitlines() if line.startswith("pytest\t")]
+    assert pytest_lines == ["pytest\t-q\ttests/test_module_size_ratchet.py"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Bash verification entrypoint")
+def test_verify_focused_forwards_options_and_separator_verbatim(tmp_path, monkeypatch):
+    tool_dir, log_path = _fake_tool_dir(tmp_path)
+    monkeypatch.setenv("PY", str(tool_dir))
+    monkeypatch.setenv("VERIFY_LOG", str(log_path))
+    selector = "tests/test_verify_script.py::test with spaces"
+    completed = subprocess.run(
+        [str(ROOT / "scripts/verify-focused"), "-x", "--", selector],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ.copy(),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert log_path.read_text().splitlines()[-1] == f"pytest\t-q\t-x\t--\t{selector}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Bash verification entrypoint")
+def test_verify_focused_runs_static_checks_concurrently(tmp_path, monkeypatch):
+    tool_dir, log_path = _fake_tool_dir(tmp_path)
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    log_stub = """#!/bin/sh
+line=$(basename "$0")
+for arg in "$@"; do line=$(printf '%s\\t%s' "$line" "$arg"); done
+printf '%s\\n' "$line" >> "$VERIFY_LOG"
+"""
+    # Each check announces itself, then waits for the other. Serial execution
+    # times out waiting; only an overlapping wave lets both proceed.
+    wait_lines = """: > "$VERIFY_MARKERS/self.started"
+attempt=0
+while [ ! -f "$VERIFY_MARKERS/other.started" ] && [ "$attempt" -lt 100 ]; do
+  sleep 0.05
+  attempt=$((attempt + 1))
+done
+[ -f "$VERIFY_MARKERS/other.started" ] || exit 3
+"""
+    for name, other in (("ruff", "mypy"), ("mypy", "ruff")):
+        stub = tool_dir / name
+        stub.write_text(
+            log_stub
+            + wait_lines.replace("self.started", f"{name}.started").replace("other.started", f"{other}.started")
+        )
+        stub.chmod(0o755)
+    monkeypatch.setenv("PY", str(tool_dir))
+    monkeypatch.setenv("VERIFY_LOG", str(log_path))
+    monkeypatch.setenv("VERIFY_MARKERS", str(markers))
+    completed = subprocess.run(
+        [str(ROOT / "scripts/verify-focused"), "tests/test_verify_script.py"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ.copy(),
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (markers / "ruff.started").exists()
+    assert (markers / "mypy.started").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Bash verification entrypoint")
+def test_verify_focused_replays_static_output_in_declared_order(tmp_path, monkeypatch):
+    tool_dir, log_path = _fake_tool_dir(tmp_path)
+    for name in ("ruff", "mypy", "python", "pytest"):
+        stub = tool_dir / name
+        stub.write_text(
+            stub.read_text()
+            + """printf 'out-%s\\n' "$(basename "$0")"
+"""
+        )
+        stub.chmod(0o755)
+    monkeypatch.setenv("PY", str(tool_dir))
+    monkeypatch.setenv("VERIFY_LOG", str(log_path))
+    completed = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/verify_focused.py"), "tests/test_example.py"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ.copy(),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    labels = [
+        "==> ruff check .",
+        "==> ruff format --check .",
+        "==> mypy",
+        "==> version_sync.py --check",
+        "==> managed_snapshot.py --check",
+        "==> template_profile_snapshot.py --check",
+        "==> shipped_file_history.py --check",
+        "==> pytest tests/test_module_size_ratchet.py",
+    ]
+    positions = [completed.stdout.index(label) for label in labels]
+    assert positions == sorted(positions)
+    assert "out-ruff" in completed.stdout
+    assert "out-mypy" in completed.stdout
+    # Each ruff check gets its own persistent cache directory. Wave log
+    # order is concurrent, so select each line by its subcommand.
+    ruff_lines = [line for line in log_path.read_text().splitlines() if line.startswith("ruff\t")]
+    assert len(ruff_lines) == 2
+    by_subcommand = {line.split("\t")[1]: line for line in ruff_lines}
+    assert "--cache-dir" in by_subcommand["check"] and "verify-focused/check" in by_subcommand["check"]
+    assert "--cache-dir" in by_subcommand["format"] and "verify-focused/format" in by_subcommand["format"]
+    assert by_subcommand["check"].split("\t")[-1] != by_subcommand["format"].split("\t")[-1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Process groups are POSIX")
+def test_verify_focused_cancellation_stops_static_children(tmp_path, monkeypatch):
+    tool_dir, log_path = _fake_tool_dir(tmp_path)
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    ruff = tool_dir / "ruff"
+    ruff.write_text(
+        """#!/bin/sh
+printf '%s\\n' "$$" > "$VERIFY_MARKERS/ruff.pid"
+: > "$VERIFY_MARKERS/ruff.started"
+sleep 30
+"""
+    )
+    ruff.chmod(0o755)
+    monkeypatch.setenv("PY", str(tool_dir))
+    monkeypatch.setenv("VERIFY_LOG", str(log_path))
+    monkeypatch.setenv("VERIFY_MARKERS", str(markers))
+    runner = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts/verify_focused.py"), "tests/test_verify_script.py"],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=os.environ.copy(),
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not (markers / "ruff.started").exists():
+            assert runner.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        runner.send_signal(signal.SIGINT)
+        _stdout, _stderr = runner.communicate(timeout=15)
+        assert runner.returncode == 130
+        child_pid = int((markers / "ruff.pid").read_text().strip())
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.communicate()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fcntl is POSIX")
@@ -396,7 +589,16 @@ def test_verify_scripts_run_the_env_guard_before_linting(script):
 
     guard = '"$PY/python" scripts/verify_env.py'
     assert guard in text
-    assert text.index(guard) < text.index('"$PY/ruff"')
+    if script == "verify":
+        assert text.index(guard) < text.index('"$PY/ruff"')
+    else:
+        # The focused wrapper guards first, then delegates the concurrent
+        # static wave (ruff first among them) to the runner.
+        runner = 'exec "$PY/python" scripts/verify_focused.py'
+        assert runner in text
+        assert text.index(guard) < text.index(runner)
+        runner_text = (ROOT / "scripts/verify_focused.py").read_text()
+        assert '"ruff"' in runner_text
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fcntl is POSIX")

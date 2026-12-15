@@ -94,6 +94,24 @@ policy flags are the same per runner.
   empty and every shard skipped). `ci-gate` is unchanged and does not need this
   job, as before.
 
+### Pull-request allowlist skip and serial isolation
+
+The allowlist keeps known failures from turning a pull request red, but those
+files still ran and still cost wall time. On pull requests only:
+
+- `windows-affected-plan` passes `--skip-allowlisted`, so allowlisted files add
+  no shard weight, and each shard driver also receives `--skip-allowlisted` and
+  leaves them out of its run set. The driver record gains a
+  `skipped_allowlisted` list when anything is skipped; without the flag the
+  record and behavior are unchanged.
+- Every non-PR event and the nightly `windows-observe` run still execute the
+  full allowlist, so removal candidates and the ratchet keep working.
+
+Serial isolation: once a selection needs two or more runners, each serial file
+(`test_runs_serve.py`, `test_aboyeur.py`) gets its own shard and parallel files
+pack into the remaining ones, so five workers no longer sit idle behind a
+serial file. A selection that fits one runner is still one shard.
+
 Balancing uses `scripts/windows_test_weights.json`, mean measured seconds for
 the 156 files that average ten seconds or more, with a default for the rest.
 Serial files count as wall time, parallel files at the measured 5.2 concurrency.
