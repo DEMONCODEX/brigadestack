@@ -20,7 +20,8 @@ pub use planner::{
     Edge, OwnershipRule, Plan, PlanInput, Selection, SelectionSource, normalize_path, plan,
 };
 pub use protocol::{
-    Batch, CoveredRange, EventKind, Meta, NodeEvent, NodeOutcome, TerminalOutcome, parse_batch,
+    Batch, CoveredRange, EventKind, EventsSummary, Meta, NodeEvent, NodeOutcome, TerminalOutcome,
+    parse_batch,
 };
 pub use receipt_index::{Receipt, ReceiptIndex};
 pub use shadow::{ShadowReport, compare};

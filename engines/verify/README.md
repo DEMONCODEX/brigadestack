@@ -1,6 +1,6 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A/1B/1C of epic #3569: a shadow-mode incremental test planner, SQLite
+Phase 1A-1D of epic #3569: a shadow-mode incremental test planner, SQLite
 receipt index, structured per-nodeid JSONL protocol ingestion, shared
 shadow verdict core in Rust, and the Python pytest plugin that emits the
 protocol with dynamic `touched`/`covered` edges, alongside `engines/hub/` and
@@ -107,14 +107,46 @@ crate exists to produce.
   run's rootpath), so a recovered failure is `fail` (retry 0) then `pass`
   (retry 1) in one merged stream the Rust aggregator folds into a recorded
   recovery. Legacy `--nodeid-events-out` behavior is unchanged when the
-  new flag is absent. No workflow job runs it yet: wiring a nightly
-  shadow-observe job is the follow-up below, and per-test tracing stays
-  off the PR critical path until that job measures its cost on the full
-  suite.
+  new flag is absent. Per-test tracing stays off the PR critical path:
+  the only workflow that enables it is the scheduled nightly shadow job
+  below, which measures its cost on the full suite.
 - **End-to-end coverage**: `tests/test_brigade_verify_plugin.py` (plugin
   run, xdist merge, CI forwarding, retry lineage) and Rust
   `engines/verify/tests/phase1c.rs` (real pytest subprocess, then
   `edges`/`plan --dynamic`/`evaluate` over its output).
+
+## What Phase 1D adds
+
+- **Nightly shadow measurement**
+  (`.github/workflows/verify-shadow-nightly.yml`, scheduled and manual
+  dispatch only, never on PRs): six shards run the full suite with
+  `ci_pytest_shard.py --verify-events-out` (no coverage flags; the
+  plugin tracer must not fight pytest-cov) and upload per-shard event
+  artifacts. A report job builds `brigade-verify`, merges the events,
+  and runs `edges`, `summarize`, `plan --dynamic`, `shadow`, and
+  `evaluate` for the `HEAD^1..HEAD` change against ground-truth
+  failures from the same evidence. CLI exit codes (escape, fail
+  verdict, indeterminate) are recorded as data; nothing in this
+  workflow blocks or gates anything.
+- **`summarize` subcommand**: prints final per-nodeid outcomes
+  (terminal/passed/failed/error/skipped/conflicted/recovered lists)
+  after the same retry fold `evaluate` uses, so nightly reporting
+  derives its known-nodeid and ground-truth failure lists from the
+  engine instead of re-implementing the fold in Python. A conflicted
+  nodeid whose deterministic outcome is fail/error stays in the
+  failure list.
+- **Report helper** (`scripts/ci_verify_shadow_report.py`): `prepare`
+  writes the known/ground-truth/legacy nodeid lists (legacy expanded
+  from the `ci_test_selection.py` file-level plan), and `report` joins
+  edges, plan, evaluate, shadow, and the recorded exit codes into
+  `verify-shadow-report.json` plus a step summary. Verdict agreement
+  is `pass` exactly when ground-truth failures are empty;
+  `indeterminate` verdicts count separately, never as agreement.
+  Incomplete evidence is recorded as `status: incomplete`, and the
+  helper never fails the workflow. The uploaded `verify-shadow-report`
+  artifact (30-day retention) is the measurement record: each complete
+  nightly run is one day toward the 7-day verdict-agreement gate and
+  the 14-day escape-rate gate.
 
 ## CLI
 
@@ -138,6 +170,10 @@ brigade-verify receipt --db .brigade/verify/receipts.db get --id plan-1
 brigade-verify receipt --db .brigade/verify/receipts.db list --head <sha>
 
 brigade-verify edges --events run-events.jsonl > dynamic-edges.json
+
+brigade-verify summarize --events run-events.jsonl
+  # final terminal/passed/failed/error/skipped/conflicted nodeids;
+  # the nightly job derives known.txt and ground-truth.txt from this
 
 brigade-verify evaluate <same plan flags> \
   --events run-events.jsonl \
@@ -169,24 +205,23 @@ and resolvable `..`) before any comparison, on both the changed side and
 the edge side. Inputs must be repo-relative: absolute paths are kept
 absolute by normalization and will not match repo-relative edges.
 
-## What remains after Phase 1C
+## What remains after Phase 1D
 
-- Daemon (`brigade-verify serve`) with stat-cached snapshot (RFC Phase 1/4).
-- Wiring `edges`/`evaluate` into nightly CI (the plugin plus a nightly
-  shadow-observe job running `ci_pytest_shard.py --verify-events-out`, then
-  `brigade-verify edges`/`evaluate` over the merged artifacts) so escape
-  rates and shadow verdict agreement are measured over consecutive days
-  (RFC Phase 1 exit gate: 100% agreement on non-indeterminate cases over
-  7 days; Phase 2 gate: escape rate over 14 consecutive days). Legacy
+- Daemon (`brigade-verify serve`) with stat-cached snapshot (RFC Phase 1/4,
+  Phase 1E).
+- Letting the nightly measurement clocks run: 7 consecutive complete
+  nightly reports for the Phase 1 verdict-agreement gate (100% agreement
+  on non-indeterminate cases, every disagreement triaged on the epic),
+  then 14 consecutive days for the Phase 2 escape-rate gate. Legacy
   selectors keep deciding until those gates pass.
 - Hermetic snapshot execution and Verifier Principal signing (RFC Phase 2).
 - Per-nodeid CAS result cache and changed-line/mutation/quarantine signals
   (RFC Phase 3).
-- Wiring shadow runs into nightly CI so escape rates are measured over
-  14 consecutive days, then retiring the five legacy selectors (RFC
-  Phase 2 exit gate). This slice adds path-filtered `verify-engine-*` CI
-  jobs (MSRV check, build/test on Linux, test on Windows) to `.github/workflows/ci.yml`;
-  nightly shadow measurement is the follow-up.
+- Retiring the five legacy selectors after the escape-rate gate passes
+  (post-gate Phase 1F). This slice adds path-filtered `verify-engine-*` CI
+  jobs (MSRV check, build/test on Linux, test on Windows) to `.github/workflows/ci.yml`
+  and the scheduled-only `verify-shadow-nightly` workflow; neither
+  retires a selector.
 - A per-nodeid static-edge exporter in `engines/code-graph` would remove
   the file-part mapping approximation used for its `affected` report.
 

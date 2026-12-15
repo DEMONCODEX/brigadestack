@@ -1,4 +1,4 @@
-//! `brigade-verify` CLI (Phase 1A/1B, shadow mode).
+//! `brigade-verify` CLI (Phase 1A-1D, shadow mode).
 //!
 //! Subcommands:
 //! - `plan`: print the incremental plan (dynamic + static + ownership union).
@@ -6,6 +6,8 @@
 //!   truth failures from a full/nightly run; reports escape rates.
 //! - `edges`: ingest per-nodeid JSONL events and print the dynamic edges
 //!   they support (the format `plan --dynamic` consumes).
+//! - `summarize`: print final per-nodeid outcomes (the ground-truth
+//!   failure and known-nodeid lists nightly shadow reporting consumes).
 //! - `evaluate`: run the shared shadow verdict core over JSONL evidence
 //!   against a plan; optionally store the verdict plus edges as a receipt.
 //! - `receipt`: put/get/list receipts in the SQLite index.
@@ -31,7 +33,7 @@ use brigade_verify_engine::{compare, evaluate, parse_batch, plan};
 #[command(
     name = "brigade-verify",
     version,
-    about = "Brigade verify engine (Phase 1A/1B shadow planner and evaluator)"
+    about = "Brigade verify engine (Phase 1A-1D shadow planner and evaluator)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -46,6 +48,12 @@ enum Command {
     Shadow(ShadowArgs),
     /// Ingest per-nodeid JSONL events and print their dynamic edges as JSON.
     Edges(EventsArgs),
+    /// Ingest per-nodeid JSONL events and print final outcomes as JSON:
+    /// terminal/passed/failed/error/skipped/conflicted nodeids after the
+    /// same retry fold `evaluate` uses. Nightly shadow reporting derives
+    /// its known-nodeid and ground-truth failure lists from this, so the
+    /// fold lives in one place.
+    Summarize(EventsArgs),
     /// Evaluate JSONL evidence against the plan (shadow verdict core;
     /// shadow only, not a gate - the Python gate still decides).
     /// Exit codes: 0 pass, 4 fail, 5 indeterminate.
@@ -346,6 +354,10 @@ fn main() -> Result<()> {
         Command::Edges(args) => {
             let batch = read_events(&args.events)?;
             println!("{}", serde_json::to_string_pretty(&batch.dynamic_edges())?);
+        }
+        Command::Summarize(args) => {
+            let batch = read_events(&args.events)?;
+            println!("{}", serde_json::to_string_pretty(&batch.summarize())?);
         }
         Command::Evaluate(args) => {
             let input = build_input(&args.plan)?;

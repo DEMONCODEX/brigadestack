@@ -1,0 +1,271 @@
+"""Phase 1D: nightly verify shadow report helper (scripts/ci_verify_shadow_report.py).
+
+The helper never re-aggregates events (the Rust engine owns the fold);
+it derives the plain-text CLI inputs from the summarize JSON and joins
+the nightly artifacts into one report. These tests pin the prepare
+lists, the verdict-agreement rule, and the never-fail contract.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts.ci_verify_shadow_report import build_report, legacy_selected_files, main, prepare  # noqa: E402
+
+SUMMARY = {
+    "terminal_nodeids": [
+        "tests/test_a.py::test_x",
+        "tests/test_a.py::test_y",
+        "tests/test_b.py::TestThing::test_z",
+        "tests/test_b.py::test_skip",
+    ],
+    "passed_nodeids": ["tests/test_a.py::test_x", "tests/test_b.py::TestThing::test_z"],
+    "failed_nodeids": ["tests/test_a.py::test_y"],
+    "error_nodeids": [],
+    "skipped_nodeids": ["tests/test_b.py::test_skip"],
+    "conflicted_nodeids": [],
+    "recovered_on_retry_nodeids": [],
+}
+
+LEGACY_PLAN = {
+    "mode": "selective",
+    "test_files_total": 2,
+    "selected": {"tests/test_a.py": ["imports"], "tests/test_c.py": ["changed"]},
+}
+
+
+def _report(tmp_path, *, summary=None, verdict="fail", shadow=None, codes=None, errors=None):
+    return build_report(
+        events_summary=SUMMARY if summary is None else summary,
+        edges=[{"nodeid": "tests/test_a.py::test_x", "touched": ["src/foo.py"]}],
+        plan={
+            "changed_files": ["src/foo.py"],
+            "selected": [{"nodeid": "tests/test_a.py::test_x"}],
+        },
+        evaluate={"verdict": verdict, "selected_count": 1, "failed_nodeids": ["x"]},
+        shadow=shadow
+        if shadow is not None
+        else {
+            "planned_count": 1,
+            "legacy_count": 2,
+            "ground_truth_failed_count": 1,
+            "escape_rate": 0.0,
+            "legacy_escape_rate": 0.0,
+            "escapes": [],
+            "legacy_escapes": [],
+        },
+        legacy_plan=LEGACY_PLAN,
+        codes=codes if codes is not None else {"evaluate": "4", "shadow": "0"},
+        shards_expected=6,
+        shards_found=6,
+        observe_result="success",
+        input_errors=errors or [],
+    )
+
+
+def test_prepare_writes_known_ground_truth_and_legacy_lists(tmp_path):
+    record = prepare(SUMMARY, LEGACY_PLAN, tmp_path)
+
+    assert (tmp_path / "known.txt").read_text().splitlines() == SUMMARY["terminal_nodeids"]
+    assert (tmp_path / "ground-truth.txt").read_text().splitlines() == ["tests/test_a.py::test_y"]
+    # Legacy selection is file-level: nodeids in selected files only.
+    assert (tmp_path / "legacy.txt").read_text().splitlines() == [
+        "tests/test_a.py::test_x",
+        "tests/test_a.py::test_y",
+    ]
+    assert record["known_count"] == 4
+    assert record["ground_truth_count"] == 1
+    assert record["legacy_count"] == 2
+    assert json.loads((tmp_path / "prepare.json").read_text())["legacy_mode"] == "selective"
+
+
+def test_prepare_full_legacy_plan_selects_every_known_nodeid(tmp_path):
+    full = {"mode": "full", "selected": {"tests/test_a.py": ["full"], "tests/test_b.py": ["full"]}}
+    prepare(SUMMARY, full, tmp_path)
+    assert (tmp_path / "legacy.txt").read_text().splitlines() == SUMMARY["terminal_nodeids"]
+
+
+def test_prepare_empty_summary_writes_empty_lists(tmp_path):
+    record = prepare({}, {}, tmp_path)
+    assert record["known_count"] == 0
+    assert (tmp_path / "known.txt").read_text() == ""
+    assert (tmp_path / "ground-truth.txt").read_text() == ""
+
+
+def test_legacy_selected_files_accepts_dict_and_list_shapes():
+    assert legacy_selected_files({"selected": {"a.py": ["x"]}}) == {"a.py"}
+    assert legacy_selected_files({"selected": ["a.py", "b.py"]}) == {"a.py", "b.py"}
+    assert legacy_selected_files({}) == set()
+    assert legacy_selected_files({"selected": 3}) == set()
+
+
+def test_report_agreement_pass_only_when_no_ground_truth_failures(tmp_path):
+    report = _report(tmp_path)
+    assert report["status"] == "ok"
+    # Verdict fail with one ground-truth failure agrees.
+    assert report["agreement"] == {
+        "verdict": "fail",
+        "ground_truth_failed_count": 1,
+        "result": "agree",
+    }
+    assert report["events"]["failed_nodeids"] == ["tests/test_a.py::test_y"]
+    assert report["shadow"]["escape_rate"] == 0.0
+
+    clean = dict(SUMMARY, failed_nodeids=[])
+    report = _report(tmp_path, summary=clean, verdict="pass")
+    assert report["agreement"]["result"] == "agree"
+
+    # A pass while ground truth failed is a disagreement, never hidden.
+    report = _report(tmp_path, verdict="pass")
+    assert report["agreement"]["result"] == "disagree"
+
+    # Indeterminate is its own bucket, never counted as agreement.
+    report = _report(tmp_path, verdict="indeterminate")
+    assert report["agreement"]["result"] == "indeterminate"
+
+
+def test_report_marks_missing_shards_and_inputs_incomplete(tmp_path):
+    report = _report(tmp_path, errors=["evaluate missing"])
+    assert report["status"] == "incomplete"
+    assert "evaluate missing" in report["errors"]
+
+    report = build_report(
+        events_summary=SUMMARY,
+        edges=[],
+        plan={},
+        evaluate={},
+        shadow={},
+        legacy_plan={},
+        codes={},
+        shards_expected=6,
+        shards_found=4,
+        observe_result="failure",
+        input_errors=[],
+    )
+    assert report["status"] == "incomplete"
+    assert any("expected 6 shard" in error for error in report["errors"])
+    assert report["shadow"] is None
+
+
+def test_report_escapes_come_from_the_rust_shadow_report(tmp_path):
+    shadow = {
+        "planned_count": 3,
+        "legacy_count": 9,
+        "ground_truth_failed_count": 2,
+        "escape_rate": 0.5,
+        "legacy_escape_rate": 0.0,
+        "escapes": ["tests/test_a.py::test_y"],
+        "legacy_escapes": [],
+    }
+    report = _report(tmp_path, shadow=shadow)
+    assert report["shadow"]["escapes"] == ["tests/test_a.py::test_y"]
+    assert report["shadow"]["escape_rate"] == 0.5
+    assert report["shadow"]["legacy_escape_rate"] == 0.0
+    assert report["codes"] == {"evaluate": "4", "shadow": "0"}
+
+
+def _write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+def test_main_report_never_fails_on_garbage_inputs(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    out = tmp_path / "verify-shadow-out"
+    out.mkdir()
+    (out / "events-summary.json").write_text("{not json", encoding="utf-8")
+    (out / "dynamic-edges.json").write_text("[]", encoding="utf-8")
+    (out / "plan.json").write_text("{}", encoding="utf-8")
+    (out / "evaluate.json").write_text("{}", encoding="utf-8")
+    (out / "shadow.json").write_text("{}", encoding="utf-8")
+    (out / "codes.txt").write_text("shards_found=0\nevaluate=missing\n", encoding="utf-8")
+
+    rc = main(
+        [
+            "report",
+            "--events-summary",
+            str(out / "events-summary.json"),
+            "--edges",
+            str(out / "dynamic-edges.json"),
+            "--plan",
+            str(out / "plan.json"),
+            "--evaluate",
+            str(out / "evaluate.json"),
+            "--shadow",
+            str(out / "shadow.json"),
+            "--codes",
+            str(out / "codes.txt"),
+            "--shards-found",
+            "0",
+            "--output",
+            str(out / "verify-shadow-report.json"),
+        ]
+    )
+
+    assert rc == 0
+    report = json.loads((out / "verify-shadow-report.json").read_text())
+    assert report["status"] == "incomplete"
+    assert report["errors"]
+    assert "verify nightly shadow" in (tmp_path / "summary.md").read_text()
+
+
+def test_main_prepare_and_report_round_trip(tmp_path):
+    out = tmp_path / "verify-shadow-out"
+    _write_json(out / "events-summary.json", SUMMARY)
+    _write_json(out / "legacy-plan.json", LEGACY_PLAN)
+    _write_json(
+        out / "dynamic-edges.json",
+        [{"nodeid": "tests/test_a.py::test_x", "touched": ["src/foo.py"]}],
+    )
+    _write_json(out / "plan.json", {"changed_files": ["src/foo.py"], "selected": []})
+    _write_json(out / "evaluate.json", {"verdict": "fail", "selected_count": 0})
+    _write_json(out / "shadow.json", {"planned_count": 0, "legacy_count": 2})
+    (out / "codes.txt").write_text("shards_found=6\nshadow=0\n", encoding="utf-8")
+
+    assert (
+        main(
+            [
+                "prepare",
+                "--events-summary",
+                str(out / "events-summary.json"),
+                "--legacy-plan",
+                str(out / "legacy-plan.json"),
+                "--out-dir",
+                str(out),
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "report",
+                "--events-summary",
+                str(out / "events-summary.json"),
+                "--edges",
+                str(out / "dynamic-edges.json"),
+                "--plan",
+                str(out / "plan.json"),
+                "--evaluate",
+                str(out / "evaluate.json"),
+                "--shadow",
+                str(out / "shadow.json"),
+                "--legacy-plan",
+                str(out / "legacy-plan.json"),
+                "--codes",
+                str(out / "codes.txt"),
+                "--shards-found",
+                "6",
+                "--output",
+                str(out / "verify-shadow-report.json"),
+            ]
+        )
+        == 0
+    )
+    report = json.loads((out / "verify-shadow-report.json").read_text())
+    assert report["status"] == "ok"
+    assert report["agreement"]["result"] == "agree"

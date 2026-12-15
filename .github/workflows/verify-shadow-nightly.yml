@@ -1,0 +1,160 @@
+name: verify-shadow-nightly
+
+# Phase 1D of #3569: nightly shadow measurement of the Rust verify engine.
+# The full Python suite runs once per shard with the RFC 3.3 plugin
+# (scripts/brigade_verify_plugin.py via ci_pytest_shard.py
+# --verify-events-out), then brigade-verify edges/summarize/plan/shadow/
+# evaluate are measured against that evidence. Scheduled and manual only:
+# no PR or push trigger, per-test tracing stays off the PR critical path,
+# and nothing here is in any required gate. Every run with a complete
+# report is one measurement day toward the RFC Phase 1 verdict-agreement
+# gate (7 days) and the Phase 2 escape-rate gate (14 days); legacy
+# selectors keep deciding until those gates pass.
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-shadow-nightly-main
+  cancel-in-progress: false
+
+jobs:
+  verify-observe:
+    name: verify observe (shard ${{ matrix.shard }})
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up supported Node for npm launcher tests
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22.15.0"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install with connector extra
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,connector]"
+      # The plugin's sys.settrace capture must not run alongside
+      # pytest-cov, so this shard command carries no coverage flags.
+      # A failing shard still uploads its events; the outcome is
+      # recorded by the report job, not hidden and not blocking.
+      - name: Observe full suite with verify events
+        id: observe
+        continue-on-error: true
+        run: python scripts/ci_pytest_shard.py --verify-events-out verify-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
+      - name: Upload verify events
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-events-${{ matrix.shard }}
+          path: verify-events-${{ matrix.shard }}.jsonl
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
+
+  verify-report:
+    name: verify shadow report
+    needs: verify-observe
+    if: ${{ always() && needs.verify-observe.result != 'skipped' && needs.verify-observe.result != 'cancelled' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/verify
+      - name: Build brigade-verify (release)
+        working-directory: engines/verify
+        run: cargo build --release --locked
+      - name: Download shard verify events
+        continue-on-error: true
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: verify-events-*
+          path: verify-events-in
+          merge-multiple: true
+      # Shadow measurement only: plan/shadow/evaluate exit codes
+      # (shadow escape, fail verdict, indeterminate) are recorded in
+      # codes.txt and joined into the report; they never fail this job.
+      - name: Measure shadow verdict and escapes
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          OBSERVE_RESULT: ${{ needs.verify-observe.result }}
+        run: |
+          set +e
+          mkdir -p verify-shadow-out
+          BIN="$PWD/engines/verify/target/release/brigade-verify"
+          shopt -s nullglob
+          files=(verify-events-in/*.jsonl)
+          printf 'shards_found=%s\n' "${#files[@]}" > verify-shadow-out/codes.txt
+          git diff --name-only HEAD^1 HEAD > verify-shadow-out/changed.txt
+          printf 'changed=%s\n' "$?" >> verify-shadow-out/codes.txt
+          python3 scripts/ci_test_selection.py --base HEAD^1 --head HEAD --output verify-shadow-out/legacy-plan.json
+          printf 'legacy_plan=%s\n' "$?" >> verify-shadow-out/codes.txt
+          event_args=()
+          if [ "${#files[@]}" -gt 0 ]; then
+            for f in "${files[@]}"; do event_args+=(--events "$f"); done
+            "$BIN" edges "${event_args[@]}" > verify-shadow-out/dynamic-edges.json
+            printf 'edges=%s\n' "$?" >> verify-shadow-out/codes.txt
+            "$BIN" summarize "${event_args[@]}" > verify-shadow-out/events-summary.json
+            printf 'summarize=%s\n' "$?" >> verify-shadow-out/codes.txt
+          else
+            printf 'edges=missing\n' >> verify-shadow-out/codes.txt
+            printf 'summarize=missing\n' >> verify-shadow-out/codes.txt
+          fi
+          python3 scripts/ci_verify_shadow_report.py prepare --events-summary verify-shadow-out/events-summary.json --legacy-plan verify-shadow-out/legacy-plan.json --out-dir verify-shadow-out
+          printf 'prepare=%s\n' "$?" >> verify-shadow-out/codes.txt
+          "$BIN" plan --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt > verify-shadow-out/plan.json
+          printf 'plan=%s\n' "$?" >> verify-shadow-out/codes.txt
+          if [ "${#files[@]}" -gt 0 ]; then
+            "$BIN" evaluate --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt "${event_args[@]}" > verify-shadow-out/evaluate.json
+            printf 'evaluate=%s\n' "$?" >> verify-shadow-out/codes.txt
+          else
+            printf 'evaluate=missing\n' >> verify-shadow-out/codes.txt
+          fi
+          "$BIN" shadow --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt --legacy verify-shadow-out/legacy.txt --ground-truth verify-shadow-out/ground-truth.txt > verify-shadow-out/shadow.json
+          printf 'shadow=%s\n' "$?" >> verify-shadow-out/codes.txt
+          shards_found=$(sed -n 's/^shards_found=//p' verify-shadow-out/codes.txt | head -n 1)
+          python3 scripts/ci_verify_shadow_report.py report --events-summary verify-shadow-out/events-summary.json --edges verify-shadow-out/dynamic-edges.json --plan verify-shadow-out/plan.json --evaluate verify-shadow-out/evaluate.json --shadow verify-shadow-out/shadow.json --legacy-plan verify-shadow-out/legacy-plan.json --codes verify-shadow-out/codes.txt --shards-expected 6 --shards-found "${shards_found:-0}" --observe-result "$OBSERVE_RESULT" --output verify-shadow-out/verify-shadow-report.json
+          printf 'report=%s\n' "$?" >> verify-shadow-out/codes.txt
+      - name: Upload shadow report
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-shadow-report
+          path: verify-shadow-out
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30

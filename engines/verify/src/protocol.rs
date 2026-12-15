@@ -136,7 +136,62 @@ pub struct NodeOutcome {
     pub covered: Vec<CoveredRange>,
 }
 
+/// Final-outcome summary of one merged batch, for nightly shadow
+/// reporting (Phase 1D). Built from [`Batch::aggregate`], so the fold
+/// (highest retry wins, same-retry conflicts flagged) is the same one
+/// `evaluate` uses and this summary cannot drift from it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EventsSummary {
+    /// Every nodeid with a terminal outcome, sorted.
+    pub terminal_nodeids: Vec<String>,
+    pub passed_nodeids: Vec<String>,
+    /// Final fail or error nodeids. A conflicted nodeid whose
+    /// deterministic outcome is fail/error is included: for ground
+    /// truth purposes it may have failed, so leaving it out would
+    /// silently shrink the escape denominator.
+    pub failed_nodeids: Vec<String>,
+    pub error_nodeids: Vec<String>,
+    pub skipped_nodeids: Vec<String>,
+    pub conflicted_nodeids: Vec<String>,
+    pub recovered_on_retry_nodeids: Vec<String>,
+}
+
 impl Batch {
+    /// Summarize final outcomes from [`Batch::aggregate`].
+    pub fn summarize(&self) -> EventsSummary {
+        let agg = self.aggregate();
+        let mut summary = EventsSummary {
+            terminal_nodeids: Vec::new(),
+            passed_nodeids: Vec::new(),
+            failed_nodeids: Vec::new(),
+            error_nodeids: Vec::new(),
+            skipped_nodeids: Vec::new(),
+            conflicted_nodeids: Vec::new(),
+            recovered_on_retry_nodeids: Vec::new(),
+        };
+        for (nodeid, outcome) in &agg {
+            summary.terminal_nodeids.push(nodeid.clone());
+            if outcome.conflict {
+                summary.conflicted_nodeids.push(nodeid.clone());
+            }
+            if outcome.recovered_on_retry && outcome.outcome == TerminalOutcome::Pass {
+                summary.recovered_on_retry_nodeids.push(nodeid.clone());
+            }
+            match outcome.outcome {
+                TerminalOutcome::Pass => summary.passed_nodeids.push(nodeid.clone()),
+                TerminalOutcome::Fail => {
+                    summary.failed_nodeids.push(nodeid.clone());
+                }
+                TerminalOutcome::Error => {
+                    summary.failed_nodeids.push(nodeid.clone());
+                    summary.error_nodeids.push(nodeid.clone());
+                }
+                TerminalOutcome::Skip => summary.skipped_nodeids.push(nodeid.clone()),
+            }
+        }
+        summary
+    }
+
     /// Fold the stream into final outcomes, keyed by nodeid (sorted).
     pub fn aggregate(&self) -> BTreeMap<String, NodeOutcome> {
         struct Acc {
@@ -754,6 +809,36 @@ mod tests {
         let edges = b.dynamic_edges();
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].touched, vec!["src/a.py"]);
+    }
+
+    #[test]
+    fn summarize_folds_retry_lineage_and_keeps_conflicts_visible() {
+        let text = concat!(
+            "{\"event\":\"fail\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":1}\n",
+            "{\"event\":\"error\",\"nodeid\":\"b\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"c\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"fail\",\"nodeid\":\"c\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"skip\",\"nodeid\":\"d\",\"reason\":\"no db\"}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"e\",\"duration_s\":1,\"retry\":0}\n",
+        );
+        let s = parse_batch(text, "f.jsonl").unwrap().summarize();
+        assert_eq!(s.terminal_nodeids, vec!["a", "b", "c", "d", "e"]);
+        assert_eq!(s.passed_nodeids, vec!["a", "e"]);
+        assert_eq!(s.recovered_on_retry_nodeids, vec!["a"]);
+        // b is a plain error; c is conflicted and its deterministic
+        // outcome is fail, so it stays in the ground-truth failures.
+        assert_eq!(s.failed_nodeids, vec!["b", "c"]);
+        assert_eq!(s.error_nodeids, vec!["b"]);
+        assert_eq!(s.skipped_nodeids, vec!["d"]);
+        assert_eq!(s.conflicted_nodeids, vec!["c"]);
+    }
+
+    #[test]
+    fn summarize_empty_batch_is_all_empty() {
+        let s = parse_batch("", "f.jsonl").unwrap().summarize();
+        assert!(s.terminal_nodeids.is_empty());
+        assert!(s.failed_nodeids.is_empty());
     }
 
     #[test]
