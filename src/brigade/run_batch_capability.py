@@ -61,8 +61,6 @@ def _seat_error(
     from .aboyeur import artifacts, orchestrator
 
     error = artifacts._direct_worker_error(agent.name, roster, read_only=read_only)
-    if error is None and read_only:
-        error = roster_mod.read_only_cloud_mutation_error(agent)
     if error is None:
         error = read_only_enforcement_error(str(task["task_id"]), agent, roster, read_only=read_only)
     if error is None and snapshot is not None:

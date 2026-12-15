@@ -117,7 +117,7 @@ Both `brigade center activity` and `brigade center reviews` accept non-negative 
 
 The Agent Activity dashboard is visual-first: machine cards (one per configured host, plus cloud) group agent tiles, with the spreadsheet table retained as a secondary section. Completed items older than `completed_window_seconds` (configurable in the sources file, default 3600) collapse behind a per-card expander. The Cloud card is fed by the local cloud dispatch registry (`brigade run cloud status`); when empty it shows the #890 placeholder, and when the registry has entries it renders real cloud rows.
 
-Use `brigade run cloud launch` to start Cursor Cloud work from a bounded private `--prompt-file`. Credentials come from the existing environment (`CURSOR_API_KEY` / `CURSOR_CLOUD_API_KEY` / `BG_AGENT_API_KEY`) and are never CLI arguments. A missing key or unreadable prompt file makes no provider call. On a successful hub bind the command registers provider IDs, the prompt hash, the expected artifact, and the private lease holder used later by `sync`; launch JSON and `LaunchResult` never include that holder or the prompt text. `autoCreatePR` stays off unless `--auto-create-pr` is passed. Use `brigade run cloud register` / `adopt` to record dispatches that were started outside this command. Codex Cloud register-on-dispatch is automatic from `codex-cloud` seats. Cursor Cloud uses the Agents API v1: `POST /v1/agents` accepts a client-supplied `agentId` in `bc-<uuid>` form for idempotent create; the adapter generates one per launch and sends it with `{"agentId": ..., "prompt": {"text": ...}, "repos": [{"url": ...}], "autoCreatePR": ...}`. `repos[].url` must be an absolute `https://github.com/owner/repo` URL; `owner/repo` is normalized and unsafe/non-GitHub strings are rejected before hub admission or provider mutation. The response is `{"agent": {"id", "latestRunId", ...}, "run": {"id", "status", ...}}`; both identifiers are bound to the local lease. A provider HTTP 4xx/5xx releases the unbound lease as `submit-failed`; a transport timeout, `OSError`, `TimeoutError`, or malformed/oversized response after POST is ambiguous, so the lease is held and the result reports `uncertain` with the client `agentId` preserved for later adoption. `GET /v1/agents` returns `items`. Run active states are `CREATING`/`RUNNING`; terminal states are `FINISHED`/`ERROR`/`CANCELLED`/`EXPIRED`. Cursor cloud remains an unwired source until a `CURSOR_API_KEY` / `CURSOR_CLOUD_API_KEY` / `BG_AGENT_API_KEY` exists, and when wired the status payload includes sanitized Cursor inventory keyed by agent id. Claude Cloud launch is disabled-by-policy. Local Claude inventory is not merged into cloud provider_tasks or Cloud Workers, and absolute `cwd` paths stay out of hub/dashboard payloads. Claude Cloud remains untracked/disabled until a structured bindable provider surface exists. `brigade run cloud status --json` joins the registry against best-effort provider state and GitHub branch/PR ground truth. `brigade run cloud sync` reads hub leases from the fleet client when a hub is configured and releases matching terminal leases; when no hub is reachable it stays purely observational and does not invent Needs You rows. `brigade run cloud sweep` writes a receipted report only. Nothing is deleted automatically. Stale READY entries (threshold `stale_ready_hours`, default 6) surface in `brigade work brief`.
+Use `brigade run cloud launch` to start Cursor Cloud work from a bounded private `--prompt-file`. Credentials come from the existing environment (`CURSOR_API_KEY` / `CURSOR_CLOUD_API_KEY` / `BG_AGENT_API_KEY`) and are never CLI arguments. A missing key or unreadable prompt file makes no provider call. On a successful hub bind the command registers provider IDs, the prompt hash, the expected artifact, and the private lease holder used later by `sync`; launch JSON and `LaunchResult` never include that holder or the prompt text. `autoCreatePR` stays off unless `--auto-create-pr` is passed. Use `brigade run cloud register` / `adopt` to record dispatches that were started outside this command. Cursor Cloud uses the Agents API v1: `POST /v1/agents` accepts a client-supplied `agentId` in `bc-<uuid>` form for idempotent create; the adapter generates one per launch and sends it with `{"agentId": ..., "prompt": {"text": ...}, "repos": [{"url": ...}], "autoCreatePR": ...}`. `repos[].url` must be an absolute `https://github.com/owner/repo` URL; `owner/repo` is normalized and unsafe/non-GitHub strings are rejected before hub admission or provider mutation. The response is `{"agent": {"id", "latestRunId", ...}, "run": {"id", "status", ...}}`; both identifiers are bound to the local lease. A provider HTTP 4xx/5xx releases the unbound lease as `submit-failed`; a transport timeout, `OSError`, `TimeoutError`, or malformed/oversized response after POST is ambiguous, so the lease is held and the result reports `uncertain` with the client `agentId` preserved for later adoption. `GET /v1/agents` returns `items`. Run active states are `CREATING`/`RUNNING`; terminal states are `FINISHED`/`ERROR`/`CANCELLED`/`EXPIRED`. Cursor cloud remains an unwired source until a `CURSOR_API_KEY` / `CURSOR_CLOUD_API_KEY` / `BG_AGENT_API_KEY` exists, and when wired the status payload includes sanitized Cursor inventory keyed by agent id. Claude Cloud launch is disabled-by-policy. Local Claude inventory is not merged into cloud provider_tasks or Cloud Workers, and absolute `cwd` paths stay out of hub/dashboard payloads. Claude Cloud remains untracked/disabled until a structured bindable provider surface exists. `brigade run cloud status --json` joins the registry against best-effort provider state and GitHub branch/PR ground truth. `brigade run cloud sync` reads hub leases from the fleet client when a hub is configured and releases matching terminal leases; when no hub is reachable it stays purely observational and does not invent Needs You rows. `brigade run cloud sweep` writes a receipted report only. Nothing is deleted automatically. Stale READY entries (threshold `stale_ready_hours`, default 6) surface in `brigade work brief`.
 
 ### Node-local GitHub reads
 
@@ -886,97 +886,15 @@ The `cli` values are adapters for installed command-line tools:
 `codex`, `claude`, `opencode`, `antigravity`, `pi`, `cursor`, `aider`, `goose`,
 `continue`, `copilot`, `qwen`, `kimi`, `adal`, `openhands`, `grok`, `amp`, `crush`,
 `oracle`, and `ollama:<model>`. BrigadeStack shells out to those tools and keeps no provider keys.
-OpenAI is retiring the legacy Codex Cloud CLI lane ([upstream change](https://github.com/openai/codex/pull/65173)). BrigadeStack checks the installed CLI's help before launch. A missing CLI or one without the legacy command reports `Codex Cloud lane unavailable` with reason `codex-cloud-unavailable`. Other providers remain visible in status, sync, and Work Brief. Supported Codex Cloud dispatches still register automatically.
+The legacy Codex Cloud lane has been removed. `codex-cloud` roster seats,
+`brigade run cloud setup`, `brigade run cloud land`, and the
+`--codex-leases-only` sync mode no longer exist, and `brigade run cloud launch`,
+`register`, and `adopt` no longer accept `--provider codex-cloud`. Historical
+`codex-cloud` registry rows remain readable in `cloud status` output, but no
+new Codex Cloud tasks can be submitted or collected. Local `codex` seats,
+including the app-server transport, are unaffected.
 
-For existing installations that still expose the legacy commands, a `codex-cloud:<env-id>` seat submits the task to Codex Cloud with `codex cloud exec`, polls `codex cloud status` until the task reaches a terminal state (bounded by the seat timeout), and returns the final status plus the unified diff as the worker text. The diff is never applied to the local tree. When a fleet hub is configured, BrigadeStack admits the task before `exec`, using the hub's `codex` provider policy and a prompt-hash lease label. An uncertain submit or provider state leaves the lease in place for later inspection. Local tracking remains `codex-cloud`, and its bounded `codex cloud list --json` observation stores only task id, state, and environment id. `codex cloud list --json` omits environment ids. Copy the id from the Codex Cloud workspace UI, not from task JSON. Prefer a local setup surface over putting that id in a roster:
-
-```bash
-export CODEX_CLOUD_ENV='<env-id>'
-brigade run cloud setup --provider codex-cloud --env-var CODEX_CLOUD_ENV --target .
-brigade run cloud doctor --provider codex-cloud --target . --json
-brigade run cloud canary --provider codex-cloud --target . --json
-```
-
-To collect a finished, registered task, run the following from the repository
-checkout that has the registry and authenticated Codex and GitHub tools. The
-polling worker can already have exited.
-
-```bash
-brigade run cloud land --provider codex-cloud --task-id task_example
-```
-
-Landing fetches the pinned diff, applies it in an isolated worktree, and opens
-a pull request for review. Add `--issue 123` to reference an issue and
-`--closes` to request closing it on merge. A retry reuses the recorded landing
-branch and keeps the issue reference or close-on-merge request. Regular `cloud status` and
-`cloud sync` print the landing command for finished Codex tasks awaiting
-collection. In JSON it is the row's `next_command`, under `entries` for
-status and `ready_landings` for sync.
-
-Use `--staging-fork OWNER/REPO` to send the landing branch to an existing
-GitHub fork and open the pull request against the upstream `main` branch.
-Use the exact owner and repository spelling shown on GitHub. BrigadeStack
-checks that the fork's direct parent is the repository configured as
-`origin`. The authenticated GitHub account needs access to both repositories
-and permission to push branches to the fork and open pull requests upstream.
-BrigadeStack checks both repository identities again just before pushing.
-GitHub still resolves the destination by name when it receives the push.
-
-Configure both the staging fork and upstream pull request CI so proposal code
-has no access to secrets, a write token, trusted caches, or protected
-environments. Review the workflows that run on pushes to the staging fork
-and on pull requests upstream before using the flag.
-
-Retries use the recorded fork and upstream. Creating a pull request or
-resuming an open one requires both live refs to match the recorded commits.
-A merged pull request whose repository identities and refs match the recorded
-values can be recovered after the fork branch is deleted.
-
-GitHub can create a pull request if either branch moves during the request.
-If the response has different pins, BrigadeStack refuses to record it and
-reports the verified upstream pull request URL. Inspect the pull request. If
-it conflicts with the landing, close it, restore the recorded refs, and rerun
-the landing command.
-
-For detached Codex Cloud tasks, install the opt-in Care entry on the launching
-host, with `--target` set to the workspace that stores the task registry:
-
-```bash
-brigade care install --target . --entry codex-cloud-sync
-brigade care status --target . --entry codex-cloud-sync
-```
-
-The scheduler runs `brigade run cloud sync --codex-leases-only` every two
-minutes. It exits with `codex-cloud-unavailable` when the legacy command is
-absent, even with no lease holders. When the command is available, the sync
-needs fleet credentials and an authenticated `codex` on the scheduler's PATH. The command checks bound leases owned by that host and
-tracked in that workspace. A confirmed active task resets its lease to six
-hours, and a terminal state releases it. Failed or inconclusive status probes
-leave the expiry as it was. If the host stops syncing, the lease expires by its
-last deadline. An expired lease cannot be renewed. Attached workers also renew
-and release their own leases while polling. See [scheduler support](scheduled-care.md).
-
-`--env-var` stores only the variable name in `.brigade/cloud/codex.json`. `--env-id` stores the id locally (mode 0600) and is the fallback when an env var is not available. Seat the worker as `cli = "codex-cloud:configured"` or `cli = "codex-cloud:$CODEX_CLOUD_ENV"`. Literal `codex-cloud:<env-id>` still works. Allow the seat with a `"codex-cloud:*"` entry in `limits.allow_models`. Model pins are rejected because the cloud environment decides the model. `brigade run cloud doctor` and `brigade run cloud canary` accept `--selector` (`configured`, `$VAR`, or a literal id) and report the same unavailable reason if the CLI is missing or omits the legacy command. Canary also checks authentication and inventory, and it can pass with an empty inventory. When the inventory is non-empty, canary reports `environment_seen` as `true`, `false`, or `unknown` by comparing sanitized task `environment_id` values against the resolved selector. An empty inventory leaves `environment_seen` at `unknown` and does not prove the execution selector is valid. Resolved environments are recorded on tracker rows and worker results as `environment_id` for literal seats or `environment_fingerprint` for configured/`$VAR` selectors. Read-only `brigade run` dispatch blocks `codex-cloud` unless the seat sets `cloud_safe_mode = true` after explicit review. `brigade run cloud canary` reads task inventory. Cloud config discovery stops at the git repo root or the operator home directory, whichever comes first while walking parents.
-
-Before either the roster or `brigade run cloud launch --provider codex-cloud`
-submits a task, BrigadeStack writes a `needs-reconcile` intent to the workspace
-registry. It stores a prompt hash and puts a unique bracketed tag at the start
-of the provider prompt, with a request to preserve the tag in the task title.
-If the registry write fails, submission stops. A process launch failure marks
-the row `not-launched`. An ambiguous submit, a rejected bind, or a failed
-registry update leaves the intent in `needs-reconcile`.
-
-Run `brigade run cloud sync --target .` to retry pending intents. Sync retries
-the bind for a recorded task ID or searches the observed Codex CLI pages for
-one exact tag in the title. A successful bind records the task as `tracked`.
-A complete inventory with no tag match after five minutes marks the intent
-`not-launched`. Sync still scans those intents for title matches for 24 hours
-after dispatch. A late task ID or unique tag match can reopen the intent and
-request a replacement for a released or expired lease. Manual registration
-also reuses a matched intent. Title matching depends on the provider retaining
-the tag. `brigade run cloud status` shows the launch state and tag.
-
-Regular sync and status read Codex Cloud, Cursor Cloud, and GitHub in
+Regular sync and status read Cursor Cloud and GitHub in
 parallel, each with its own deadline. Their JSON `sources` report `complete`
 when the reader reaches the final page and returns before its deadline.
 GitHub reports separate coverage for branches and open pull requests, and
@@ -992,10 +910,6 @@ show no live artifact and there is no observed merge. A partial or unavailable
 provider inventory interrupts an unconfirmed window. A later sighting,
 including in a partial inventory, clears the missing state. Status displays
 the saved evidence and any current sightings without writing to the registry.
-
-Scheduled `--codex-leases-only` sync stays within its existing bound-lease
-maintenance budget. Use regular sync for provider inventory scans and
-replacement lease admissions.
 
 The local adapters use explicit non-interactive execution modes. Writable Antigravity runs pass `--add-dir <cwd> --dangerously-skip-permissions`; read-only runs pass `--sandbox` without either write flag. When `agy --help` lists `--mode plan`, read-only runs add `--mode plan` and `--add-dir <cwd>`, because plan mode is what blocks file writes. A headless run that exits 0 after `jetski: no output produced` fails with agy's reason in the detail. Writable Kimi runs pass `--yolo`; read-only runs pass `--plan`. Cursor write runs use `cursor-agent -p --output-format text -f`. Direct read-only Cursor runs use `--trust --mode plan`, which keeps the workspace read-only but has model-specific output limits: Composer 2.5 findings go to Cursor's plan artifact instead of assistant stdout, so BrigadeStack rejects that combination before spawning the process. Grok 4.5 has also returned exit 0 with empty assistant text in this mode. BrigadeStack preserves the process stdout, stderr, and exit code, then reports the ACP alternative.
 

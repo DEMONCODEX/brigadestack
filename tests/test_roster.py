@@ -700,34 +700,34 @@ def test_env_rejected_on_acpx_transport(tmp_path):
         roster_mod.load_roster(_write(tmp_path, bad))
 
 
-def test_env_rejected_on_codex_cloud_seat(tmp_path):
+def test_codex_cloud_seat_is_rejected_at_load(tmp_path):
     bad = ENV_SEAT.replace('cli = "claude"\nmodel = "kimi-k3"\n', 'cli = "codex-cloud:brigade"\n').replace(
         'allow_models = ["codex", "claude"]', 'allow_models = ["codex", "codex-cloud:*"]'
     )
-    with pytest.raises(ValueError, match="env overrides support direct CLI seats only"):
+    with pytest.raises(ValueError, match=r"cli is unknown: 'codex-cloud:brigade'"):
         roster_mod.load_roster(_write(tmp_path, bad))
 
 
-def test_codex_cloud_configured_seat_loads_without_inline_env_id(tmp_path):
+def test_codex_cloud_configured_seat_is_rejected_at_load(tmp_path):
     text = (
         'orchestrator = "chef"\n'
         '[agents.chef]\ncli = "codex"\nrole = "plan"\n'
         '[agents.cloud]\ncli = "codex-cloud:configured"\nrole = "cloud worker"\n'
         '[limits]\nallow_models = ["codex", "codex-cloud:*"]\n'
     )
-    loaded = roster_mod.load_roster(_write(tmp_path, text))
-    assert loaded.agents["cloud"].cli == "codex-cloud:configured"
+    with pytest.raises(ValueError, match=r"cli is unknown: 'codex-cloud:configured'"):
+        roster_mod.load_roster(_write(tmp_path, text))
 
 
-def test_codex_cloud_env_var_seat_loads(tmp_path):
+def test_codex_cloud_env_var_seat_is_rejected_at_load(tmp_path):
     text = (
         'orchestrator = "chef"\n'
         '[agents.chef]\ncli = "codex"\nrole = "plan"\n'
         '[agents.cloud]\ncli = "codex-cloud:$CODEX_CLOUD_ENV"\nrole = "cloud worker"\n'
         '[limits]\nallow_models = ["codex", "codex-cloud:*"]\n'
     )
-    loaded = roster_mod.load_roster(_write(tmp_path, text))
-    assert loaded.agents["cloud"].cli == "codex-cloud:$CODEX_CLOUD_ENV"
+    with pytest.raises(ValueError, match="cli is unknown"):
+        roster_mod.load_roster(_write(tmp_path, text))
 
 
 @pytest.mark.parametrize(
@@ -747,14 +747,14 @@ def test_codex_cloud_invalid_literal_selector_rejected_at_roster_load(tmp_path, 
         'role = "cloud worker"\n'
         '[limits]\nallow_models = ["codex", "codex-cloud:*"]\n'
     )
-    with pytest.raises(ValueError, match="cli is invalid"):
+    with pytest.raises(ValueError, match="cli is unknown"):
         roster_mod.load_roster(_write(tmp_path, text))
 
 
 def test_cloud_tracker_register_allowlists_environment_audit_keys(tmp_path):
     entry = cloud_tracker.register(
         tmp_path,
-        provider="codex-cloud",
+        provider="cursor-cloud",
         task_id="task_audit1",
         label="audit-test",
         environment_audit={
@@ -764,7 +764,7 @@ def test_cloud_tracker_register_allowlists_environment_audit_keys(tmp_path):
         },
     )
     assert entry["environment_fingerprint"] == "sha256:abc"
-    assert entry["provider"] == "codex-cloud"
+    assert entry["provider"] == "cursor-cloud"
     assert entry["task_id"] == "task_audit1"
 
 
@@ -775,7 +775,7 @@ def test_codex_cloud_invalid_env_var_selector_rejected_at_load(tmp_path):
         '[agents.cloud]\ncli = "codex-cloud:$lowercase"\nrole = "cloud worker"\n'
         '[limits]\nallow_models = ["codex", "codex-cloud:*"]\n'
     )
-    with pytest.raises(ValueError, match="invalid environment variable name"):
+    with pytest.raises(ValueError, match="cli is unknown"):
         roster_mod.load_roster(_write(tmp_path, text))
 
 
@@ -1307,11 +1307,6 @@ def test_load_rejects_orchestrator_fallback_to_acpx_worker(tmp_path):
 @pytest.mark.parametrize(
     "fallback_definition",
     [
-        (
-            '[agents.cloud_worker]\ncli = "codex-cloud:env"\nrole = "worker"\n'
-            'requires = { cli = "codex" }\n'
-            '[limits]\nallow_models = ["claude", "codex-cloud:*"]\n'
-        ),
         ('[agents.endpoint_worker]\nrole = "worker"\nendpoint = "http://example.test/v1"\nmodel = "m"\n'),
     ],
 )
@@ -1345,7 +1340,6 @@ def test_load_rejects_non_orchestrator_fallback_naming_orchestrator(tmp_path):
     ("requires_cli", "seat_cli", "should_load"),
     [
         ("ollama", "ollama:llama3.2:3b", True),
-        ("codex", "codex-cloud:brigade", True),
         ("claude", "claude", True),
         ("codex", "claude", False),
     ],
@@ -1356,8 +1350,6 @@ def test_load_validates_requires_cli_against_seat_adapter(tmp_path, requires_cli
         f'[agents.chef]\ncli = "{seat_cli}"\nrole = "plan"\n'
         f'requires = {{ cli = "{requires_cli}" }}\n'
     )
-    if seat_cli.startswith("codex-cloud"):
-        text += '\n[limits]\nallow_models = ["codex-cloud:*"]\n'
     if should_load:
         loaded = roster_mod.load_roster(_write(tmp_path, text))
         assert loaded.agents["chef"].requires == {"cli": requires_cli}

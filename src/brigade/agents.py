@@ -41,7 +41,6 @@ from .local_batch_output import parse_local_batch_result as _local_batch_result
 from .result_integrity import validate_final_output
 
 _OLLAMA_PREFIX = "ollama:"
-_CODEX_CLOUD_PREFIX = "codex-cloud:"
 _CLOUDFLARE_AI_GATEWAY_PREFIX = "cloudflare-ai-gateway/"
 _CLOUDFLARE_AI_GATEWAY_REQUIRED_ENV = ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID")
 ENV_FILE_REF_PREFIX = "env-file:"
@@ -443,10 +442,6 @@ def read_only_enforcement(cli_ref: str, *, sandbox: str | None = None, transport
         return "hard"
     if cli_ref.startswith(_OLLAMA_PREFIX):
         return "none"
-    if cli_ref.startswith(_CODEX_CLOUD_PREFIX):
-        # Cloud tasks run in an isolated remote environment; the local tree is
-        # never modified (diffs are only applied via `codex cloud apply`).
-        return "hard"
     if cli_ref == "codex" and sandbox in {"workspace-write", "danger-full-access"}:
         # Codex gives an explicit sandbox precedence over read_only. Other hard
         # adapters select their native read-only mode before consulting sandbox.
@@ -631,9 +626,7 @@ class AgentResult:
 
 
 def is_known(cli_ref: str) -> bool:
-    # a bare "codex-cloud:" with no environment id is not a valid seat
-    has_cloud_env = cli_ref.startswith(_CODEX_CLOUD_PREFIX) and len(cli_ref) > len(_CODEX_CLOUD_PREFIX)
-    return cli_ref in _ADAPTERS or cli_ref.startswith(_OLLAMA_PREFIX) or has_cloud_env
+    return cli_ref in _ADAPTERS or cli_ref.startswith(_OLLAMA_PREFIX)
 
 
 def command_for(cli_ref: str, command: tuple[str, ...] | None = None) -> str:
@@ -641,8 +634,6 @@ def command_for(cli_ref: str, command: tuple[str, ...] | None = None) -> str:
         return command[0]
     if cli_ref.startswith(_OLLAMA_PREFIX):
         return "ollama"
-    if cli_ref.startswith(_CODEX_CLOUD_PREFIX):
-        return "codex"
     if cli_ref == "antigravity":
         return "agy"
     if cli_ref == "cursor":
@@ -785,7 +776,6 @@ _MODEL_POLICY_PROVIDER_ALIASES = {
     "antigravity": "google",
     "claude": "anthropic",
     "codex": "openai",
-    "codex-cloud": "openai",
     "gemini": "google",
     "grok": "xai",
 }
@@ -909,15 +899,12 @@ def build_argv(
             raise ValueError(f"{cli_ref!r} does not support reasoning pins")
         return ["ollama", "run", ollama_model, prompt]
 
-    if cli_ref.startswith(_CODEX_CLOUD_PREFIX):
-        raise ValueError("codex-cloud seats run a submit/poll flow; call run_agent, not build_argv")
     builder = _ADAPTERS.get(cli_ref)
     if builder is None:
         raise ValueError(
             f"unknown agent cli: {cli_ref!r} "
             "(known: claude, codex, opencode, antigravity, pi, cursor, aider, goose, continue, "
-            "copilot, qwen, kimi, adal, openhands, grok, amp, crush, ollama:<model>, "
-            "codex-cloud:<env-id>)"
+            "copilot, qwen, kimi, adal, openhands, grok, amp, crush, ollama:<model>)"
         )
     builder_kwargs: dict[str, object] = {}
     if _accepts_keyword(builder, "timeout_seconds"):
@@ -962,27 +949,6 @@ def _accepts_keyword(function: Callable[..., object], name: str) -> bool:
 
 def _accepts_process_registry(function: Callable[..., object]) -> bool:
     return _accepts_keyword(function, "process_registry")
-
-
-def _call_run_cloud_task(
-    function: Callable[..., AgentResult],
-    prompt: str,
-    *,
-    env_id: str,
-    timeout: float,
-    cwd: Path | None,
-    environment_audit: dict[str, str],
-    register_target: Path,
-    process_registry: proc.ProcessRegistry | None = None,
-) -> AgentResult:
-    kwargs: dict[str, object] = {}
-    if _accepts_keyword(function, "environment_audit"):
-        kwargs["environment_audit"] = environment_audit
-    if _accepts_keyword(function, "register_target"):
-        kwargs["register_target"] = register_target
-    if process_registry is not None and _accepts_process_registry(function):
-        kwargs["process_registry"] = process_registry
-    return function(prompt, env_id=env_id, timeout=timeout, cwd=cwd, **kwargs)
 
 
 def ollama_model_present(
@@ -1334,53 +1300,6 @@ def run_agent(
                 requested_model=model,
                 reasoning=reasoning,
             )
-
-    if cli_ref.startswith(_CODEX_CLOUD_PREFIX):
-        env_token = cli_ref[len(_CODEX_CLOUD_PREFIX) :]
-        if not env_token:
-            return AgentResult(
-                text="",
-                ok=False,
-                detail="codex-cloud reference needs an environment id: codex-cloud:<env-id>",
-            )
-        if (read_only or sandbox == "read-only") and not cloud_safe_mode:
-            return AgentResult(
-                text="",
-                ok=False,
-                detail="read-only runs cannot dispatch mutating codex-cloud tasks without cloud_safe_mode",
-                failure_phase="dispatch",
-                failure_kind="read-only-cloud-blocked",
-            )
-        from . import codex_cloud
-
-        config_root = codex_cloud.resolve_config_target(cwd)
-        try:
-            env_id = codex_cloud.resolve_environment_id(env_token, target=config_root, environ=child_env or os.environ)
-        except codex_cloud.CodexCloudConfigError:
-            return AgentResult(
-                text="",
-                ok=False,
-                detail="codex-cloud environment is not configured",
-                failure_phase="dispatch",
-                failure_kind="codex-cloud-env-unconfigured",
-            )
-        environment_audit = codex_cloud.environment_audit_ref(env_token, env_id)
-        if model is not None:
-            return AgentResult(
-                text="",
-                ok=False,
-                detail="codex-cloud does not take a model pin; the cloud environment sets the model",
-            )
-        return _call_run_cloud_task(
-            codex_cloud.run_cloud_task,
-            prompt,
-            env_id=env_id,
-            timeout=timeout,
-            cwd=cwd,
-            environment_audit=environment_audit,
-            register_target=config_root,
-            process_registry=process_registry,
-        )
 
     if cli_ref.startswith(_OLLAMA_PREFIX):
         ollama_model = cli_ref[len(_OLLAMA_PREFIX) :]

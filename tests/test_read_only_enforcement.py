@@ -27,7 +27,7 @@ def _roster() -> Roster:
             "lead": Agent(name="lead", cli="claude", role="orchestrator"),
             "safe": Agent(name="safe", cli="codex", role="builder"),  # hard
             "cursor": Agent(name="cursor", cli="cursor", role="builder"),  # hard, read_only wins
-            "cloud": Agent(name="cloud", cli="codex-cloud:example", role="builder"),  # remote isolation
+            "cloud": Agent(name="cloud", cli="aider", role="builder"),  # hard-enforced
             "soft": Agent(name="soft", cli="goose", role="builder"),  # soft
             "open": Agent(name="open", cli="opencode", role="builder"),  # none
         },
@@ -50,7 +50,7 @@ def test_writable_sandbox_override_only_downgrades_codex_exec():
     assert "safe (codex)" in joined
     # These adapters still enforce isolation because read_only wins over sandbox.
     assert "cursor (cursor)" not in joined
-    assert "cloud (codex-cloud:example)" not in joined
+    assert "cloud (aider)" not in joined
     assert "soft (goose)" in joined
 
 

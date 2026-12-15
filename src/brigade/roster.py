@@ -544,36 +544,29 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
                 raise ValueError(f"agents.{agent_name}.reasoning requires a CLI adapter")
         else:
             cli = _as_str(cli_raw, f"agents.{agent_name}.cli")
-            if cli.startswith("codex-cloud:"):
-                from . import codex_cloud
-
-                try:
-                    codex_cloud.validate_selector_token(cli[len("codex-cloud:") :])
-                except codex_cloud.CodexCloudConfigError as exc:
-                    raise ValueError(f"agents.{agent_name}.cli is invalid: {exc}") from exc
             # Muse can be selected by a declared native seat without a headless adapter.
             native_muse = cli == "muse" and orca_targets.get(agent_name, {}).get("agent") == cli
             if not agent_adapters.is_known(cli) and not native_muse:
                 raise ValueError(f"agents.{agent_name}.cli is unknown: {cli!r}")
             if not _allowed(cli, allow_models):
                 raise ValueError(f"agents.{agent_name}.cli is not allowed by limits.allow_models: {cli!r}")
-        if cloud_safe_mode and (cli is None or not str(cli).startswith("codex-cloud:")):
-            raise ValueError(f"agents.{agent_name}.cloud_safe_mode is only valid on codex-cloud seats")
+        if cloud_safe_mode:
+            raise ValueError(
+                f"agents.{agent_name}.cloud_safe_mode is not supported; "
+                f"the Codex Cloud lane that needed it has been removed"
+            )
 
-        if env is not None and (transport_raw != "direct" or cli is None or cli.startswith("codex-cloud:")):
+        if env is not None and (transport_raw != "direct" or cli is None):
             raise ValueError(
                 f"agents.{agent_name}.env overrides support direct CLI seats only; "
-                f"acpx, codex-cloud, and endpoint seats manage their own environment"
+                f"acpx and endpoint seats manage their own environment"
             )
         if command is not None and (
-            transport_raw != "direct"
-            or cli is None
-            or cli.startswith("codex-cloud:")
-            or (cli == "codex" and codex_transport == "app-server")
+            transport_raw != "direct" or cli is None or (cli == "codex" and codex_transport == "app-server")
         ):
             raise ValueError(
                 f"agents.{agent_name}.command overrides support direct CLI seats only; "
-                f"acpx, codex-cloud, app-server, and endpoint seats manage their own command"
+                f"acpx, app-server, and endpoint seats manage their own command"
             )
         if env is not None and cli == "codex" and codex_transport == "app-server":
             raise ValueError(
@@ -636,9 +629,7 @@ def load_roster(path: Path, *, resolution: RosterResolution | None = None, text:
                 )
             if agent_name == orchestrator and fallback_agent.transport == "acpx":
                 raise ValueError(f"agents.{agent_name}.fallback cannot alias an acpx worker into the orchestrator slot")
-            if agent_name == orchestrator and (
-                fallback_agent.cli is None or fallback_agent.cli.startswith("codex-cloud:")
-            ):
+            if agent_name == orchestrator and fallback_agent.cli is None:
                 raise ValueError(
                     f"agents.{agent_name}.fallback cannot alias worker-only seat {fallback_name!r} "
                     "into the orchestrator slot"
@@ -701,24 +692,11 @@ def read_only_capability_error(agent: Agent) -> str | None:
     return f"worker {agent.name!r} cannot run in read-only mode: agents.{agent.name}.read_only_capable is false"
 
 
-def read_only_cloud_mutation_error(agent: Agent) -> str | None:
-    if agent.cli is None or not agent.cli.startswith("codex-cloud:"):
-        return None
-    if agent.cloud_safe_mode:
-        return None
-    return (
-        f"worker {agent.name!r} cannot dispatch read-only to a mutating codex-cloud seat; "
-        f"set agents.{agent.name}.cloud_safe_mode = true only after explicit review"
-    )
-
-
 def _seat_adapter_ref(agent: Agent) -> str | None:
     if agent.cli is None:
         return None
     if agent.cli.startswith("ollama:"):
         return "ollama"
-    if agent.cli.startswith("codex-cloud:"):
-        return "codex"
     return agent.cli
 
 

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
 from urllib.parse import urlsplit
 
-from . import acpx_adapter, agents, codex_appserver, codex_cloud_capability, model_inventory, proc
+from . import acpx_adapter, agents, codex_appserver, model_inventory, proc
 from .worker_failure import (
     FAILURE_CLASS_SPECS,
     FailureClass,
@@ -412,8 +412,6 @@ class SeatHealthProbe:
     def _executable_version(self, seat: Any) -> str | None:
         if not self._collect_executable_version or self._adapter is not None or getattr(seat, "cli", None) is None:
             return None
-        if seat.cli.startswith("codex-cloud:"):
-            return None
         identity = _resolve_agent_executable(seat)
         if not identity.runnable:
             return None
@@ -492,13 +490,6 @@ class SeatHealthProbe:
         if name == "executable-identity":
             if seat.cli is None:
                 return SeatHealthCheck(name, "degraded", "endpoint seat has no local executable")
-            if seat.cli.startswith("codex-cloud:"):
-                reason = codex_cloud_capability.probe(cwd=workspace, timeout=timeout_seconds)
-                if reason:
-                    return SeatHealthCheck(
-                        name, "failed", codex_cloud_capability.failure_detail(reason), cause_code=reason
-                    )
-                return SeatHealthCheck(name, "passed", "Codex Cloud command is available")
             identity = _resolve_agent_executable(seat)
             if not identity.runnable:
                 return SeatHealthCheck(name, "failed", identity.detail, cause_code="missing-executable")
@@ -591,10 +582,6 @@ class SeatHealthProbe:
                 "endpoint liveness requires a provider-safe status operation",
                 cause_code="probe-incomplete",
             )
-        if seat.cli.startswith("codex-cloud:"):
-            return SeatHealthCheck(
-                "transport-liveness", "degraded", "cloud provider liveness requires the explicit canary"
-            )
         identity = _resolve_agent_executable(seat)
         if not identity.runnable:
             return SeatHealthCheck("transport-liveness", "failed", identity.detail, cause_code="missing-executable")
@@ -603,12 +590,6 @@ class SeatHealthProbe:
     def _model_check(
         self, seat: Any, roster: Any, workspace: Path | None, timeout_seconds: float, allow_model_smoke: bool
     ) -> SeatHealthCheck:
-        if isinstance(seat.cli, str) and seat.cli.startswith("codex-cloud:"):
-            return SeatHealthCheck(
-                "model-reachability",
-                "degraded",
-                "cloud seats validate via `brigade run cloud canary`; model smoke is not provider-safe",
-            )
         requested = seat.model
         if requested is None and isinstance(seat.cli, str) and seat.cli.startswith("ollama:"):
             # Ollama names its model in the cli ref, the same way `roster
@@ -1008,7 +989,6 @@ def _failure_for(check: SeatHealthCheck) -> WorkerFailure:
     cause = check.cause_code or "health-check-failed"
     mapping = {
         "missing-executable": FailureClass.EXECUTABLE_UNAVAILABLE,
-        codex_cloud_capability.UNAVAILABLE: FailureClass.EXECUTABLE_UNAVAILABLE,
         "provider-config": FailureClass.CONFIGURATION_INVALID,
         "provider-timeout": FailureClass.TIMEOUT,
         "auth-failure": FailureClass.AUTH_REQUIRED,

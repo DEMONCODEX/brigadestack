@@ -179,8 +179,8 @@ briefs and remote transport forward the composed prompt only. A local Claude
 seat in a hook-wired worktree gets `UserPromptSubmit` recall from the
 operator's hub, the same as an interactive session, and runs under the
 operator's own account, so it sits inside the boundary. A seat on another
-fleet node does the same on that node. Cloud seats (`codex-cloud` and
-`cursor-cloud`, through `brigade run cloud launch` or a roster seat) receive
+fleet node does the same on that node. Cloud seats (`cursor-cloud`,
+through `brigade run cloud launch`) receive
 only the composed prompt or the operator's `--prompt-file`, and no recall
 code reaches them. A cloud agent runs outside the operator's machines, so it
 counts as a connector audience: any future path that adds hub recall to a
@@ -2897,7 +2897,7 @@ A seat is refused before any prompt is written when:
 |---|---|
 | `verify_seat_unconfigured` | `[verify]` is missing either seat |
 | `verify_seat_unknown` | The seat is not in the local roster. Seats the hub synthesizes for other fleet nodes are never used in v1 |
-| `verify_seat_connector` | The seat's audience is `connector`: a `codex-cloud:` seat, a hosted chat session (`oracle`), an endpoint outside loopback, or an Ollama cloud model |
+| `verify_seat_connector` | The seat's audience is `connector`: a hosted chat session (`oracle`), an endpoint outside loopback, or an Ollama cloud model |
 | `verify_seat_not_isolated` | The adapter has no isolation profile, the seat sets a custom `command`, `env`, a non-direct transport or a `reasoning` level outside `low`, `medium`, `high`, `xhigh` and `max`, its CLI is a script or launcher rather than a native binary, it is an `ollama:` seat (below), or it has no passing probe for its current fingerprint |
 | `verify_seat_disallowed` | `limits.allow_models` does not allow the seat |
 | `verify_seat_unpinned` | The seat pins no exact model id. A Claude seat needs a full `claude-...` id, not an alias such as `opus` |

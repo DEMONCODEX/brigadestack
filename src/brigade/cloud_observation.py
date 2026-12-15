@@ -10,7 +10,6 @@ from dataclasses import dataclass, replace
 from threading import Thread
 from typing import Any, TypeVar
 
-CODEX_BUDGET_SECONDS = 30.0
 CURSOR_BUDGET_SECONDS = 20.0
 GITHUB_BUDGET_SECONDS = 20.0
 BRIEF_CURSOR_BUDGET_SECONDS = 4.0

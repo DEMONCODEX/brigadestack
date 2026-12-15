@@ -336,10 +336,6 @@ def orchestrator_seat_error(agent: Agent, roster: Roster) -> str | None:
     """
     if agent.cli is None or not is_cli_allowed(agent.cli, roster):
         return f"{agent.cli} is not allowed by limits.allow_models"
-    if agent.cli.startswith("codex-cloud:"):
-        # A cloud task returns a status report plus diff, not a plan or a
-        # synthesis; the orchestrator seat must be a conversational CLI.
-        return "codex-cloud seats are workers only; pick a local CLI for the orchestrator"
     return None
 
 

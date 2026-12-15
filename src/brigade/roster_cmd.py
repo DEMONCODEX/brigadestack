@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import agents, codex_cloud_capability
+from . import agents
 from . import doctor as doctor_mod
 from . import model_inventory
 from . import roster as roster_mod
@@ -57,9 +57,6 @@ allow_models = ["codex", "ollama:*"]
 # Pin reasoning with `reasoning = "high"` for codex, grok, opencode, or pi.
 # Cursor workers may opt into reviewed ACP transport with
 # `transport = "acpx"` and `transport_version = "0.12.0"`.
-# OpenAI is retiring the legacy Codex Cloud CLI lane. Existing cloud seats
-# require a CLI that still advertises the cloud command. Check with
-# `brigade run cloud doctor --provider codex-cloud`.
 # Fable 5 plans and synthesizes, GPT 5.5 executes, the handoff records the run.
 # Use a model id your CLI account supports (ChatGPT-account codex takes "gpt-5.5").
 #
@@ -538,8 +535,6 @@ def doctor(
             "; ".join(f"{check.name}={check.status}" for check in result.checks if check.status != "passed")
             or "all applicable checks passed"
         )
-        if result.failure and result.failure.cause_code == codex_cloud_capability.UNAVAILABLE:
-            detail = codex_cloud_capability.UNAVAILABLE_DETAIL
         checks.append((status, f"agent: {result.seat} health", detail))
 
     for name, agent in loaded.agents.items():

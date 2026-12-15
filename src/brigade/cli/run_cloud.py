@@ -40,23 +40,18 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
     )
     p_sync.add_argument("--target", type=Path, default=Path("."))
     p_sync.add_argument("--json", action="store_true", help="Emit the sync JSON contract.")
-    p_sync.add_argument(
-        "--codex-leases-only", action="store_true", help="Renew or release only this workspace's Codex Cloud leases."
-    )
 
     p_launch = cloud_sub.add_parser(
         "launch",
         help=(
-            "Launch a Codex Cloud or Cursor Cloud session from a private prompt file. "
+            "Launch a Cursor Cloud session from a private prompt file. "
             "Claude cloud sessions are launched by the conductor through routines, never here."
         ),
     )
     p_launch.add_argument("--target", type=Path, default=Path("."), help="Workspace with .brigade/cloud state.")
-    p_launch.add_argument("--provider", required=True, choices=("codex-cloud", "cursor-cloud", "claude-cloud"))
+    p_launch.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud"))
     p_launch.add_argument("--repo", required=True, help="GitHub owner/repo or https://github.com/owner/repo URL.")
-    p_launch.add_argument(
-        "--branch", help="Codex Cloud base branch. Defaults to the GitHub repository's default branch."
-    )
+    p_launch.add_argument("--branch", help="Base branch. Rejected: the remaining providers accept no base branch.")
     p_launch.add_argument("--label", required=True, help="Registry label. Prompt text is never stored.")
     p_launch.add_argument(
         "--prompt-file",
@@ -67,33 +62,13 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
     p_launch.add_argument(
         "--auto-create-pr",
         action="store_true",
-        help="Opt in to provider autoCreatePR. Default is off. Rejected for Codex Cloud.",
+        help="Opt in to provider autoCreatePR. Default is off.",
     )
     p_launch.add_argument("--json", action="store_true", help="Emit the public launch JSON contract.")
 
-    p_land = cloud_sub.add_parser(
-        "land",
-        help="Apply a ready Codex Cloud task in isolation and open a PR for review.",
-        description=(
-            "Apply one pinned task attempt for review. Target PR CI must give proposal code no secrets, "
-            "write token or trusted caches. Use a staging fork with the same CI restrictions."
-        ),
-    )
-    p_land.add_argument("--target", type=Path, default=Path("."))
-    p_land.add_argument("--provider", required=True, choices=("codex-cloud",))
-    p_land.add_argument("--task-id", required=True)
-    p_land.add_argument("--issue", type=int, help="Reference this issue in the pull request.")
-    p_land.add_argument("--closes", action="store_true", help="Use Closes #N instead of Refs #N in the PR body.")
-    p_land.add_argument(
-        "--staging-fork",
-        metavar="OWNER/REPO",
-        help="Push to this GitHub fork and open the PR against origin/main. Retries reuse the recorded fork.",
-    )
-    p_land.add_argument("--json", action="store_true")
-
     p_register = cloud_sub.add_parser("register", help="Register a dispatched cloud task.")
     p_register.add_argument("--target", type=Path, default=Path("."))
-    p_register.add_argument("--provider", required=True, choices=("codex-cloud", "cursor-cloud", "claude-cloud"))
+    p_register.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud"))
     p_register.add_argument("--task-id", default=None)
     p_register.add_argument("--label", required=True)
     p_register.add_argument("--prompt-hash", default=None, help="sha256:... of the prompt; never store prompt text.")
@@ -109,7 +84,7 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
 
     p_adopt = cloud_sub.add_parser("adopt", help="Back-register an already-running task or orphaned branch.")
     p_adopt.add_argument("--target", type=Path, default=Path("."))
-    p_adopt.add_argument("--provider", required=True, choices=("codex-cloud", "cursor-cloud", "claude-cloud"))
+    p_adopt.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud"))
     p_adopt.add_argument("--task-id", default=None)
     p_adopt.add_argument("--branch", default=None)
     p_adopt.add_argument("--label", default=None)
@@ -161,36 +136,15 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
         help="Drop landed/terminal rows older than this many hours (default 168).",
     )
 
-    p_setup = cloud_sub.add_parser("setup", help="Write local Codex Cloud environment configuration (no live task).")
-    p_setup.add_argument("--target", type=Path, default=Path("."))
-    p_setup.add_argument("--provider", required=True, choices=("codex-cloud",))
-    setup_src = p_setup.add_mutually_exclusive_group(required=True)
-    setup_src.add_argument("--env-var", help="Name of the environment variable holding the Codex Cloud env id.")
-    setup_src.add_argument("--env-id", help="Store a Codex Cloud env id locally. Prefer --env-var.")
-
     p_doctor = cloud_sub.add_parser("doctor", help="Check one cloud provider without submitting a task.")
     p_doctor.add_argument("--target", type=Path, default=Path("."))
-    p_doctor.add_argument(
-        "--provider", required=True, choices=("codex-cloud", "cursor-cloud", "grokbot-cloud", "claude-cloud")
-    )
+    p_doctor.add_argument("--provider", required=True, choices=("cursor-cloud", "grokbot-cloud", "claude-cloud"))
     p_doctor.add_argument("--json", action="store_true")
-    p_doctor.add_argument(
-        "--selector",
-        default="configured",
-        help="Codex Cloud environment selector to validate (Codex Cloud only).",
-    )
 
     p_canary = cloud_sub.add_parser("canary", help="Bounded cloud inventory check. Never exec or apply.")
     p_canary.add_argument("--target", type=Path, default=Path("."))
-    p_canary.add_argument(
-        "--provider", required=True, choices=("codex-cloud", "cursor-cloud", "grokbot-cloud", "claude-cloud")
-    )
+    p_canary.add_argument("--provider", required=True, choices=("cursor-cloud", "grokbot-cloud", "claude-cloud"))
     p_canary.add_argument("--json", action="store_true")
-    p_canary.add_argument(
-        "--selector",
-        default="configured",
-        help="Codex Cloud environment selector to validate (Codex Cloud only).",
-    )
 
     p_grokbot = cloud_sub.add_parser("grokbot", help=f"Removed in {REMOVED_IN}.")
     grokbot_sub = p_grokbot.add_subparsers(dest="grokbot_command", metavar="<grokbot-command>")
@@ -476,30 +430,10 @@ def dispatch(args) -> int:
 
     if command == "grokbot":
         return _dispatch_grokbot(args, target)
-    if command in {"setup", "doctor", "canary"}:
+    if command in {"doctor", "canary"}:
         return _dispatch_cloud_ops(args, target)
 
     from .. import cloud_tracker
-
-    if command == "land":
-        from .. import codex_cloud_land
-
-        options: dict[str, Any] = {}
-        if args.closes:
-            options["closes"] = True
-        if args.staging_fork is not None:
-            options["staging_fork"] = args.staging_fork
-        try:
-            result = codex_cloud_land.land(target, args.task_id, args.issue, **options)
-        except codex_cloud_land.LandError as exc:
-            if args.json and exc.reason:
-                print(json.dumps({"ok": False, "reason": exc.reason, "detail": str(exc)}))
-            else:
-                reason = f"{exc.reason}: " if exc.reason else ""
-                print(f"error: {reason}{exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(result) if args.json else result["pr_url"])
-        return 0
 
     if command == "launch":
         return _dispatch_launch(args, target)
@@ -509,62 +443,27 @@ def dispatch(args) -> int:
             print("error: register requires --task-id (or Claude --session-id and --repo)", file=sys.stderr)
             return 2
         try:
-            entry = None
-            if args.provider == "codex-cloud":
-                from .. import codex_cloud
-
-                codex_cloud.require_hub_lease_storage()
-                entry = codex_cloud.recover_registered_launch(
-                    target,
-                    task_id=args.task_id,
-                    repo=args.repo,
-                )
-                recovered = entry is not None
-                if not recovered:
-                    entry = next(
-                        (
-                            row
-                            for row in cloud_tracker.load_registry(target)["entries"]
-                            if row.get("provider") == "codex-cloud" and row.get("task_id") == args.task_id
-                        ),
-                        None,
-                    )
-            if entry is None:
-                entry = cloud_tracker.register(
-                    target,
-                    provider=args.provider,
-                    task_id=args.task_id,
-                    label=args.label,
-                    prompt_hash=args.prompt_hash,
-                    session_id=args.session_id,
-                    repo=args.repo,
-                    commit=args.commit,
-                    pr=args.pr,
-                    routine_id=args.routine_id,
-                    issue=args.issue,
-                    session_url=args.session_url,
-                    observed_status=args.observed_status,
-                    branch=args.branch,
-                    expected_artifact=(
-                        {"kind": "branch", "pattern": args.branch or "codex/*"}
-                        if args.artifact_kind == "branch"
-                        else {"kind": "diff"}
-                    ),
-                )
-            if args.provider == "codex-cloud":
-                if not recovered:
-                    entry = (
-                        codex_cloud.acquire_registered_task_lease(
-                            target,
-                            task_id=args.task_id,
-                            label=str(entry["label"]),
-                            prompt_hash=entry.get("prompt_hash"),
-                            repo=args.repo or codex_cloud._repo_from_cwd(target),
-                            check_launch_title=False,
-                        )
-                        or entry
-                    )
-                entry = {key: value for key, value in entry.items() if key not in {"lease_holder", "launch_lease_id"}}
+            entry = cloud_tracker.register(
+                target,
+                provider=args.provider,
+                task_id=args.task_id,
+                label=args.label,
+                prompt_hash=args.prompt_hash,
+                session_id=args.session_id,
+                repo=args.repo,
+                commit=args.commit,
+                pr=args.pr,
+                routine_id=args.routine_id,
+                issue=args.issue,
+                session_url=args.session_url,
+                observed_status=args.observed_status,
+                branch=args.branch,
+                expected_artifact=(
+                    {"kind": "branch", "pattern": args.branch or "cursor/*"}
+                    if args.artifact_kind == "branch"
+                    else {"kind": "diff"}
+                ),
+            )
         except (ValueError, OSError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -602,32 +501,10 @@ def dispatch(args) -> int:
         return 0
 
     if command == "sync":
-        from .. import codex_cloud, fleet_client
-
-        if args.codex_leases_only:
-            # Scheduled maintenance has a fixed budget and only touches bound leases.
-            sync_result = codex_cloud.sync_leases(target)
-            if args.json:
-                print(json.dumps(sync_result, sort_keys=True))
-            else:
-                if detail := sync_result.get("detail"):
-                    print(detail)
-                print(
-                    "Codex Cloud leases "
-                    + " ".join(f"{name}={value}" for name, value in sync_result.items() if name != "detail")
-                )
-            return int(bool(sync_result["errors"]))
+        from .. import fleet_client
 
         inventory_started = datetime.now(timezone.utc)
         observations, github = cloud_tracker.observe_provider_details(target)
-        codex_observation = observations.get("codex-cloud")
-        capability_failed = codex_observation is not None and codex_observation.capability_failed
-        launch_intents = [] if capability_failed else codex_cloud.reconcile_launches(target)
-        reconciled_codex_tasks = frozenset(
-            row["task_id"]
-            for row in launch_intents
-            if row["state"] == "tracked" and isinstance(row.get("task_id"), str)
-        )
         provider_tasks = cloud_tracker._legacy_provider_tasks(observations)  # noqa: SLF001 - compatibility projection
         cursor_wired = observations["cursor-cloud"].configured
         hub_leases: list[dict[str, Any]] = []
@@ -647,10 +524,7 @@ def dispatch(args) -> int:
             cursor_wired=cursor_wired,
             provider_observations=observations,
             hub_leases=hub_leases,
-            reconciled_codex_tasks=reconciled_codex_tasks,
         )
-        if launch_intents:
-            payload["launch_intents"] = launch_intents
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
             return 0
@@ -672,8 +546,6 @@ def dispatch(args) -> int:
             print(f"  needs-investigation: task={row.get('task_id')} label={row.get('label')}")
         for row in payload.get("needs_you", []):
             print(f"  needs-you: {row.get('detail')}")
-        for row in launch_intents:
-            print(f"  launch: {row['tag']} {row['state']} ({row['reason']})")
         return 0
 
     if command == "status":
@@ -795,23 +667,12 @@ def _dispatch_launch(args, target: Path) -> int:
             as_json=args.json,
             exit_code=2,
         )
-    if (provider == "codex-cloud" and args.auto_create_pr) or (provider != "codex-cloud" and args.branch is not None):
+    if args.branch is not None:
         return _emit_launch_payload(
             {"ok": False, "provider": provider, "label": label, "reason": "unsupported-flag"},
             as_json=args.json,
             exit_code=2,
         )
-    if provider == "codex-cloud":
-        from .. import codex_cloud
-
-        try:
-            codex_cloud.require_hub_lease_storage()
-        except OSError:
-            return _emit_launch_payload(
-                {"ok": False, "provider": provider, "label": label, "reason": "secure-owner-store-unavailable"},
-                as_json=args.json,
-                exit_code=2,
-            )
     try:
         prompt = _read_prompt_file(Path(args.prompt_file))
     except ValueError:
@@ -821,21 +682,6 @@ def _dispatch_launch(args, target: Path) -> int:
             exit_code=2,
         )
     prompt_hash = cloud_tracker.prompt_hash(prompt)
-    if provider == "codex-cloud":
-        from .. import codex_cloud
-
-        try:
-            codex_result = codex_cloud.launch_task(
-                prompt, target=target, repo=args.repo, label=label, branch=args.branch
-            )
-        except (ValueError, OSError) as exc:
-            return _emit_launch_payload(
-                {"ok": False, "provider": provider, "label": label, "reason": str(exc)},
-                as_json=args.json,
-                exit_code=2,
-            )
-        payload = _public_launch_payload(provider=provider, label=label, prompt_hash=prompt_hash, result=codex_result)
-        return _emit_launch_payload(payload, as_json=args.json, exit_code=0 if codex_result["ok"] else 1)
     api_key = _resolve_launch_key(provider)
     if not api_key:
         return _emit_launch_payload(
@@ -945,19 +791,14 @@ def _print_cloud_sources(sources: dict[str, Any]) -> None:
 def _public_launch_payload(*, provider: str, label: str, prompt_hash: str, result: Any) -> dict[str, Any]:
     """Build the public launch contract. Holder and prompt text never appear."""
     payload: dict[str, Any] = {
-        "ok": bool(result.get("ok")) if provider == "codex-cloud" else bool(result.ok),
+        "ok": bool(result.ok),
         "provider": provider,
         "label": label,
         "prompt_hash": prompt_hash,
-        "reason": result.get("reason") if provider == "codex-cloud" else result.reason,
+        "reason": result.reason,
+        "task_id": result.agent_id,
+        "run_id": result.run_id,
     }
-    if provider == "cursor-cloud":
-        payload["task_id"] = result.agent_id
-        payload["run_id"] = result.run_id
-    else:
-        payload["task_id"] = result.get("task_id")
-        if isinstance(result.get("detail"), str):
-            payload["detail"] = result["detail"]
     return payload
 
 
@@ -970,64 +811,17 @@ def _emit_launch_payload(payload: dict[str, Any], *, as_json: bool, exit_code: i
         extra = f" run={payload['run_id']}" if payload.get("run_id") else ""
         print(f"launched {payload.get('provider')} task={payload.get('task_id')}{extra}")
         return exit_code
-    extra = ""
-    if payload.get("provider") == "codex-cloud":
-        from .. import codex_cloud
-
-        task_id = payload.get("task_id")
-        if isinstance(task_id, str) and codex_cloud.parse_task_id(task_id) == task_id:
-            extra = f" task={task_id}"
-    print(f"error: {payload.get('reason', 'launch-failed')}{extra}", file=sys.stderr)
+    print(f"error: {payload.get('reason', 'launch-failed')}", file=sys.stderr)
     if isinstance(payload.get("detail"), str):
         print(payload["detail"], file=sys.stderr)
     return exit_code
 
 
 def _dispatch_cloud_ops(args, target: Path) -> int:
-    """Route setup, doctor, and canary to their bounded provider operation."""
-    from .. import cloud_tracker, codex_cloud
+    """Route doctor and canary to their bounded provider operation."""
+    from .. import cloud_tracker
 
     command = args.run_cloud_command
-    if command == "setup":
-        if getattr(args, "provider", None) != "codex-cloud":
-            print("error: setup supports --provider codex-cloud only", file=sys.stderr)
-            return 2
-        try:
-            if args.env_var:
-                codex_cloud.save_environment_config(target, environment_id_env=args.env_var)
-            else:
-                codex_cloud.save_environment_config(target, environment_id=args.env_id)
-        except codex_cloud.CodexCloudConfigError:
-            print("error: invalid Codex Cloud setup", file=sys.stderr)
-            return 2
-        print("codex-cloud config saved")
-        return 0
-    if command == "doctor" and args.provider == "codex-cloud":
-        result = codex_cloud.doctor(target, selector=args.selector)
-        if args.json:
-            print(json.dumps(result, indent=2, sort_keys=True))
-        else:
-            print(f"codex-cloud doctor: {'ok' if result['ok'] else 'fail'}")
-            print(f"environment_configured: {'yes' if result['environment_configured'] else 'no'}")
-            print(f"selector: {result.get('selector', args.selector)}")
-            if result.get("detail"):
-                print(result["detail"])
-        return 0 if result["ok"] else 1
-    if command == "canary" and args.provider == "codex-cloud":
-        result = codex_cloud.canary(target, selector=args.selector)
-        if args.json:
-            print(json.dumps(result, indent=2, sort_keys=True))
-        else:
-            print(f"codex-cloud canary: {'ok' if result['ok'] else 'fail'}")
-            print(f"environment_configured: {'yes' if result['environment_configured'] else 'no'}")
-            print(f"selector: {result.get('selector', args.selector)}")
-            if not result["ok"]:
-                print(f"reason: {result.get('reason', 'unknown')}")
-                if result.get("detail"):
-                    print(result["detail"])
-            print(f"task_count: {result['task_count']}")
-            print("apply: no")
-        return 0 if result["ok"] else 1
     if command not in {"doctor", "canary"}:
         print(f"error: unknown cloud command: {command}", file=sys.stderr)
         return 2

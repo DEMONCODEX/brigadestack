@@ -265,7 +265,7 @@ def connector_reason(agent: roster_mod.Agent) -> str | None:
         if agent.endpoint and _loopback(agent.endpoint):
             return None
         return "endpoint seats outside loopback are connector audiences"
-    if cli.startswith("codex-cloud:") or agent.cloud_safe_mode:
+    if agent.cloud_safe_mode:
         return "cloud seats are connector audiences"
     if cli == "oracle":
         return "hosted chat sessions are connector audiences"

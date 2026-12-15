@@ -209,26 +209,6 @@ def _no_update_check_for_suite(monkeypatch):
     monkeypatch.setenv("BRIGADE_TELEMETRY", "0")
 
 
-@pytest.fixture(autouse=True)
-def _stub_codex_cloud_inventory(monkeypatch, request):
-    """Keep the suite off the host's live Codex Cloud inventory (#1475).
-
-    ``brigade work brief`` observes providers through
-    ``codex_cloud.list_tasks`` (``codex cloud list --json``). The stub returns
-    an empty successful inventory. Tests that exercise the real function with
-    their own fake ``proc.run`` opt out with ``@pytest.mark.real_codex_cloud``.
-    """
-    if request.node.get_closest_marker("real_codex_cloud"):
-        return
-    from brigade import codex_cloud
-
-    monkeypatch.setattr(
-        codex_cloud,
-        "list_tasks",
-        lambda **kwargs: codex_cloud.ListTasksResult(tasks=[], ok=True),
-    )
-
-
 _AGENT_CLI_BINARIES = frozenset({"codex", "claude", "cursor-agent", "agent", "opencode", "gemini", "agy", "grok"})
 
 # Process managers that start a long-lived daemon on first use. With HOME pointed

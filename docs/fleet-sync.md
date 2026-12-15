@@ -83,10 +83,9 @@ omitted reason and subscription fields remain even when enabling a provider.
 
 ### Manually submitted Codex Cloud web jobs
 
-OpenAI is retiring the legacy Codex Cloud CLI lane. When the CLI lacks the
-legacy command, BrigadeStack reports `codex-cloud-unavailable` and lease-only
-sync exits with an error. An unavailable or incomplete inventory cannot confirm
-that a task is absent.
+The legacy Codex Cloud CLI lane has been removed from BrigadeStack: there is
+no lease-only sync and no Codex Cloud inventory observation. An unavailable or
+incomplete inventory cannot confirm that a task is absent.
 
 For #1794, an operator on the Standard account observed that jobs submitted
 from the web composer in Cloud > brigade returned stable

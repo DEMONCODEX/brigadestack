@@ -85,7 +85,7 @@ def test_legacy_registration_cannot_duplicate_bound_session(tmp_path):
     assert cloud_tracker.registry_path(tmp_path).read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["codex-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("provider", ["cursor-cloud"])
 def test_unbound_adoption_preserves_legacy_branch_label(tmp_path, provider):
     entry = cloud_tracker.adopt(tmp_path, provider=provider, branch="fixture/branch", session_id="session_fixture")
     assert entry["label"] == "fixture/branch"
