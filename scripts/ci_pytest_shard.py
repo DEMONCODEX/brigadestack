@@ -111,6 +111,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--ci-shard-count", type=int, default=None)
     group.addoption("--ci-shard-result-json", default=None)
     group.addoption("--ci-nodeid-events-out", default=None)
+    group.addoption("--ci-verify-events-out", default=None)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -129,6 +130,23 @@ def pytest_configure(config: pytest.Config) -> None:
             enabled=not _is_xdist_worker(config),
         )
         config.pluginmanager.register(recorder, f"{PLUGIN_NAME}-nodeid-events")
+    verify_events_out = config.getoption("ci_verify_events_out")
+    if verify_events_out:
+        # Opt-in RFC 3.3 shadow events (Phase 1C). Registered here so xdist
+        # workers, which rebuild config from the invocation arguments and
+        # load this module with -p, register the same plugin and capture
+        # touched/covered inside the worker that runs each test.
+        try:
+            import brigade_verify_plugin
+        except ImportError as exc:
+            raise pytest.UsageError(
+                "brigade_verify_plugin is not importable; put scripts/ on sys.path (ci_pytest_shard.main does)"
+            ) from exc
+        shard_label = f"{index}/{count}" if index is not None and count is not None else None
+        global _VERIFY_PLUGIN_ROOT
+        _VERIFY_PLUGIN_ROOT = Path(str(config.rootpath))
+        plugin = brigade_verify_plugin.make_plugin(Path(verify_events_out), root=_VERIFY_PLUGIN_ROOT, shard=shard_label)
+        config.pluginmanager.register(plugin, f"{PLUGIN_NAME}-verify-events")
 
 
 # --- Bounded retry of a few failed tests (opt in with --retry-report) -------------------
@@ -288,6 +306,14 @@ class OutcomeRecorder:
 NODEID_EVENTS_ENV = "BRIGADE_NODEID_EVENTS_OUT"
 NODEID_SHARD_INDEX_ENV = "BRIGADE_NODEID_SHARD_INDEX"
 NODEID_SHARD_COUNT_ENV = "BRIGADE_NODEID_SHARD_COUNT"
+VERIFY_EVENTS_ENV = "BRIGADE_VERIFY_EVENTS_OUT"
+VERIFY_ATTEMPT_ENV = "BRIGADE_VERIFY_ATTEMPT"
+VERIFY_SHARD_ENV = "BRIGADE_VERIFY_SHARD"
+VERIFY_ROOT_ENV = "BRIGADE_VERIFY_ROOT"
+# Set by pytest_configure from config.rootpath so the retry child registers
+# the verify plugin with the same root the first run used, even when the
+# process cwd differs from the rootdir.
+_VERIFY_PLUGIN_ROOT: Path | None = None
 
 
 def make_nodeid_event(
@@ -446,16 +472,32 @@ def _retry_env(
     nodeid_events_out: Path | None = None,
     shard_index: int = 0,
     shard_count: int = 1,
+    verify_events_out: Path | None = None,
+    verify_root: Path | None = None,
 ) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
     env.pop("COVERAGE_PROCESS_START", None)
     env.pop("COVERAGE_PROCESS_CONFIG", None)
-    for key in (NODEID_EVENTS_ENV, NODEID_SHARD_INDEX_ENV, NODEID_SHARD_COUNT_ENV):
+    for key in (
+        NODEID_EVENTS_ENV,
+        NODEID_SHARD_INDEX_ENV,
+        NODEID_SHARD_COUNT_ENV,
+        VERIFY_EVENTS_ENV,
+        VERIFY_ATTEMPT_ENV,
+        VERIFY_SHARD_ENV,
+        VERIFY_ROOT_ENV,
+    ):
         env.pop(key, None)
     if nodeid_events_out is not None:
         env[NODEID_EVENTS_ENV] = str(nodeid_events_out)
         env[NODEID_SHARD_INDEX_ENV] = str(shard_index)
         env[NODEID_SHARD_COUNT_ENV] = str(shard_count)
+    if verify_events_out is not None:
+        env[VERIFY_EVENTS_ENV] = str(verify_events_out)
+        env[VERIFY_ATTEMPT_ENV] = "2"
+        env[VERIFY_SHARD_ENV] = f"{shard_index}/{shard_count}"
+        if verify_root is not None:
+            env[VERIFY_ROOT_ENV] = str(verify_root)
     env["COVERAGE_FILE"] = str(scratch / ".coverage.retry")
     return env
 
@@ -757,6 +799,8 @@ def _run_retry(
     nodeid_events_out: Path | None = None,
     shard_index: int = 0,
     shard_count: int = 1,
+    verify_events_out: Path | None = None,
+    verify_root: Path | None = None,
 ) -> dict[str, str]:
     """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one.
 
@@ -784,7 +828,12 @@ def _run_retry(
     cancel = _Cancel()
     previous = _install_cancel_handlers(cancel)
     retry_env = _retry_env(
-        scratch, nodeid_events_out=nodeid_events_out, shard_index=shard_index, shard_count=shard_count
+        scratch,
+        nodeid_events_out=nodeid_events_out,
+        shard_index=shard_index,
+        shard_count=shard_count,
+        verify_events_out=verify_events_out,
+        verify_root=verify_root,
     )
     process: subprocess.Popen[bytes] | None = None
     supervised: _Supervised | None = None
@@ -881,6 +930,7 @@ def run_with_retry(
     nodeid_events_out: Path | None = None,
     shard_index: int = 0,
     shard_count: int = 1,
+    verify_events_out: Path | None = None,
 ) -> int:
     recorder = OutcomeRecorder()
     positional: list[str] = []
@@ -910,6 +960,8 @@ def run_with_retry(
                 nodeid_events_out=nodeid_events_out,
                 shard_index=shard_index,
                 shard_count=shard_count,
+                verify_events_out=verify_events_out,
+                verify_root=_VERIFY_PLUGIN_ROOT,
             )
         passed = all(outcomes[nodeid] == OUTCOME_PASSED for nodeid in failed)
         status = STATUS_RECOVERED if passed else STATUS_RETRY_FAILED
@@ -941,21 +993,34 @@ def run_with_retry(
 def run_retry_child(results_path: Path | str, pytest_args: list[str]) -> int:
     recorder = OutcomeRecorder(results_path=Path(results_path))
     plugins: list[Any] = [recorder]
+
+    def _env_int(key: str, default: int) -> int:
+        try:
+            return int(os.environ.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
     events_out = os.environ.get(NODEID_EVENTS_ENV)
     if events_out:
-
-        def _env_int(key: str, default: int) -> int:
-            try:
-                return int(os.environ.get(key, default))
-            except (TypeError, ValueError):
-                return default
-
         plugins.append(
             NodeidEventRecorder(
                 events_path=Path(events_out),
                 shard_index=_env_int(NODEID_SHARD_INDEX_ENV, 0),
                 shard_count=_env_int(NODEID_SHARD_COUNT_ENV, 1),
                 attempt=2,
+            )
+        )
+    verify_events_out = os.environ.get(VERIFY_EVENTS_ENV)
+    if verify_events_out:
+        import brigade_verify_plugin
+
+        verify_root = os.environ.get(VERIFY_ROOT_ENV)
+        plugins.append(
+            brigade_verify_plugin.make_plugin(
+                Path(verify_events_out),
+                root=Path(verify_root) if verify_root else None,
+                attempt=_env_int(VERIFY_ATTEMPT_ENV, 2),
+                shard=os.environ.get(VERIFY_SHARD_ENV) or None,
             )
         )
     return int(pytest.main(pytest_args, plugins=plugins))
@@ -978,6 +1043,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--nodeid-events-out",
         type=Path,
         help="Append one JSONL event per executed nodeid (outcome, duration, shard, attempt, retry recovery)",
+    )
+    parser.add_argument(
+        "--verify-events-out",
+        type=Path,
+        help="Write RFC 3.3 per-nodeid JSONL events (touched/covered dynamic edges) for brigade-verify in shadow",
     )
     parser.add_argument(
         "--retry-report",
@@ -1007,6 +1077,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     nodeid_events_out = parsed.nodeid_events_out.resolve() if parsed.nodeid_events_out is not None else None
     if nodeid_events_out is not None:
         shard_args.append(f"--ci-nodeid-events-out={nodeid_events_out}")
+    verify_events_out = parsed.verify_events_out.resolve() if parsed.verify_events_out is not None else None
+    if verify_events_out is not None:
+        shard_args.append(f"--ci-verify-events-out={verify_events_out}")
     # The flag alone is not enough: only pull requests and the merge queue retry.
     if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
         return run_with_retry(
@@ -1017,6 +1090,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             nodeid_events_out=nodeid_events_out,
             shard_index=parsed.shard_index,
             shard_count=parsed.shard_count,
+            verify_events_out=verify_events_out,
         )
     return int(pytest.main([*shard_args, *pytest_args]))
 

@@ -605,6 +605,14 @@ JSONL events are active on the hot PR `test-shards` path, with negligible
 overhead and no SQLite locking. On the coverage shards the hot PR path collects
 plain `--cov="$PWD/src/brigade" --cov-report=` as before.
 
+Phase 1C of the verify engine ([#3569](https://github.com/escoffier-labs/brigadestack/issues/3569))
+adds the RFC-shaped sibling: `scripts/ci_pytest_shard.py --verify-events-out <path>`
+registers `scripts/brigade_verify_plugin.py`, which emits per-nodeid `touched`
+(files opened) and `covered` (executed line ranges) dynamic edges for
+`brigade-verify edges`/`plan --dynamic`/`evaluate` in shadow. It is opt-in and
+no workflow job runs it yet; like `--cov-context=test` below, per-test tracing
+stays off the PR critical path until the nightly shadow-observe wiring lands.
+
 `--cov-context=test` is deliberately kept off the hot PR `test-shards` path.
 CI run 49400942915 showed that enabling it directly in the
 `-n 4 --dist=worksteal` job (68,517 tests) crashed shard 3 with
