@@ -195,11 +195,11 @@ parallel jobs:
 - `hub-rust-tests` runs `cargo fmt --check`, clippy, the Rust tests through
   `cargo nextest`, `cargo test --doc` (nextest does not run doctests), the
   memory scan bundle check and the missing-scanner check.
-- `hub-python` builds both the debug and release brigade-hub binaries and
-  runs every Python integration step, including the contract, storage-parity
-  and memory profile runs. The debug binary is what most integration scripts
-  default to; the release one is what the explicit `BRIGADE_HUB_BINARY` steps
-  and contract runs drive.
+- `hub-python` runs the Python integration steps that drive the debug
+  brigade-hub binary, which most scripts default to. Since 2026-12-15 the
+  steps that drive the release binary (the explicit `BRIGADE_HUB_BINARY` S10
+  scripts and the contract, storage-parity and memory profile runs) run in
+  the parallel `hub-python-release` job instead.
 
 Both jobs use the same toolchain matrix, so the nightly still runs the whole
 suite on stable and 1.85.0. `hub-msrv` and `hub-arm64` are unchanged.
@@ -207,6 +207,27 @@ suite on stable and 1.85.0. `hub-msrv` and `hub-arm64` are unchanged.
 caller job fails when any called job fails, so `ci-gate` requires both split
 jobs. The caller's hub selector remains the only skip: `ci-gate` accepts a
 skipped `hub-rust` only when `changes.hub` is exactly `'false'`.
+
+## Python integration split by binary (2026-12-15)
+
+Run 49606809087 on `main` took 534 seconds in `hub-python`. The two builds
+were 11 seconds (debug) and 32 (release); the other 22 steps ran one after
+another, and the longest were proxy transport (124), front admission (73),
+native heartbeat parity (49), upstream restart (39), memory routes (34) and
+claim client modes (31). Only three scripts and the five contract runs drive
+the release binary, so those moved to `hub-python-release`.
+
+| Job | Before | After (expected) |
+| --- | --- | --- |
+| `hub-python` (debug binary) | 534 | about 410 |
+| `hub-python-release` (release binary) | did not exist | about 130 |
+
+The after column is not a measurement: it adds up the same steps' durations
+from 49606809087, with the debug and release builds in their own jobs, so the
+longest job is about two minutes shorter. Both jobs keep the same toolchain
+matrix, no job-level `if`, and `fail-fast: false`, so the nightly still runs
+each half on stable and 1.85.0 and a failure in one does not cancel the other.
+Neither job can tolerate a failure, so `ci-gate` still requires both.
 
 `cargo nextest` is installed by `taiki-e/install-action`, pinned to a commit,
 at nextest 0.9.143. Hub tests use per-process temporary directories and

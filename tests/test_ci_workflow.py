@@ -742,17 +742,17 @@ def test_ci_workflow_limits_pull_request_shards_to_python312_only():
     assert "::notice::" in notice
 
 
-def test_ci_workflow_runs_four_shards_on_every_supported_python():
+def test_ci_workflow_runs_six_shards_on_every_supported_python():
     text = (ROOT / ".github/workflows/ci.yml").read_text()
     shards = _workflow_job_section(text, "test-shards")
     assert "name: test shard (${{ matrix.python }}, ${{ matrix.shard }})" in shards
     assert SHARD_PYTHON_AXIS in shards
-    assert "shard: [0, 1, 2, 3]" in shards
+    assert "shard: [0, 1, 2, 3, 4, 5]" in shards
     assert "fail-fast: false" in shards
     assert "python scripts/ci_pytest_shard.py" in shards
-    assert '--shard-index "${{ matrix.shard }}" --shard-count 4' in shards
+    assert '--shard-index "${{ matrix.shard }}" --shard-count 6' in shards
     # Each 4-vCPU shard runs its selection across four xdist workers.
-    assert shards.count("--shard-count 4 -- -q -n 4 --dist=worksteal") == 2
+    assert shards.count("--shard-count 6 -- -q -n 4 --dist=worksteal") == 2
 
 
 def test_ci_workflow_combines_python312_coverage_and_preserves_required_checks():
@@ -1964,7 +1964,7 @@ def test_ci_migration_preserves_complete_matrices():
     text = (ROOT / ".github/workflows/ci.yml").read_text()
     for job, axis in (
         ("test-shards", SHARD_PYTHON_AXIS),
-        ("test-shards", "shard: [0, 1, 2, 3]"),
+        ("test-shards", "shard: [0, 1, 2, 3, 4, 5]"),
         ("test", 'python: ["3.11", "3.12"]'),
         ("cosign-integration", 'cosign: ["v2.6.5", "v3.1.3"]'),
         ("fleet-hub-container", "platform: [linux/amd64, linux/arm64]"),
@@ -2342,11 +2342,13 @@ def test_ci_runs_the_rust_hub_suite_through_the_gate_via_the_reusable_workflow()
     assert "  workflow_call:\n" in header
     assert "push:" not in header
     assert "pull_request:" not in header
-    # `hub-rust-tests` and `hub-python` run the suite in parallel; `hub-msrv`
-    # compiles on 1.85.0; `hub-arm64` builds the release's second Linux target.
+    # `hub-rust-tests`, `hub-python` and `hub-python-release` run the suite in
+    # parallel; `hub-msrv` compiles on 1.85.0; `hub-arm64` builds the release's
+    # second Linux target.
     assert re.findall(r"^  ([a-z0-9-]+):$", reusable.split("jobs:\n", 1)[1], re.MULTILINE) == [
         "hub-rust-tests",
         "hub-python",
+        "hub-python-release",
         "hub-msrv",
         "hub-arm64",
     ]
@@ -2369,18 +2371,21 @@ def test_hub_suite_split_runs_in_parallel_and_both_jobs_stay_required_by_the_gat
     reusable = (ROOT / ".github/workflows/hub.yml").read_text()
     rust = _workflow_job_section(reusable, "hub-rust-tests")
     python = _workflow_job_section(reusable, "hub-python")
-    for section in (rust, python):
+    release = _workflow_job_section(reusable, "hub-python-release")
+    for section in (rust, python, release):
         # No job-level needs or if: the caller's hub-select gate is the only
-        # selector, and neither job can skip itself or tolerate a failure.
+        # selector, and no job can skip itself or tolerate a failure.
         assert "\n    needs:" not in section
         assert "\n    if:" not in section
         assert "continue-on-error" not in section
-    # The Rust suite no longer waits for the release build; only the Python
-    # job builds the binary it drives, so the two jobs run in parallel.
+    # The Rust suite no longer waits for the release build; the Python jobs
+    # build only the binary their steps drive, so they run in parallel.
     assert "cargo build --locked --release" not in rust
     assert "Build debug brigade-hub" not in rust
     assert "      - name: Build debug brigade-hub\n        run: cargo build --locked\n" in python
-    assert "      - name: Build release brigade-hub\n        run: cargo build --locked --release\n" in python
+    assert "cargo build --locked --release" not in python
+    assert "      - name: Build release brigade-hub\n        run: cargo build --locked --release\n" in release
+    assert "Build debug brigade-hub" not in release
 
 
 def test_hub_rust_tests_pin_nextest_and_keep_doctest_coverage():
@@ -2440,7 +2445,7 @@ def _assert_hub_msrv_split(reusable):
     # Both suite jobs run the same matrix: the parallel split must not change
     # which toolchains get the whole suite.
     matrix = 'toolchain: ${{ fromJSON(inputs.msrv_full && \'["stable", "1.85.0"]\' || \'["stable"]\') }}'
-    for name in ("hub-rust-tests", "hub-python"):
+    for name in ("hub-rust-tests", "hub-python", "hub-python-release"):
         suite = _workflow_job_section(reusable, name)
         assert matrix in suite, name
         assert "\n    if:" not in suite, name
@@ -2489,7 +2494,7 @@ def test_hub_nightly_runs_the_full_reusable_hub_suite_on_main():
     reusable = (ROOT / ".github/workflows/hub.yml").read_text()
     _assert_hub_msrv_split(reusable)
     # A calling job cannot set timeout-minutes, so every hub.yml job does.
-    for name in ("hub-rust-tests", "hub-python", "hub-msrv", "hub-arm64"):
+    for name in ("hub-rust-tests", "hub-python", "hub-python-release", "hub-msrv", "hub-arm64"):
         assert re.search(r"^    timeout-minutes: \d+$", _workflow_job_section(reusable, name), re.MULTILINE), name
 
 
@@ -3361,28 +3366,37 @@ def test_s18_round2_hub_filter_tracks_scan_inputs(path):
     assert "Missing memory scanner fails closed" in workflow
 
 
-def test_hub_python_job_builds_both_debug_and_release_binaries_before_python_steps():
+def test_hub_python_jobs_build_only_the_binary_their_steps_drive():
     """Most Python integration scripts default to the debug brigade-hub binary.
 
     The old single `hub` job got the debug build from `cargo test`; the split
-    `hub-python` job must build it explicitly alongside the release binary
-    (#3569, CI run 49394782267 failed in tests/lazy_schema.py without it).
+    `hub-python` job must build it explicitly (#3569, CI run 49394782267 failed
+    in tests/lazy_schema.py without it). The release-binary integrations live in
+    `hub-python-release`, so each job builds exactly one binary and the two run
+    in parallel.
     """
     workflow = (ROOT / ".github/workflows/hub.yml").read_text(encoding="utf-8")
-    section = _workflow_job_section(workflow, "hub-python")
+    debug_job = _workflow_job_section(workflow, "hub-python")
+    release_job = _workflow_job_section(workflow, "hub-python-release")
 
     debug = "      - name: Build debug brigade-hub\n        run: cargo build --locked\n"
     release = "      - name: Build release brigade-hub\n        run: cargo build --locked --release\n"
     first_python_step = "      - name: Ops authentication and shadow housekeeping"
-    assert debug in section
-    assert release in section
-    debug_at = section.index(debug)
-    release_at = section.index(release)
-    python_at = section.index(first_python_step)
-    assert debug_at < release_at < python_at
+    assert debug in debug_job
+    assert release not in debug_job
+    assert debug_job.index(debug) < debug_job.index(first_python_step)
+
+    first_release_step = "      - name: Native writes continue while the managed upstream crashes (S10)"
+    assert release in release_job
+    assert debug not in release_job
+    assert release_job.index(release) < release_job.index(first_release_step)
 
     # The explicit BRIGADE_HUB_BINARY steps keep driving the release binary.
-    assert "BRIGADE_HUB_BINARY: ${{ github.workspace }}/engines/hub/target/release/brigade-hub" in section
+    assert "BRIGADE_HUB_BINARY: ${{ github.workspace }}/engines/hub/target/release/brigade-hub" in release_job
+    # Debug-binary scripts stay with the debug job, release-binary ones move out.
+    assert "run: python tests/heartbeat_native.py" in debug_job
+    assert "run: python tests/upstream_restart.py -v" in release_job
+    assert "upstream_restart.py" not in debug_job
 
 
 def test_shadow_selection_jobs_are_pull_request_only_and_outside_the_required_gate():
