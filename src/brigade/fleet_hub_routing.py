@@ -36,7 +36,6 @@ WORKLORE_INTEGRATION = "work-next"
 WORK_NEXT_CONSIDERED_MAX = 100
 TELEMETRY_STATUSES = ("available", "busy", "draining", "unavailable", "unknown")
 CREDENTIAL_STATES = ("ok", "missing", "stale", "error")
-INTENT_STATES = ("pending", "accepted", "unknown", "released")
 MAX_JSON = 65536
 MAX_TEXT = fleet_policy.MAX_TEXT
 MAX_FUTURE_SECONDS = 300
@@ -1646,41 +1645,6 @@ def claim_dispatch_intent(conn: sqlite3.Connection, request: Any, caller_node: s
             "decision_id": row["decision_id"],
             "state": "accepted",
         }
-    except BaseException:
-        if opened:
-            conn.rollback()
-        raise
-
-
-def cancel_unclaimed_intent(conn: sqlite3.Connection, request: Any, caller_node: str) -> dict[str, Any]:
-    """Originating controller may cancel only a still-unclaimed intent."""
-    ensure_schema(conn)
-    parsed = _reservation_request(request)
-    caller = _bounded(caller_node, "caller_node")
-    assert caller is not None
-    opened = False
-    if conn.in_transaction is False:
-        conn.execute("BEGIN IMMEDIATE")
-        opened = True
-    try:
-        row = _load_reservation(conn, parsed)
-        if row["origin_node"] != caller:
-            raise FleetHubForbidden("only the originating controller may cancel an unclaimed intent")
-        if row["accepted"]:
-            raise FleetHubForbidden("an accepted reservation cannot be cancelled by the origin")
-        now = _iso()
-        conn.execute(
-            "UPDATE fleet_reservations SET state='released', updated_at=? WHERE reservation_id=?",
-            (now, row["reservation_id"]),
-        )
-        conn.execute(
-            "UPDATE fleet_dispatch_intents SET state='released', updated_at=? WHERE decision_id=?",
-            (now, row["decision_id"]),
-        )
-        row["state"] = "released"
-        if opened:
-            conn.commit()
-        return _reservation_payload(row)
     except BaseException:
         if opened:
             conn.rollback()

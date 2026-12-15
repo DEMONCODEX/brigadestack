@@ -26,7 +26,6 @@ from .fleet_hub import FleetHubConflict, FleetHubError, FleetHubForbidden
 
 POLICY_SCHEMA = fleet_policy.POLICY_SCHEMA
 POLICY_SESSION_SCHEMA = fleet_policy.POLICY_SESSION_SCHEMA
-MAX_POLICY_BODY_BYTES = fleet_policy.MAX_DOCUMENT_BYTES + 8192
 NODE_ACTIONS = frozenset(
     {
         "resolve",

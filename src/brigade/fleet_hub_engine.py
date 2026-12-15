@@ -188,12 +188,6 @@ def hub_argv(
     return argv
 
 
-def health_url(host: str, port: int) -> str:
-    """Where the watchdog checks `/health`: the bound address, or loopback for a wildcard bind."""
-    probe = {"0.0.0.0": "127.0.0.1", "::": "::1", "": "127.0.0.1"}.get(host, host)
-    return f"http://{'[' + probe + ']' if ':' in probe else probe}:{port}/health"
-
-
 _LISTENING = re.compile(rb"^listening on (\S+?)\r?\n?$")
 
 

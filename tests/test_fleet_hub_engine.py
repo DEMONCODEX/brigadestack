@@ -106,20 +106,6 @@ def test_hub_argv_keeps_every_serve_flag_and_route_modes(tmp_path):
     ]
 
 
-@pytest.mark.parametrize(
-    ("host", "url"),
-    [
-        ("127.0.0.1", "http://127.0.0.1:3774/health"),
-        ("0.0.0.0", "http://127.0.0.1:3774/health"),
-        ("::", "http://[::1]:3774/health"),
-        ("::1", "http://[::1]:3774/health"),
-        ("203.0.113.7", "http://203.0.113.7:3774/health"),
-    ],
-)
-def test_health_url_probes_loopback_for_wildcard_binds(host, url):
-    assert fleet_hub_engine.health_url(host, 3774) == url
-
-
 def test_resolve_binary_requires_binary_and_checksum_together(tmp_path):
     with pytest.raises(fleet_hub_engine.EngineError, match="needs --hub-sha256 or --hub-sha256-file"):
         fleet_hub_engine.resolve_binary(tmp_path / "hub", None)
