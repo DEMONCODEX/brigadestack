@@ -3,7 +3,7 @@
 The pilot adds merge-group classification and one optional Linux canary. All
 existing hosted jobs and display names stay in place. `ci-gate` is the only
 required status on `main`. Merge groups and pushes to `main` run the three
-Python versions with four shards each. Pull requests run the four Python 3.12
+Python versions with six shards each. Pull requests run the six Python 3.12
 shards, which carry the 78% coverage floor. All runs keep the eight installer
 variants and all platform checks.
 

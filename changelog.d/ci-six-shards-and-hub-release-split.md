@@ -1,0 +1,2 @@
+- CI test shards now run six shards instead of four on every supported Python, bringing the heaviest shard down by roughly a third at the same total work.
+- The hub CI suite runs its release-binary integrations (the S10 scripts and the contract, storage-parity and memory profile runs) in a parallel `hub-python-release` job, so `hub-python` no longer waits on the release build and those steps.

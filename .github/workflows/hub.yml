@@ -65,8 +65,9 @@ jobs:
 
   hub-python:
     # The Python hub integration suite, split from `hub-rust-tests` (#3569).
-    # It builds the release binary it drives; the shared rust-cache restores
-    # the same workspace cache in both jobs.
+    # This job drives the debug brigade-hub binary, which is what most
+    # integration scripts default to. The release-binary integrations run in
+    # `hub-python-release` so the two halves run in parallel.
     name: hub (Python integration ${{ matrix.toolchain }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -90,14 +91,11 @@ jobs:
         with:
           workspaces: engines/hub
       # Most Python integration scripts default to the debug brigade-hub
-      # binary (engines/hub/target/debug/brigade-hub), while the explicit
-      # BRIGADE_HUB_BINARY steps and contract runs drive the release one. The
-      # old single `hub` job built both as a side effect of `cargo test`, so
-      # keep both builds here now that the Rust tests moved out (#3569).
+      # binary (engines/hub/target/debug/brigade-hub). The old single `hub`
+      # job built it as a side effect of `cargo test`, so keep the explicit
+      # build now that the Rust tests moved out (#3569).
       - name: Build debug brigade-hub
         run: cargo build --locked
-      - name: Build release brigade-hub
-        run: cargo build --locked --release
       - name: Ops authentication and shadow housekeeping
         run: python tests/ops.py
       - name: Development load harness unit tests
@@ -126,6 +124,36 @@ jobs:
         run: python tests/messages_native.py
       - name: Native heartbeat wire and storage parity
         run: python tests/heartbeat_native.py
+
+  hub-python-release:
+    # The integrations that drive the release brigade-hub binary: the three
+    # S10 scripts through BRIGADE_HUB_BINARY, and the frozen contract,
+    # storage-parity and memory profile runs. Split from `hub-python` so a
+    # release build is not on the debug suite's critical path.
+    name: hub (Python release integration ${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ${{ fromJSON(inputs.msrv_full && '["stable", "1.85.0"]' || '["stable"]') }}
+    defaults:
+      run:
+        working-directory: engines/hub
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e ../..
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: engines/hub
+      - name: Build release brigade-hub
+        run: cargo build --locked --release
       - name: Native writes continue while the managed upstream crashes (S10)
         env:
           BRIGADE_HUB_BINARY: ${{ github.workspace }}/engines/hub/target/release/brigade-hub
