@@ -35,7 +35,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import fleet_hub, fleet_hub_verifiers, fleet_policy
 from .fleet_hub import FleetHubConflict, FleetHubError, FleetHubForbidden
@@ -47,7 +47,6 @@ MAX_SOURCE = 64
 MAX_DETAIL = 512
 MAX_SESSION_ID = 128
 
-REFRESH_STATES = ("none", "requested", "applied", "failed")
 ACK_STATES = ("applied", "failed")
 
 _REVISIONS_SCHEMA = """
@@ -553,16 +552,10 @@ def _effective_expanded(document: Mapping[str, Any], consumer: str | None, repo:
     }
 
 
-def _effective(document: Mapping[str, Any], consumer: str | None, repo: str | None) -> Any:
-    return _effective_expanded(document, consumer, repo)
-
-
 def _affected(
     conn: sqlite3.Connection,
     current: Mapping[str, Any],
     proposed: Mapping[str, Any],
-    *,
-    digest_changed: bool,
 ) -> dict[str, list[str]]:
     consumers = sorted(set(current["consumers"]) | set(proposed["consumers"]))
     repositories = sorted(set(current["repositories"]) | set(proposed["repositories"]))
@@ -651,7 +644,7 @@ def preview_policy(
         "next_revision": current["revision"] + 1,
         "digest": digest,
         "diff": fleet_policy.diff_documents(current["document"], proposed),
-        "affected": _affected(conn, current["document"], proposed, digest_changed=digest != current["digest"]),
+        "affected": _affected(conn, current["document"], proposed),
         "errors": errors,
     }
 
@@ -1108,16 +1101,6 @@ def list_session_states(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             }
         )
     return rows
-
-
-def sessions_for_revision(conn: sqlite3.Connection, revision: int) -> list[str]:
-    """Session ids that reported loading ``revision``. Used by preview scope."""
-    return [row["session_id"] for row in _session_rows(conn) if row["revision"] == revision]
-
-
-def registered_consumers(conn: sqlite3.Connection) -> Iterable[str]:
-    """Consumers named by the current policy document."""
-    return sorted(current_policy(conn)["document"]["consumers"])
 
 
 def session_key(node_id: str, consumer: str, repo_identity: str | None, session_id: str) -> str:

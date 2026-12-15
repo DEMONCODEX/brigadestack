@@ -910,7 +910,6 @@ def put_run_preference(preference: dict[str, Any], *, hub_url: str | None = None
 _CLAIM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 OPAQUE_LABEL_MAX_CHARS = 128
 OPAQUE_LABEL_FIELDS = ("harness", "role", "job", "session")
-EXTERNAL_OUTCOMES = frozenset({"external.completed", "external.failed", "external.canceled"})
 
 
 def _node_id_is_claimable(node_id: str) -> bool:

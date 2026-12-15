@@ -415,7 +415,6 @@ _CLOUD_PROVIDER_COLUMNS = (
     "provider, enabled, limit_count, hosted, circuit_state, reason, subscription_pool, reset_at, expires_at"
 )
 _POLICY_COLUMNS = "seat, provider, model, enabled, limit_count, notes"
-_MODEL_POLICY_SAFE_FIELDS = frozenset({"provider", "model", "seat", "enabled", "limit", "notes"})
 _MODEL_POLICY_REQUEST_FIELDS = frozenset(
     {
         "action",
@@ -442,7 +441,6 @@ _MODEL_POLICY_REQUEST_FIELDS = frozenset(
         "context_hash",
     }
 )
-MODEL_ACTIONS = frozenset({"set", "set-default", "retire", "admit", "acquire", "release"})
 CLOUD_ACTIONS = frozenset({"admit", "bind", "renew", "release", "policy"})
 CLOUD_PROVIDER_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 CLOUD_PROVIDER_ALIASES = {
@@ -1293,35 +1291,6 @@ def _model_identity_name(raw: Any, field: str) -> str | None:
     if value is None or not MODEL_IDENTITY_PATTERN.fullmatch(value):
         raise FleetHubError(f"model policy field {field!r} is not a valid launch identity")
     return value
-
-
-def _validate_model_policy_request(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise FleetHubError("model policy request must be a JSON object")
-    if raw.get("action") == "set":
-        set_fields = frozenset({"action", "provider", "model", "seat", "enabled", "limit", "notes"})
-        lease_fields = set(raw).difference(set_fields)
-        if lease_fields:
-            raise FleetHubError(f"unknown model policy field(s): {', '.join(sorted(lease_fields))}")
-    unknown = set(raw).difference(_MODEL_POLICY_REQUEST_FIELDS)
-    if unknown:
-        raise FleetHubError(f"unknown model policy field(s): {', '.join(sorted(unknown))}")
-    if raw.get("action") != "set":
-        raise FleetHubError("model policy field 'action' must be 'set'")
-    enabled = raw.get("enabled")
-    if type(enabled) is not bool:
-        raise FleetHubError("model policy field 'enabled' must be a boolean")
-    limit = raw.get("limit")
-    if limit is not None and (type(limit) is not int or not 0 <= limit <= 64):
-        raise FleetHubError("model policy field 'limit' must be an integer in 0..64")
-    return {
-        "provider": _cloud_provider(raw.get("provider")),
-        "model": _model_policy_name(raw.get("model"), "model"),
-        "seat": _model_policy_name(raw.get("seat"), "seat"),
-        "enabled": enabled,
-        "limit": limit,
-        "notes": _safe_cloud_text(raw.get("notes"), "notes"),
-    }
 
 
 def _validate_model_lease_request(raw: Any) -> dict[str, Any]:

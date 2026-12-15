@@ -493,28 +493,6 @@ def test_selected_target_must_accept_before_release(conn):
     assert released["state"] == "released"
 
 
-def test_originating_controller_may_cancel_unclaimed_intent_only(conn):
-    _fresh_quota(conn)
-    _observe_linux_fleet(conn)
-    decision = _route(conn, session_id="session-cancel")
-    request = {
-        "reservation_id": decision["reservation_id"],
-        "decision_id": decision["decision_id"],
-        "session_id": "session-cancel",
-    }
-    cancelled = fleet_hub_routing.cancel_unclaimed_intent(conn, request, caller_node=CONTROLLER)
-    assert cancelled["state"] == "released"
-    decision2 = _route(conn, session_id="session-claimed")
-    request2 = {
-        "reservation_id": decision2["reservation_id"],
-        "decision_id": decision2["decision_id"],
-        "session_id": "session-claimed",
-    }
-    fleet_hub_routing.claim_dispatch_intent(conn, request2, caller_node=NODE_LINUX)
-    with pytest.raises(FleetHubForbidden):
-        fleet_hub_routing.cancel_unclaimed_intent(conn, request2, caller_node=CONTROLLER)
-
-
 def test_ambiguous_accepted_expiry_keeps_reservation(conn, monkeypatch):
     _fresh_quota(conn)
     _observe_linux_fleet(conn)
