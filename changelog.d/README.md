@@ -42,7 +42,9 @@ python3 scripts/changelog_fragments.py assemble
 
 This appends every fragment to `## [Unreleased]` in numeric filename order and
 deletes the fragment files. Then roll `Unreleased` under the new `## [X.Y.Z] - date`
-heading and bump the version as usual. The release commit is the one that adds that
+heading, add a `### Contributors` subsection listing every non-merge commit author
+since the previous release tag (`git shortlog -sn --no-merges <prev-tag>..HEAD`),
+and bump the version as usual. The release commit is the one that adds that
 version heading, and the guard requires it to leave no fragment behind. If a
 fragment lands on `main` after the release branch was cut, run `assemble` again on
 the updated branch.
