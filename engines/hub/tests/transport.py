@@ -143,6 +143,17 @@ def front(upstream=None, extra=(), relative_db=False, env_overrides=None, defaul
                         child.wait()
 
 
+# The proven families default to native; naming one proxy is the rollback
+# override these transport regressions pin when they exercise the proxy path
+# against a stub upstream.
+REGISTRATION_PROXY = ("--route-mode", "registration=proxy")
+ALL_PROXY = (
+    "--route-mode", "registration=proxy",
+    "--route-mode", "heartbeat=proxy",
+    "--route-mode", "claims=proxy",
+    "--route-mode", "messages=proxy",
+)
+
 DRAIN_SECONDS = 25
 SLOW_ENROLL = b"POST /enroll HTTP/1.1\r\nHost: fake\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nAuthorization: Bearer %s\r\nContent-Length: 6\r\n\r\ncode="
 
@@ -245,7 +256,11 @@ class Transport(unittest.TestCase):
                     )
                     self.assertNotEqual(probe.returncode, 0, event)
                     self.assertIn("real home storage is forbidden", probe.stderr, event)
-            with front(default_db=True, planted=True,
+            # Heartbeat is proxy here: native heartbeat resolves its deck
+            # config through a plain interpreter call at startup, which this
+            # wrapper (isolated-mode only) deliberately refuses; the test is
+            # about home resolution and checkpoint ownership, not heartbeat.
+            with front(default_db=True, planted=True, extra=("--route-mode", "heartbeat=proxy"),
                        env_overrides={"HOME": None, "BRIGADE_HUB_PYTHON": str(wrapper)}) as (_, port):
                 database = root / ".brigade/fleet-hub.db"
                 self.assertNotEqual(database, forbidden / "fleet-hub.db")
@@ -358,7 +373,7 @@ class Transport(unittest.TestCase):
 
             worker = threading.Thread(target=upstream, daemon=True)
             worker.start()
-            with front(listener.getsockname()[1], relative_db=True) as (_, port):
+            with front(listener.getsockname()[1], ("--route-mode", "heartbeat=proxy"), relative_db=True) as (_, port):
                 for route in ("/events", "/sessions"):
                     self.assertEqual(request(port, route, "POST")[0], 200)
                 # Exercise the periodic sampler as well as startup admission.
@@ -374,7 +389,7 @@ class Transport(unittest.TestCase):
         with socket.socket() as listener:
             listener.bind((HOST, 0))
             port = listener.getsockname()[1]
-            with front(port) as (_, public):
+            with front(port, REGISTRATION_PROXY) as (_, public):
                 self.assertEqual(request(public, "/ready")[0], 503)
                 answer = request(public, "/nodes")
                 self.assertEqual(answer[0], 502)
@@ -422,7 +437,7 @@ class Transport(unittest.TestCase):
 
             worker = threading.Thread(target=upstream)
             worker.start()
-            with front(listener.getsockname()[1]) as (_, port):
+            with front(listener.getsockname()[1], REGISTRATION_PROXY) as (_, port):
                 response = request(port, "/nodes", "POST", b"{}")
                 self.assertEqual(response[0], 502)
                 self.assertIn(b"upstream-outcome-unknown", response[2])
@@ -461,7 +476,7 @@ class Transport(unittest.TestCase):
         with socket.socket() as listener, contextlib.ExitStack() as stack:
             listener.bind((HOST, 0))
             listener.listen(64)
-            with front(listener.getsockname()[1]) as (_, port):
+            with front(listener.getsockname()[1], REGISTRATION_PROXY) as (_, port):
                 for _ in range(24):
                     sock = stack.enter_context(socket.create_connection((HOST, port), timeout=3))
                     sock.sendall(b"GET /nodes HTTP/1.1\r\nHost: fake\r\nAuthorization: Bearer fake-admin-token\r\n\r\n")
@@ -535,7 +550,7 @@ class Transport(unittest.TestCase):
 
             worker = threading.Thread(target=upstream)
             worker.start()
-            with front(listener.getsockname()[1], ("--trust-tailscale-identity", "--trust-forwarded-proto")) as (_, port):
+            with front(listener.getsockname()[1], ("--trust-tailscale-identity", "--trust-forwarded-proto", *REGISTRATION_PROXY)) as (_, port):
                 for path in ("/deck", "/nodes"):
                     self.assertEqual(request(port, path, headers={"Tailscale-User-Login": "fake", "X-Forwarded-Proto": "https"})[0], 200)
             worker.join(3)
@@ -557,7 +572,7 @@ class Transport(unittest.TestCase):
             worker = threading.Thread(target=upstream)
             worker.start()
             try:
-                with front(listener.getsockname()[1]) as (_, port):
+                with front(listener.getsockname()[1], REGISTRATION_PROXY) as (_, port):
                     conn = http.client.HTTPConnection(HOST, port, timeout=34)
                     try:
                         conn.request("GET", "/nodes")
@@ -572,21 +587,27 @@ class Transport(unittest.TestCase):
 
     def test_python_children_ignore_working_directory(self):
         # Covers limits re-exec, database lookup, key generation and upstream.
-        with front(relative_db=True, planted=True) as (_, port):
+        # Heartbeat stays proxy: native heartbeat resolves its deck config
+        # through a plain interpreter call that would import the planted
+        # modules from this working directory, which is not what this test
+        # isolates (the managed and external Python children).
+        with front(relative_db=True, planted=True, extra=("--route-mode", "heartbeat=proxy")) as (_, port):
             self.assertEqual(request(port, "/health")[0], 200)
         with tempfile.NamedTemporaryFile(mode="w") as clock:
             clock.write(str(time.time()))
             clock.flush()
-            with front(relative_db=True, planted=True, extra=("--test-clock-file", clock.name)) as (_, port):
+            with front(relative_db=True, planted=True, extra=("--test-clock-file", clock.name, "--route-mode", "heartbeat=proxy")) as (_, port):
                 self.assertEqual(request(port, "/health")[0], 200)
         # External validation has a separate launch path.
         with refused_port() as port:
-            with front(port, relative_db=True, planted=True) as (_, front_port):
+            with front(port, ("--route-mode", "heartbeat=proxy"), relative_db=True, planted=True) as (_, front_port):
                 self.assertEqual(request(front_port, "/health")[0], 200)
 
     @unittest.skipUnless(Path("/proc").exists(), "child discovery requires procfs")
     def test_managed_child_death(self):
-        with front() as (child, _):
+        # Every proven family proxied explicitly: with a native family the
+        # front would restart the child instead of exiting nonzero.
+        with front(extra=ALL_PROXY) as (child, _):
             children = Path(f"/proc/{child.pid}/task/{child.pid}/children").read_text().split()
             self.assertEqual(len(children), 1)
             os.kill(int(children[0]), signal.SIGKILL)
@@ -620,7 +641,7 @@ class Transport(unittest.TestCase):
             worker = threading.Thread(target=upstream)
             worker.start()
             try:
-                with front(listener.getsockname()[1]) as (child, port):
+                with front(listener.getsockname()[1], REGISTRATION_PROXY) as (child, port):
                     conn = http.client.HTTPConnection(HOST, port, timeout=3)
                     try:
                         conn.request("GET", "/nodes")

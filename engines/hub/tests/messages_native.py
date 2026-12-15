@@ -68,6 +68,10 @@ def launch(state, clock, native, extra="", env=None):
     )
     if native:
         template += " --route-mode messages=native"
+    else:
+        # Messages and heartbeat default to native now; the False leg is
+        # the proxied Python hub for those families.
+        template += " --route-mode messages=proxy --route-mode heartbeat=proxy"
     if extra:
         template += " " + extra
     original = hc.hub_env

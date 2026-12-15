@@ -66,7 +66,11 @@ class Heartbeat(unittest.TestCase):
                     template += " --route-mode registration=native --route-mode claims=native"
                     template += " --route-mode heartbeat=native --route-mode messages=native"
                 else:
-                    template += " --route-mode health=proxy"
+                    # The proven families default to native now; this leg
+                    # drives the proxied front, health included.
+                    template += " --route-mode health=proxy --route-mode registration=proxy"
+                    template += " --route-mode heartbeat=proxy --route-mode claims=proxy"
+                    template += " --route-mode messages=proxy"
                 hub = hc.launch_hub(
                     template, brigade=[sys.executable, "-m", "brigade"], state_dir=state, startup_timeout=30
                 )

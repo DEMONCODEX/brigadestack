@@ -4,9 +4,14 @@ With a native write family, killing the Python upstream must leave native
 claims committing, proxied routes answering 502 and `/ready` answering 503.
 The hub restarts the upstream with backoff, and `/ready` returns to 200.
 
-The negative check runs the same probe against a hub with every family
-proxied. That hub keeps the S3b rule and exits when its child dies, so the
+The negative check runs the same probe against a hub with every proven
+family explicitly proxied (`--route-mode <family>=proxy`, the rollback
+override). That hub keeps the S3b rule and exits when its child dies, so the
 probe must report failures. A probe that passed there would prove nothing.
+
+The default check launches with no `--route-mode` at all: the proven
+families are native by default, so the same crash restarts the upstream
+while native claims commit and native heartbeat keeps serving.
 """
 
 import json
@@ -26,7 +31,21 @@ import hub_contract as hc  # noqa: E402 - repository-local drive helper
 from claims_native import send  # noqa: E402 - shared HTTP helper
 
 BINARY = Path(os.environ.get("BRIGADE_HUB_BINARY", ROOT / "engines/hub/target/debug/brigade-hub"))
-NATIVE = ("--route-mode", "registration=native", "--route-mode", "claims=native")
+# Registration and claims native; heartbeat pinned proxy explicitly (it
+# defaults to native now) because the probe expects proxied /status.
+NATIVE = (
+    "--route-mode", "registration=native",
+    "--route-mode", "claims=native",
+    "--route-mode", "heartbeat=proxy",
+)
+# Every proven family named proxy explicitly: the rollback override. The
+# all-proxy hub keeps the S3b rule and exits when its child dies.
+PROXY = (
+    "--route-mode", "registration=proxy",
+    "--route-mode", "heartbeat=proxy",
+    "--route-mode", "claims=proxy",
+    "--route-mode", "messages=proxy",
+)
 
 
 def launch(state: Path, modes: tuple[str, ...]):
@@ -129,7 +148,7 @@ class UpstreamRestart(unittest.TestCase):
 
     def test_negative_every_family_proxied_exits_and_the_probe_fails(self):
         with tempfile.TemporaryDirectory() as directory:
-            hub = launch(Path(directory) / "proxy", ())
+            hub = launch(Path(directory) / "proxy", PROXY)
             try:
                 failures = crash_probe(hub)
                 self.assertTrue(failures, "the probe passed a hub that cannot restart its upstream")
@@ -137,6 +156,51 @@ class UpstreamRestart(unittest.TestCase):
                 self.assertNotEqual(hub.process.returncode, 0)
             finally:
                 hc.stop_hub(hub)
+
+    def test_no_route_modes_defaults_to_native_and_restarts_the_upstream(self):
+        """Default startup, no `--route-mode` at all: registration, claims and
+        heartbeat are native by default, so a dead upstream is restarted
+        while native claims commit and native status keeps serving. Only
+        the still-proxied families (here the cold policy route) answer 502."""
+        failures: list[str] = []
+        with tempfile.TemporaryDirectory() as directory:
+            hub = launch(Path(directory) / "default", ())
+            try:
+                added = send(hub, "POST", "/nodes", hub.admin_token, {"action": "add", "node_id": "node-a"})
+                self.assertEqual(added.status, 200, added.body)
+                node = json.loads(added.body)["token"]
+                self.assertTrue(wait_for(lambda: status(hub, "GET", "/ready") == 200, 10), "/ready never turned 200")
+                first = upstream_pid(hub.process.pid)
+                self.assertIsNotNone(first, "no managed upstream found")
+                os.kill(first, signal.SIGKILL)
+                self.assertTrue(wait_for(lambda: status(hub, "GET", "/ready") == 503, 5), "/ready did not answer 503")
+                claim = {"action": "acquire", "target": "repo-default-crash", "node_id": "node-a", "holder": "h"}
+                granted = status(hub, "POST", "/claims", node, claim)
+                if granted != 200:
+                    failures.append(f"native-by-default claim during the crash answered {granted}")
+                else:
+                    with sqlite3.connect(hub.db) as db:
+                        rows = db.execute("SELECT COUNT(*) FROM claims WHERE target='repo-default-crash'").fetchone()[0]
+                    if rows != 1:
+                        failures.append("the native-by-default claim during the crash did not commit")
+                native_status = status(hub, "GET", "/status", hub.admin_token)
+                if native_status != 200:
+                    failures.append(f"native-by-default /status answered {native_status} instead of 200")
+                cold = answer(hub, "GET", "/policy", hub.admin_token)
+                if cold is None or cold.status != 502 or json.loads(cold.body).get("reason") != "upstream-down":
+                    failures.append(f"proxied /policy answered {cold and cold.status} instead of 502 upstream-down")
+                self.assertIsNone(hub.process.poll(), "the default hub exited during the crash")
+                self.assertTrue(wait_for(lambda: status(hub, "GET", "/ready") == 200, 30), "/ready did not return to 200")
+                second = upstream_pid(hub.process.pid)
+                if second in (None, first):
+                    failures.append("no new managed upstream after the restart")
+                metrics = answer(hub, "GET", "/metrics", hub.admin_token)
+                if metrics is None or "brigade_hub_upstream_restarts_total 1\n" not in metrics.body.decode():
+                    failures.append("metrics did not count one upstream restart")
+                self.assertEqual(failures, [])
+            finally:
+                hc.stop_hub(hub)
+            self.assertEqual(hub.process.returncode, 0, hub.log.read_text(errors="replace")[-2000:])
 
 
 if __name__ == "__main__":
