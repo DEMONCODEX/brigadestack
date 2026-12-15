@@ -49,19 +49,7 @@ def test_full_profile_uses_same_sections_as_brief_renderer():
         assert item in full
 
 
-def test_effective_profile_is_richest_active_requirement():
-    assert brief_sections.effective_profile(["minimal", "full"]) == "full"
-    assert brief_sections.effective_profile(["full", "minimal"]) == "full"
-    assert brief_sections.effective_profile(["minimal"]) == "minimal"
-    assert brief_sections.effective_profile([]) is None
-
-
-def test_shared_file_full_then_minimal_keeps_full(tmp_path, monkeypatch):
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    shared = home / "shared" / "AGENTS.md"
-    shared.parent.mkdir(parents=True)
-
+def _shared_file_profiles(monkeypatch, shared: Path) -> None:
     def _profiles(*, harness: str, home: Path, workspace: Path):
         selected = ("claude", "codex") if harness == "all" else (harness,)
         out = []
@@ -82,6 +70,22 @@ def test_shared_file_full_then_minimal_keeps_full(tmp_path, monkeypatch):
         return tuple(out)
 
     monkeypatch.setattr(harness_profiles, "resolve_user_profiles", _profiles)
+
+
+def test_effective_profile_is_richest_active_requirement():
+    assert brief_sections.effective_profile(["minimal", "full"]) == "full"
+    assert brief_sections.effective_profile(["full", "minimal"]) == "full"
+    assert brief_sections.effective_profile(["minimal"]) == "minimal"
+    assert brief_sections.effective_profile([]) is None
+
+
+def test_shared_file_full_then_minimal_keeps_full(tmp_path, monkeypatch):
+    home = _use_home(monkeypatch, tmp_path)
+    workspace = _workspace(tmp_path)
+    shared = home / "shared" / "AGENTS.md"
+    shared.parent.mkdir(parents=True)
+
+    _shared_file_profiles(monkeypatch, shared)
 
     assert (
         harness_profile_cmd.sync(
@@ -111,26 +115,7 @@ def test_shared_file_minimal_then_full_converges(tmp_path, monkeypatch):
     shared = home / "shared" / "AGENTS.md"
     shared.parent.mkdir(parents=True)
 
-    def _profiles(*, harness: str, home: Path, workspace: Path):
-        selected = ("claude", "codex") if harness == "all" else (harness,)
-        out = []
-        for name in selected:
-            root = home / f".{name}"
-            out.append(
-                harness_profiles.HarnessProfile(
-                    harness=name,
-                    user_root=root,
-                    instruction_path=shared,
-                    skills_root=root / "skills",
-                    state_path=root / "brigade" / "install-state.json",
-                    receipt_path=root / "brigade" / "profile-receipt.json",
-                    mcp_harness=f"{name}-user" if name != "claude" else "claude-user",
-                    reload_hint=f"restart {name}",
-                )
-            )
-        return tuple(out)
-
-    monkeypatch.setattr(harness_profiles, "resolve_user_profiles", _profiles)
+    _shared_file_profiles(monkeypatch, shared)
 
     assert (
         harness_profile_cmd.sync(
@@ -157,26 +142,7 @@ def test_uninstall_last_full_consumer_drops_shared_file_to_minimal(tmp_path, mon
     shared = home / "shared" / "AGENTS.md"
     shared.parent.mkdir(parents=True)
 
-    def _profiles(*, harness: str, home: Path, workspace: Path):
-        selected = ("claude", "codex") if harness == "all" else (harness,)
-        out = []
-        for name in selected:
-            root = home / f".{name}"
-            out.append(
-                harness_profiles.HarnessProfile(
-                    harness=name,
-                    user_root=root,
-                    instruction_path=shared,
-                    skills_root=root / "skills",
-                    state_path=root / "brigade" / "install-state.json",
-                    receipt_path=root / "brigade" / "profile-receipt.json",
-                    mcp_harness=f"{name}-user" if name != "claude" else "claude-user",
-                    reload_hint=f"restart {name}",
-                )
-            )
-        return tuple(out)
-
-    monkeypatch.setattr(harness_profiles, "resolve_user_profiles", _profiles)
+    _shared_file_profiles(monkeypatch, shared)
 
     assert (
         harness_profile_cmd.sync(
