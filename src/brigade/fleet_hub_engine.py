@@ -94,14 +94,15 @@ def resolve_binary(
         raise EngineError("--hub-sha256 and --hub-sha256-file cannot be used together")
     environ = os.environ if env is None else env
     source = "--hub-binary"
-    if hub_binary is None and hub_sha256 is None and hub_sha256_file is None:
+    if hub_binary is None:
         named = environ.get("BRIGADE_HUB_BINARY")
         if named:
             hub_binary = Path(named).expanduser()
             source = "BRIGADE_HUB_BINARY"
-            sidecar = hub_binary.with_name(f"{hub_binary.name}.sha256")
-            if sidecar.is_file():
-                hub_sha256_file = sidecar
+            if hub_sha256 is None and hub_sha256_file is None:
+                sidecar = hub_binary.with_name(f"{hub_binary.name}.sha256")
+                if sidecar.is_file():
+                    hub_sha256_file = sidecar
     if hub_sha256_file is not None:
         try:
             hub_sha256 = Path(hub_sha256_file).read_text(encoding="ascii").split()[0]
@@ -193,9 +194,30 @@ def select_engine(args: argparse.Namespace, *, environ: Mapping[str, str] | None
             env=environ,
         )
         os.close(open_binary(binary))
-    except EngineError as exc:
+    except (EngineError, ValueError, OSError) as exc:
+        # A missing HOME (ValueError from the component roots) or an unreadable
+        # binary (OSError) is a broken install like any other: serve on Python.
         return "python", f"{ENGINE_LOG} auto chose python: {exc}"
     return "rust", f"{ENGINE_LOG} auto chose rust: {binary.path} ({binary.source})"
+
+
+def python_fallback(requested: str, rust_only: Sequence[str]) -> int | None:
+    """Settle Rust-only flags when the Python hub is what will run: an exit code or None.
+
+    An explicit `--engine python` with a Rust-only flag is a contradiction and
+    returns 2. Under `--engine auto`, choosing Python is the promised outcome of
+    a broken Rust install, so `--route-mode` is ignored with a notice and the
+    Python hub keeps serving.
+    """
+    if not rust_only:
+        return None
+    if requested == "auto" and "--route-mode" in rust_only:
+        print(f"{ENGINE_LOG} auto chose python: ignoring --route-mode on the Python fallback", flush=True)
+        rust_only = [flag for flag in rust_only if flag != "--route-mode"]
+    if not rust_only:
+        return None
+    print(f"error: {', '.join(rust_only)} requires --engine rust", file=sys.stderr)
+    return 2
 
 
 def hub_argv(

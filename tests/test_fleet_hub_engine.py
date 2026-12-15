@@ -771,6 +771,54 @@ def test_auto_runs_a_named_binary_with_its_sidecar_checksum(tmp_path, monkeypatc
     assert "auto chose rust" in capsys.readouterr().out
 
 
+@linux_only
+def test_auto_falls_back_when_home_is_unset(tmp_path):
+    # resolve_roots raises ValueError without HOME; auto must serve on Python, not crash.
+    engine, notice = fleet_hub_engine.select_engine(_serve_args(tmp_path, engine="auto"), environ={})
+    assert engine == "python"
+    assert "component data root requires HOME" in notice
+
+
+@pytest.mark.parametrize("engine", ["rust", "auto"])
+@pytest.mark.parametrize("checksum", ["sha256", "sha256-file"])
+@linux_only
+def test_brigade_hub_binary_pairs_with_an_explicit_checksum(tmp_path, monkeypatch, engine, checksum):
+    hub, digest = _fake_hub(tmp_path, "sys.exit(0)\n")
+    env = {**_empty_env(tmp_path), "BRIGADE_HUB_BINARY": str(hub)}
+    flags: dict[str, object] = {"hub_sha256": digest}
+    if checksum == "sha256-file":
+        path = tmp_path / "explicit.sha256"
+        path.write_text(f"{digest}  brigade-hub\n")
+        flags = {"hub_sha256_file": path}
+    binary = fleet_hub_engine.resolve_binary(
+        None, flags.get("hub_sha256"), hub_sha256_file=flags.get("hub_sha256_file"), env=env
+    )
+    assert (binary.path, binary.sha256, binary.source) == (hub, digest, "BRIGADE_HUB_BINARY")
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(fleet_hub_engine, "run", lambda **kwargs: seen.update(kwargs) or 0)
+    monkeypatch.setattr(fleet_hub, "run", lambda **_kwargs: pytest.fail("the Python hub started"))
+    assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine=engine, **flags), environ=env) == 0
+    assert seen["hub_binary"] is None
+    assert seen["hub_sha256"] == flags.get("hub_sha256")
+    assert seen["hub_sha256_file"] == flags.get("hub_sha256_file")
+
+
+def test_auto_ignores_route_mode_when_it_falls_back_to_python(tmp_path, monkeypatch, capsys):
+    served: dict[str, object] = {}
+    monkeypatch.setattr(fleet_hub_engine, "run", lambda **_kwargs: pytest.fail("the Rust hub started"))
+    monkeypatch.setattr(fleet_hub, "run", lambda **kwargs: served.update(kwargs) or 0)
+    args = _serve_args(tmp_path, engine="auto", route_mode=["registration=native"])
+    assert fleet_cli._dispatch_serve(args, environ=_empty_env(tmp_path)) == 0
+    out = capsys.readouterr().out
+    assert "auto chose python" in out
+    assert "ignoring --route-mode" in out
+    assert served["host"] == "127.0.0.1"
+    # An explicit --engine python with --route-mode is still a contradiction.
+    args = _serve_args(tmp_path, engine="python", route_mode=["registration=native"])
+    assert fleet_cli._dispatch_serve(args, environ=_empty_env(tmp_path)) == 2
+    assert "--route-mode requires --engine rust" in capsys.readouterr().err
+
+
 def _supervise(argv):
     return fleet_hub_engine._supervise(
         argv,

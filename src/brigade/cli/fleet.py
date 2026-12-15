@@ -636,9 +636,8 @@ def _dispatch_serve(args: argparse.Namespace, *, environ: Mapping[str, str] | No
             hub_sha256_file=getattr(args, "hub_sha256_file", None),
             env=environ,
         )
-    if rust_only:
-        print(f"error: {', '.join(rust_only)} requires --engine rust", file=sys.stderr)
-        return 2
+    if (code := fleet_hub_engine.python_fallback(getattr(args, "engine", "python"), rust_only)) is not None:
+        return code
     return fleet_hub.run(
         host=args.host,
         port=args.port,
