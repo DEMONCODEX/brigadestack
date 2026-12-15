@@ -203,7 +203,7 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
     assert "jobs:\n  changes:" in text
     assert "runs-on: ubuntu-latest" in changes
     assert f"uses: {PATHS_FILTER_ACTION}" in changes
-    for flag in ("code_graph", "evidence_ledger", "notify", "fleet_hub_container"):
+    for flag in ("code_graph", "evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
         assert (
             f"{flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}"
             in changes
@@ -218,6 +218,7 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
     for path in (
         "engines/code-graph/**",
         "engines/evidence-ledger/**",
+        "engines/verify/**",
         "stations/notify/**",
         "src/brigade/templates/components/manifest-v1.json",
         ".github/workflows/ci.yml",
@@ -242,10 +243,15 @@ def test_ci_workflow_gates_native_engine_jobs_with_valid_expressions():
         "code-graph-feature-configurations": "code_graph",
         "code-graph-windows": "code_graph",
         "evidence-ledger-test": "evidence_ledger",
+        "verify-engine-msrv": "verify_engine",
+        "verify-engine-build-and-test": "verify_engine",
+        "verify-engine-windows": "verify_engine",
     }
 
     job_names = re.findall(r"^  ([a-z0-9][a-z0-9-]*):$", text, re.MULTILINE)
-    assert {name for name in job_names if name.startswith(("code-graph-", "evidence-ledger-"))} == set(expected_jobs)
+    assert {
+        name for name in job_names if name.startswith(("code-graph-", "evidence-ledger-", "verify-engine-"))
+    } == set(expected_jobs)
 
     for job_name, output_name in expected_jobs.items():
         section = _workflow_job_section(text, job_name)
@@ -340,6 +346,25 @@ def test_ci_workflow_runs_embedded_engine_commands_from_engine_directories():
         assert "working-directory: engines/code-graph" in section
         assert "uses: Swatinem/rust-cache@v2" in section
         assert "workspaces: engines/code-graph" in section
+
+    for job_name in (
+        "verify-engine-msrv",
+        "verify-engine-build-and-test",
+        "verify-engine-windows",
+    ):
+        section = _workflow_job_section(text, job_name)
+        assert "working-directory: engines/verify" in section
+        assert "uses: Swatinem/rust-cache@v2" in section
+        assert "workspaces: engines/verify" in section
+
+    verify_engine = _workflow_job_section(text, "verify-engine-build-and-test")
+    for command in (
+        "cargo fmt --check",
+        "cargo clippy --locked --all-targets --all-features -- -D warnings",
+        "cargo test --locked --all-features",
+        "cargo build --release --locked",
+    ):
+        assert command in verify_engine
 
     code_graph = _workflow_job_section(text, "code-graph-build-and-test")
     for command in (
@@ -770,8 +795,14 @@ CODE_GRAPH_JOBS = {
     "code-graph-windows",
 }
 
+VERIFY_ENGINE_JOBS = {
+    "verify-engine-msrv",
+    "verify-engine-build-and-test",
+    "verify-engine-windows",
+}
 
-@pytest.mark.parametrize("job", sorted(CODE_GRAPH_JOBS))
+
+@pytest.mark.parametrize("job", sorted(CODE_GRAPH_JOBS | VERIFY_ENGINE_JOBS))
 @pytest.mark.parametrize(
     ("event", "docs", "flag", "job_result", "passes"),
     [
@@ -797,7 +828,10 @@ def test_ci_gate_accepts_only_classified_code_graph_skips(job, event, docs, flag
     needs = {name: {"result": "success"} for name in names}
     needs["changes"]["outputs"] = {"docs_only": docs}
     if flag is not None:
-        needs["changes"]["outputs"]["code_graph"] = flag
+        # Set only the flag belonging to the job under test, so a gate
+        # that reads the wrong output cannot stay green.
+        flag_key = "verify_engine" if job.startswith("verify-engine-") else "code_graph"
+        needs["changes"]["outputs"][flag_key] = flag
     needs[job]["result"] = job_result
     script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
     result = subprocess.run(
@@ -833,7 +867,7 @@ def test_ci_workflow_shadow_gate_covers_required_jobs_and_their_dependencies():
         "quickstart-smoke",
         "windows-native-acceptance",
     }
-    assert needs == required_jobs | CODE_GRAPH_JOBS | {
+    assert needs == required_jobs | CODE_GRAPH_JOBS | VERIFY_ENGINE_JOBS | {
         "test-shards",
         "coverage",
         "cosign-integration",
@@ -1855,6 +1889,9 @@ EXISTING_CI_JOBS = {
     "code-graph-build-and-test": "build-and-test",
     "code-graph-feature-configurations": "Feature configuration (${{ matrix.name }})",
     "code-graph-windows": "Windows (stable, default features)",
+    "verify-engine-msrv": "verify MSRV (Rust 1.85)",
+    "verify-engine-build-and-test": "verify build-and-test",
+    "verify-engine-windows": "verify Windows (stable, default features)",
     "evidence-ledger-test": None,
     "notify-build-and-test": "notify-build-and-test (ubuntu-latest)",
     "notify-windows": "notify-build-and-test (windows-latest)",
@@ -1893,7 +1930,12 @@ def test_ci_migration_preserves_existing_job_names_and_hosted_routing():
         section = _workflow_job_section(text, job)
         names = re.findall(r"^    name: (.+)$", section, re.MULTILINE)
         assert names == ([] if name is None else [name]), job
-        if job in {"code-graph-windows", "notify-windows", "windows-native-acceptance"}:
+        if job in {
+            "code-graph-windows",
+            "verify-engine-windows",
+            "notify-windows",
+            "windows-native-acceptance",
+        }:
             runner = "windows-latest"
         elif job == "quickstart-smoke":
             runner = "${{ matrix.os }}"
@@ -1984,7 +2026,7 @@ def test_ci_merge_groups_force_non_hub_component_checks_and_select_hub_from_trus
     assert "python3 -I -S - <<'PY'" in body
     assert f"      {HUB_OUTPUT_EXPRESSION}\n" in changes
     # Scope: every other component flag is still forced in merge groups.
-    for flag in ("code_graph", "evidence_ledger", "notify", "fleet_hub_container"):
+    for flag in ("code_graph", "evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
         assert (
             f"      {flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}\n"
             in changes

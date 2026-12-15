@@ -103,8 +103,9 @@ commits that passed the queue, since the ruleset has no bypass actors.
    In a merge group only the trusted selector's exact `'false'` skips the
    suite, and the proposal-evaluated filter is never consulted. On pull requests and
    pushes only a successful `hub_filter` reporting exactly `'false'` skips it.
-   Every other state selects the suite. The other outputs (`mesh`,
-   `code_graph`, `evidence_ledger`, `notify`, `fleet_hub_container`) are
+   Every other state selects the suite. The other outputs (
+   `code_graph`, `evidence_ledger`, `verify_engine`, `notify`,
+   `fleet_hub_container`) are
    unchanged and still forced to `'true'` in merge groups.
 5. **`ci-gate`** drops the `EVENT_NAME != 'merge_group'` clause from
    `hub_skip_allowed`. A skipped `hub-rust` passes only when `changes`
