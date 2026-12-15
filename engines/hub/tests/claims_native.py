@@ -54,6 +54,14 @@ def launch(state, clock, native, events=False):
     template = f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} --test-clock-file {clock}"
     if native:
         template += " --route-mode registration=native --route-mode claims=native"
+    else:
+        # The proven families default to native now; the False leg is the
+        # proxied Python hub, so pin every one of them proxy. Other drives
+        # (heartbeat parity) reuse this helper for their Python hub.
+        template += (
+            " --route-mode registration=proxy --route-mode heartbeat=proxy"
+            " --route-mode claims=proxy --route-mode messages=proxy"
+        )
     original = hc.hub_env
 
     def hub_env(*args):

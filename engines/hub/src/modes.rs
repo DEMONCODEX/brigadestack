@@ -1,4 +1,6 @@
-//! Fail closed until a family's native handler and shadow read audit land.
+//! Route family modes: fail closed until a family's native handler and
+//! shadow read audit land, then serve the proven families natively by
+//! default (see `Modes::get`).
 use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -66,15 +68,24 @@ impl Modes {
     pub fn configured(&self, family: &str) -> Option<Mode> {
         self.0.get(family).copied()
     }
+    /// The effective mode: the CLI value when named, otherwise the family
+    /// default. The proven families (`health`, `metrics`, `registration`,
+    /// `heartbeat`, `claims`, `messages`) default to native, so an explicit
+    /// `--route-mode <family>=proxy` is the rollback override. `cold` and
+    /// `browser` default to proxy. Memory is never decided here: it stays on
+    /// `configured()`, so an unnamed memory family falls back to proxy here
+    /// while `/memory` remains unconfigured (404) until named on the CLI.
     pub fn get(&self, family: &str) -> Mode {
-        self.0
-            .get(family)
-            .copied()
-            .unwrap_or(if matches!(family, "health" | "metrics") {
+        self.0.get(family).copied().unwrap_or(
+            if matches!(
+                family,
+                "health" | "metrics" | "registration" | "heartbeat" | "claims" | "messages"
+            ) {
                 Mode::Native
             } else {
                 Mode::Proxy
-            })
+            },
+        )
     }
 }
 pub fn family(method: &str, path: &str, action: &str) -> &'static str {
@@ -377,24 +388,65 @@ mod tests {
     fn registration_accepts_native_and_proxy_but_not_shadow() {
         let modes = Modes::parse(&["registration=native".into()]).unwrap();
         assert_eq!(modes.get("registration"), Mode::Native);
-        assert_eq!(Modes::default().get("registration"), Mode::Proxy);
+        assert_eq!(Modes::default().get("registration"), Mode::Native);
+        let rollback = Modes::parse(&["registration=proxy".into()]).unwrap();
+        assert_eq!(rollback.get("registration"), Mode::Proxy);
         assert!(Modes::parse(&["registration=shadow".into()]).is_err());
         assert!(Modes::parse(&["heartbeat=native".into()]).is_ok());
+        assert_eq!(Modes::default().get("heartbeat"), Mode::Native);
+        assert_eq!(
+            Modes::parse(&["heartbeat=proxy".into()])
+                .unwrap()
+                .get("heartbeat"),
+            Mode::Proxy
+        );
         assert!(Modes::parse(&["heartbeat=shadow".into()]).is_err());
     }
     #[test]
     fn messages_accept_native_and_proxy_but_not_shadow() {
         let modes = Modes::parse(&["messages=native".into()]).unwrap();
         assert_eq!(modes.get("messages"), Mode::Native);
-        assert_eq!(Modes::default().get("messages"), Mode::Proxy);
+        assert_eq!(Modes::default().get("messages"), Mode::Native);
+        assert_eq!(
+            Modes::parse(&["messages=proxy".into()])
+                .unwrap()
+                .get("messages"),
+            Mode::Proxy
+        );
         assert!(Modes::parse(&["messages=shadow".into()]).is_err());
     }
     #[test]
     fn claims_accept_native_and_proxy_but_not_shadow() {
         let modes = Modes::parse(&["claims=native".into()]).unwrap();
         assert_eq!(modes.get("claims"), Mode::Native);
-        assert_eq!(Modes::default().get("claims"), Mode::Proxy);
+        assert_eq!(Modes::default().get("claims"), Mode::Native);
+        assert_eq!(
+            Modes::parse(&["claims=proxy".into()])
+                .unwrap()
+                .get("claims"),
+            Mode::Proxy
+        );
         assert!(Modes::parse(&["claims=shadow".into()]).is_err());
+    }
+    #[test]
+    fn proven_families_default_native_and_the_rest_proxy() {
+        for family in [
+            "health",
+            "metrics",
+            "registration",
+            "heartbeat",
+            "claims",
+            "messages",
+        ] {
+            assert_eq!(Modes::default().get(family), Mode::Native, "{family}");
+        }
+        for family in ["cold", "browser"] {
+            assert_eq!(Modes::default().get(family), Mode::Proxy, "{family}");
+        }
+        // Memory has no default of its own: `get()` falls back to proxy, and
+        // `configured()` stays None until memory is named on the CLI.
+        assert_eq!(Modes::default().get("memory"), Mode::Proxy);
+        assert_eq!(Modes::default().configured("memory"), None);
     }
     use super::*;
     #[test]

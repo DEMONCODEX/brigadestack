@@ -49,11 +49,14 @@ and the TCP peer address. Every Python request address consumer uses that
 validated address, including browser trust checks and request logging.
 Persisted per-request address auditing is deferred to a later schema slice.
 
-With every family proxied, the front exits nonzero if its managed child dies,
-and a service manager restarts the pair. Once a family other than `health`
-and `metrics` is native, the front restarts a dead child instead, after 1
+Because `registration`, `heartbeat`, `claims` and `messages` default to
+native, a default startup has a native family: when its managed child dies,
+the front restarts it after 1
 second and then doubling to 30 seconds, back to 1 second after a run of 60
-seconds, with a fresh ephemeral port and the same per-start key. Native routes
+seconds, with a fresh ephemeral port and the same per-start key. Only when
+`registration`, `heartbeat`, `claims` and `messages` are all explicitly
+proxied (`--route-mode <family>=proxy` for each) does the front exit nonzero
+instead, and a service manager restarts the pair. Native routes
 keep serving meanwhile. Proxied routes answer 502 `upstream-down`, `/ready`
 answers 503, and webhook delivery, which runs in the Python child, pauses.
 `/metrics` reports `brigade_hub_upstream_up`,
@@ -169,12 +172,14 @@ registry/skills/verify-brigade/control-brigade.py hub-contract --hub-cmd \
 ### Route modes and observations (S9)
 
 Repeat `--route-mode family=native|shadow|proxy` to override a family. The last
-value wins. `health` defaults to native and accepts `native`, `proxy` and
-`shadow` on `GET /health`. `/ready` always stays local. `metrics` defaults to
-native and accepts `native` only. `registration`, `heartbeat`, `claims`,
-`messages` and `memory` accept `native` or `proxy`, with memory's own rule
-below. `cold` and `browser` accept `proxy` only. Every family except `health`
-and `metrics` defaults to `proxy`. `health` is the only family that has a
+value wins. `health`, `metrics`, `registration`, `heartbeat`, `claims` and
+`messages` default to native. `health` accepts `native`, `proxy` and
+`shadow` on `GET /health`. `/ready` always stays local. `metrics` accepts
+`native` only. `registration`, `heartbeat`, `claims` and `messages` accept
+`native` or `proxy`: naming one `proxy` is the rollback override that hands
+that family back to the Python upstream. `memory` accepts `native` or
+`proxy` but stays opt-in, with its own rule below. `cold` and `browser`
+accept `proxy` only and default to it. `health` is the only family that has a
 shadow read audit, so `shadow` is refused for the rest. Selecting an
 unavailable native or shadow handler refuses startup. Long-poll requests
 cannot be shadowed.
@@ -186,7 +191,8 @@ batches read the writer's atomics when the process starts a writer and passes
 `Writer::stats()` to `Telemetry::attach_writer`. They are gauges for the last batch
 the writer finished, except aborted batches, a counter. Lock wait runs from taking a
 command off the queue to holding the hub write lock, the arbiter turn included, and
-is recorded when the wait fails too. With every family proxied, the front starts
+is recorded when the wait fails too. With `registration`, `heartbeat`,
+`claims` and `messages` all proxied, the front starts
 no writer, because the Python upstream commits every write, so these six stay
 `NaN` with a help line that says so. A native `registration`, `heartbeat`,
 `claims` or `messages` family starts that writer, and the six read it. Reader
@@ -221,11 +227,11 @@ Request JSON logs count streamed bytes through completion or disconnect and
 include a generated request ID, family, status, elapsed seconds and credential
 kind. Labels and logs omit request queries, identities and bearer material.
 
-S5 registration handlers run with `--route-mode registration=native` (proxy by
-default). This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
+S5 registration handlers run natively by default; `--route-mode registration=proxy`
+rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
 natively. Registration flips last in cutover phase 3. The Python hub remains the schema owner throughout rollback.
 
-S7 claims handlers run with `--route-mode claims=native` (proxy by default).
+S7 claims handlers run natively by default (`--route-mode claims=proxy` rolls back).
 This serves `GET /claims` and every `POST /claims` action natively, with
 generation fencing, retired holders, lease expiry and `claim.expired` events
 through the same writer as registration. Three cases stay on the Python
@@ -234,8 +240,8 @@ upstream. `GET /owners` joins policy, sessions and Grok Bot state. A
 projection. A `POST /claims` whose target is not ASCII needs Python's
 `repr()` of the target in its refusal text.
 
-S8 messages handlers run with `--route-mode messages=native` (proxy by
-default). This serves the `POST /messages` actions `send`, `reply`, `ack`,
+S8 messages handlers run natively by default (`--route-mode messages=proxy`
+rolls back). This serves the `POST /messages` actions `send`, `reply`, `ack`,
 `list`, `sent`, `sent_lookup`, `count`, `identity`, `keys_get`,
 `manifests_get` and the three `question_*` actions through the same writer as
 registration and claims, with sealed envelope checks, sender and fleet storage
@@ -379,10 +385,11 @@ clock with the managed Python upstream. This flag is for throwaway fixtures.
 
 ### Native heartbeat (S6)
 
-`--route-mode heartbeat=native` serves `POST /events`, `GET /status` and
+Heartbeat runs natively by default; `--route-mode heartbeat=proxy` rolls it
+back to the Python upstream. The native handlers serve `POST /events`, `GET /status` and
 `POST /sessions`. `GET /sessions` stays on the Python upstream because its body
 carries `nodes_unknown`, the T3 observer health view, which has no native
-projection. The default stays `proxy`. Shadow mode
+projection. Shadow mode
 is refused until a heartbeat shadow audit exists. The native commands share
 one hub-file writer with registration, claims and messages. Event and session
 admission is non-durable, with the durable queue reserve left for claims and

@@ -13,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
-from transport import HOST, front, request
+from transport import ALL_PROXY, HOST, REGISTRATION_PROXY, front, request
 
 
 @contextlib.contextmanager
@@ -149,7 +149,9 @@ class Admission(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                with front() as (_, public):
+                # Every proven family proxied explicitly, as the test name
+                # says: the families now default to native.
+                with front(extra=ALL_PROXY) as (_, public):
                     for method, pattern in server.RequestHandlerClass.route_table.registered():
                         path = pattern.replace("*", "fake")
                         with self.subTest(method=method, path=path):
@@ -298,7 +300,7 @@ class Admission(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            with front(server.server_port) as (child, public), contextlib.ExitStack() as stack:
+            with front(server.server_port, REGISTRATION_PROXY) as (child, public), contextlib.ExitStack() as stack:
                 db = child.args[child.args.index("--db") + 1]
                 with sqlite3.connect(db) as conn:
                     conn.execute(

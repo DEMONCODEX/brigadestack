@@ -10,6 +10,10 @@ from unittest.mock import patch
 from brigade import fleet_client
 from transport import HOST, front, refused_port
 
+# Claims default to native; this drive exercises proxy transport failures,
+# so it pins the rollback override.
+CLAIMS_PROXY = ("--route-mode", "claims=proxy")
+
 
 @contextlib.contextmanager
 def failure_upstream(case):
@@ -79,7 +83,7 @@ class Claims(unittest.TestCase):
             "oversized-json",
         )
         for case in cases:
-            with self.subTest(case=case), failure_upstream(case) as upstream, front(upstream) as (_, port):
+            with self.subTest(case=case), failure_upstream(case) as upstream, front(upstream, CLAIMS_PROXY) as (_, port):
                 config = {"hub_url": f"http://{HOST}:{port}", "token": "fake-admin-token"}
                 with (
                     patch.object(fleet_client, "load_fleet_config", return_value=config),

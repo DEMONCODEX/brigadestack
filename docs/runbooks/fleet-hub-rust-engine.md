@@ -56,15 +56,17 @@ Python hub that died after 1 s, doubling to 30 s, and back to 1 s after a run
 of 60 s. Native routes keep serving. Proxied routes answer
 `502 {"error": "upstream unavailable", "reason": "upstream-down"}`, `/ready`
 answers 503, and webhook delivery pauses with its outbox rows kept. With
-every family proxied, `brigade-hub` exits instead, as before S10, and the
-service manager restarts both.
+the default modes at least one family is native, so a dead managed upstream
+is restarted by default. Only with `registration`, `heartbeat`, `claims`
+and `messages` all named `proxy` does `brigade-hub` exit instead, as
+before S10, and the service manager restarts both.
 
 ## Settings
 
 | Setting | Where | Meaning |
 |---|---|---|
 | `--engine auto|rust|python` | `ExecStart` | `auto` runs `brigade-hub` when a verified one is installed, else Python. `rust` requires it and fails closed. `python` (default) always forces the Python hub. |
-| `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health` and `metrics` default to `native` and every other family defaults to `proxy`. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `registration`, `heartbeat`, `claims`, `messages` and `memory` accept `native` or `proxy`. `cold` and `browser` accept `proxy` only. `shadow` is refused for every family but `health`. |
+| `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health`, `metrics`, `registration`, `heartbeat`, `claims` and `messages` default to `native`; naming one of the last four `proxy` rolls that family back to the Python upstream. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `memory` accepts `native` or `proxy` but stays opt-in: without a `memory` route mode `/memory` answers 404 from the Python upstream, and `memory=proxy` answers 503 `memory-unavailable`. `cold` and `browser` default to `proxy` and accept `proxy` only. `shadow` is refused for every family but `health`. |
 | `--memory-config PATH` | `ExecStart` | The `hub.toml` that `brigade-hub` reads `[memory]` from, instead of the one beside the database. A file named here that cannot be read or does not validate stops startup. The hub log names the file it read. |
 | `--hub-binary PATH` with `--hub-sha256 HEX` or `--hub-sha256-file PATH` | `ExecStart` | Run this binary instead of the one `brigade setup --component brigade-hub` installed. The checksum file may be `sha256sum` output. |
 | `BRIGADE_HUB_BINARY` | unit `Environment=` | A `brigade-hub` to use instead of the installed one, verified with `--hub-sha256`, `--hub-sha256-file`, or the `<binary>.sha256` beside it. |
@@ -116,7 +118,11 @@ Each phase and its gate are in the design's
 [Cutover](../phase-v2-hub-architecture.md#cutover) table. Take an online
 backup (`brigade fleet backup`) before each step.
 
-Phase 1, the front: every family proxied. Add the engine and the stop
+Phase 1, the front: every family proxied. The proven families now default
+to native, so reproducing the all-proxy phase 1 front takes the explicit
+rollback flags on the `ExecStart` below:
+`--route-mode registration=proxy --route-mode heartbeat=proxy --route-mode claims=proxy --route-mode messages=proxy`.
+Without them the front starts in the phase 3 end state. Add the engine and the stop
 timeout to the unit with a drop-in:
 
 ```bash
@@ -147,16 +153,22 @@ The log shows `brigade fleet hub listening on 127.0.0.1:3774 (brigade-hub front,
 Run the S29 read-only probe from the hub host against the loopback port, as
 the gate requires.
 
-Phase 3, one family at a time: add `--route-mode heartbeat=native` (S6, step 2a), then `claims=native` (S7, step 2b), `messages=native` and `registration=native`, each
-after the previous family passed its gate. The 0.31.0 release gate requires phase 3 for at least the heartbeat and claims
-families, which are steps 2a and 2b. Phase 4 adds
+Phase 3 is now the default for `registration`, `heartbeat`, `claims` and
+`messages`: they start native with no flag at all. The flags from the
+phase 3 rollout (`--route-mode heartbeat=native` in S6 step 2a,
+`claims=native` in S7 step 2b, then `messages=native` and
+`registration=native`) still work and are redundant unless pinning against
+an earlier `proxy`. To stage the cutover one family at a time again, pin
+the families not yet cut over to `proxy` and remove each pin after its
+gate passes. Phase 4 is unchanged: memory stays opt-in with
 `--route-mode memory=native`. Each change is the same drop-in edit, then
 `systemctl daemon-reload` and a restart.
 
 ## Rollback
 
-One family: change its `--route-mode` back to `proxy` (or remove it), then
-`systemctl daemon-reload` and restart. Seconds.
+One family: add or change its `--route-mode <family>=proxy`, then
+`systemctl daemon-reload` and restart. Seconds. Removing the flag does
+not roll a default-native family back: it restores the native default.
 
 The whole Rust hub, on the same files:
 
@@ -193,8 +205,12 @@ since it was taken. Losing the host is disaster recovery through
 
 - `engines/hub/tests/upstream_restart.py`: native claims commit while the
   Python hub is killed, proxied routes answer 502, `/ready` answers 503 and
-  then 200 after the restart. Its negative case runs with every family
-  proxied and confirms that hub exits and the probe reports failures.
+  then 200 after the restart. Its negative case runs with every proven
+  family explicitly proxied and confirms that hub exits and the probe
+  reports failures. A third case launches with no `--route-mode` at all
+  and confirms the proven families are native by default: a native claim
+  commits during the crash, native `/status` keeps serving, a proxied
+  cold route answers 502, and the upstream restarts.
 - `engines/hub/tests/engine_rollback.py`: the drive through the Rust
   engine, then the Python engine on the same files and on a pinned backup,
   with every row still readable. Its negative case deletes one claim row

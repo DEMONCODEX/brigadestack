@@ -595,7 +595,16 @@ async fn leading_slashes_preserve_route_mode_and_credentials() {
     });
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let mut python = fixture.app();
-    python.modes = brigade_hub::modes::Modes::parse(&["health=proxy".into()]).unwrap();
+    // The proxied counterpart: name every proven family proxy explicitly,
+    // since they now default to native.
+    python.modes = brigade_hub::modes::Modes::parse(&[
+        "health=proxy".into(),
+        "registration=proxy".into(),
+        "heartbeat=proxy".into(),
+        "claims=proxy".into(),
+        "messages=proxy".into(),
+    ])
+    .unwrap();
 
     for (is_native, app) in [(true, fixture.native_app()), (false, python)] {
         *app.upstream.write().unwrap() = upstream_address.clone();

@@ -32,6 +32,10 @@ class Registration(unittest.TestCase):
                     template = f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} --test-clock-file {clock}"
                     if native:
                         template += " --route-mode registration=native"
+                    else:
+                        # Registration defaults to native now; the parity
+                        # leg stays the proxied Python hub explicitly.
+                        template += " --route-mode registration=proxy"
                     hubs.append(
                         hc.launch_hub(
                             template,

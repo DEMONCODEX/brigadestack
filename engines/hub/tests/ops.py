@@ -8,19 +8,21 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "registry/skills/verify-brigade"))
 import hub_contract as hc
 import hub_contract_ops
-from transport import front, request
+from transport import ALL_PROXY, front, request
 
 
 class Ops(unittest.TestCase):
     def test_metrics_admin_only_drive(self):
-        with front() as (_, port):
+        # The ops drive asserts the no-writer metrics of an all-proxy front;
+        # the proven families default to native now, so pin them proxy.
+        with front(extra=ALL_PROXY) as (_, port):
             hub_contract_ops.drive(hc.Hub(url=f"http://{hc.LOOPBACK}:{port}", admin_token="fake-admin-token", mode="external"))
 
     def test_every_enabled_shadow_route_has_no_python_housekeeping_writes(self):
         # Health is the only enabled shadow family until S5-S8 supply their
         # native handlers and per-route housekeeping audits. Rules list it.
         self.assertEqual(set(hub_contract_ops.RULES["families"]), {"health"})
-        with front(extra=("--route-mode", "health=shadow")) as (child, port):
+        with front(extra=("--route-mode", "health=shadow", *ALL_PROXY)) as (child, port):
             db = child.args[child.args.index("--db") + 1]
             watch = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             self.addCleanup(watch.close)
