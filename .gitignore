@@ -258,3 +258,7 @@ scripts/*.md
 
 # Local Fleet Hub container credential
 ops/fleet-hub/secrets/
+
+# Node tooling for the TypeScript surfaces (worker, npm launcher, OpenClaw hook)
+node_modules/
+*.tsbuildinfo
