@@ -1,13 +1,18 @@
-//! `brigade-verify` CLI (Phase 1A, shadow mode).
+//! `brigade-verify` CLI (Phase 1A/1B, shadow mode).
 //!
 //! Subcommands:
 //! - `plan`: print the incremental plan (dynamic + static + ownership union).
 //! - `shadow`: compare the plan against a legacy selection using ground
 //!   truth failures from a full/nightly run; reports escape rates.
+//! - `edges`: ingest per-nodeid JSONL events and print the dynamic edges
+//!   they support (the format `plan --dynamic` consumes).
+//! - `evaluate`: run the shared shadow verdict core over JSONL evidence
+//!   against a plan; optionally store the verdict plus edges as a receipt.
 //! - `receipt`: put/get/list receipts in the SQLite index.
 //!
-//! This binary never runs tests and never decides a verdict. Legacy
-//! selectors keep deciding until the Phase 1/2 exit gates pass.
+//! This binary never runs tests. Its evaluate verdict is computed in
+//! shadow mode and not obeyed: legacy selectors keep deciding until the
+//! Phase 1/2 exit gates pass.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -16,15 +21,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
+use brigade_verify_engine::evaluate::VerdictKind;
 use brigade_verify_engine::planner::{Edge, OwnershipRule, PlanInput};
+use brigade_verify_engine::protocol::Batch;
 use brigade_verify_engine::receipt_index::{Receipt, ReceiptIndex};
-use brigade_verify_engine::{compare, plan};
+use brigade_verify_engine::{compare, evaluate, parse_batch, plan};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade-verify",
     version,
-    about = "Brigade verify engine (Phase 1A shadow planner)"
+    about = "Brigade verify engine (Phase 1A/1B shadow planner and evaluator)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,6 +44,12 @@ enum Command {
     Plan(PlanArgs),
     /// Shadow-compare the plan with a legacy selection against ground truth.
     Shadow(ShadowArgs),
+    /// Ingest per-nodeid JSONL events and print their dynamic edges as JSON.
+    Edges(EventsArgs),
+    /// Evaluate JSONL evidence against the plan (shadow verdict core;
+    /// shadow only, not a gate - the Python gate still decides).
+    /// Exit codes: 0 pass, 4 fail, 5 indeterminate.
+    Evaluate(EvaluateArgs),
     /// Work with the SQLite receipt index.
     Receipt(ReceiptArgs),
 }
@@ -79,6 +92,32 @@ struct ShadowArgs {
     /// Ground truth: nodeids that failed in a full/nightly run, one per line.
     #[arg(long)]
     ground_truth: PathBuf,
+}
+
+/// JSONL event files shared by `edges` and `evaluate`.
+#[derive(Debug, Clone, Args)]
+struct EventsArgs {
+    /// Per-nodeid JSONL event file. Repeatable; files are merged in order.
+    /// Both the RFC event shape and the legacy CI telemetry shape parse.
+    #[arg(long, required = true)]
+    events: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct EvaluateArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
+    #[command(flatten)]
+    events: EventsArgs,
+    /// Receipt index path, used only when --id and --head are given.
+    #[arg(long, default_value = ".brigade/verify/receipts.db")]
+    db: PathBuf,
+    /// Store the verdict plus dynamic edges as a receipt with this id.
+    #[arg(long)]
+    id: Option<String>,
+    /// Head commit recorded on the stored receipt (required with --id).
+    #[arg(long)]
+    head: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -217,6 +256,18 @@ fn build_input(args: &PlanArgs) -> Result<PlanInput> {
     })
 }
 
+fn read_events(paths: &[PathBuf]) -> Result<Batch> {
+    let mut batch = Batch::default();
+    for path in paths {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let parsed = parse_batch(&text, &path.display().to_string())?;
+        batch.events.extend(parsed.events);
+        batch.metas.extend(parsed.metas);
+    }
+    Ok(batch)
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -290,6 +341,50 @@ fn main() -> Result<()> {
             let failed_set: BTreeSet<String> = report.escapes.iter().cloned().collect();
             if !failed_set.is_empty() {
                 std::process::exit(3);
+            }
+        }
+        Command::Edges(args) => {
+            let batch = read_events(&args.events)?;
+            println!("{}", serde_json::to_string_pretty(&batch.dynamic_edges())?);
+        }
+        Command::Evaluate(args) => {
+            let input = build_input(&args.plan)?;
+            let p = plan(&input);
+            let batch = read_events(&args.events.events)?;
+            let verdict = evaluate(&p, &batch);
+            // Validate and store BEFORE printing anything: a failed
+            // invocation must never leave a readable verdict on stdout.
+            match (&args.id, &args.head) {
+                (Some(id), Some(head)) => {
+                    let payload = serde_json::json!({
+                        "mode": "shadow",
+                        "verdict": verdict,
+                        "dynamic_edges": batch.dynamic_edges(),
+                        "changed_files": p.changed_files,
+                        "selected": p.selected.iter().map(|s| s.nodeid.as_str()).collect::<Vec<_>>(),
+                    });
+                    let receipt = Receipt {
+                        id: id.clone(),
+                        head_sha: head.clone(),
+                        // Shadow receipts can never be mistaken for gate
+                        // receipts in the same index.
+                        status: format!("shadow_{}", verdict.verdict.label()),
+                        created_at_unix: now_unix(),
+                        payload_json: serde_json::to_string(&payload)?,
+                    };
+                    ReceiptIndex::open(&args.db)?.put(&receipt)?;
+                }
+                (None, None) => {}
+                _ => anyhow::bail!("pass --id and --head together to store a receipt"),
+            }
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
+            // Shadow exit codes let a measurement job record the outcome
+            // without parsing JSON, distinct from clap usage errors (2)
+            // and shadow escapes (3). The Python gate still decides.
+            match verdict.verdict {
+                VerdictKind::Pass => {}
+                VerdictKind::Fail => std::process::exit(4),
+                VerdictKind::Indeterminate => std::process::exit(5),
             }
         }
         Command::Receipt(args) => receipt_action(&args.db, &args.action)?,

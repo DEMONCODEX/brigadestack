@@ -1,17 +1,20 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A of epic #3569: a shadow-mode incremental test planner and SQLite
-receipt index in Rust, alongside `engines/hub/` and `engines/code-graph/`.
-Design source: `docs/proposals/verify-engine-architecture.md` (RFC sections
-3.1, 3.4, and the Phase 1 gate in section 6).
+Phase 1A/1B of epic #3569: a shadow-mode incremental test planner, SQLite
+receipt index, structured per-nodeid JSONL protocol ingestion, and shared
+shadow verdict core in Rust, alongside `engines/hub/` and
+`engines/code-graph/`. Design source:
+`docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.3, 3.4,
+and the Phase 1 gate in section 6).
 
 ## Status: shadow mode only
 
-This crate computes plans and compares them against ground truth. It does
-not run tests, does not produce verdicts, and does not replace any legacy
-selector. The Python gate keeps deciding until the RFC Phase 1/2 exit gates
-pass on measured data. Retiring the five legacy selectors is later work,
-gated on the escape-rate measurements this crate exists to produce.
+This crate computes plans, ingests runner events into dynamic edges, and
+evaluates evidence against a plan in shadow. It does not run tests and
+does not replace any legacy selector. The Python gate keeps deciding until
+the RFC Phase 1/2 exit gates pass on measured data. Retiring the five
+legacy selectors is later work, gated on the escape-rate measurements this
+crate exists to produce.
 
 ## What Phase 1A delivers
 
@@ -33,6 +36,42 @@ gated on the escape-rate measurements this crate exists to produce.
   reports escapes (failures outside a selection) and escape rates for both
   selectors, plus the symmetric difference of the selections.
 
+## What Phase 1B adds
+
+- **JSONL runner protocol** (`src/protocol.rs`, RFC 3.3): strict parsing of
+  per-nodeid events into one normalized batch. Two wire shapes parse:
+  the RFC shape (`{"event": "pass", "nodeid": ..., "duration_s": ...,
+  "touched": [...], "covered": [[path, start, end]], "retry": N}` with the
+  closed vocabulary `start`/`pass`/`fail`/`error`/`skip`/`meta`) and the
+  legacy CI telemetry shape `scripts/ci_pytest_shard.py` already writes
+  (`{"nodeid": ..., "outcome": "passed", "duration_seconds": ...,
+  "attempt": N, "recovered_on_retry": bool}`), so today's CI artifacts feed
+  the engine without a runner change. Unknown events/outcomes, missing
+  required fields, and invalid ranges fail loudly with file and line.
+  Aggregation folds retry lineage to a final outcome per nodeid (highest
+  retry wins; a same-retry conflict at any level is flagged and excluded
+  from verdict buckets, never guessed by line order) and unions
+  `touched` plus covered paths into dynamic edges for the planner.
+  `touched`/`covered` paths must be repo-relative; absolute or escaping
+  paths are rejected with file and line instead of silently disabling
+  selection. Legacy `xpass` maps to skip (indeterminate), because the
+  writer cannot distinguish strict from lax xpass. A leading UTF-8 BOM
+  is stripped.
+- **Shared evaluate core, shadow mode** (`src/evaluate.rs`, RFC 3.1):
+  `evaluate(plan, evidence) -> verdict` is pure and total. Any final
+  fail/error in the evidence is `fail`; otherwise missing, skipped, or
+  conflicted selected nodeids, an empty selection, empty evidence, or a
+  `meta.collected` count disagreeing with the distinct terminal nodeids
+  are `indeterminate`, never `pass`; otherwise `pass`, with
+  recovered-on-retry passes recorded rather than hidden. The CLI computes
+  this verdict for comparison; the Python gate still decides.
+- **Edge export and verdict receipts**: `brigade-verify edges` prints the
+  dynamic edges a JSONL batch supports, in the exact format
+  `plan --dynamic` consumes, closing the nightly-observe-then-plan loop.
+  `brigade-verify evaluate` can store verdict plus edges as a receipt in
+  the SQLite index (`--db/--id/--head`), keyed by head commit like every
+  other receipt.
+
 ## CLI
 
 ```text
@@ -53,7 +92,22 @@ brigade-verify receipt --db .brigade/verify/receipts.db put \
   --id plan-1 --head <sha> --status planned --payload-file plan.json
 brigade-verify receipt --db .brigade/verify/receipts.db get --id plan-1
 brigade-verify receipt --db .brigade/verify/receipts.db list --head <sha>
+
+brigade-verify edges --events run-events.jsonl > dynamic-edges.json
+
+brigade-verify evaluate <same plan flags> \
+  --events run-events.jsonl \
+  --db .brigade/verify/receipts.db --id eval-<sha>-<run> --head <sha>
+  # stored receipts carry status shadow_<verdict> and mode "shadow"
+  # in the payload, so they can never be mistaken for gate receipts
+  # exit 0 pass, 4 fail, 5 indeterminate (shadow measurement only;
+  # the Python gate still decides in Phase 1B)
 ```
+
+`--events` is repeatable and files merge in order, so per-shard JSONL
+artifacts from one run evaluate as one batch. RFC events require
+`duration_s` on terminal pass/fail/error and `reason` on skip; legacy
+telemetry events require `nodeid` and a known `outcome`.
 
 ### Input formats
 
@@ -71,11 +125,14 @@ and resolvable `..`) before any comparison, on both the changed side and
 the edge side. Inputs must be repo-relative: absolute paths are kept
 absolute by normalization and will not match repo-relative edges.
 
-## What remains after Phase 1A
+## What remains after Phase 1B
 
-- Daemon (`brigade-verify serve`) with stat-cached snapshot (RFC Phase 1/4).
-- Structured per-nodeid JSONL runner protocol and the shared `evaluate`
-  verdict core (RFC Phase 1); this crate has no verdict path at all.
+- Daemon (`brigade-verify serve`) with stat-cached snapshot (RFC Phase 1/4),
+  and a Python pytest plugin emitting the RFC event shape (with `touched`
+  and `covered`) instead of the legacy telemetry shape.
+- Wiring `edges`/`evaluate` into nightly CI so escape rates and shadow
+  verdict agreement are measured over consecutive days (RFC Phase 1 exit
+  gate: 100% agreement on non-indeterminate cases over 7 days).
 - Hermetic snapshot execution and Verifier Principal signing (RFC Phase 2).
 - Per-nodeid CAS result cache and changed-line/mutation/quarantine signals
   (RFC Phase 3).
