@@ -132,9 +132,11 @@ crate exists to produce.
   (terminal/passed/failed/error/skipped/conflicted/recovered lists)
   after the same retry fold `evaluate` uses, so nightly reporting
   derives its known-nodeid and ground-truth failure lists from the
-  engine instead of re-implementing the fold in Python. A conflicted
-  nodeid whose deterministic outcome is fail/error stays in the
-  failure list.
+  engine instead of re-implementing the fold in Python. Like
+  `evaluate`, a conflicted nodeid lands in no outcome bucket; the one
+  deliberate exception is the ground-truth failure list, where a
+  conflicted nodeid whose deterministic outcome is fail/error stays,
+  because it may have failed.
 - **Report helper** (`scripts/ci_verify_shadow_report.py`): `prepare`
   writes the known/ground-truth/legacy nodeid lists (legacy expanded
   from the `ci_test_selection.py` file-level plan), and `report` joins
@@ -142,8 +144,13 @@ crate exists to produce.
   `verify-shadow-report.json` plus a step summary. Verdict agreement
   is `pass` exactly when ground-truth failures are empty;
   `indeterminate` verdicts count separately, never as agreement.
-  Incomplete evidence is recorded as `status: incomplete`, and the
-  helper never fails the workflow. The uploaded `verify-shadow-report`
+  Incomplete evidence is recorded as `status: incomplete`: that
+  includes a shard event file holding no usable event (a crashed shard
+  leaves an empty file, which a file count alone would pass), a
+  recorded infra-step failure in `codes.txt` (the `evaluate`/`shadow`
+  outcome codes are measurement data, not failures), and a legacy
+  selector error plan. The helper never fails the workflow, in either
+  mode, including on its own write failures. The uploaded `verify-shadow-report`
   artifact (30-day retention) is the measurement record: each complete
   nightly run is one day toward the 7-day verdict-agreement gate and
   the 14-day escape-rate gate.

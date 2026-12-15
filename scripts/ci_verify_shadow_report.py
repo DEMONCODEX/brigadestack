@@ -20,7 +20,10 @@ This script has two modes:
   ``ci_shadow_report.py`` it never fails the workflow: every problem is
   recorded in the artifact as ``status: incomplete`` and the exit status
   is always 0. A measurement outcome (a shadow escape, a fail verdict)
-  is data, not a job failure; the Python gate still decides.
+  is data, not a job failure; the Python gate still decides. Only
+  ``status: ok`` counts as a measurement day, so incomplete markers
+  include: a shard file with no usable event, a recorded infra-step
+  failure, and a legacy selector error plan.
 
 The clocks this starts: a run whose report has ``status: ok`` is one
 measurement day. Verdict agreement is ``pass`` exactly when the
@@ -134,6 +137,61 @@ def _codes(path: Path | None, errors: list[str]) -> dict[str, str]:
     return codes
 
 
+# Exit codes that mean "this measurement step broke" rather than "this is
+# the measured outcome". evaluate (0 pass / 4 fail / 5 indeterminate) and
+# shadow (0 / 3 escape) carry outcomes in their exit codes by design.
+_INFRA_CODE_KEYS = ("changed", "legacy_plan", "edges", "summarize", "prepare", "plan", "report")
+_OUTCOME_CODES = {"evaluate": {"0", "4", "5"}, "shadow": {"0", "3"}}
+
+
+def validate_codes(codes: dict[str, str]) -> list[str]:
+    """Errors for recorded CLI failures; measurement outcomes pass through."""
+    errors = []
+    for key in _INFRA_CODE_KEYS:
+        if key in codes and codes[key] != "0":
+            errors.append(f"infra step {key} exited {codes[key]}")
+    for key, allowed in _OUTCOME_CODES.items():
+        if key in codes and codes[key] not in allowed:
+            errors.append(f"step {key} exited {codes[key]} (not a measurement outcome)")
+    return errors
+
+
+def shard_evidence(events_dir: Path) -> dict:
+    """Per-shard evidence check: every shard file must hold usable events.
+
+    This is not aggregation (the Rust engine owns the retry fold): it only
+    proves each shard file is present and holds at least one line that
+    parses as a protocol object. A shard that crashed after the plugin
+    truncated its output file leaves an empty file, which the old
+    file-count check counted as a complete shard.
+    """
+    errors: list[str] = []
+    files = sorted(events_dir.glob("*.jsonl")) if events_dir.is_dir() else []
+    usable = 0
+    for path in files:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            errors.append(f"shard events unreadable: {path.name}: {type(exc).__name__}")
+            continue
+        saw_event = False
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line.removeprefix("\ufeff"))
+            except ValueError:
+                continue
+            if isinstance(value, dict) and ("event" in value or "outcome" in value):
+                saw_event = True
+                break
+        if saw_event:
+            usable += 1
+        else:
+            errors.append(f"shard events hold no usable event: {path.name}")
+    return {"found": len(files), "usable": usable, "errors": errors}
+
+
 def build_report(
     *,
     events_summary: dict,
@@ -147,8 +205,17 @@ def build_report(
     shards_found: int,
     observe_result: str,
     input_errors: list[str],
+    shard_evidence: dict | None = None,
 ) -> dict:
     errors = list(input_errors)
+    errors.extend(validate_codes(codes))
+    if legacy_plan.get("error"):
+        errors.append(f"legacy selector error: {legacy_plan['error']}")
+    shards_usable = shards_found
+    if shard_evidence is not None:
+        errors.extend(_str_list(shard_evidence.get("errors")))
+        shards_found = shard_evidence.get("found", shards_found)
+        shards_usable = shard_evidence.get("usable", shards_found)
 
     terminal = _str_list(events_summary.get("terminal_nodeids"))
     failed = _str_list(events_summary.get("failed_nodeids"))
@@ -173,6 +240,7 @@ def build_report(
         "shards": {
             "expected": shards_expected,
             "found": shards_found,
+            "usable": shards_usable,
             "observe_result": observe_result,
         },
         "events": {
@@ -235,7 +303,7 @@ def summary_lines(report: dict) -> list[str]:
     lines = [
         "## brigade-verify nightly shadow (Phase 1D)",
         "",
-        f"- status: {report['status']} (shards {report['shards']['found']}/{report['shards']['expected']}, "
+        f"- status: {report['status']} (shards usable {report['shards'].get('usable', report['shards']['found'])}/{report['shards']['expected']}, "
         f"observe result: {report['shards']['observe_result']})",
         f"- events: terminal={events['terminal_count']} passed={events['passed_count']} "
         f"failed={events['failed_count']} skipped={events['skipped_count']} "
@@ -283,14 +351,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     rep.add_argument("--shadow", type=Path, required=True)
     rep.add_argument("--legacy-plan", type=Path)
     rep.add_argument("--codes", type=Path, required=True)
+    rep.add_argument("--events-dir", type=Path)
     rep.add_argument("--shards-expected", type=int, default=EXPECTED_SHARDS)
     rep.add_argument("--shards-found", type=int, default=0)
     rep.add_argument("--observe-result", default="unknown")
     rep.add_argument("--output", type=Path, required=True)
 
     args = parser.parse_args(argv)
-    try:
-        if args.mode == "prepare":
+    if args.mode == "prepare":
+        # Never-fail contract covers this mode too: failures are recorded
+        # in prepare.json when writable and always exit 0.
+        try:
             errors: list[str] = []
             summary = _load_json(args.events_summary, errors, "events summary")
             legacy = _load_json(args.legacy_plan, errors, "legacy plan") if args.legacy_plan else {}
@@ -305,7 +376,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"ground_truth={record['ground_truth_count']} legacy={record['legacy_count']}"
             )
             return 0
+        except Exception as exc:  # noqa: BLE001 - shadow reporting must never fail the workflow
+            print(f"verify shadow prepare: failed: {type(exc).__name__}: {exc}")
+            try:
+                args.out_dir.mkdir(parents=True, exist_ok=True)
+                (args.out_dir / "prepare.json").write_text(
+                    json.dumps(
+                        {
+                            "known_count": 0,
+                            "ground_truth_count": 0,
+                            "legacy_count": 0,
+                            "errors": [f"prepare failed: {type(exc).__name__}: {exc}"],
+                        },
+                        indent=1,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return 0
 
+    try:
         errors = []
         summary = _load_json(args.events_summary, errors, "events summary")
         edges_path_errors: list[str] = []
@@ -322,6 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         shadow = _load_json(args.shadow, errors, "shadow")
         legacy = _load_json(args.legacy_plan, errors, "legacy plan") if args.legacy_plan else {}
         codes = _codes(args.codes, errors)
+        evidence = shard_evidence(args.events_dir) if args.events_dir else None
         report = build_report(
             events_summary=summary,
             edges=edges,
@@ -334,6 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shards_found=args.shards_found,
             observe_result=args.observe_result,
             input_errors=errors,
+            shard_evidence=evidence,
         )
     except Exception as exc:  # noqa: BLE001 - shadow reporting must never fail the workflow
         report = {
@@ -341,34 +436,63 @@ def main(argv: Sequence[str] | None = None) -> int:
             "status": "error",
             "errors": [f"report failed: {type(exc).__name__}: {exc}"],
             "mode": "shadow",
-            "shards": {"expected": EXPECTED_SHARDS, "found": 0, "observe_result": "unknown"},
-            "events": {},
+            "shards": {"expected": EXPECTED_SHARDS, "found": 0, "usable": 0, "observe_result": "unknown"},
+            "events": {
+                "terminal_count": 0,
+                "passed_count": 0,
+                "failed_count": 0,
+                "error_count": 0,
+                "skipped_count": 0,
+                "conflicted_count": 0,
+                "recovered_on_retry_count": 0,
+                "failed_nodeids": [],
+                "conflicted_nodeids": [],
+            },
             "edges_count": 0,
             "plan": {"selected_count": 0, "changed_files": []},
             "legacy": {},
-            "evaluate": {"verdict": None},
+            "evaluate": {
+                "verdict": None,
+                "selected_count": 0,
+                "failed_count": 0,
+                "error_count": 0,
+                "skipped_count": 0,
+                "missing_count": 0,
+                "unexpected_failed_count": 0,
+                "recovered_on_retry_count": 0,
+                "conflicted_count": 0,
+            },
             "agreement": {"verdict": None, "ground_truth_failed_count": 0, "result": "indeterminate"},
             "shadow": None,
             "codes": {},
         }
-        for line in summary_lines(report) if report["events"] else []:
-            print(line)
-        print(f"verify shadow report: status=error ({report['errors'][0]})")
         _stamp(report)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        _write_report(args.output, report)
+        for line in summary_lines(report):
+            print(line)
         return 0
 
     _stamp(report)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    _write_report(args.output, report)
     lines = summary_lines(report)
     for line in lines:
         print(line)
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(summary_path).open("a", encoding="utf-8") as stream:
-            stream.write("\n".join(lines) + "\n")
+        try:
+            with Path(summary_path).open("a", encoding="utf-8") as stream:
+                stream.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            print(f"warning: could not append step summary: {exc}")
     return 0
+
+
+def _write_report(output: Path, report: dict) -> None:
+    """Write the report artifact; a write failure warns but never raises."""
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"warning: could not write shadow report {output}: {exc}")
 
 
 if __name__ == "__main__":

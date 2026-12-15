@@ -3604,6 +3604,7 @@ def test_verify_shadow_report_job_measures_without_blocking():
         '"$BIN" shadow --changed-file verify-shadow-out/changed.txt',
         "--legacy verify-shadow-out/legacy.txt --ground-truth verify-shadow-out/ground-truth.txt",
         "python3 scripts/ci_verify_shadow_report.py report",
+        "--events-dir verify-events-in",
         "--output verify-shadow-out/verify-shadow-report.json",
     ):
         assert command in measure, command

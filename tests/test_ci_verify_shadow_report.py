@@ -13,7 +13,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci_verify_shadow_report import build_report, legacy_selected_files, main, prepare  # noqa: E402
+from scripts.ci_verify_shadow_report import (  # noqa: E402
+    build_report,
+    legacy_selected_files,
+    main,
+    prepare,
+    shard_evidence,
+    validate_codes,
+)
 
 SUMMARY = {
     "terminal_nodeids": [
@@ -80,6 +87,158 @@ def test_prepare_writes_known_ground_truth_and_legacy_lists(tmp_path):
     assert record["ground_truth_count"] == 1
     assert record["legacy_count"] == 2
     assert json.loads((tmp_path / "prepare.json").read_text())["legacy_mode"] == "selective"
+
+
+def test_shard_evidence_requires_a_usable_event_per_file(tmp_path):
+    events = tmp_path / "verify-events-in"
+    events.mkdir()
+    (events / "verify-events-0.jsonl").write_text(
+        '{"event":"pass","nodeid":"tests/test_a.py::test_x","duration_s":1,"retry":0}\n',
+        encoding="utf-8",
+    )
+    # A shard that crashed after truncating its output leaves this behind.
+    (events / "verify-events-1.jsonl").write_text("", encoding="utf-8")
+    (events / "verify-events-2.jsonl").write_text("not json\n", encoding="utf-8")
+    (events / "verify-events-3.jsonl").write_text(
+        '{"nodeid":"tests/test_a.py::test_y","outcome":"passed","duration_seconds":1}\n',
+        encoding="utf-8",
+    )
+
+    evidence = shard_evidence(events)
+    assert evidence["found"] == 4
+    assert evidence["usable"] == 2
+    assert len(evidence["errors"]) == 2
+    assert shard_evidence(tmp_path / "missing") == {"found": 0, "usable": 0, "errors": []}
+
+
+def test_validate_codes_distinguishes_infra_failures_from_outcomes():
+    assert validate_codes({"edges": "0", "evaluate": "4", "shadow": "3"}) == []
+    assert validate_codes({"evaluate": "5", "shadow": "0"}) == []
+    errors = validate_codes({"plan": "101", "evaluate": "missing", "shadow": "1"})
+    assert any("infra step plan" in error for error in errors)
+    assert any("evaluate" in error for error in errors)
+    assert any("shadow" in error for error in errors)
+
+
+def test_report_infra_code_or_legacy_error_is_incomplete(tmp_path):
+    report = _report(tmp_path, codes={"plan": "1", "evaluate": "4", "shadow": "0"})
+    assert report["status"] == "incomplete"
+    assert any("infra step plan" in error for error in report["errors"])
+
+    legacy_error_plan = dict(LEGACY_PLAN, error="selector exploded")
+    report = build_report(
+        events_summary=SUMMARY,
+        edges=[],
+        plan={"changed_files": [], "selected": []},
+        evaluate={"verdict": "fail", "selected_count": 0},
+        shadow={"planned_count": 0, "legacy_count": 0},
+        legacy_plan=legacy_error_plan,
+        codes={"evaluate": "4", "shadow": "0"},
+        shards_expected=6,
+        shards_found=6,
+        observe_result="success",
+        input_errors=[],
+    )
+    assert report["status"] == "incomplete"
+    assert any("legacy selector error" in error for error in report["errors"])
+
+
+def test_report_empty_shard_file_is_incomplete_via_main(tmp_path):
+    out = tmp_path / "verify-shadow-out"
+    _write_json(out / "events-summary.json", SUMMARY)
+    _write_json(out / "legacy-plan.json", LEGACY_PLAN)
+    _write_json(out / "dynamic-edges.json", [])
+    _write_json(out / "plan.json", {"changed_files": [], "selected": []})
+    _write_json(out / "evaluate.json", {"verdict": "fail", "selected_count": 0})
+    _write_json(out / "shadow.json", {"planned_count": 0, "legacy_count": 2})
+    (out / "codes.txt").parent.mkdir(parents=True, exist_ok=True)
+    (out / "codes.txt").write_text("shards_found=6\nevaluate=4\nshadow=0\n", encoding="utf-8")
+    events = tmp_path / "verify-events-in"
+    events.mkdir()
+    for shard in range(5):
+        (events / f"verify-events-{shard}.jsonl").write_text(
+            '{"event":"pass","nodeid":"tests/test_a.py::test_x","duration_s":1,"retry":0}\n',
+            encoding="utf-8",
+        )
+    (events / "verify-events-5.jsonl").write_text("", encoding="utf-8")
+
+    rc = main(
+        [
+            "report",
+            "--events-summary",
+            str(out / "events-summary.json"),
+            "--edges",
+            str(out / "dynamic-edges.json"),
+            "--plan",
+            str(out / "plan.json"),
+            "--evaluate",
+            str(out / "evaluate.json"),
+            "--shadow",
+            str(out / "shadow.json"),
+            "--legacy-plan",
+            str(out / "legacy-plan.json"),
+            "--codes",
+            str(out / "codes.txt"),
+            "--events-dir",
+            str(events),
+            "--output",
+            str(out / "verify-shadow-report.json"),
+        ]
+    )
+    assert rc == 0
+    report = json.loads((out / "verify-shadow-report.json").read_text())
+    assert report["status"] == "incomplete"
+    assert report["shards"] == {"expected": 6, "found": 6, "usable": 5, "observe_result": "unknown"}
+    assert any("no usable event" in error for error in report["errors"])
+
+
+def test_main_prepare_write_failure_still_exits_zero(tmp_path):
+    summary = _write_json(tmp_path / "events-summary.json", SUMMARY)
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    rc = main(
+        [
+            "prepare",
+            "--events-summary",
+            str(summary),
+            "--out-dir",
+            str(blocker),
+        ]
+    )
+    assert rc == 0
+
+
+def test_main_report_output_write_failure_still_exits_zero(tmp_path):
+    out = tmp_path / "verify-shadow-out"
+    _write_json(out / "events-summary.json", SUMMARY)
+    _write_json(out / "dynamic-edges.json", [])
+    _write_json(out / "plan.json", {"changed_files": [], "selected": []})
+    _write_json(out / "evaluate.json", {"verdict": "fail", "selected_count": 0})
+    _write_json(out / "shadow.json", {"planned_count": 0, "legacy_count": 0})
+    (out / "codes.txt").write_text("shards_found=6\n", encoding="utf-8")
+    blocker = tmp_path / "blocked"
+    blocker.write_text("x", encoding="utf-8")
+
+    rc = main(
+        [
+            "report",
+            "--events-summary",
+            str(out / "events-summary.json"),
+            "--edges",
+            str(out / "dynamic-edges.json"),
+            "--plan",
+            str(out / "plan.json"),
+            "--evaluate",
+            str(out / "evaluate.json"),
+            "--shadow",
+            str(out / "shadow.json"),
+            "--codes",
+            str(out / "codes.txt"),
+            "--output",
+            str(blocker / "verify-shadow-report.json"),
+        ]
+    )
+    assert rc == 0
 
 
 def test_prepare_full_legacy_plan_selects_every_known_nodeid(tmp_path):

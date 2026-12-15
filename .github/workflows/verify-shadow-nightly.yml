@@ -146,7 +146,7 @@ jobs:
           "$BIN" shadow --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt --legacy verify-shadow-out/legacy.txt --ground-truth verify-shadow-out/ground-truth.txt > verify-shadow-out/shadow.json
           printf 'shadow=%s\n' "$?" >> verify-shadow-out/codes.txt
           shards_found=$(sed -n 's/^shards_found=//p' verify-shadow-out/codes.txt | head -n 1)
-          python3 scripts/ci_verify_shadow_report.py report --events-summary verify-shadow-out/events-summary.json --edges verify-shadow-out/dynamic-edges.json --plan verify-shadow-out/plan.json --evaluate verify-shadow-out/evaluate.json --shadow verify-shadow-out/shadow.json --legacy-plan verify-shadow-out/legacy-plan.json --codes verify-shadow-out/codes.txt --shards-expected 6 --shards-found "${shards_found:-0}" --observe-result "$OBSERVE_RESULT" --output verify-shadow-out/verify-shadow-report.json
+          python3 scripts/ci_verify_shadow_report.py report --events-summary verify-shadow-out/events-summary.json --edges verify-shadow-out/dynamic-edges.json --plan verify-shadow-out/plan.json --evaluate verify-shadow-out/evaluate.json --shadow verify-shadow-out/shadow.json --legacy-plan verify-shadow-out/legacy-plan.json --codes verify-shadow-out/codes.txt --events-dir verify-events-in --shards-expected 6 --shards-found "${shards_found:-0}" --observe-result "$OBSERVE_RESULT" --output verify-shadow-out/verify-shadow-report.json
           printf 'report=%s\n' "$?" >> verify-shadow-out/codes.txt
       - name: Upload shadow report
         if: ${{ always() }}

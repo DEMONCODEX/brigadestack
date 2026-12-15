@@ -173,6 +173,18 @@ impl Batch {
             summary.terminal_nodeids.push(nodeid.clone());
             if outcome.conflict {
                 summary.conflicted_nodeids.push(nodeid.clone());
+                // Align with evaluate: a conflicted nodeid lands in no
+                // outcome bucket. The one deliberate exception is the
+                // ground-truth failure list: a conflicted nodeid whose
+                // deterministic outcome is fail/error may have failed,
+                // so it stays there (and only there).
+                if matches!(
+                    outcome.outcome,
+                    TerminalOutcome::Fail | TerminalOutcome::Error
+                ) {
+                    summary.failed_nodeids.push(nodeid.clone());
+                }
+                continue;
             }
             if outcome.recovered_on_retry && outcome.outcome == TerminalOutcome::Pass {
                 summary.recovered_on_retry_nodeids.push(nodeid.clone());
@@ -832,6 +844,25 @@ mod tests {
         assert_eq!(s.error_nodeids, vec!["b"]);
         assert_eq!(s.skipped_nodeids, vec!["d"]);
         assert_eq!(s.conflicted_nodeids, vec!["c"]);
+    }
+
+    #[test]
+    fn summarize_keeps_conflicted_pass_out_of_passed_and_recovered() {
+        // Conflict at retry 0, pass at retry 1: deterministic outcome is
+        // pass, but evaluate excludes conflicted nodeids from every
+        // bucket, so summarize must too (ground-truth failures aside).
+        let text = concat!(
+            "{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"fail\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":0}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"a\",\"duration_s\":1,\"retry\":1}\n",
+            "{\"event\":\"pass\",\"nodeid\":\"b\",\"duration_s\":1,\"retry\":0}\n",
+        );
+        let s = parse_batch(text, "f.jsonl").unwrap().summarize();
+        assert_eq!(s.terminal_nodeids, vec!["a", "b"]);
+        assert_eq!(s.passed_nodeids, vec!["b"]);
+        assert!(s.recovered_on_retry_nodeids.is_empty());
+        assert!(s.failed_nodeids.is_empty());
+        assert_eq!(s.conflicted_nodeids, vec!["a"]);
     }
 
     #[test]
