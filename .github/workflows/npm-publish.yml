@@ -50,7 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python npm/feasibility/stable_release.py
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.22.0'
       - name: Pin npm archive and provenance toolchain
@@ -132,7 +132,7 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.22.0'
       - name: Pin npm archive and provenance toolchain
@@ -206,7 +206,7 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.22.0'
       - name: Pin npm archive and provenance toolchain
@@ -284,7 +284,7 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.22.0'
       - name: Pin npm archive and provenance toolchain
@@ -367,7 +367,7 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.22.0'
       - name: Pin npm archive and provenance toolchain
@@ -446,7 +446,7 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24.22.0'
       - name: Pin npm archive and provenance toolchain
