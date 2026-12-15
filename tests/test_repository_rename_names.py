@@ -117,11 +117,16 @@ def test_publication_guards_compare_the_repository_id(workflow, count):
     assert "github.repository ==" not in text
 
 
-def test_ci_workflow_repository_guard_does_not_name_a_repository():
-    # ci.yml's fork guard compares the PR head repo with github.repository, so it needs no slug.
-    text = (WORKFLOWS / "ci.yml").read_text()
-    guard = next(line for line in text.splitlines() if "pull_request.head.repo.full_name == github.repository" in line)
-    assert "escoffier-labs/" not in guard
+def test_same_repository_guards_do_not_name_a_repository():
+    # A fork guard compares the PR head repo with github.repository, so it needs no slug.
+    guards = [
+        line
+        for workflow in sorted(WORKFLOWS.glob("*.yml"))
+        for line in workflow.read_text().splitlines()
+        if "pull_request.head.repo.full_name == github.repository" in line
+    ]
+    assert guards, "no workflow compares the PR head repository with github.repository"
+    assert not any("escoffier-labs/" in guard for guard in guards)
 
 
 @pytest.mark.parametrize("workflow", sorted(WORKFLOWS.glob("*.yml")), ids=lambda path: path.name)
