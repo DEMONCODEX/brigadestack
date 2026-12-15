@@ -3525,3 +3525,146 @@ def test_windows_pr_lanes_skip_allowlisted_only_on_pull_requests():
     assert "--skip-allowlisted" in plan
     observe = (ROOT / ".github/workflows/windows-observe.yml").read_text()
     assert "--skip-allowlisted" not in observe
+
+
+def test_verify_shadow_nightly_runs_scheduled_only_on_main():
+    text = (ROOT / ".github/workflows/verify-shadow-nightly.yml").read_text()
+    header = text[: text.index("jobs:")]
+    assert "name: verify-shadow-nightly\n" in header
+    assert "schedule:" in header
+    assert re.search(r"cron: '23 6 \* \* \*'", header)
+    assert "workflow_dispatch:" in header
+    assert "pull_request:" not in header
+    assert "push:" not in header
+    assert "merge_group:" not in header
+    assert "permissions:\n  contents: read" in header
+    assert "group: verify-shadow-nightly-main" in header
+    assert "cancel-in-progress: false" in header
+    # The tracing plugin stays off the PR critical path: ci.yml never
+    # enables --verify-events-out and never runs the shadow report.
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    assert "--verify-events-out" not in ci
+    assert "ci_verify_shadow_report" not in ci
+    assert "verify-shadow-nightly" not in ci
+
+
+def test_verify_shadow_observe_job_collects_events_without_coverage():
+    text = (ROOT / ".github/workflows/verify-shadow-nightly.yml").read_text()
+    observe = _workflow_job_section(text, "verify-observe")
+
+    assert "if: ${{ github.ref == 'refs/heads/main' }}" in observe
+    assert "runs-on: ubuntu-latest" in observe
+    assert "shard: [0, 1, 2, 3, 4, 5]" in observe
+    assert "fail-fast: false" in observe
+    assert "timeout-minutes: 90" in observe
+    assert "persist-credentials: false" in observe
+    assert 'python-version: "3.12"' in observe
+    assert 'python -m pip install -e ".[dev,connector]"' in observe
+    step = _workflow_step_section(text, "verify-observe", "Observe full suite with verify events")
+    assert "continue-on-error: true" in step
+    assert (
+        "python scripts/ci_pytest_shard.py --verify-events-out verify-events-${{ matrix.shard }}.jsonl"
+        ' --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal' in step
+    )
+    # The plugin tracer must not fight pytest-cov in the same run.
+    assert "--cov" not in step
+    upload = _workflow_step_section(text, "verify-observe", "Upload verify events")
+    assert "if: ${{ always() }}" in upload
+    assert "uses: actions/upload-artifact@v7" in upload
+    assert "name: verify-events-${{ matrix.shard }}" in upload
+    # Raw per-shard events are consumed in the same run; only the joined
+    # report artifact earns the 30-day measurement retention.
+    assert "retention-days: 7" in upload
+
+
+def test_verify_shadow_report_job_measures_without_blocking():
+    text = (ROOT / ".github/workflows/verify-shadow-nightly.yml").read_text()
+    report = _workflow_job_section(text, "verify-report")
+
+    assert "needs: verify-observe" in report
+    assert "needs.verify-observe.result != 'skipped'" in report
+    assert "needs.verify-observe.result != 'cancelled'" in report
+    assert "github.ref == 'refs/heads/main'" in report
+    assert "fetch-depth: 2" in report
+    assert "persist-credentials: false" in report
+    assert "working-directory: engines/verify" in report
+    assert "cargo build --release --locked" in report
+    assert "pattern: verify-events-*" in report
+    assert "merge-multiple: true" in report
+
+    measure = _workflow_step_section(text, "verify-report", "Measure shadow verdict and escapes")
+    assert "continue-on-error: true" in measure
+    # Measurement exits are recorded, never propagated as job failures.
+    assert "set +e" in measure
+    for command in (
+        '"$BIN" edges "${event_args[@]}" > verify-shadow-out/dynamic-edges.json',
+        '"$BIN" summarize "${event_args[@]}" > verify-shadow-out/events-summary.json',
+        "python3 scripts/ci_verify_shadow_report.py prepare",
+        '"$BIN" plan --changed-file verify-shadow-out/changed.txt'
+        " --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt",
+        '"$BIN" evaluate --changed-file verify-shadow-out/changed.txt',
+        '"$BIN" shadow --changed-file verify-shadow-out/changed.txt',
+        "--legacy verify-shadow-out/legacy.txt --ground-truth verify-shadow-out/ground-truth.txt",
+        "python3 scripts/ci_verify_shadow_report.py report",
+        "--events-dir verify-events-in",
+        "--output verify-shadow-out/verify-shadow-report.json",
+    ):
+        assert command in measure, command
+    for label in ("edges=", "summarize=", "plan=", "evaluate=", "shadow=", "report="):
+        assert label in measure, label
+    assert "python3 scripts/ci_test_selection.py --base HEAD^1 --head HEAD" in measure
+
+    upload = _workflow_step_section(text, "verify-report", "Upload shadow report")
+    assert "if: ${{ always() }}" in upload
+    assert "name: verify-shadow-report" in upload
+    assert "path: verify-shadow-out" in upload
+    assert "retention-days: 30" in upload
+
+
+def test_verify_shadow_nightly_yaml_parses_and_measure_order_is_pinned():
+    import importlib.util
+
+    from scripts.ci_verify_shadow_report import EXPECTED_SHARDS
+
+    text = (ROOT / ".github/workflows/verify-shadow-nightly.yml").read_text()
+    # PyYAML is not installed on every runner (the Windows shard job lacks
+    # it), so only the parse check is conditional; the step-order and
+    # shard-count assertions below run everywhere via stdlib text parsing.
+    try:
+        has_yaml = importlib.util.find_spec("yaml") is not None
+    except (ImportError, ValueError):
+        has_yaml = False
+    if has_yaml:
+        import yaml
+
+        parsed = yaml.safe_load(text)
+        # PyYAML reads the bare `on:` key as boolean True (YAML 1.1).
+        triggers = parsed.get("on") or parsed.get(True)
+        assert set(triggers) == {"schedule", "workflow_dispatch"}
+        assert triggers["schedule"] == [{"cron": "23 6 * * *"}]
+        assert set(parsed["jobs"]) == {"verify-observe", "verify-report"}
+        observe = parsed["jobs"]["verify-observe"]
+        assert observe["strategy"]["matrix"]["shard"] == list(range(EXPECTED_SHARDS))
+
+    # The measure step must derive inputs (prepare) before plan consumes
+    # them, and must record the report exit code before regenerating.
+    measure = _workflow_step_section(text, "verify-report", "Measure shadow verdict and escapes")
+    order = [
+        measure.index(marker)
+        for marker in (
+            '"$BIN" edges',
+            '"$BIN" summarize',
+            "ci_verify_shadow_report.py prepare",
+            '"$BIN" plan ',
+            '"$BIN" evaluate ',
+            '"$BIN" shadow ',
+            "report_cmd=(",
+        )
+    ]
+    assert order == sorted(order)
+
+    # One shard count, checked everywhere it is spelled: matrix, launcher
+    # flag, expected-shards argument, and the helper default.
+    assert f"--shard-count {EXPECTED_SHARDS}" in text
+    assert f"--shards-expected {EXPECTED_SHARDS}" in text
+    assert EXPECTED_SHARDS == 6

@@ -609,9 +609,13 @@ Phase 1C of the verify engine ([#3569](https://github.com/escoffier-labs/brigade
 adds the RFC-shaped sibling: `scripts/ci_pytest_shard.py --verify-events-out <path>`
 registers `scripts/brigade_verify_plugin.py`, which emits per-nodeid `touched`
 (files opened) and `covered` (executed line ranges) dynamic edges for
-`brigade-verify edges`/`plan --dynamic`/`evaluate` in shadow. It is opt-in and
-no workflow job runs it yet; like `--cov-context=test` below, per-test tracing
-stays off the PR critical path until the nightly shadow-observe wiring lands.
+`brigade-verify edges`/`plan --dynamic`/`evaluate` in shadow. Phase 1D wires the
+scheduled-only `verify-shadow-nightly` workflow: six shards observe the full
+suite with the plugin, then `brigade-verify edges`/`summarize`/`plan --dynamic`/
+`shadow`/`evaluate` are measured against that evidence and joined by
+`scripts/ci_verify_shadow_report.py` into a shadow report artifact. Like
+`--cov-context=test` below, per-test tracing stays off the PR critical path;
+the nightly run is measurement only and legacy selectors keep deciding.
 
 `--cov-context=test` is deliberately kept off the hot PR `test-shards` path.
 CI run 49400942915 showed that enabling it directly in the

@@ -33,6 +33,7 @@ PROTECTED_PATTERNS = (
     "pyproject.toml",
     "registry/skills/verify-brigade/control-brigade.py",
     "scripts/benchmark-guard-native.py",
+    "scripts/brigade_verify_plugin.py",
     "scripts/changelog_fragments.py",
     "scripts/check_cli_upgrade.py",
     "scripts/check_size_ratchet_baseline.py",
