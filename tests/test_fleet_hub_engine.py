@@ -495,7 +495,7 @@ def test_newer_schema_is_refused_before_the_hub_starts(tmp_path, capsys):
     assert not marker.exists()
 
 
-def test_schema_state_classifies_without_modifying_the_database(tmp_path):
+def test_schema_state_classifies_without_schema_or_row_writes(tmp_path):
     missing = tmp_path / "missing.db"
     assert fleet_hub_engine.schema_state(missing) == ("fresh", 0)
     assert not missing.exists()
@@ -526,6 +526,13 @@ def test_schema_state_classifies_without_modifying_the_database(tmp_path):
         conn.execute(f"PRAGMA user_version={fleet_hub.SCHEMA_VERSION + 1}")
     with pytest.raises(fleet_hub.FleetHubUnsupportedSchema, match=f"has schema version {fleet_hub.SCHEMA_VERSION + 1}"):
         fleet_hub_engine.schema_state(newer)
+
+    negative = tmp_path / "negative.db"
+    fleet_hub.init_db(negative).close()
+    with sqlite3.connect(negative) as conn:
+        conn.execute("PRAGMA user_version=-1")
+    with pytest.raises(fleet_hub.FleetHubUnsupportedSchema, match="invalid schema version -1"):
+        fleet_hub_engine.schema_state(negative)
 
 
 def test_prepare_schema_delegates_fresh_and_current_to_rust_without_python_init_db(tmp_path, monkeypatch):

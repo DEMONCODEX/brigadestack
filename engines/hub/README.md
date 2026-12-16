@@ -1,8 +1,10 @@
 # brigade-hub
 
 A Rust HTTP front for the Python Fleet Hub. Operators run it through
-`brigade fleet serve --engine rust` (S10), which migrates the database, checks
-the binary against its recorded checksum and supervises it. Install it with
+`brigade fleet serve --engine rust` (S10), which prepares the database schema
+(Rust creates or validates fresh/current v51 files; legacy pre-v51 files use
+Python's `init_db` migration fallback), checks the binary against its recorded
+checksum and supervises it. Install it with
 `brigade setup --component brigade-hub` (Linux only). Cutover and rollback:
 [docs/runbooks/fleet-hub-rust-engine.md](../../docs/runbooks/fleet-hub-rust-engine.md).
 `brigade-hub --version` prints the version and starts nothing. Install the matching Python package
@@ -254,7 +256,7 @@ when `work_items` is empty, including pending autotick rows and route denials.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
-natively. Registration flips last in cutover phase 3. The Python hub remains the schema owner throughout rollback.
+natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases; Python's `init_db` remains the migration fallback for pre-v51 files and owns same-version additive repairs and optional/lazy families until the follow-up schema cutover.
 
 S7 claims handlers run natively by default (`--route-mode claims=proxy` rolls back).
 This serves `GET /claims` and every `POST /claims` action natively, with

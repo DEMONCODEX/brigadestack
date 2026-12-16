@@ -18,7 +18,10 @@ fn emit(kind: &str, action: &str) -> std::io::Result<()> {
     let _guard = LOG
         .lock()
         .map_err(|_| std::io::Error::other("audit recorder poisoned"))?;
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     writeln!(
         file,
         "{}",
@@ -94,10 +97,12 @@ pub(crate) fn routed(path: &Path) -> std::path::PathBuf {
 }
 
 /// Startup schema-owner connection. It follows the audit database route so
-/// schema readiness never opens the configured path, but it is not a request
-/// connection: DDL is setup, not a write under the read-only request audit.
+/// schema readiness never opens the configured path, and it is observed like
+/// every other native connection: under `HUB_AUDIT_FILE`, bootstrap DDL, seed
+/// inserts, WAL switches, and write locks are recorded so no write escapes
+/// the read-only acceptance audit record.
 pub fn open_bootstrap(path: &Path, flags: OpenFlags) -> Result<Connection, String> {
-    Connection::open_with_flags(routed(path), flags).map_err(|e| e.to_string())
+    open_with_vfs(path, flags, None)
 }
 
 pub(crate) fn open_with_vfs(

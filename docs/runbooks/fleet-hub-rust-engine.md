@@ -8,9 +8,18 @@ for the production hub on the LXC hub host
 recipe runs the Rust engine once its pinned Brigade has it
 ([Dogfood hub from the Compose recipe](fleet-hub-dogfood.md)).
 
-Both engines serve the same `fleet-hub.db`. The Python hub stays the schema
-owner and runs on as the Rust hub's managed loopback upstream, so a rollback
-is a restart with `--engine python`, on the same file.
+Both engines serve the same `fleet-hub.db`. The Python hub runs on as the
+Rust hub's managed loopback upstream for proxied routes, so a rollback is a
+restart with `--engine python`, on the same file.
+
+Rust owns schema readiness for fresh and current-v51 databases: `brigade-hub`
+creates the canonical v51 schema and default rows (in WAL mode, with
+`user_version=51`), or validates an existing v51 file. Pre-v51 databases still
+fall back to Python's `fleet_hub.init_db` for historical migrations before
+Rust re-validates them; a newer `user_version` is refused before anything
+binds. Same-version additive repairs and optional/lazy schema families remain
+Python-owned until the follow-up schema cutover, and Python remains the route
+and authorization authority for proxied routes.
 
 `--engine auto` is the default: it runs the Rust hub on Linux when a verified
 `brigade-hub` is installed (or `BRIGADE_HUB_BINARY` names one with its
@@ -33,8 +42,10 @@ broken Rust hub must stop startup instead.
 
 `brigade fleet serve --engine rust` keeps every flag `fleet serve` has. It:
 
-1. migrates the database with the Python schema code, and refuses a file
-   with a newer `user_version` before anything binds.
+1. prepares the database schema before anything binds: `brigade-hub` creates
+   or validates fresh/current-v51 schemas itself, while a pre-v51 database is
+   migrated through Python's `fleet_hub.init_db` before the Rust front starts.
+   A file with a newer `user_version` is refused.
 2. checks the `brigade-hub` binary's SHA-256 against the checksum recorded
    when it was installed, and refuses to start on a mismatch.
 3. runs `brigade-hub`, which binds the port and starts
