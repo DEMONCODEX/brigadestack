@@ -8,6 +8,7 @@ mod messages_route;
 mod policy_route;
 mod registration;
 mod response;
+mod worklore_route;
 
 /// All runtime Python children ignore ambient imports and start outside the workspace.
 fn python_command(python: &str) -> std::process::Command {
@@ -74,13 +75,14 @@ const RESTART_MAX: Duration = Duration::from_secs(30);
 const RESTART_STABLE: Duration = Duration::from_secs(60);
 /// Families whose native handlers keep serving while the upstream is down.
 /// Health and metrics are always local and do not count.
-const RESTART_FAMILIES: [&str; 6] = [
+const RESTART_FAMILIES: [&str; 7] = [
     "registration",
     "heartbeat",
     "claims",
     "messages",
     "memory",
     "policy",
+    "work",
 ];
 
 /// Block or unblock SIGTERM and SIGINT on the calling thread. `main` blocks
@@ -417,6 +419,7 @@ struct App {
     registration: Option<registration::Registration>,
     claims: Option<claims_route::Claims>,
     policy: Option<policy_route::Policy>,
+    work: Option<worklore_route::Worklore>,
     heartbeat: Option<heartbeat::Heartbeat>,
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
@@ -445,6 +448,7 @@ impl App {
             registration: None,
             claims: None,
             policy: None,
+            work: None,
             heartbeat: None,
             messages: None,
             memory: None,
@@ -1042,6 +1046,18 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         },
         None => None,
     };
+    let work = app
+        .work
+        .as_ref()
+        .filter(|_| worklore_route::Worklore::route(parts.method.as_str(), parts.uri.path()))
+        .filter(|_| !query_names_token(parts.uri.query()));
+    let work = match work {
+        Some(route) => match route.auth(&parts).await {
+            Ok(caller) => Some((route, caller)),
+            Err(refusal) => return *refusal,
+        },
+        None => None,
+    };
     let heartbeat = app
         .heartbeat
         .as_ref()
@@ -1162,6 +1178,11 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             route.handle_post(&parts, caller, &body).await
         };
         if let Some(response) = response {
+            return response;
+        }
+    }
+    if let Some((route, caller)) = work {
+        if let Some(response) = route.handle(&parts, caller).await {
             return response;
         }
     }
@@ -1891,6 +1912,14 @@ async fn start_and_serve(
             clock: native_clock.clone(),
             writer: writer.clone(),
             allow_admin_writes: config.allow_admin_writes,
+        });
+    }
+    if native("work") {
+        state.work = Some(worklore_route::Worklore {
+            readers: readers.clone(),
+            lookups: lookups.clone(),
+            admin: registration::digest(&admin),
+            clock: native_clock.clone(),
         });
     }
     if native("claims") {

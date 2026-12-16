@@ -95,7 +95,8 @@
       "/work/items/fixture/ownership",
       "/work/items/fixture/prepared-handoff",
       "/work/items/fixture/transitions",
-      "/work/queue/burn"
+      "/work/queue/burn",
+      "/work/queue/ready"
     ]
   },
   "native": [

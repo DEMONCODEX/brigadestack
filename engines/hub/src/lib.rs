@@ -21,3 +21,4 @@ pub mod telemetry;
 pub mod claims;
 pub mod messages;
 pub mod wire;
+pub mod worklore;

@@ -31,6 +31,7 @@ hub:
   - 'src/brigade/fleet_hub_server.py'
   - 'tests/test_fleet_hub_server.py'
   - 'src/brigade/fleet_hub*.py'
+  - 'src/brigade/worklore*.py'
   - 'src/brigade/fleet_policy.py'
   - 'src/brigade/fleet_model_inventory.py'
   - 'src/brigade/fleet_model_roster.py'
