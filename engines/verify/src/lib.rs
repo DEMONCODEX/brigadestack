@@ -22,9 +22,9 @@ pub mod snapshot;
 pub use evaluate::{Verdict, VerdictKind, evaluate};
 pub use hermetic::{
     BaseResolution, BaseSourceKind, ControlFileRecord, ControlSource, CustodyClass, EnvSpec,
-    HermeticManifest, ManifestFile, MaterializeOptions, PathPin, ScrubbedEnv, SkippedEntry,
-    SnapshotSource, build_scrubbed_env, materialize, process_env, resolve_base, seal_readonly,
-    unseal_writable, validate_repo_path,
+    HermeticManifest, ManifestFile, ManifestLink, MaterializeOptions, PathPin, ScrubbedEnv,
+    SkippedEntry, SnapshotSource, build_scrubbed_env, materialize, process_env, resolve_base,
+    resolve_base_with_probe, seal_readonly, unseal_writable, validate_refspec, validate_repo_path,
 };
 pub use planner::{
     Edge, OwnershipRule, Plan, PlanInput, Selection, SelectionSource, normalize_path, plan,

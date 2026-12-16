@@ -338,8 +338,8 @@ fn scrubbed_env_cli_never_inherits_leaky_vars_and_is_deterministic() {
 
 #[test]
 fn scrubbed_env_applied_to_a_child_process_hides_caller_vars() {
-    // Guarded by-products presence: if no Python interpreter exists in
-    // the environment this test asserts only the env-map contract.
+    // Guarded by Python presence: if no interpreter exists in the
+    // environment this test asserts only the env-map contract.
     let spec = EnvSpec::default();
     let env = build_scrubbed_env(&spec, &process_env());
     assert!(!env.vars.contains_key("PYTEST_ADDOPTS"));
@@ -349,19 +349,28 @@ fn scrubbed_env_applied_to_a_child_process_hides_caller_vars() {
     };
     let mut cmd = Command::new(&python);
     cmd.args(["-c", "import os, json; print(json.dumps(dict(os.environ)))"]);
+    // Sentinels set on the command before apply: env_clear inside
+    // apply must remove even explicitly-set caller variables. Without
+    // a sentinel this test would pass vacuously on a clean parent env.
+    cmd.env("PYTEST_ADDOPTS", "-p evil-sentinel");
+    cmd.env("BRIGADE_SENTINEL_LEAK", "yes");
     env.apply(&mut cmd);
-    // `apply` clears inherited vars, so simulate the leak the test is
-    // about: the parent values must not reappear unless allowlisted.
     let out = cmd.output().unwrap();
-    if !out.status.success() {
-        return;
-    }
-    let child_env: serde_json::Value =
-        serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null);
+    assert!(
+        out.status.success(),
+        "python child failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child_env: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let Some(map) = child_env.as_object() else {
-        return;
+        panic!("child env is not an object: {child_env}");
     };
-    for leaked in ["PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"] {
+    for leaked in [
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTHONPATH",
+        "BRIGADE_SENTINEL_LEAK",
+    ] {
         assert!(!map.contains_key(leaked), "{leaked} in child env: {map:?}");
     }
     assert_eq!(map["PYTHONHASHSEED"], "0");
@@ -418,6 +427,355 @@ fn snapshot_cli_materializes_and_prints_manifest() {
     assert_eq!(printed["base"]["commit"], base_oid);
     assert!(out.join("manifest.json").exists());
     assert!(out.join("control/verify/required-check.json").exists());
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn default_ref_cannot_manufacture_base_pinned_custody() {
+    // Review regression: --default-ref HEAD would merge-base the
+    // subject with itself and read control files from the subject.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    for bad_ref in ["HEAD", "refs/heads/feature", "origin/main"] {
+        let out_dir = tempfile::tempdir().unwrap();
+        let mut opts = opts_for(root, out_dir.path().join("snap"));
+        opts.commit = Some("HEAD".to_string());
+        opts.default_ref = Some(bad_ref.to_string());
+        let err = materialize(&opts).expect_err("non-remote default ref must fail");
+        assert!(
+            format!("{err:#}").contains("remote-tracking"),
+            "{bad_ref}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn output_inside_root_is_rejected() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    let mut opts = opts_for(root, root.join("snap-inside"));
+    opts.commit = Some("HEAD".to_string());
+    let err = materialize(&opts).expect_err("out inside root must fail");
+    assert!(format!("{err:#}").contains("inside"), "{err:#}");
+}
+
+#[test]
+fn subdirectory_root_still_pins_the_repository_control_file() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let (base_oid, _) = make_repo(root);
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(&root.join("src"), out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    assert_eq!(manifest.base.source, BaseSourceKind::MergeBase);
+    assert_eq!(manifest.base.commit.as_deref(), Some(base_oid.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(out.join("control/verify/required-check.json")).unwrap(),
+        BASE_DECLARATION
+    );
+    // Committed snapshots are full-tree regardless of the root dir.
+    assert!(out.join("tree/src/foo.py").exists());
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn digest_matches_independent_recomputation() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(root, out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    let mut canonical = String::new();
+    for f in &manifest.files {
+        canonical.push_str(&format!("file\0{}\0{}\0{}\n", f.path, f.mode, f.sha256));
+    }
+    for l in &manifest.links {
+        canonical.push_str(&format!("link\0{}\0{}\n", l.path, l.target_sha256));
+    }
+    for s in &manifest.skipped {
+        canonical.push_str(&format!("skipped\0{}\0{}\n", s.path, s.reason));
+    }
+    for c in &manifest.control_files {
+        let label = match c.source {
+            brigade_verify_engine::ControlSource::Base => "base",
+            brigade_verify_engine::ControlSource::Worktree => "worktree",
+            brigade_verify_engine::ControlSource::Missing => "missing",
+        };
+        canonical.push_str(&format!(
+            "control\0{}\0{}\0{}\n",
+            c.path,
+            c.sha256.as_deref().unwrap_or(""),
+            label
+        ));
+    }
+    assert_eq!(manifest.snapshot_digest, sha256_hex(canonical.as_bytes()));
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn fallback_advances_past_tip_without_control_to_head_then_worktree() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    std::fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q", "-b", "main", "."]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "Phase 2A Test"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    // Tip has NO declaration; the orphan HEAD will carry the only one.
+    write(root, "a.py", "x = 1\n");
+    let tip = commit_all(root, "tip-no-declaration");
+    git(root, &["remote", "add", "origin", root.to_str().unwrap()]);
+    git(root, &["update-ref", "refs/remotes/origin/main", &tip]);
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(root, &["checkout", "-q", "--orphan", "orphan"]);
+    git(root, &["rm", "-q", "-rf", "."]);
+    write(root, "verify/required-check.json", BASE_DECLARATION);
+    write(root, "other.txt", "orphan\n");
+    commit_all(root, "orphan-with-declaration");
+
+    let base = resolve_base(root, Some("HEAD"), None, &process_env());
+    assert_eq!(base.source, BaseSourceKind::Head, "{base:?}");
+    assert_eq!(base.custody(), CustodyClass::FallbackHead);
+
+    // Remove the declaration from HEAD's tree (new orphan commit) and
+    // leave it only as an uncommitted worktree file: source = worktree.
+    git(root, &["rm", "-q", "verify/required-check.json"]);
+    commit_all(root, "orphan-without-declaration");
+    write(root, "verify/required-check.json", BASE_DECLARATION);
+    let base = resolve_base(root, Some("HEAD"), None, &process_env());
+    assert_eq!(base.source, BaseSourceKind::Worktree, "{base:?}");
+    assert_eq!(base.custody(), CustodyClass::FallbackWorktree);
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(root, out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    assert_eq!(manifest.base.source, BaseSourceKind::Worktree);
+    assert_eq!(
+        std::fs::read_to_string(out.join("control/verify/required-check.json")).unwrap(),
+        BASE_DECLARATION
+    );
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn gitlink_is_recorded_in_skipped() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    let base_oid = git_text(root, &["rev-parse", "HEAD~1"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{base_oid},submodule"),
+        ],
+    );
+    git(root, &["commit", "-q", "-m", "add gitlink"]);
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(root, out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    assert!(
+        manifest
+            .skipped
+            .iter()
+            .any(|s| s.path == "submodule" && s.reason == "gitlink_not_materialized"),
+        "{:?}",
+        manifest.skipped
+    );
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn oversized_committed_file_is_skipped_from_its_size() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    // 64 MiB + 1 byte: committed, then skipped by size before reading.
+    let big = vec![0u8; 64 * 1024 * 1024 + 1];
+    std::fs::write(root.join("big.bin"), &big).unwrap();
+    drop(big);
+    commit_all(root, "add oversized blob");
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(root, out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    assert!(
+        manifest
+            .skipped
+            .iter()
+            .any(|s| s.path == "big.bin" && s.reason == "too_large"),
+        "{:?}",
+        manifest.skipped
+    );
+    assert!(!manifest.files.iter().any(|f| f.path == "big.bin"));
+    assert!(!out.join("tree/big.bin").exists());
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn many_files_snapshot_completes_without_pipe_deadlock() {
+    // Regression for the cat-file batch deadlock: the writer thread
+    // feeds OIDs while the reader drains stdout.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    for i in 0..800 {
+        write(root, &format!("many/f{i:04}.txt"), &format!("file {i}\n"));
+    }
+    commit_all(root, "many files");
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(root, out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    assert!(
+        manifest.files.len() >= 800,
+        "expected >= 800 files, got {}",
+        manifest.files.len()
+    );
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn executable_control_file_mode_is_preserved_in_manifest_and_seal() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    std::fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q", "-b", "main", "."]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    git(root, &["config", "user.name", "Phase 2A Test"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    write(root, "verify/required-check.json", BASE_DECLARATION);
+    git(root, &["add", "-A"]);
+    git(
+        root,
+        &["update-index", "--chmod=+x", "verify/required-check.json"],
+    );
+    git(root, &["commit", "-q", "-m", "base exec decl"]);
+    let base_oid = git_text(root, &["rev-parse", "HEAD"]);
+    git(root, &["remote", "add", "origin", root.to_str().unwrap()]);
+    git(root, &["update-ref", "refs/remotes/origin/main", &base_oid]);
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write(root, "src.py", "x = 1\n");
+    commit_all(root, "feature");
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(root, out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    let record = &manifest.control_files[0];
+    assert_eq!(record.mode.as_deref(), Some("100755"), "{record:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(out.join("control/verify/required-check.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "control file must stay executable, mode {mode:o}"
+        );
+        assert_eq!(
+            mode & 0o222,
+            0,
+            "control file must be sealed, mode {mode:o}"
+        );
+    }
+    unseal_writable(&out).unwrap();
+}
+
+#[test]
+fn sealed_directory_mutation_matches_the_platform_guarantee() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let opts = opts_for(root, out.clone());
+    let _ = materialize(&opts).unwrap();
+    let probe = out.join("tree/should-not-exist.txt");
+    let created = std::fs::write(&probe, "x\n");
+    #[cfg(unix)]
+    assert!(
+        created.is_err(),
+        "Unix sealed dir must refuse entry creation"
+    );
+    #[cfg(not(unix))]
+    {
+        // Windows: the readonly directory attribute does not stop
+        // entry creation; only file contents are sealed. The docs
+        // state this limitation instead of claiming otherwise.
+        assert!(
+            created.is_ok(),
+            "Windows sealed dir allows entry creation (documented)"
+        );
+        std::fs::remove_file(&probe).unwrap();
+    }
+    unseal_writable(&out).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_symlinks_internal_materialize_and_escaping_are_skipped() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    let _ = make_repo(root);
+    std::os::unix::fs::symlink("foo.py", root.join("src/inner_link.py")).unwrap();
+    std::os::unix::fs::symlink("../../outside.py", root.join("src/escape_link.py")).unwrap();
+    commit_all(root, "add symlinks");
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("snap");
+    let mut opts = opts_for(root, out.clone());
+    opts.commit = Some("HEAD".to_string());
+    let manifest = materialize(&opts).unwrap();
+    assert!(
+        manifest.links.iter().any(|l| l.path == "src/inner_link.py"),
+        "links={:?} skipped={:?}",
+        manifest.links,
+        manifest.skipped
+    );
+    let eta = out.join("tree/src/inner_link.py");
+    assert!(eta.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(
+        manifest
+            .skipped
+            .iter()
+            .any(|s| s.path == "src/escape_link.py" && s.reason == "symlink_escapes_snapshot"),
+        "{:?}",
+        manifest.skipped
+    );
+    assert!(!out.join("tree/src/escape_link.py").exists());
     unseal_writable(&out).unwrap();
 }
 

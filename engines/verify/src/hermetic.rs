@@ -10,9 +10,9 @@
 //! Layout produced by [`materialize`]:
 //!
 //! ```text
-//! <out>/tree/        read-only snapshot of the subject tree
-//! <out>/control/     read-only base-pinned policy and check files
-//! <out>/manifest.json  engine-owned record of both, with digests
+//! <out>/tree/          read-only snapshot of the subject tree
+//! <out>/control/       read-only base-pinned policy and check files
+//! <out>/manifest.json  engine-owned record of both, sealed read-only
 //! ```
 //!
 //! Custody rules enforced here:
@@ -23,18 +23,33 @@
 //!   could start. Copies inside `tree/` are subject files; they are
 //!   never executed as definitions and never consulted for policy.
 //! - When no merge base resolves (shallow clones, orphan branches),
-//!   fallback sources are tried in the Python gate's order: fetched
-//!   default-branch tip, then local `HEAD`, then the working tree. The
-//!   fallback source is recorded and the custody class is downgraded
+//!   fallback sources are tried in the Python gate's order - fetched
+//!   default-branch tip, then local `HEAD`, then the working tree -
+//!   advancing when the primary control file is absent at a candidate,
+//!   exactly as the Python gate's `_fallback_policy` does. The source
+//!   actually used is recorded and the custody class is downgraded
 //!   ([`CustodyClass`]) instead of silently counting the same.
+//! - The fetched default branch must be a remote-tracking ref
+//!   (`refs/remotes/...`); a local ref such as `HEAD` cannot manufacture
+//!   `base_pinned` custody over subject content.
 //! - Tree materialization treats the tree as hostile input: paths are
-//!   validated repo-relative, symlink targets escaping the snapshot are
-//!   never created or followed, gitlinks are skipped, and oversized
-//!   files are recorded in `skipped` instead of being read unbounded.
-//! - Sealing makes `tree/` and `control/` read-only. On a single-user
-//!   host this is a cooperative boundary (the owner can always chmod),
-//!   per the RFC section 4 residual-risk note; it stops test processes
-//!   and accidents, and Phase 2B custody is what upgrades the claim.
+//!   validated repo-relative (no escapes, no Windows reserved or
+//!   trailing-dot/space segments, no case-insensitive collisions),
+//!   symlink targets escaping the snapshot are never created, created
+//!   links are re-checked by canonicalization, gitlinks are recorded,
+//!   and oversized files are skipped from their `ls-tree` size before
+//!   any bytes are read. Blobs stream through one `git cat-file`
+//!   process fed by a writer thread, so large trees cannot deadlock
+//!   on pipe buffers or exhaust memory.
+//! - Sealing makes `tree/`, `control/`, and `manifest.json` read-only
+//!   for files on both platforms, and denies directory writes on Unix.
+//!   On Windows the readonly directory attribute does not stop entry
+//!   creation inside a directory, so directory membership there is
+//!   protected only by engine custody of the output root, not by the
+//!   attribute. On a single-user host all of this is a cooperative
+//!   boundary (the owner can always chmod), per the RFC section 4
+//!   residual-risk note; it stops test processes and accidents, and
+//!   Phase 2B custody is what upgrades the claim.
 //!
 //! [`build_scrubbed_env`] replaces caller-environment inheritance with
 //! an explicit allowlist so `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, and
@@ -58,8 +73,9 @@ pub const MANIFEST_SCHEMA: &str = "brigade.verify_hermetic_snapshot.v1";
 /// same bound the Python gate applies to the required-check file).
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 /// Largest single tree file copied into a snapshot. Larger files are
-/// recorded in `skipped` with reason `too_large`, never silently read.
+/// skipped from their committed size, before any bytes are read.
 pub const MAX_TREE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
 
 /// Where the effective base (policy source) came from. `merge_base` is
 /// the only full-custody source; every other variant is a recorded
@@ -117,7 +133,9 @@ impl BaseSourceKind {
 }
 
 /// Custody class recorded in the manifest. Ordered by rank: a fallback
-/// source never ranks at or above base-pinned custody.
+/// source never ranks at or above base-pinned custody. Note the
+/// `no_remote` source maps to `fallback_head` custody; `no_remote`
+/// itself is a `fallback_source` label, not a custody class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustodyClass {
@@ -178,6 +196,16 @@ pub enum ControlSource {
     Missing,
 }
 
+impl ControlSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Worktree => "worktree",
+            Self::Missing => "missing",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlFileRecord {
     pub path: String,
@@ -198,6 +226,15 @@ pub struct ManifestFile {
     /// Git mode (`100644`/`100755`) for committed trees, or the
     /// owner-execute-derived mode for working-tree snapshots.
     pub mode: String,
+}
+
+/// One symlink actually materialized inside the snapshot. Symlinks are
+/// part of the digest contract; skipped ones appear in `skipped`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestLink {
+    pub path: String,
+    pub target: String,
+    pub target_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,8 +272,12 @@ pub struct HermeticManifest {
     pub custody_downgraded: bool,
     pub control_files: Vec<ControlFileRecord>,
     pub files: Vec<ManifestFile>,
+    /// Materialized symlinks, sorted by path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ManifestLink>,
     pub skipped: Vec<SkippedEntry>,
-    /// SHA-256 over the canonical per-file lines (path, mode, digest).
+    /// SHA-256 over the canonical lines of every materialized file,
+    /// link, skipped entry, and control record (see `compute_digest`).
     pub snapshot_digest: String,
     pub env_fingerprint: String,
     pub env: BTreeMap<String, String>,
@@ -247,14 +288,23 @@ pub struct HermeticManifest {
 
 /// One pinned PATH entry or interpreter. For directories the digest
 /// covers the sorted immediate entry names (adding a shim binary to a
-/// PATH directory changes it); for files it covers the file bytes, so
-/// an interpreter pin names exact content.
+/// PATH directory changes it); for files it covers the resolved file
+/// bytes, following symlinks so `/usr/bin/python3 -> python3.12`
+/// still pins exact content. A broken symlink pins nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathPin {
     pub entry: String,
     pub exists: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Inputs for the scrubbed environment. Fixed keys only; see module docs.
@@ -267,8 +317,8 @@ pub struct EnvSpec {
     pub path_entries: Vec<PathBuf>,
     /// PYTHONHASHSEED value; `0` (deterministic) by default.
     pub pythonhashseed: Option<String>,
-    /// Directory that becomes HOME/USERPROFILE and TEMP/TMP, so test
-    /// processes cannot read the real user's configuration.
+    /// Directory that becomes HOME/USERPROFILE and TEMP/TMP/TMPDIR, so
+    /// test processes cannot read the real user's configuration.
     pub scratch_dir: Option<PathBuf>,
     /// Optional SOURCE_DATE_EPOCH pass-through (fixed key, caller value).
     pub source_date_epoch: Option<String>,
@@ -304,7 +354,8 @@ pub struct MaterializeOptions {
     /// the stat-cached snapshot scan (dirty trees included, recorded
     /// as `tree_kind: snapshot`).
     pub commit: Option<String>,
-    /// Merge-base reference override, e.g. `refs/remotes/origin/main`.
+    /// Merge-base reference override; must be a remote-tracking ref
+    /// (`refs/remotes/...`), e.g. `refs/remotes/origin/main`.
     pub default_ref: Option<String>,
     /// Repo-relative control files to pin from the base. Empty means
     /// just `verify/required-check.json`.
@@ -340,32 +391,75 @@ pub fn process_env() -> BTreeMap<String, String> {
         .collect()
 }
 
+fn env_get_ci<'a>(map: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    map.get(name).map(String::as_str).or_else(|| {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    })
+}
+
+const WINDOWS_RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+
+fn is_windows_reserved_segment(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    let upper = base.to_uppercase();
+    if WINDOWS_RESERVED.contains(&upper.as_str()) {
+        return true;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+                let digit = rest.as_bytes()[0];
+                if (b'1'..=b'9').contains(&digit) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Validate and normalize a repo-relative path for materialization.
-/// Rejects absolute paths, drive prefixes, `..` escapes, and control
-/// characters. Returns the normalized forward-slash form.
+/// Rejects absolute paths, drive prefixes, `:` (ADS on Windows), any
+/// backslash, `..` escapes, control characters, leading/trailing
+/// whitespace, segments with a trailing dot or space, and Windows
+/// reserved device names. The reserved/trailing rules apply on every
+/// platform so a snapshot digest never depends on the host OS.
 pub fn validate_repo_path(raw: &str) -> Result<String> {
     if raw.is_empty() {
         bail!("empty repo-relative path");
     }
+    if raw.trim() != raw {
+        bail!("repo-relative path has leading or trailing whitespace: {raw:?}");
+    }
     if raw.chars().any(|c| c.is_control()) {
         bail!("repo-relative path contains a control character: {raw:?}");
     }
-    let replaced = raw.trim().replace('\\', "/");
-    let drive = replaced
-        .as_bytes()
-        .get(1)
-        .map(|b| *b == b':')
-        .unwrap_or(false);
-    if replaced.starts_with('/') || drive {
+    if raw.contains('\\') {
+        bail!("repo-relative path contains a backslash: {raw:?}");
+    }
+    if raw.contains(':') {
+        bail!("repo-relative path contains a colon (drive or ADS syntax): {raw:?}");
+    }
+    if raw.starts_with('/') {
         bail!("repo-relative path must not be absolute: {raw:?}");
     }
-    let normalized = normalize_path(&replaced);
+    let normalized = normalize_path(raw);
     if normalized.is_empty()
         || normalized == ".."
         || normalized.starts_with("../")
         || normalized.split('/').any(|seg| seg == "..")
     {
         bail!("repo-relative path escapes the tree: {raw:?}");
+    }
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment.trim() != segment || segment.ends_with('.') {
+            bail!("repo-relative path has an invalid segment {segment:?} in {raw:?}");
+        }
+        if is_windows_reserved_segment(segment) {
+            bail!("repo-relative path uses a reserved device name: {raw:?}");
+        }
     }
     Ok(normalized)
 }
@@ -376,11 +470,9 @@ fn path_separator() -> &'static str {
 
 fn default_path_entries(caller_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     if cfg!(windows) {
-        let root = caller_env
-            .get("SystemRoot")
-            .or_else(|| caller_env.get("SYSTEMROOT"))
-            .cloned()
-            .unwrap_or_else(|| r"C:\Windows".to_string());
+        let root = env_get_ci(caller_env, "SystemRoot")
+            .unwrap_or(r"C:\Windows")
+            .to_string();
         vec![PathBuf::from(&root).join("System32"), PathBuf::from(root)]
     } else {
         vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]
@@ -389,38 +481,67 @@ fn default_path_entries(caller_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
 
 fn pin_entry(entry: &Path) -> PathPin {
     let display = entry.display().to_string();
-    let meta = match std::fs::symlink_metadata(entry) {
+    let link_meta = match std::fs::symlink_metadata(entry) {
         Ok(m) => m,
         Err(_) => {
             return PathPin {
                 entry: display,
                 exists: false,
                 sha256: None,
+                is_symlink: false,
+                link_target: None,
             };
         }
     };
-    let sha256 = if meta.file_type().is_dir() {
-        let mut names: Vec<String> = Vec::new();
-        if let Ok(read) = std::fs::read_dir(entry) {
-            for child in read.flatten() {
-                let kind = child
-                    .file_type()
-                    .map(|t| {
-                        if t.is_dir() {
-                            "dir"
-                        } else if t.is_symlink() {
-                            "link"
-                        } else {
-                            "file"
-                        }
-                    })
-                    .unwrap_or("?");
-                names.push(format!("{}\0{kind}\n", child.file_name().to_string_lossy()));
-            }
+    let is_symlink = link_meta.file_type().is_symlink();
+    let link_target = if is_symlink {
+        std::fs::read_link(entry)
+            .ok()
+            .map(|t| t.display().to_string())
+    } else {
+        None
+    };
+    // Follow symlinks for the pin itself: /usr/bin/python3 usually IS
+    // a symlink, and pinning nothing for the common case is useless.
+    let meta = match std::fs::metadata(entry) {
+        Ok(m) => m,
+        Err(_) => {
+            return PathPin {
+                entry: display,
+                exists: false,
+                sha256: None,
+                is_symlink,
+                link_target,
+            };
         }
-        names.sort();
-        Some(sha256_hex(names.concat().as_bytes()))
-    } else if meta.file_type().is_file() {
+    };
+    let sha256 = if meta.is_dir() {
+        match std::fs::read_dir(entry) {
+            Ok(read) => {
+                let mut names: Vec<String> = Vec::new();
+                for child in read.flatten() {
+                    let kind = child
+                        .file_type()
+                        .map(|t| {
+                            if t.is_dir() {
+                                "dir"
+                            } else if t.is_symlink() {
+                                "link"
+                            } else {
+                                "file"
+                            }
+                        })
+                        .unwrap_or("?");
+                    names.push(format!("{}\0{kind}\n", child.file_name().to_string_lossy()));
+                }
+                names.sort();
+                Some(sha256_hex(names.concat().as_bytes()))
+            }
+            // An unreadable directory pins nothing; hashing it as the
+            // empty listing would fabricate a digest for unknown state.
+            Err(_) => None,
+        }
+    } else if meta.is_file() {
         std::fs::read(entry).map(|bytes| sha256_hex(&bytes)).ok()
     } else {
         None
@@ -429,14 +550,16 @@ fn pin_entry(entry: &Path) -> PathPin {
         entry: display,
         exists: true,
         sha256,
+        is_symlink,
+        link_target,
     }
 }
 
 /// Build the scrubbed execution environment from an explicit spec.
 /// `caller_env` is consulted only for allowlisted platform keys
-/// (`SystemRoot` on Windows); nothing else is inherited, so leaky
-/// variables such as `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, and
-/// `PYTHONPATH` are absent by construction.
+/// (`SystemRoot` on Windows, case-insensitively); nothing else is
+/// inherited, so leaky variables such as `PYTEST_ADDOPTS`,
+/// `PYTEST_PLUGINS`, and `PYTHONPATH` are absent by construction.
 pub fn build_scrubbed_env(spec: &EnvSpec, caller_env: &BTreeMap<String, String>) -> ScrubbedEnv {
     let entries: Vec<PathBuf> = if spec.path_entries.is_empty() {
         default_path_entries(caller_env)
@@ -463,11 +586,8 @@ pub fn build_scrubbed_env(spec: &EnvSpec, caller_env: &BTreeMap<String, String>)
     vars.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     if cfg!(windows) {
         vars.insert("PYTHONUTF8".to_string(), "1".to_string());
-        if let Some(root) = caller_env
-            .get("SystemRoot")
-            .or_else(|| caller_env.get("SYSTEMROOT"))
-        {
-            vars.insert("SystemRoot".to_string(), root.clone());
+        if let Some(root) = env_get_ci(caller_env, "SystemRoot") {
+            vars.insert("SystemRoot".to_string(), root.to_string());
         }
     }
     if let Some(epoch) = &spec.source_date_epoch {
@@ -481,7 +601,8 @@ pub fn build_scrubbed_env(spec: &EnvSpec, caller_env: &BTreeMap<String, String>)
             vars.insert("HOME".to_string(), scratch.clone());
         }
         vars.insert("TEMP".to_string(), scratch.clone());
-        vars.insert("TMP".to_string(), scratch);
+        vars.insert("TMP".to_string(), scratch.clone());
+        vars.insert("TMPDIR".to_string(), scratch);
     }
     let path_pins: Vec<PathPin> = entries.iter().map(|e| pin_entry(e)).collect();
     let interpreter_pin = spec.interpreter.as_deref().map(pin_entry);
@@ -536,16 +657,34 @@ fn git_text(root: &Path, args: &[&str], caller_env: &BTreeMap<String, String>) -
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn validate_refspec(raw: &str) -> Result<String> {
+/// A default-branch override must be a remote-tracking ref. Accepting
+/// `HEAD` or a local branch here would let the caller manufacture
+/// `base_pinned` custody over subject content (merge base of the
+/// subject with itself is the subject).
+pub fn validate_refspec(raw: &str) -> Result<String> {
+    let value = raw.trim();
+    if !value.starts_with("refs/remotes/")
+        || value.len() <= "refs/remotes/".len()
+        || value.contains("..")
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        || value.split('/').any(|seg| seg.is_empty())
+    {
+        bail!(
+            "default-branch reference must be a remote-tracking ref (refs/remotes/<remote>/<branch>): {raw:?}"
+        );
+    }
+    Ok(value.to_string())
+}
+
+fn validate_commit_spec(raw: &str) -> Result<()> {
     let value = raw.trim();
     if value.is_empty()
         || value.starts_with('-')
-        || value.contains("..")
         || value.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        bail!("invalid default-branch reference: {raw:?}");
+        bail!("invalid commit specifier: {raw:?}");
     }
-    Ok(value.to_string())
+    Ok(())
 }
 
 /// Resolve the fetched default-branch tip: explicit override, then
@@ -615,49 +754,60 @@ fn make_resolution(
     }
 }
 
+fn committed_file_present(
+    root: &Path,
+    commit: &str,
+    probe_path: &str,
+    caller_env: &BTreeMap<String, String>,
+) -> bool {
+    let (ok, stdout) = match git_output(
+        root,
+        &["ls-tree", "-z", "--full-tree", commit, "--", probe_path],
+        caller_env,
+    ) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    ok && !stdout.is_empty()
+}
+
 /// Resolve the effective (base-pinned or fallback) policy source for
-/// `commit_spec` (default `HEAD`), mirroring the Python gate: merge
-/// base with the fetched default branch first, then - recorded and
-/// custody-downgraded - the fetched tip, local `HEAD`, and finally
-/// the working tree. Shallow clones land on the fallback path because
-/// their merge base does not resolve.
-pub fn resolve_base(
+/// `commit_spec` (default `HEAD`), mirroring the Python gate.
+/// `probe_path` is the primary control file whose presence at a
+/// fallback candidate decides whether that candidate is used (the
+/// Python gate advances tip -> HEAD -> worktree on absence).
+pub fn resolve_base_with_probe(
     root: &Path,
     commit_spec: Option<&str>,
     default_ref: Option<&str>,
     caller_env: &BTreeMap<String, String>,
+    probe_path: &str,
 ) -> BaseResolution {
     let commit = commit_spec.unwrap_or("HEAD");
-    let (remotes_ok, remotes_out) = git_output(root, &["remote"], caller_env).unwrap_or_default();
-    if !remotes_ok {
+    if validate_commit_spec(commit).is_err() {
         return make_resolution(
             BaseSourceKind::None,
             None,
             None,
             None,
-            Some("git could not list remotes for this target".to_string()),
+            Some(format!("invalid commit specifier {commit:?}")),
         );
     }
-    let has_remotes = !String::from_utf8_lossy(&remotes_out).trim().is_empty();
-    if !has_remotes && default_ref.is_none() {
-        return match head_commit(root, commit, caller_env) {
-            Some(oid) => make_resolution(
-                BaseSourceKind::NoRemote,
-                Some(oid),
-                None,
-                Some(commit.to_string()),
-                Some("no remote configured; base is the commit itself".to_string()),
-            ),
-            None => make_resolution(
+    let tip_info = match default_branch_tip(root, default_ref, caller_env) {
+        Ok(v) => v,
+        Err(e) => {
+            return make_resolution(
                 BaseSourceKind::None,
                 None,
                 None,
                 None,
-                Some(format!("no commit at {commit}")),
-            ),
-        };
-    }
-    let tip_info = default_branch_tip(root, default_ref, caller_env).unwrap_or_default();
+                Some(format!("{e:#}")),
+            );
+        }
+    };
+    let (remotes_ok, remotes_out) = git_output(root, &["remote"], caller_env).unwrap_or_default();
+    let has_remotes = remotes_ok && !String::from_utf8_lossy(&remotes_out).trim().is_empty();
+
     if let Some((reference, tip)) = &tip_info {
         if let Some(merged) = git_text(root, &["merge-base", commit, tip], caller_env) {
             return make_resolution(
@@ -668,24 +818,72 @@ pub fn resolve_base(
                 None,
             );
         }
+        // No merge base (shallow clone, orphan history): advance
+        // exactly like the Python gate's fallback policy.
+        if committed_file_present(root, tip, probe_path, caller_env) {
+            return make_resolution(
+                BaseSourceKind::DefaultBranchTip,
+                Some(tip.clone()),
+                Some(tip.clone()),
+                Some(reference.clone()),
+                Some(format!(
+                    "no merge base with {reference}; using the fetched tip (fallback)"
+                )),
+            );
+        }
+        if let Some(oid) = head_commit(root, "HEAD", caller_env) {
+            if committed_file_present(root, &oid, probe_path, caller_env) {
+                return make_resolution(
+                    BaseSourceKind::Head,
+                    Some(oid),
+                    Some(tip.clone()),
+                    Some("HEAD".to_string()),
+                    Some(
+                        "control file absent at fetched tip; using local HEAD (fallback)"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
         return make_resolution(
-            BaseSourceKind::DefaultBranchTip,
-            Some(tip.clone()),
+            BaseSourceKind::Worktree,
+            None,
             Some(tip.clone()),
             Some(reference.clone()),
-            Some(format!(
-                "no merge base with {reference}; using the fetched tip (fallback)"
-            )),
+            Some(
+                "control file absent at fetched tip and HEAD; using the working tree (fallback)"
+                    .to_string(),
+            ),
         );
     }
+
+    if !has_remotes && default_ref.is_none() && remotes_ok {
+        // Genuinely remote-less repository: base is the commit itself,
+        // at downgraded custody (no fetched tip proves anything).
+        if let Some(oid) = head_commit(root, commit, caller_env) {
+            return make_resolution(
+                BaseSourceKind::NoRemote,
+                Some(oid),
+                None,
+                Some(commit.to_string()),
+                Some("no remote configured; base is the commit itself".to_string()),
+            );
+        }
+    }
+    // No fetched tip (or remotes could not be listed): Python falls
+    // back to HEAD when the control file is present there, else the
+    // working tree - including when git itself is unavailable, where
+    // the worktree read is the last honest source left.
     if let Some(oid) = head_commit(root, "HEAD", caller_env) {
-        return make_resolution(
-            BaseSourceKind::Head,
-            Some(oid),
-            None,
-            Some("HEAD".to_string()),
-            Some("no fetched default branch; using local HEAD (fallback)".to_string()),
-        );
+        if committed_file_present(root, &oid, probe_path, caller_env) {
+            return make_resolution(
+                BaseSourceKind::Head,
+                Some(oid),
+                None,
+                Some("HEAD".to_string()),
+                Some("no fetched default branch; using local HEAD (fallback)".to_string()),
+            );
+        }
     }
     make_resolution(
         BaseSourceKind::Worktree,
@@ -696,9 +894,29 @@ pub fn resolve_base(
     )
 }
 
+/// Resolve the effective base using `verify/required-check.json` as
+/// the presence probe (the Python gate's declaration).
+pub fn resolve_base(
+    root: &Path,
+    commit_spec: Option<&str>,
+    default_ref: Option<&str>,
+    caller_env: &BTreeMap<String, String>,
+) -> BaseResolution {
+    resolve_base_with_probe(
+        root,
+        commit_spec,
+        default_ref,
+        caller_env,
+        REQUIRED_CHECK_PATH,
+    )
+}
+
 struct TreeEntryRaw {
     mode: String,
+    kind: String,
     oid: String,
+    /// Committed size from `ls-tree -l`; `None` for trees and gitlinks.
+    size: Option<u64>,
     path: String,
 }
 
@@ -707,8 +925,12 @@ fn ls_tree(
     commit: &str,
     caller_env: &BTreeMap<String, String>,
 ) -> Result<Vec<TreeEntryRaw>> {
-    let (ok, stdout) = git_output(root, &["ls-tree", "-r", "-t", "-z", commit], caller_env)
-        .context("listing committed tree")?;
+    let (ok, stdout) = git_output(
+        root,
+        &["ls-tree", "-r", "-t", "-l", "-z", "--full-tree", commit],
+        caller_env,
+    )
+    .context("listing committed tree")?;
     if !ok {
         bail!("git ls-tree failed for {commit}");
     }
@@ -725,31 +947,37 @@ fn ls_tree(
         let path = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
         let mut fields = meta.split_whitespace();
         let mode = fields.next().unwrap_or_default().to_string();
-        let _kind = fields.next().unwrap_or_default();
+        let kind = fields.next().unwrap_or_default().to_string();
         let oid = fields.next().unwrap_or_default().to_string();
+        let size_field = fields.next().unwrap_or_default().to_string();
         if mode.is_empty() || oid.is_empty() {
             bail!("malformed ls-tree entry for {path:?}");
         }
-        // Materialization collects blobs only; tree rows from -t are
-        // directory scaffolding the parents of blob paths replace.
-        if _kind == "blob" {
-            entries.push(TreeEntryRaw { mode, oid, path });
-        }
+        let size = size_field.parse::<u64>().ok();
+        entries.push(TreeEntryRaw {
+            mode,
+            kind,
+            oid,
+            size,
+            path,
+        });
     }
     Ok(entries)
 }
 
-/// Read blobs with one `git cat-file --batch` process. Returns bytes by
-/// oid; a missing oid is an error, never a silent empty file.
-fn read_blobs_batch(
+/// Stream blobs through one `git cat-file --batch` process, in request
+/// order. A writer thread feeds the OIDs while the calling thread
+/// reads responses, so a multi-thousand-file tree cannot deadlock on
+/// pipe buffers. Each header's oid, type, and size are validated
+/// against the request before any bytes are handed to `on_blob`.
+fn stream_blobs(
     root: &Path,
-    oids: &[String],
+    requests: &[(String, u64)],
     caller_env: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let unique: BTreeSet<&String> = oids.iter().collect();
-    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    if unique.is_empty() {
-        return Ok(out);
+    on_blob: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    if requests.is_empty() {
+        return Ok(());
     }
     let mut child = Command::new("git")
         .args(["cat-file", "--batch"])
@@ -761,50 +989,80 @@ fn read_blobs_batch(
         .stderr(Stdio::null())
         .spawn()
         .context("running git cat-file --batch")?;
-    {
-        let mut stdin = child.stdin.take().context("cat-file stdin")?;
-        for oid in &unique {
-            writeln!(stdin, "{oid}").context("writing cat-file request")?;
-        }
-    }
+    let mut writer_stdin = child.stdin.take().context("cat-file stdin")?;
     let stdout = child.stdout.take().context("cat-file stdout")?;
-    let mut reader = BufReader::new(stdout);
-    for oid in &unique {
-        let mut header = String::new();
-        reader
-            .read_line(&mut header)
-            .context("reading cat-file header")?;
-        let fields: Vec<&str> = header.split_whitespace().collect();
-        if fields.len() < 3 || fields[1] == "missing" {
-            bail!("git cat-file could not read blob {oid}");
+    let read_result: Result<()> = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            for (oid, _) in requests {
+                writeln!(writer_stdin, "{oid}")?;
+            }
+            drop(writer_stdin);
+            Ok(())
+        });
+        let mut reader = BufReader::new(stdout);
+        let mut result: Result<()> = Ok(());
+        for (oid, expected_size) in requests {
+            let step = (|| -> Result<()> {
+                let mut header = String::new();
+                reader
+                    .read_line(&mut header)
+                    .context("reading cat-file header")?;
+                let fields: Vec<&str> = header.split_whitespace().collect();
+                if fields.len() < 3 {
+                    bail!("git cat-file returned a malformed header for {oid}");
+                }
+                if fields[0] != oid.as_str() || fields[1] != "blob" {
+                    bail!("git cat-file header mismatch for {oid}: {}", header.trim());
+                }
+                let size: u64 = fields[2]
+                    .parse()
+                    .with_context(|| format!("bad cat-file size for {oid}"))?;
+                if size != *expected_size {
+                    bail!(
+                        "git cat-file size mismatch for {oid}: header {size}, ls-tree {expected_size}"
+                    );
+                }
+                let mut bytes = vec![0u8; size as usize];
+                reader
+                    .read_exact(&mut bytes)
+                    .with_context(|| format!("reading blob {oid}"))?;
+                let mut newline = [0u8; 1];
+                reader
+                    .read_exact(&mut newline)
+                    .context("reading cat-file trailing newline")?;
+                on_blob(oid, &bytes)
+            })();
+            if let Err(e) = step {
+                result = Err(e);
+                break;
+            }
         }
-        let size: usize = fields[2]
-            .parse()
-            .with_context(|| format!("bad cat-file size for {oid}"))?;
-        let mut bytes = vec![0u8; size];
-        reader
-            .read_exact(&mut bytes)
-            .with_context(|| format!("reading blob {oid}"))?;
-        let mut newline = [0u8; 1];
-        reader
-            .read_exact(&mut newline)
-            .context("reading cat-file trailing newline")?;
-        out.insert((*oid).clone(), bytes);
+        let _ = writer.join();
+        result
+    });
+    let status = child.wait().context("waiting for git cat-file")?;
+    read_result?;
+    if !status.success() {
+        bail!("git cat-file --batch exited with {status}");
     }
-    let _ = child.wait();
-    Ok(out)
+    Ok(())
 }
 
 /// Read one committed regular file at `commit`, returning its bytes and
-/// git mode. `None` means the path is absent at that commit; a present
-/// but non-regular or oversized entry is an error.
+/// git mode. The `ls-tree -l` size is checked against the control cap
+/// BEFORE any blob bytes are read. `None` means absent; a present but
+/// non-regular entry is an error.
 fn read_committed_file(
     root: &Path,
     commit: &str,
     rel_path: &str,
     caller_env: &BTreeMap<String, String>,
 ) -> Result<Option<(Vec<u8>, String)>> {
-    let (ok, stdout) = git_output(root, &["ls-tree", "-z", commit, "--", rel_path], caller_env)?;
+    let (ok, stdout) = git_output(
+        root,
+        &["ls-tree", "-l", "-z", "--full-tree", commit, "--", rel_path],
+        caller_env,
+    )?;
     if !ok || stdout.is_empty() {
         return Ok(None);
     }
@@ -817,44 +1075,102 @@ fn read_committed_file(
     let mode = fields.next().unwrap_or_default().to_string();
     let kind = fields.next().unwrap_or_default().to_string();
     let oid = fields.next().unwrap_or_default().to_string();
+    let size_field = fields.next().unwrap_or_default().to_string();
     if kind != "blob" || (mode != "100644" && mode != "100755") {
         bail!("{rel_path} at {commit} is not a regular file");
     }
-    let blobs = read_blobs_batch(root, &[oid], caller_env)?;
-    let bytes = blobs.into_values().next().context("empty blob read")?;
-    if bytes.len() > MAX_CONTROL_BYTES {
+    let size: u64 = size_field
+        .parse()
+        .with_context(|| format!("bad committed size for {rel_path}"))?;
+    if size > MAX_CONTROL_BYTES as u64 {
         bail!("{rel_path} at {commit} exceeds the control-file size limit");
     }
-    Ok(Some((bytes, mode)))
+    let mut found: Option<Vec<u8>> = None;
+    stream_blobs(root, &[(oid, size)], caller_env, &mut |_oid, bytes| {
+        found = Some(bytes.to_vec());
+        Ok(())
+    })?;
+    Ok(found.map(|bytes| (bytes, mode)))
 }
 
-fn read_worktree_control(root: &Path, rel_path: &str) -> Result<Option<Vec<u8>>> {
-    let path = root.join(rel_path);
-    let meta = match std::fs::symlink_metadata(&path) {
+/// Read a regular file without following a symlink swapped in after
+/// the stat check, bounded to `cap + 1` bytes. Returns `None` only
+/// when the path does not exist.
+fn read_bounded_nofollow(path: &Path, cap: usize) -> Result<Option<Vec<u8>>> {
+    let link_meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stating {}", path.display())),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!("{rel_path} in the working tree is not a regular file");
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        bail!("{} is not a regular file", path.display());
     }
-    if meta.len() > MAX_CONTROL_BYTES as u64 {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(all(unix, target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(all(unix, target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stating open {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    let mut bytes = Vec::new();
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+fn read_worktree_control(root: &Path, rel_path: &str) -> Result<Option<(Vec<u8>, String)>> {
+    let path = root.join(rel_path);
+    let Some(bytes) = read_bounded_nofollow(&path, MAX_CONTROL_BYTES)? else {
+        return Ok(None);
+    };
+    if bytes.len() > MAX_CONTROL_BYTES {
         bail!("{rel_path} in the working tree exceeds the control-file size limit");
     }
-    Ok(Some(
-        std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
-    ))
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    Ok(Some((
+        bytes,
+        if executable {
+            "100755".to_string()
+        } else {
+            "100644".to_string()
+        },
+    )))
 }
 
 /// True when `target` (link text) resolved against `link_dir` stays
-/// inside the snapshot. Lexical only: no filesystem access.
+/// inside the snapshot. Lexical only: no filesystem access. Created
+/// links are additionally re-checked by canonicalization after all
+/// entries materialize (see `collect_from_commit`).
 fn symlink_target_inside(link_dir: &str, target: &str) -> bool {
     if target.is_empty() || target.starts_with('/') || target.contains('\\') {
-        // Backslash targets are separators on Windows; treat as escape.
-        if target.contains('\\') {
-            return false;
-        }
-    }
-    if target.starts_with('/') {
         return false;
     }
     let mut parts: Vec<&str> = Vec::new();
@@ -919,8 +1235,8 @@ fn create_snapshot_symlink(tree_root: &Path, rel: &str, target: &str) -> Result<
 
 /// Seal a tree read-only: files lose write permission, directories
 /// lose write permission (Unix modes 0444/0555, preserving the
-/// executable bit; Windows readonly attribute). Returns the number of
-/// entries sealed.
+/// executable bit; Windows readonly attribute, which protects files
+/// but not directory-entry creation). Returns entries sealed.
 pub fn seal_readonly(root: &Path) -> Result<usize> {
     let mut count = 0usize;
     seal_walk(root, &mut count)?;
@@ -959,13 +1275,7 @@ fn set_readonly(path: &Path, executable: bool, is_dir: bool) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if is_dir {
-            0o555
-        } else if executable {
-            0o555
-        } else {
-            0o444
-        };
+        let mode = if is_dir || executable { 0o555 } else { 0o444 };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("sealing {}", path.display()))?;
     }
@@ -982,10 +1292,11 @@ fn set_readonly(path: &Path, executable: bool, is_dir: bool) -> Result<()> {
     Ok(())
 }
 
-/// Reverse [`seal_readonly`] (owner-writable again). Exists so tests
-/// and tempdir cleanup can remove a sealed snapshot on Windows, where
-/// deletion of readonly files fails; a future runner uses it only on
-/// engine-owned output copies, never on the sealed snapshot itself.
+/// Reverse [`seal_readonly`] (owner-writable again, preserving any
+/// executable bits). Exists so tests and tempdir cleanup can remove a
+/// sealed snapshot on Windows, where deletion of readonly files
+/// fails; a future runner uses it only on engine-owned output copies,
+/// never on the sealed snapshot itself.
 #[allow(clippy::permissions_set_readonly_false)] // Windows-only block below
 pub fn unseal_writable(root: &Path) -> Result<()> {
     let meta = match std::fs::symlink_metadata(root) {
@@ -1003,7 +1314,10 @@ pub fn unseal_writable(root: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if meta.is_dir() { 0o755 } else { 0o644 };
+        let mut mode = if meta.is_dir() { 0o755 } else { 0o644 };
+        if meta.permissions().mode() & 0o111 != 0 {
+            mode |= 0o111;
+        }
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
@@ -1018,6 +1332,7 @@ pub fn unseal_writable(root: &Path) -> Result<()> {
 struct CollectedTree {
     source: SnapshotSource,
     files: Vec<ManifestFile>,
+    links: Vec<ManifestLink>,
     skipped: Vec<SkippedEntry>,
 }
 
@@ -1035,72 +1350,139 @@ fn collect_from_commit(
     );
     let entries = ls_tree(&opts.root, &commit, &opts.caller_env)?;
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut blob_oids: Vec<String> = Vec::new();
-    let mut planned: Vec<(TreeEntryRaw, String)> = Vec::new();
+    let mut files: Vec<ManifestFile> = Vec::new();
+    let mut links: Vec<ManifestLink> = Vec::new();
     let mut skipped: Vec<SkippedEntry> = Vec::new();
+    // Blob reads in ls-tree order; oversized entries are skipped from
+    // their committed size before a single byte is requested.
+    let mut requests: Vec<(String, u64)> = Vec::new();
+    let mut by_oid: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut planned: Vec<(String, String, u64)> = Vec::new(); // (rel, mode, size)
     for entry in entries {
+        if entry.kind == "tree" {
+            continue;
+        }
         let rel = validate_repo_path(&entry.path)
             .with_context(|| format!("invalid path in committed tree: {:?}", entry.path))?;
-        if !seen.insert(rel.clone()) {
-            bail!("duplicate path in committed tree: {rel}");
+        if !seen.insert(rel.to_lowercase()) {
+            bail!("duplicate (case-insensitive) path in committed tree: {rel}");
+        }
+        if entry.kind == "commit" || entry.mode == "160000" {
+            skipped.push(SkippedEntry {
+                path: rel,
+                reason: "gitlink_not_materialized".to_string(),
+            });
+            continue;
         }
         match entry.mode.as_str() {
             "100644" | "100755" | "120000" => {
-                blob_oids.push(entry.oid.clone());
-                planned.push((entry, rel));
+                let size = entry.size.unwrap_or(0);
+                if entry.mode != "120000" && size > MAX_TREE_FILE_BYTES {
+                    skipped.push(SkippedEntry {
+                        path: rel,
+                        reason: "too_large".to_string(),
+                    });
+                    continue;
+                }
+                if entry.mode == "120000" && size > MAX_SYMLINK_TARGET_BYTES as u64 {
+                    skipped.push(SkippedEntry {
+                        path: rel,
+                        reason: "symlink_target_too_long".to_string(),
+                    });
+                    continue;
+                }
+                let index = planned.len();
+                by_oid.entry(entry.oid.clone()).or_default().push(index);
+                planned.push((rel, entry.mode.clone(), size));
+                requests.push((entry.oid.clone(), size));
             }
-            "160000" => skipped.push(SkippedEntry {
-                path: rel,
-                reason: "gitlink_not_materialized".to_string(),
-            }),
             other => skipped.push(SkippedEntry {
                 path: rel,
                 reason: format!("unsupported_mode_{other}"),
             }),
         }
     }
-    let blobs = read_blobs_batch(&opts.root, &blob_oids, &opts.caller_env)?;
-    let mut files = Vec::new();
-    for (entry, rel) in planned {
-        let bytes = blobs
-            .get(&entry.oid)
-            .with_context(|| format!("missing blob {} for {rel}", entry.oid))?;
-        if entry.mode == "120000" {
-            let target = String::from_utf8_lossy(bytes).into_owned();
-            let link_dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            if !symlink_target_inside(link_dir, &target) {
-                skipped.push(SkippedEntry {
-                    path: rel,
-                    reason: "symlink_escapes_snapshot".to_string(),
-                });
-                continue;
+    let mut created_links: Vec<String> = Vec::new();
+    {
+        let mut occurrence: BTreeMap<String, usize> = BTreeMap::new();
+        let mut on_blob = |oid: &str, bytes: &[u8]| -> Result<()> {
+            let seen_count = occurrence.entry(oid.to_string()).or_insert(0);
+            let slot = *seen_count;
+            *seen_count += 1;
+            let Some(indices) = by_oid.get(oid) else {
+                bail!("unexpected blob {oid} from cat-file");
+            };
+            let Some(&index) = indices.get(slot) else {
+                bail!("duplicate blob response for {oid}");
+            };
+            let (rel, mode, _size) = &planned[index];
+            if mode == "120000" {
+                let target = String::from_utf8_lossy(bytes).into_owned();
+                let link_dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                if !symlink_target_inside(link_dir, &target) {
+                    skipped.push(SkippedEntry {
+                        path: rel.clone(),
+                        reason: "symlink_escapes_snapshot".to_string(),
+                    });
+                    return Ok(());
+                }
+                match create_snapshot_symlink(tree_root, rel, &target) {
+                    Ok(()) => {
+                        created_links.push(rel.clone());
+                        links.push(ManifestLink {
+                            path: rel.clone(),
+                            target_sha256: sha256_hex(bytes),
+                            target,
+                        });
+                    }
+                    Err(_) => skipped.push(SkippedEntry {
+                        path: rel.clone(),
+                        reason: "symlink_not_materialized".to_string(),
+                    }),
+                }
+                return Ok(());
             }
-            match create_snapshot_symlink(tree_root, &rel, &target) {
-                Ok(()) => {}
-                Err(_) => skipped.push(SkippedEntry {
-                    path: rel,
-                    reason: "symlink_not_materialized".to_string(),
-                }),
-            }
-            continue;
-        }
-        if bytes.len() as u64 > MAX_TREE_FILE_BYTES {
-            skipped.push(SkippedEntry {
-                path: rel,
-                reason: "too_large".to_string(),
+            write_snapshot_file(tree_root, rel, bytes, mode == "100755")?;
+            files.push(ManifestFile {
+                sha256: sha256_hex(bytes),
+                bytes: bytes.len() as u64,
+                path: rel.clone(),
+                mode: mode.clone(),
             });
-            continue;
+            Ok(())
+        };
+        stream_blobs(&opts.root, &requests, &opts.caller_env, &mut on_blob)?;
+    }
+    // Transitive containment: a link that resolves (through other
+    // links) outside the canonical tree root is removed and recorded,
+    // even when its own lexical target looked internal. Dangling
+    // in-tree links (canonicalize fails) cannot be followed anywhere
+    // and keep their lexical verdict.
+    if !created_links.is_empty() {
+        if let Ok(canon_root) = std::fs::canonicalize(tree_root) {
+            let escaping: BTreeSet<String> = created_links
+                .iter()
+                .filter(|rel| {
+                    std::fs::canonicalize(tree_root.join(rel))
+                        .map(|resolved| !is_within(&canon_root, &resolved))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            if !escaping.is_empty() {
+                links.retain(|l| !escaping.contains(&l.path));
+                for rel in &escaping {
+                    let _ = std::fs::remove_file(tree_root.join(rel));
+                    skipped.push(SkippedEntry {
+                        path: rel.clone(),
+                        reason: "symlink_escapes_snapshot".to_string(),
+                    });
+                }
+            }
         }
-        let executable = entry.mode == "100755";
-        write_snapshot_file(tree_root, &rel, bytes, executable)?;
-        files.push(ManifestFile {
-            sha256: sha256_hex(bytes),
-            bytes: bytes.len() as u64,
-            path: rel,
-            mode: entry.mode.clone(),
-        });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    links.sort_by(|a, b| a.path.cmp(&b.path));
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(CollectedTree {
         source: SnapshotSource {
@@ -1111,6 +1493,7 @@ fn collect_from_commit(
             generation: None,
         },
         files,
+        links,
         skipped,
     })
 }
@@ -1136,9 +1519,35 @@ fn collect_from_worktree(opts: &MaterializeOptions, tree_root: &Path) -> Result<
             });
             continue;
         }
-        let source_path = opts.root.join(path);
-        let bytes = std::fs::read(&source_path)
-            .with_context(|| format!("reading {}", source_path.display()))?;
+        let source_path = opts.root.join(&rel);
+        // Bounded no-follow read from the opened handle: a file swapped
+        // for a symlink after the scan is refused here, and one that
+        // grew past the cap is recorded, not copied unbounded. A file
+        // deleted or locked mid-scan is a skipped entry, not an abort.
+        let bytes = match read_bounded_nofollow(&source_path, MAX_TREE_FILE_BYTES as usize) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                skipped.push(SkippedEntry {
+                    path: rel,
+                    reason: "read_error".to_string(),
+                });
+                continue;
+            }
+            Err(_) => {
+                skipped.push(SkippedEntry {
+                    path: rel,
+                    reason: "read_error".to_string(),
+                });
+                continue;
+            }
+        };
+        if bytes.len() as u64 > MAX_TREE_FILE_BYTES {
+            skipped.push(SkippedEntry {
+                path: rel,
+                reason: "too_large".to_string(),
+            });
+            continue;
+        }
         #[cfg(unix)]
         let executable = {
             use std::os::unix::fs::PermissionsExt;
@@ -1160,14 +1569,14 @@ fn collect_from_worktree(opts: &MaterializeOptions, tree_root: &Path) -> Result<
             },
         });
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    skipped.sort_by(|a, b| a.path.cmp(&b.path));
     for rel in &snapshot.scan_errors {
         skipped.push(SkippedEntry {
             path: rel.clone(),
             reason: "scan_error".to_string(),
         });
     }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(CollectedTree {
         source: SnapshotSource {
             kind: "working_tree".to_string(),
@@ -1177,6 +1586,7 @@ fn collect_from_worktree(opts: &MaterializeOptions, tree_root: &Path) -> Result<
             generation: Some(snapshot.generation),
         },
         files,
+        links: Vec::new(),
         skipped,
     })
 }
@@ -1189,16 +1599,24 @@ fn collect_control_files(
     let wanted: BTreeSet<String> = if opts.control_files.is_empty() {
         BTreeSet::from([REQUIRED_CHECK_PATH.to_string()])
     } else {
-        opts.control_files
-            .iter()
-            .map(|p| validate_repo_path(p))
-            .collect::<Result<BTreeSet<String>>>()?
+        let mut set = BTreeSet::new();
+        for raw in &opts.control_files {
+            let rel = validate_repo_path(raw)?;
+            // Control paths go into a git pathspec; glob metacharacters
+            // there would name a different file than the literal one
+            // written to the control directory.
+            if rel.contains(['*', '?', '[']) {
+                bail!("control-file path contains a glob character: {raw:?}");
+            }
+            set.insert(rel);
+        }
+        set
     };
     let mut records = Vec::new();
     for rel in wanted {
         let content: Option<(Vec<u8>, String, ControlSource)> = match base.source {
             BaseSourceKind::Worktree => read_worktree_control(&opts.root, &rel)?
-                .map(|b| (b, "100644".to_string(), ControlSource::Worktree)),
+                .map(|(b, m)| (b, m, ControlSource::Worktree)),
             BaseSourceKind::None => None,
             _ => match &base.commit {
                 Some(commit) => read_committed_file(&opts.root, commit, &rel, &opts.caller_env)?
@@ -1214,6 +1632,18 @@ fn collect_control_files(
                 }
                 std::fs::write(&destination, &bytes)
                     .with_context(|| format!("writing control file {}", destination.display()))?;
+                // Apply the recorded mode BEFORE sealing, or an
+                // executable check script would seal at 0444 while the
+                // manifest claims 100755.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let unix_mode = if mode == "100755" { 0o755 } else { 0o644 };
+                    std::fs::set_permissions(
+                        &destination,
+                        std::fs::Permissions::from_mode(unix_mode),
+                    )?;
+                }
                 records.push(ControlFileRecord {
                     sha256: Some(sha256_hex(&bytes)),
                     bytes: Some(bytes.len() as u64),
@@ -1235,25 +1665,117 @@ fn collect_control_files(
     Ok(records)
 }
 
-fn snapshot_digest(source: &SnapshotSource, files: &[ManifestFile]) -> String {
+/// Canonical digest contract: one NUL-delimited line per materialized
+/// file (`file`), link (`link`), skipped entry (`skipped`), and
+/// control record (`control`, source label included; missing files
+/// digest as an empty hash field). Two snapshots digest equally only
+/// when every one of those sets agrees, on either source kind.
+fn compute_digest(
+    files: &[ManifestFile],
+    links: &[ManifestLink],
+    skipped: &[SkippedEntry],
+    control_files: &[ControlFileRecord],
+) -> String {
     let mut canonical = String::new();
-    if let Some(tree) = &source.git_tree {
-        canonical.push_str(&format!("git-tree\0{tree}\n"));
-    }
     for f in files {
-        canonical.push_str(&format!("{}\0{}\0{}\n", f.path, f.mode, f.sha256));
+        canonical.push_str(&format!("file\0{}\0{}\0{}\n", f.path, f.mode, f.sha256));
+    }
+    for l in links {
+        canonical.push_str(&format!("link\0{}\0{}\n", l.path, l.target_sha256));
+    }
+    for s in skipped {
+        canonical.push_str(&format!("skipped\0{}\0{}\n", s.path, s.reason));
+    }
+    for c in control_files {
+        canonical.push_str(&format!(
+            "control\0{}\0{}\0{}\n",
+            c.path,
+            c.sha256.as_deref().unwrap_or(""),
+            c.source.label()
+        ));
     }
     sha256_hex(canonical.as_bytes())
 }
 
+fn normalized_components(path: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => out.push("/".to_string()),
+            Component::Prefix(prefix) => {
+                out.push(prefix.as_os_str().to_string_lossy().into_owned())
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last(), Some(last) if last != ".." && last != "/") {
+                    out.pop();
+                } else {
+                    out.push("..".to_string());
+                }
+            }
+            Component::Normal(part) => out.push(part.to_string_lossy().into_owned()),
+        }
+    }
+    out
+}
+
+/// Lexical containment after normalization: is `candidate` inside
+/// `root` once `.`/`..` segments are resolved? An unresolvable `..`
+/// in either path, or one in the candidate beyond the root, is false.
+pub fn is_within(root: &Path, candidate: &Path) -> bool {
+    let root_parts = normalized_components(root);
+    let cand_parts = normalized_components(candidate);
+    if root_parts.iter().any(|p| p == "..") || cand_parts.iter().any(|p| p == "..") {
+        return false;
+    }
+    cand_parts.len() >= root_parts.len() && cand_parts[..root_parts.len()] == root_parts[..]
+}
+
+fn absolute_normalized(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut parts: Vec<String> = Vec::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => parts.push("/".to_string()),
+            Component::Prefix(prefix) => {
+                parts.insert(0, prefix.as_os_str().to_string_lossy().into_owned())
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(last) if last != "/") {
+                    parts.pop();
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+        }
+    }
+    PathBuf::from(parts.join("/"))
+}
+
 /// Materialize a hermetic snapshot: subject tree under `tree/`,
 /// base-pinned control files under `control/`, both sealed read-only,
-/// plus `manifest.json` recording digests, custody, the scrubbed
-/// environment, and every skipped entry. The output directory must be
-/// absent or empty; this function never overwrites a prior snapshot.
+/// plus a sealed `manifest.json` recording digests, custody, the
+/// scrubbed environment, and every skipped entry. The output directory
+/// must be absent or empty, must not sit inside the subject root, and
+/// is cleaned back to empty when materialization fails partway.
 pub fn materialize(opts: &MaterializeOptions) -> Result<HermeticManifest> {
     if !opts.root.is_dir() {
         bail!("snapshot root {} is not a directory", opts.root.display());
+    }
+    if let Some(commit) = &opts.commit {
+        validate_commit_spec(commit)?;
+    }
+    if let Some(reference) = &opts.default_ref {
+        validate_refspec(reference)?;
+    }
+    let out_abs = absolute_normalized(&opts.out);
+    let root_abs = absolute_normalized(&opts.root);
+    if is_within(&root_abs, &out_abs) {
+        bail!(
+            "snapshot output {} must not be inside the snapshot root {}",
+            opts.out.display(),
+            opts.root.display()
+        );
     }
     if opts.out.exists() {
         let mut read = std::fs::read_dir(&opts.out)
@@ -1265,13 +1787,35 @@ pub fn materialize(opts: &MaterializeOptions) -> Result<HermeticManifest> {
             );
         }
     }
+    match materialize_inner(opts) {
+        Ok(manifest) => Ok(manifest),
+        Err(e) => {
+            // Never leave a half-sealed, unusable output behind: a
+            // retry into the same directory must start from empty.
+            let _ = unseal_writable(&opts.out);
+            let _ = std::fs::remove_dir_all(opts.out.join("tree"));
+            let _ = std::fs::remove_dir_all(opts.out.join("control"));
+            let _ = std::fs::remove_file(opts.out.join("manifest.json"));
+            Err(e)
+        }
+    }
+}
+
+fn materialize_inner(opts: &MaterializeOptions) -> Result<HermeticManifest> {
     let env = build_scrubbed_env(&opts.env_spec, &opts.caller_env);
     let base_commit_spec = opts.commit.as_deref().unwrap_or("HEAD");
-    let base = resolve_base(
+    let probe = opts
+        .control_files
+        .first()
+        .map(|p| validate_repo_path(p))
+        .transpose()?
+        .unwrap_or_else(|| REQUIRED_CHECK_PATH.to_string());
+    let base = resolve_base_with_probe(
         &opts.root,
         Some(base_commit_spec),
         opts.default_ref.as_deref(),
         &opts.caller_env,
+        &probe,
     );
     let tree_root = opts.out.join("tree");
     let control_root = opts.out.join("control");
@@ -1289,13 +1833,20 @@ pub fn materialize(opts: &MaterializeOptions) -> Result<HermeticManifest> {
     seal_readonly(&control_root)?;
 
     let custody = base.custody();
+    let digest = compute_digest(
+        &collected.files,
+        &collected.links,
+        &collected.skipped,
+        &control_files,
+    );
     let manifest = HermeticManifest {
         schema: MANIFEST_SCHEMA.to_string(),
         mode: "shadow".to_string(),
         tree_kind: "snapshot".to_string(),
-        snapshot_digest: snapshot_digest(&collected.source, &collected.files),
+        snapshot_digest: digest,
         source: collected.source,
         files: collected.files,
+        links: collected.links,
         skipped: collected.skipped,
         base: base.clone(),
         custody_class: custody,
@@ -1309,16 +1860,10 @@ pub fn materialize(opts: &MaterializeOptions) -> Result<HermeticManifest> {
     let manifest_path = opts.out.join("manifest.json");
     std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)
         .with_context(|| format!("writing {}", manifest_path.display()))?;
+    // The manifest is the custody record; seal it like the trees so a
+    // process handed the snapshot root cannot rewrite its claims.
+    set_readonly(&manifest_path, false, false)?;
     Ok(manifest)
-}
-
-/// Lexical containment check used by tests and future runners: is
-/// `candidate` (already joined under `root`) inside `root` after
-/// normalization? Platform paths are compared component-wise.
-pub fn is_within(root: &Path, candidate: &Path) -> bool {
-    let root_parts: Vec<Component<'_>> = root.components().collect();
-    let cand_parts: Vec<Component<'_>> = candidate.components().collect();
-    cand_parts.len() >= root_parts.len() && cand_parts[..root_parts.len()] == root_parts[..]
 }
 
 #[cfg(test)]
@@ -1345,10 +1890,11 @@ mod tests {
             BaseSourceKind::DefaultBranchTip.fallback_source(),
             Some("default_branch_tip")
         );
+        assert_eq!(CustodyClass::FallbackHead.label(), "fallback_head");
     }
 
     #[test]
-    fn repo_path_validation_rejects_escapes() {
+    fn repo_path_validation_rejects_escapes_and_hostile_names() {
         assert_eq!(validate_repo_path("src//a.py").unwrap(), "src/a.py");
         assert_eq!(validate_repo_path("./src/a.py").unwrap(), "src/a.py");
         for bad in [
@@ -1356,12 +1902,29 @@ mod tests {
             "a/../../evil.py",
             "/abs/evil.py",
             r"C:\evil.py",
+            "a:b",
+            "foo:bar",
             "..",
             "",
             "a\tb.py",
+            "NUL",
+            "nul.txt",
+            "a/NUL",
+            "COM1",
+            "lpt9.py",
+            "dotted.",
+            "a/trailing ",
+            " leading.py",
+            "trailing.py ",
+            r"src\foo.py",
+            "a/ /b.py",
         ] {
             assert!(validate_repo_path(bad).is_err(), "{bad:?}");
         }
+        // Leading-dot segments (dotfiles) are fine; only trailing dots
+        // and bare device names are refused.
+        assert!(validate_repo_path(".gitignore").is_ok());
+        assert!(validate_repo_path("com10.txt").is_ok());
     }
 
     #[test]
@@ -1394,10 +1957,29 @@ mod tests {
             dir.path().display().to_string(),
             "PATH is exactly the allowlist"
         );
-        // Deterministic: same inputs, same digest.
         let again = build_scrubbed_env(&spec, &caller);
         assert_eq!(env.digest, again.digest);
         assert_eq!(env.vars, again.vars);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn systemroot_lookup_is_case_insensitive_on_windows() {
+        for spelling in ["SystemRoot", "SYSTEMROOT", "systemroot", "SyStEmRoOt"] {
+            let mut caller = BTreeMap::new();
+            caller.insert(spelling.to_string(), r"D:\Win".to_string());
+            let env = build_scrubbed_env(&EnvSpec::default(), &caller);
+            assert_eq!(
+                env.vars.get("SystemRoot").map(String::as_str),
+                Some(r"D:\Win"),
+                "{spelling}"
+            );
+            assert!(
+                env.vars["PATH"].contains(r"D:\Win"),
+                "{spelling}: {}",
+                env.vars["PATH"]
+            );
+        }
     }
 
     #[test]
@@ -1434,6 +2016,30 @@ mod tests {
             pin.sha256.as_deref(),
             Some(sha256_hex(b"fake-interpreter").as_str())
         );
+        assert!(!pin.is_symlink);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_interpreter_pin_hashes_resolved_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("python3.12");
+        std::fs::write(&real, b"real-interpreter").unwrap();
+        let link = dir.path().join("python3");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let env = build_scrubbed_env(
+            &EnvSpec {
+                interpreter: Some(link),
+                ..EnvSpec::default()
+            },
+            &BTreeMap::new(),
+        );
+        let pin = env.interpreter_pin.expect("interpreter pin");
+        assert!(pin.is_symlink);
+        assert_eq!(
+            pin.sha256.as_deref(),
+            Some(sha256_hex(b"real-interpreter").as_str())
+        );
     }
 
     #[test]
@@ -1444,13 +2050,36 @@ mod tests {
         assert!(!symlink_target_inside("a", "../../outside.py"));
         assert!(!symlink_target_inside("", "/etc/passwd"));
         assert!(!symlink_target_inside("a", r"..\outside.py"));
+        assert!(!symlink_target_inside("", ""));
     }
 
     #[test]
-    fn validate_refspec_rejects_shellish_values() {
+    fn refspec_must_be_remote_tracking() {
         assert!(validate_refspec("refs/remotes/origin/main").is_ok());
-        for bad in ["-evil", "a b", "a..b", ""] {
+        for bad in [
+            "HEAD",
+            "refs/heads/main",
+            "origin/main",
+            "-evil",
+            "refs/remotes/",
+            "refs/remotes/a/../b",
+            "",
+        ] {
             assert!(validate_refspec(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn is_within_normalizes_and_rejects_escapes() {
+        assert!(is_within(Path::new("/a/b"), Path::new("/a/b/c.py")));
+        assert!(is_within(Path::new("/a/b"), Path::new("/a/b")));
+        assert!(is_within(Path::new("/a/b"), Path::new("/a/b/c/../d.py")));
+        assert!(!is_within(Path::new("/a/b"), Path::new("/a/b/../c.py")));
+        assert!(!is_within(
+            Path::new("/a/b"),
+            Path::new("/a/b/../../etc/passwd")
+        ));
+        assert!(!is_within(Path::new("/a/b"), Path::new("/a/bc/d.py")));
+        assert!(!is_within(Path::new("/a/b"), Path::new("/a")));
     }
 }
