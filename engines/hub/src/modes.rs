@@ -98,7 +98,9 @@ pub fn family(method: &str, path: &str, action: &str) -> &'static str {
         (_, "/events" | "/status" | "/sessions") => "heartbeat",
         (_, "/claims" | "/owners") => "claims",
         ("POST", "/messages") if !action.starts_with("events_") => "messages",
-        ("GET", "/policy" | "/policy/status" | "/policy/inventory") => "policy",
+        ("GET", "/policy" | "/policy/status" | "/policy/inventory") | ("POST", "/policy") => {
+            "policy"
+        }
         (_, "/memory") => "memory",
         _ if path == "/"
             || [
@@ -442,7 +444,8 @@ mod tests {
         for path in ["/policy", "/policy/status", "/policy/inventory"] {
             assert_eq!(family("GET", path, ""), "policy", "{path}");
         }
-        assert_eq!(family("POST", "/policy", ""), "cold");
+        assert_eq!(family("POST", "/policy", ""), "policy");
+        assert_eq!(family("PUT", "/policy", ""), "cold");
         assert_eq!(family("GET", "/policyx", ""), "cold");
     }
     #[test]

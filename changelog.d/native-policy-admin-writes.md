@@ -1,0 +1,1 @@
+- Add native Rust `POST /policy` admin `preview`, `save` and `rollback` handlers to the opt-in `policy` route family (`--route-mode policy=native`), preserving Python response bytes, auth and `--allow-admin-writes` gating while keeping unported policy actions on the Python upstream.

@@ -1,10 +1,12 @@
 """Native GET /policy, /policy/status and /policy/inventory preserve Python bytes."""
 
+import copy
 import hashlib
 import http.client
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -708,6 +710,28 @@ def send(hub, method, path, token=None, body=None):
         connection.close()
 
 
+def send_raw(hub, method, path, token=None, data=b"", headers=None):
+    """Send exact request bytes (for malformed-body parity cases)."""
+    origin = urlsplit(hub.url)
+    connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=30)
+    try:
+        request_headers = {"Content-Type": "application/json"}
+        if token is not None:
+            request_headers["Authorization"] = "Bearer " + token
+        if headers:
+            request_headers.update(headers)
+        connection.request(method, path, body=data, headers=request_headers)
+        received = connection.getresponse()
+        response_body = received.read()
+        return SimpleNamespace(
+            status=received.status,
+            body=response_body,
+            headers={k.lower(): v for k, v in received.getheaders()},
+        )
+    finally:
+        connection.close()
+
+
 class PolicyReads(unittest.TestCase):
     def test_python_byte_parity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -797,12 +821,40 @@ class PolicyReads(unittest.TestCase):
                 compare("/policy?history=1&limit=0", "admin")
                 compare("/policy/status?all=1", "admin")
                 compare("/policy/inventory?ignored=1", "node-a")
-                # POST /policy stays on the Python upstream (cold family).
-                for path, who, body in (
-                    ("/policy", "none", {"action": "preview"}),
-                    ("/policy", "node-a", {"action": "save", "document": {}}),
-                    ("/policy", "admin", {"action": "bogus"}),
-                ):
+
+                def compare_post(path, who, body):
+                    responses = []
+                    token_map = {
+                        "admin": hubs[0].admin_token,
+                        "node-a": tokens["node-a"],
+                        "node-b": tokens["node-b"],
+                        "revoked": tokens["revoked"],
+                        "bogus": "not-a-real-token",
+                        "none": None,
+                    }
+                    for hub in hubs:
+                        token = hub.admin_token if who == "admin" else token_map[who]
+                        responses.append(send(hub, "POST", path, token, body))
+                    case = (path, who, body)
+                    self.assertEqual(
+                        responses[0].status,
+                        responses[1].status,
+                        (case, responses[0].body, responses[1].body),
+                    )
+                    self.assertEqual(responses[0].body, responses[1].body, case)
+                    for header in (
+                        "content-type",
+                        "cache-control",
+                        "referrer-policy",
+                    ):
+                        self.assertEqual(
+                            responses[0].headers.get(header),
+                            responses[1].headers.get(header),
+                            case,
+                        )
+                    return responses[1]
+
+                def compare_post_raw(path, who, data):
                     responses = []
                     for hub in hubs:
                         token = (
@@ -812,14 +864,71 @@ class PolicyReads(unittest.TestCase):
                             if who == "node-a"
                             else None
                         )
-                        responses.append(send(hub, "POST", path, token, body))
+                        responses.append(send_raw(hub, "POST", path, token, data))
+                    case = (path, who, data)
                     self.assertEqual(
-                        responses[0].status, responses[1].status, (path, body)
+                        responses[0].status,
+                        responses[1].status,
+                        (case, responses[0].body, responses[1].body),
                     )
-                    self.assertEqual(responses[0].body, responses[1].body, (path, body))
+                    self.assertEqual(responses[0].body, responses[1].body, case)
+                    return responses[1]
 
-                # Request logs classify the three GET reads as the policy family
-                # and POST /policy as cold, with stable route labels.
+                # POST /policy auth ladder, invalid actions and body parsing.
+                for who in ("admin", "node-a", "node-b", "revoked", "bogus", "none"):
+                    compare_post("/policy", who, {"action": "bogus"})
+                compare_post("/policy", "none", {"action": "preview"})
+                compare_post("/policy", "node-a", {"action": "preview"})
+                compare_post("/policy", "node-a", {"action": "save", "document": {}})
+                compare_post("/policy", "admin", {"action": "resolve"})
+                compare_post("/policy", "admin", {"action": " resolve "})
+                compare_post(
+                    "/policy", "node-a", {"action": "resolve", "node_id": "node-b"}
+                )
+                compare_post(
+                    "/policy", "node-a", {"action": "resolve", "node_id": "node-a"}
+                )
+                compare_post("/policy?token=1", "admin", {"action": "preview"})
+                for data in (
+                    b"{",
+                    b"null",
+                    b"[]",
+                    b"5",
+                    b"",
+                    b'{"action":"save","action":}',
+                    b'{"action":"preview","document":NaN}',
+                ):
+                    compare_post_raw("/policy", "admin", data)
+                for body in (
+                    {},
+                    {"action": None},
+                    {"action": 5},
+                    {"action": "   "},
+                    {"action": "x" * 300},
+                    {"action": "preview\x01"},
+                    {"action": "bogus"},
+                ):
+                    compare_post("/policy", "admin", body)
+                # Unported actions stay on the Python upstream but keep the
+                # same bytes and change no state.
+                compare_post(
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "refresh",
+                        "consumer": "t3-fleet",
+                        "session_id": "missing",
+                    },
+                )
+                compare_post(
+                    "/policy",
+                    "node-a",
+                    {"action": "resolve", "consumer": "t3-fleet"},
+                )
+                compare("/policy", "admin")
+
+                # Request logs classify every policy route as the policy family
+                # with stable route labels (POST /policy included).
                 for hub in hubs:
                     lines = [
                         json.loads(line)
@@ -832,7 +941,697 @@ class PolicyReads(unittest.TestCase):
                     }
                     for route in ("/policy", "/policy/status", "/policy/inventory"):
                         self.assertEqual(seen.get(("GET", route)), "policy", route)
-                    self.assertEqual(seen.get(("POST", "/policy")), "cold")
+                    self.assertEqual(seen.get(("POST", "/policy")), "policy")
+                    post_lines = [
+                        line
+                        for line in lines
+                        if line["method"] == "POST" and line["route"] == "/policy"
+                    ]
+                    self.assertTrue(post_lines)
+                    self.assertTrue(
+                        all(line["family"] == "policy" for line in post_lines)
+                    )
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+
+def _token_for(hub, tokens, who):
+    if who == "admin":
+        return hub.admin_token
+    if who in ("node-a", "node-b", "revoked"):
+        return tokens[who]
+    if who == "bogus":
+        return "not-a-real-token"
+    return None
+
+
+def launch_policy_pair(work, template, clock, *, allow_admin_writes=False):
+    """Launch proxy and native hubs from one copied template, proxy first."""
+    hubs, states = [], []
+    overrides = None
+    if os.environ.get("BRIGADE_HUB_PYTHON"):
+        overrides = {"BRIGADE_HUB_PYTHON": os.environ["BRIGADE_HUB_PYTHON"]}
+    for native in (False, True):
+        state = work / ("native-write" if native else "proxy-write")
+        state.mkdir()
+        shutil.copyfile(template, state / "hub.db")
+        for suffix in ("-wal", "-shm"):
+            extra = Path(str(template) + suffix)
+            if extra.exists():
+                shutil.copyfile(extra, Path(str(state / "hub.db") + suffix))
+        template_text = (
+            f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+            f"--test-clock-file {clock}"
+        )
+        template_text += (
+            " --route-mode policy=native" if native else " --route-mode policy=proxy"
+        )
+        if allow_admin_writes:
+            template_text += " --allow-admin-writes"
+        hubs.append(
+            hc.launch_hub(
+                template_text,
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=state,
+                startup_timeout=30,
+                env_overrides=overrides,
+            )
+        )
+        states.append(state)
+    return hubs, states
+
+
+def fresh_write_template(path):
+    conn = fleet_hub.init_db(path)
+    try:
+        tokens = {}
+        for node in ("node-a", "node-b", "node-revoked"):
+            _, token = fleet_hub.add_node(conn, node, node)
+            tokens[node] = token
+        fleet_hub.revoke_node(conn, "node-revoked")
+        # One idle session (swept by save) and one inside retention (kept).
+        for session_id, stamp in (
+            ("old-session", "2020-01-01T00:00:00+00:00"),
+            ("recent-session", "2025-12-31T00:00:00+00:00"),
+        ):
+            conn.execute(
+                "INSERT INTO fleet_policy_sessions (session_id, consumer, owner_node, repo_identity, "
+                "revision, digest, source, loaded_at, refresh_state, updated_at) "
+                "VALUES (?, 't3-fleet', 'node-a', 'repo/public', 1, 'sha256:x', 'startup', ?, 'none', ?)",
+                (session_id, stamp, stamp),
+            )
+        conn.commit()
+        return tokens
+    finally:
+        conn.close()
+
+
+class PolicyAdminWrites(unittest.TestCase):
+    def _document(self, *, impl="seat-alpha", model="model-a-1", pinned=False):
+        return {
+            "schema": fleet_policy.POLICY_SCHEMA,
+            "defaults": {
+                "roles": {"impl": impl},
+                "data": {"allow_training": False},
+            },
+            "machines": {
+                "worker-a": {"os": "linux", "node_id": "node-a", "concurrency": 2},
+            },
+            "seats": {
+                "seat-alpha": {
+                    "provider": "provider-a",
+                    "model": model,
+                    "pinned": pinned,
+                },
+                "seat-beta": {"provider": "provider-b", "model": "model-b-1"},
+            },
+            "consumers": {"t3-fleet": {"reload": "refreshable"}},
+            "repositories": {"repo/public": {"privacy": "public"}},
+        }
+
+    def _compare(
+        self,
+        hubs,
+        tokens,
+        method,
+        path,
+        who,
+        body=None,
+        raw_data=None,
+    ):
+        responses = []
+        for hub in hubs:
+            token = _token_for(hub, tokens, who)
+            if raw_data is not None:
+                responses.append(send_raw(hub, method, path, token, raw_data))
+            else:
+                responses.append(send(hub, method, path, token, body))
+        case = (method, path, who, body if raw_data is None else raw_data)
+        self.assertEqual(
+            responses[0].status,
+            responses[1].status,
+            (case, responses[0].body, responses[1].body),
+        )
+        self.assertEqual(responses[0].body, responses[1].body, case)
+        for header in ("content-type", "cache-control", "referrer-policy"):
+            self.assertEqual(
+                responses[0].headers.get(header),
+                responses[1].headers.get(header),
+                case,
+            )
+        return responses[1]
+
+    def _payload(self, response):
+        return json.loads(response.body) if response.body else {}
+
+    def test_admin_writes_byte_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            clock = work / "clock"
+            clock.write_text(str(START), encoding="utf-8")
+            template = work / "template.db"
+            tokens = fresh_write_template(template)
+            hubs, states = launch_policy_pair(work, template, clock)
+            try:
+                first = self._document()
+                # Preview, conflict, invalid document and field validation.
+                preview = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "preview",
+                        "document": first,
+                        "expected_version": 1,
+                        "reason": "first",
+                    },
+                )
+                payload = self._payload(preview)
+                self.assertEqual(preview.status, 200)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["current_revision"], 1)
+                self.assertEqual(payload["next_revision"], 2)
+                self.assertTrue(payload["digest"].startswith("sha256:"))
+
+                conflict = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "preview",
+                        "document": first,
+                        "expected_version": 0,
+                        "reason": "stale",
+                    },
+                )
+                payload = self._payload(conflict)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(
+                    payload["errors"][0]["code"], "policy_revision_conflict"
+                )
+
+                invalid = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "preview",
+                        "document": {"schema": "x"},
+                        "expected_version": 1,
+                        "reason": "bad",
+                    },
+                )
+                self.assertEqual(
+                    self._payload(invalid)["errors"][0]["code"], "invalid_document"
+                )
+                for body in (
+                    {"action": "preview", "document": first, "reason": "x"},
+                    {
+                        "action": "preview",
+                        "document": first,
+                        "expected_version": True,
+                        "reason": "x",
+                    },
+                    {
+                        "action": "preview",
+                        "document": first,
+                        "expected_version": 1,
+                        "reason": "",
+                    },
+                    {
+                        "action": "preview",
+                        "document": first,
+                        "expected_version": 1,
+                        "reason": "a\u0080b",
+                    },
+                ):
+                    self._compare(hubs, tokens, "POST", "/policy", "admin", body)
+
+                # Save happy path, history and idle-session sweep parity.
+                saved = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": first,
+                        "expected_version": 1,
+                        "reason": " install ",
+                    },
+                )
+                payload = self._payload(saved)
+                self.assertEqual(saved.status, 200)
+                self.assertEqual(payload["revision"], 2)
+                self.assertEqual(payload["parent_revision"], 1)
+                self.assertEqual(payload["actor"], "admin")
+                self.assertEqual(payload["reason"], "install")
+                self.assertEqual(payload["created_at"], iso(0))
+                self.assertEqual(
+                    payload["document"]["schema"], fleet_policy.POLICY_SCHEMA
+                )
+                self.assertEqual(
+                    payload["digest"], fleet_policy.document_digest(payload["document"])
+                )
+                self._compare(hubs, tokens, "GET", "/policy", "admin")
+                self._compare(hubs, tokens, "GET", "/policy?history=1", "admin")
+                session_rows = []
+                for state in states:
+                    connection = sqlite3.connect(
+                        f"file:{state / 'hub.db'}?mode=ro", uri=True
+                    )
+                    try:
+                        rows = connection.execute(
+                            "SELECT session_id FROM fleet_policy_sessions ORDER BY session_id"
+                        ).fetchall()
+                    finally:
+                        connection.close()
+                    session_rows.append([row[0] for row in rows])
+                self.assertEqual(session_rows[0], ["recent-session"])
+                self.assertEqual(session_rows[1], ["recent-session"])
+
+                # Save refusals: CAS, invalid document, memory precheck, missing fields.
+                stale = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": self._document(impl="seat-beta"),
+                        "expected_version": 1,
+                        "reason": "stale",
+                    },
+                )
+                self.assertEqual(stale.status, 409)
+                self.assertEqual(
+                    self._payload(stale)["error"]["code"], "revision-conflict"
+                )
+                broken = self._document()
+                broken["seats"]["seat-alpha"]["speed"] = "fast"
+                bad_doc = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": broken,
+                        "expected_version": 2,
+                        "reason": "broken",
+                    },
+                )
+                self.assertEqual(bad_doc.status, 400)
+                self.assertEqual(
+                    self._payload(bad_doc)["error"]["code"], "invalid-request"
+                )
+                memory = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {"action": "save", "document": {"memory": {"auto_apply": True}}},
+                )
+                self.assertEqual(memory.status, 422)
+                self.assertEqual(
+                    self._payload(memory)["error"]["code"], "invalid-memory-policy"
+                )
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "expected_version": 2,
+                        "reason": "missing document",
+                    },
+                )
+
+                # Pins: change refused, explicit unpin allowed, then model change.
+                pinned = self._document(pinned=True)
+                pinned_saved = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": pinned,
+                        "expected_version": 2,
+                        "reason": "pin",
+                    },
+                )
+                self.assertEqual(self._payload(pinned_saved)["revision"], 3)
+                changed_pinned = copy.deepcopy(pinned)
+                changed_pinned["seats"]["seat-alpha"]["model"] = "model-a-9"
+                refused = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": changed_pinned,
+                        "expected_version": 3,
+                        "reason": "move pinned",
+                    },
+                )
+                self.assertEqual(refused.status, 400)
+                self.assertIn(
+                    "pinned-seat-change",
+                    self._payload(refused)["error"]["message"],
+                )
+                unpinned = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": first,
+                        "expected_version": 3,
+                        "reason": "unpin",
+                    },
+                )
+                self.assertEqual(self._payload(unpinned)["revision"], 4)
+                changed = self._document(model="model-a-9")
+                moved = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": changed,
+                        "expected_version": 4,
+                        "reason": "change",
+                    },
+                )
+                self.assertEqual(self._payload(moved)["revision"], 5)
+
+                # Rollback happy path, fallback field, unknown and CAS failures.
+                rolled = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "rollback",
+                        "revision": 2,
+                        "expected_version": 5,
+                        "reason": "undo",
+                    },
+                )
+                payload = self._payload(rolled)
+                self.assertEqual(rolled.status, 200)
+                self.assertEqual(payload["revision"], 6)
+                self.assertEqual(payload["parent_revision"], 5)
+                self.assertEqual(payload["rolled_back_from"], 5)
+                self.assertEqual(payload["restored_revision"], 2)
+                self.assertEqual(
+                    payload["document"]["seats"]["seat-alpha"]["model"], "model-a-1"
+                )
+                unknown = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "rollback",
+                        "revision": 99,
+                        "expected_version": 6,
+                        "reason": "x",
+                    },
+                )
+                self.assertEqual(unknown.status, 400)
+                self.assertEqual(
+                    self._payload(unknown)["error"]["message"],
+                    "fleet policy revision 99 does not exist",
+                )
+                rolled_conflict = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "rollback",
+                        "revision": 2,
+                        "expected_version": 5,
+                        "reason": "x",
+                    },
+                )
+                self.assertEqual(rolled_conflict.status, 409)
+                self.assertEqual(
+                    self._payload(rolled_conflict)["error"]["code"], "revision-conflict"
+                )
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {"action": "rollback", "expected_version": 6, "reason": "x"},
+                )
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "rollback",
+                        "revision": True,
+                        "expected_version": 6,
+                        "reason": "x",
+                    },
+                )
+                fallback = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "rollback",
+                        "revision": 0,
+                        "to_revision": 2,
+                        "expected_version": 6,
+                        "reason": "fallback",
+                    },
+                )
+                self.assertEqual(self._payload(fallback)["revision"], 7)
+                self.assertEqual(self._payload(fallback)["restored_revision"], 2)
+
+                # Preview scope includes the surviving session.
+                scoped = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "preview",
+                        "document": self._document(impl="seat-beta"),
+                        "expected_version": 7,
+                        "reason": "switch impl",
+                    },
+                )
+                payload = self._payload(scoped)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["affected"]["sessions"], ["recent-session"])
+                self._compare(hubs, tokens, "GET", "/policy", "admin")
+                self._compare(hubs, tokens, "GET", "/policy?history=1", "admin")
+                # Unported shared action still proxies with identical bytes.
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "refresh",
+                        "consumer": "t3-fleet",
+                        "session_id": "missing",
+                    },
+                )
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+    def test_rollback_pin_and_change_refused_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            clock = work / "clock"
+            clock.write_text(str(START), encoding="utf-8")
+            template = work / "template.db"
+            conn = fleet_hub.init_db(template)
+            try:
+                tokens = {}
+                for node in ("node-a", "node-b", "node-revoked"):
+                    _, token = fleet_hub.add_node(conn, node, node)
+                    tokens[node] = token
+                fleet_hub.revoke_node(conn, "node-revoked")
+                unpinned_doc = self._document(model="model-a-1")
+                pinned_doc = self._document(model="model-a-9", pinned=True)
+
+                def insert_revision(revision, document, parent):
+                    parsed = fleet_policy.parse_document(document)
+                    rendered = fleet_model_roster.canonical_json(parsed)
+                    digest = (
+                        "sha256:" + hashlib.sha256(rendered.encode("ascii")).hexdigest()
+                    )
+                    conn.execute(
+                        "INSERT INTO fleet_policy_revisions (revision, schema, digest, document, "
+                        "actor, reason, created_at, parent_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            revision,
+                            fleet_policy.POLICY_SCHEMA,
+                            digest,
+                            rendered,
+                            "fixture",
+                            "install policy",
+                            iso(0),
+                            parent,
+                        ),
+                    )
+
+                insert_revision(2, unpinned_doc, 1)
+                insert_revision(3, pinned_doc, 2)
+                conn.execute(
+                    "UPDATE fleet_policy_meta SET current_revision=3, updated_at=? WHERE singleton=1",
+                    (iso(0),),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            hubs, _states = launch_policy_pair(work, template, clock)
+            try:
+                refused = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "rollback",
+                        "revision": 2,
+                        "expected_version": 3,
+                        "reason": "undo",
+                    },
+                )
+                self.assertEqual(refused.status, 400)
+                self.assertIn(
+                    "unpin-and-change",
+                    self._payload(refused)["error"]["message"],
+                )
+                self._compare(hubs, tokens, "GET", "/policy", "admin")
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+    def test_allow_admin_writes_node_action_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            clock = work / "clock"
+            clock.write_text(str(START), encoding="utf-8")
+            template = work / "template.db"
+            tokens = fresh_write_template(template)
+            hubs, _states = launch_policy_pair(
+                work, template, clock, allow_admin_writes=True
+            )
+            try:
+                resolve = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {"action": "resolve"},
+                )
+                self.assertEqual(resolve.status, 403)
+                self.assertIn(
+                    "enroll this node with 'brigade fleet nodes add'",
+                    self._payload(resolve)["error"]["message"],
+                )
+                document = self._document()
+                preview = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "preview",
+                        "document": document,
+                        "expected_version": 1,
+                        "reason": "first",
+                    },
+                )
+                self.assertEqual(preview.status, 200)
+                self.assertTrue(self._payload(preview)["ok"])
+                saved = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "save",
+                        "document": document,
+                        "expected_version": 1,
+                        "reason": "first",
+                    },
+                )
+                self.assertEqual(self._payload(saved)["revision"], 2)
+                node_resolve = self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {"action": "resolve", "consumer": "t3-fleet"},
+                )
+                self.assertEqual(node_resolve.status, 400)
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "node-a",
+                    {"action": "save", "document": document},
+                )
+                self._compare(
+                    hubs,
+                    tokens,
+                    "POST",
+                    "/policy",
+                    "admin",
+                    {
+                        "action": "refresh",
+                        "consumer": "t3-fleet",
+                        "session_id": "missing",
+                    },
+                )
             finally:
                 for hub in hubs:
                     hc.stop_hub(hub)
