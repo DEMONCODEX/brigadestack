@@ -159,10 +159,10 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_serve.add_argument(
         "--engine",
         choices=("auto", "python", "rust"),
-        default="python",
+        default="auto",
         help=(
-            "Hub engine. `auto` runs brigade-hub when a verified one is installed (Linux), else Python. "
-            "`rust` requires it; `python` (the default) always serves Python."
+            "Hub engine. `auto` (the default) runs brigade-hub when a verified one is installed (Linux), else Python. "
+            "`rust` requires the Rust hub; `python` forces Python (the rollback)."
         ),
     )
     p_serve.add_argument(
@@ -636,7 +636,7 @@ def _dispatch_serve(args: argparse.Namespace, *, environ: Mapping[str, str] | No
             hub_sha256_file=getattr(args, "hub_sha256_file", None),
             env=environ,
         )
-    if (code := fleet_hub_engine.python_fallback(getattr(args, "engine", "python"), rust_only)) is not None:
+    if (code := fleet_hub_engine.python_fallback(getattr(args, "engine", "auto"), rust_only)) is not None:
         return code
     return fleet_hub.run(
         host=args.host,

@@ -837,6 +837,8 @@ def test_sigterm_ends_fleet_serve_with_a_clean_exit(tmp_path):
             "brigade",
             "fleet",
             "serve",
+            "--engine",
+            "python",
             "--host",
             "127.0.0.1",
             "--port",

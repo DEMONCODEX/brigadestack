@@ -27,7 +27,7 @@ from tests.test_verify_brigade_skill import REPO_ROOT, SKILL_DIR, control
 
 DEFAULT_TEMPLATE = (
     "{python} {launcher} --clock-file {clock_file} -- "
-    "fleet serve --host {host} --port {port} --db {db} --token-file {token_file}"
+    "fleet serve --engine python --host {host} --port {port} --db {db} --token-file {token_file}"
 )
 
 

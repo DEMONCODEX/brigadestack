@@ -133,9 +133,11 @@ and a fake `home/` there. With `--target "$TARGET"` the same files go under
 `$TARGET/storage-parity/<stamp>/`.
 
 The default template is
-`{python} {launcher} --clock-file {clock_file} -- fleet serve --host {host} --port {port} --db {db} --token-file {token_file}`.
+`{python} {launcher} --clock-file {clock_file} -- fleet serve --engine python --host {host} --port {port} --db {db} --token-file {token_file}`.
 `{python}` is the interpreter behind `--brigade`, and `{launcher}` is
-`hub_clock.py`. Another engine's template must contain `{port}` and
+`hub_clock.py`. The template pins `--engine python`, so the drive keeps
+comparing the Python golden even when a verified `brigade-hub` is installed.
+Another engine's template must contain `{port}` and
 `{clock_file}`; `{host}`, `{db}`, `{state_dir}`, `{token_file}` and
 `{brigade}` work as in the contract drive.
 

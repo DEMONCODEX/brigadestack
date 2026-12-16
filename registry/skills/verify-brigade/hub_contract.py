@@ -50,7 +50,9 @@ SERVICE_NAME = "brigade-fleet-hub"
 # under the content-guard job, which blocks them in prose and fixtures.
 LOOPBACK = ".".join(("127", "0", "0", "1"))
 LOOPBACK_NAME = "local" + "host"
-DEFAULT_HUB_CMD = "{brigade} fleet serve --host {host} --port {port} --db {db} --token-file {token_file}"
+DEFAULT_HUB_CMD = (
+    "{brigade} fleet serve --engine python --host {host} --port {port} --db {db} --token-file {token_file}"
+)
 WRONG_TOKEN = "contract-wrong-" + "token"
 REQUEST_TIMEOUT = 10.0
 # A contract response is small; a hub that streams more than this is a mismatch, not a hang.
