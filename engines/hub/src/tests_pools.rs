@@ -421,7 +421,7 @@ async fn request_log_labels_refusals_before_admission() {
     assert_eq!(invalid["route"], "other");
 
     let (refused, text) =
-        log_request(&app, "GET", "/policy?token=fixture-query-value", "cold").await;
+        log_request(&app, "GET", "/policy?token=fixture-query-value", "policy").await;
     assert_eq!(refused["status"], 401);
     assert_eq!(refused["method"], "GET");
     assert_eq!(refused["route"], "/policy");
