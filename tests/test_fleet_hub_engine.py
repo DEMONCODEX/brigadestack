@@ -43,6 +43,15 @@ def _fake_hub(tmp_path: Path, body: str) -> tuple[Path, str]:
     return path, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+UPGRADE_FIXTURES = Path(__file__).resolve().parents[1] / "engines/hub/schema/upgrade-fixtures"
+
+
+def _legacy_database(path: Path, version: int = 45) -> Path:
+    with sqlite3.connect(path) as conn:
+        conn.executescript((UPGRADE_FIXTURES / f"schema-{version}.sql").read_text(encoding="utf-8"))
+    return path
+
+
 @pytest.fixture(autouse=True)
 def _short_stop_grace(monkeypatch):
     monkeypatch.setattr(fleet_hub_engine, "STOP_GRACE", 5.0)
@@ -243,6 +252,9 @@ def test_a_binary_swapped_after_the_check_never_runs(tmp_path, monkeypatch):
         os.replace(impostor, original)
         return conn
 
+    # A legacy database makes the Python fallback run init_db, so the swap
+    # lands between the digest check and the exec.
+    _legacy_database(tmp_path / "hub.db")
     monkeypatch.setattr(fleet_hub, "init_db", init_then_swap)
     _run(tmp_path, original, digest)
     assert ran.read_text() == "original"
@@ -483,29 +495,140 @@ def test_newer_schema_is_refused_before_the_hub_starts(tmp_path, capsys):
     assert not marker.exists()
 
 
+def test_schema_state_classifies_without_modifying_the_database(tmp_path):
+    missing = tmp_path / "missing.db"
+    assert fleet_hub_engine.schema_state(missing) == ("fresh", 0)
+    assert not missing.exists()
+
+    empty = tmp_path / "empty.db"
+    empty.touch()
+    assert fleet_hub_engine.schema_state(empty) == ("fresh", 0)
+    assert empty.stat().st_size == 0
+
+    current = tmp_path / "current.db"
+    fleet_hub.init_db(current).close()
+    with sqlite3.connect(current) as conn:
+        before_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        before_journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert fleet_hub_engine.schema_state(current) == ("current", fleet_hub.SCHEMA_VERSION)
+    with sqlite3.connect(current) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == before_version
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == before_journal
+
+    legacy = _legacy_database(tmp_path / "legacy.db")
+    assert fleet_hub_engine.schema_state(legacy) == ("legacy", 45)
+    with sqlite3.connect(legacy) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 45
+
+    newer = tmp_path / "newer.db"
+    fleet_hub.init_db(newer).close()
+    with sqlite3.connect(newer) as conn:
+        conn.execute(f"PRAGMA user_version={fleet_hub.SCHEMA_VERSION + 1}")
+    with pytest.raises(fleet_hub.FleetHubUnsupportedSchema, match=f"has schema version {fleet_hub.SCHEMA_VERSION + 1}"):
+        fleet_hub_engine.schema_state(newer)
+
+
+def test_prepare_schema_delegates_fresh_and_current_to_rust_without_python_init_db(tmp_path, monkeypatch):
+    current = tmp_path / "current.db"
+    fleet_hub.init_db(current).close()
+    with sqlite3.connect(current) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+    missing = tmp_path / "missing.db"
+    empty = tmp_path / "empty.db"
+    empty.touch()
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("Python init_db must not run for fresh or current v51")
+
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    for path in (missing, empty):
+        message = fleet_hub_engine.prepare_schema(path)
+        assert "schema fresh: delegated to brigade-hub" in message
+        assert f"canonical v{fleet_hub.SCHEMA_VERSION}" in message
+        assert "Python init_db skipped" in message
+    assert not missing.exists()
+    assert empty.stat().st_size == 0
+    message = fleet_hub_engine.prepare_schema(current)
+    assert f"schema current v{fleet_hub.SCHEMA_VERSION}: delegated to brigade-hub" in message
+    assert "Python init_db skipped" in message
+    with sqlite3.connect(current) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+
+def test_prepare_schema_uses_python_fallback_only_for_legacy(tmp_path, monkeypatch):
+    legacy = _legacy_database(tmp_path / "legacy.db")
+    calls = []
+    real_init_db = fleet_hub.init_db
+
+    def tracking_init_db(*args, **kwargs):
+        calls.append(args)
+        return real_init_db(*args, **kwargs)
+
+    monkeypatch.setattr(fleet_hub, "init_db", tracking_init_db)
+    message = fleet_hub_engine.prepare_schema(legacy)
+    assert message == (
+        f"brigade fleet hub engine: schema legacy v45: Python fleet_hub.init_db fallback migrated it to "
+        f"v{fleet_hub.SCHEMA_VERSION}"
+    )
+    assert len(calls) == 1
+    with sqlite3.connect(legacy) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
 @linux_only
-def test_migrates_then_runs_the_hub_with_this_interpreter(tmp_path, capsys):
+def test_fresh_schema_is_delegated_then_runs_the_hub_with_this_interpreter(tmp_path, monkeypatch, capsys):
     seen = tmp_path / "seen"
+    db_path = tmp_path / "hub.db"
     hub, digest = _fake_hub(
         tmp_path,
-        f"open({str(seen)!r}, 'w').write('\\n'.join([os.environ['BRIGADE_HUB_PYTHON'], *sys.argv[1:]]))\nsys.exit(3)\n",
+        f"open({str(seen)!r}, 'w').write('\\n'.join([str(os.path.exists({str(db_path)!r})), "
+        "os.environ['BRIGADE_HUB_PYTHON'], *sys.argv[1:]]))\nsys.exit(3)\n",
     )
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("Python init_db must not run for a fresh database")
+
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
     assert _run(tmp_path, hub, digest, route_modes=("claims=native",)) == 3
     lines = seen.read_text().splitlines()
-    assert lines[0] == (os.environ.get("BRIGADE_HUB_PYTHON") or sys.executable)
-    assert lines[1:3] == ["--host", "127.0.0.1"]
+    assert lines[0] == "False", "Python created the fresh database before brigade-hub started"
+    assert lines[1] == (os.environ.get("BRIGADE_HUB_PYTHON") or sys.executable)
+    assert lines[2:4] == ["--host", "127.0.0.1"]
     assert lines[-2:] == ["--route-mode", "claims=native"]
     # With no memory config named, brigade-hub keeps its default beside the database.
     assert "--memory-config" not in lines
-    with sqlite3.connect(tmp_path / "hub.db") as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
-    assert "brigade-hub exited with 3" in capsys.readouterr().err
+    assert not db_path.exists(), "the Python engine created a fresh database instead of delegating it"
+    captured = capsys.readouterr()
+    assert "schema fresh: delegated to brigade-hub" in captured.out
+    assert "Python init_db skipped" in captured.out
+    assert "brigade-hub exited with 3" in captured.err
 
 
 @linux_only
-def test_a_restored_rollback_journal_file_is_switched_to_wal_before_the_hub_starts(tmp_path):
-    # `fleet restore` publishes its file with journal_mode=DELETE, and init_db
-    # leaves a current schema alone. brigade-hub's zero-wait readers need WAL.
+def test_legacy_schema_falls_back_to_python_migration_then_runs_the_hub(tmp_path, capsys):
+    _legacy_database(tmp_path / "hub.db")
+    seen = tmp_path / "seen"
+    hub, digest = _fake_hub(
+        tmp_path,
+        "import sqlite3\n"
+        "from pathlib import Path\n"
+        f"db = sqlite3.connect({str(tmp_path / 'hub.db')!r})\n"
+        "version = db.execute('PRAGMA user_version').fetchone()[0]\n"
+        "journal = db.execute('PRAGMA journal_mode').fetchone()[0]\n"
+        f"Path({str(seen)!r}).write_text(f'{{version}} {{journal}}')\n",
+    )
+    assert _run(tmp_path, hub, digest) == 0
+    assert seen.read_text() == "51 wal"
+    captured = capsys.readouterr()
+    assert "schema legacy v45: Python fleet_hub.init_db fallback migrated it to v51" in captured.out
+
+
+@linux_only
+def test_a_restored_v51_journal_file_is_delegated_without_python_writes(tmp_path, monkeypatch, capsys):
+    # `fleet restore` publishes its file with journal_mode=DELETE. For a
+    # current v51 schema the Python engine must leave it to brigade-hub, whose
+    # Rust schema owner validates the contract and switches WAL before serving.
     fleet_hub.init_db(tmp_path / "hub.db").close()
     with sqlite3.connect(tmp_path / "hub.db") as conn:
         conn.execute("PRAGMA journal_mode=DELETE")
@@ -516,8 +639,16 @@ def test_a_restored_rollback_journal_file_is_switched_to_wal_before_the_hub_star
         f"db = sqlite3.connect({str(tmp_path / 'hub.db')!r})\n"
         f"open({str(seen)!r}, 'w').write(db.execute('PRAGMA journal_mode').fetchone()[0])\n",
     )
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("Python init_db must not run for current v51")
+
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
     assert _run(tmp_path, hub, digest) == 0
-    assert seen.read_text() == "wal"
+    assert seen.read_text() == "delete"
+    captured = capsys.readouterr()
+    assert "schema current v51: delegated to brigade-hub" in captured.out
+    assert "Python init_db skipped" in captured.out
 
 
 def _watchdog_env(**extra: str) -> dict[str, str]:

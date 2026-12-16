@@ -1,0 +1,1 @@
+- The Rust hub now creates the canonical v51 schema for fresh databases and validates or switches current v51 databases to WAL itself, delegating only legacy pre-v51 migrations to Python's `init_db` fallback.

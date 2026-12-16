@@ -1,4 +1,10 @@
-"""Compare Python's fresh and migrated schema with the reviewed Rust contract."""
+"""Compare Python's fresh and migrated schema with the reviewed Rust contract.
+
+Also owns the canonical fresh v51 DDL (`fresh-v51.sql`) and default rows
+(`fresh-v51-seed.sql`) that Rust applies when brigade-hub creates a new
+database. Regenerate them after a reviewed schema change with
+`python3 engines/hub/schema/lockstep.py --capture-fresh`.
+"""
 
 import ast
 from contextlib import closing
@@ -16,6 +22,20 @@ from brigade import fleet_hub, fleet_hub_status_projection  # noqa: E402 - repos
 
 ROOT = Path(__file__).resolve().parents[3]
 REQUIRED = Path(__file__).with_name("required.json")
+FRESH_SQL = Path(__file__).with_name("fresh-v51.sql")
+FRESH_HEADER = (
+    "-- Canonical fresh Fleet Hub schema (user_version 51), captured from Python\n"
+    "-- fleet_hub.init_db. Do not edit by hand; regenerate with:\n"
+    "--   python3 engines/hub/schema/lockstep.py --capture-fresh\n\n"
+)
+FRESH_SEED_SQL = Path(__file__).with_name("fresh-v51-seed.sql")
+FRESH_SEED_HEADER = (
+    "-- Canonical default rows Python fresh init_db seeds (user_version 51).\n"
+    "-- Do not edit by hand; regenerate with:\n"
+    "--   python3 engines/hub/schema/lockstep.py --capture-fresh\n\n"
+)
+_NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now')"
+_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\+00:00$")
 DROP_STATUS_PROJECTION = Path(__file__).with_name("drop-status-projection.sql")
 ROSTER_COMPAT_FIXTURE = Path(__file__).with_name("roster-compat-v51.sql")
 ROSTER_TABLE = "fleet_master_roster_revisions"
@@ -479,6 +499,81 @@ def generate(directory: Path) -> dict:
     return required
 
 
+def dump_fresh_sql(conn: sqlite3.Connection) -> str:
+    """The exact DDL sqlite_schema holds after Python's fresh init_db."""
+    rows = conn.execute(
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
+        "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 ELSE 3 END, name"
+    ).fetchall()
+    # Keep SQLite's stored DDL bytes, including any trailing whitespace inside
+    # the statement before the semicolon. Rust executes this in one transaction.
+    return FRESH_HEADER + "".join(f"{sql};\n" for (sql,) in rows)
+
+
+def _is_timestamp(value: object) -> bool:
+    return isinstance(value, str) and _TIMESTAMP.fullmatch(value) is not None
+
+
+def _sql_literal(value: object) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, bytes):
+        return f"X'{value.hex()}'"
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def dump_seed_sql(conn: sqlite3.Connection) -> str:
+    """The default rows Python's fresh init_db inserts, with SQLite `now` timestamps."""
+    lines = []
+    tables = conn.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    for (table,) in tables:
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({_quoted(table)})")]
+        rows = conn.execute(f"SELECT * FROM {_quoted(table)}").fetchall()
+        if not rows:
+            continue
+        names = ", ".join(_quoted(column) for column in columns)
+        for row in rows:
+            values = ", ".join(_NOW_SQL if _is_timestamp(value) else _sql_literal(value) for value in row)
+            lines.append(f"INSERT INTO {_quoted(table)} ({names}) VALUES ({values});")
+    return FRESH_SEED_HEADER + "\n".join(lines) + ("\n" if lines else "")
+
+
+def data_snapshot(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
+    """All table rows, with timestamps replaced by a placeholder."""
+    snapshot_data = {}
+    tables = conn.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    for (table,) in tables:
+        rows = [
+            tuple("<timestamp>" if _is_timestamp(value) else value for value in row)
+            for row in conn.execute(f"SELECT * FROM {_quoted(table)}").fetchall()
+        ]
+        if rows:
+            snapshot_data[table] = sorted(rows, key=repr)
+    return snapshot_data
+
+
+def capture_fresh() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        conn = fleet_hub.init_db(Path(directory) / "fresh.db")
+        try:
+            FRESH_SQL.write_text(dump_fresh_sql(conn), encoding="utf-8")
+            FRESH_SEED_SQL.write_text(dump_seed_sql(conn), encoding="utf-8")
+        finally:
+            conn.close()
+
+
 def fixtures(directory: Path) -> None:
     required = json.loads(REQUIRED.read_text(encoding="utf-8"))
     assert required["user_version"] == fleet_hub.SCHEMA_VERSION, "Python schema bump needs Rust review"
@@ -493,6 +588,44 @@ def fixtures(directory: Path) -> None:
         if name == "lazy":
             for kind, objects in required["optional"].items():
                 assert set(objects) <= set(actual[kind]), f"unexercised optional {kind}"
+    # The checked-in fresh DDL Rust embeds must be byte-for-byte Python's
+    # fresh schema and must produce a database snapshot identical to it.
+    checked_in = FRESH_SQL.read_text(encoding="utf-8")
+    checked_in_seed = FRESH_SEED_SQL.read_text(encoding="utf-8")
+    object_sql = (
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema "
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+    )
+    with closing(sqlite3.connect(directory / "fresh.db")) as fresh:
+        assert checked_in == dump_fresh_sql(fresh), (
+            "fresh-v51.sql drifted from Python fresh init_db; run lockstep.py --capture-fresh"
+        )
+        assert checked_in_seed == dump_seed_sql(fresh), (
+            "fresh-v51-seed.sql drifted from Python fresh init_db; run lockstep.py --capture-fresh"
+        )
+        expected = snapshot(fresh)
+        expected_objects = fresh.execute(object_sql).fetchall()
+        expected_data = data_snapshot(fresh)
+    owned_path = directory / "rust-ownership-fresh.db"
+    with closing(sqlite3.connect(owned_path)) as owned:
+        owned.execute("PRAGMA journal_mode=WAL")
+        owned.executescript(checked_in + "\n" + checked_in_seed)
+        owned.execute(f"PRAGMA user_version={fleet_hub.SCHEMA_VERSION}")
+        owned.commit()
+        assert snapshot(owned) == expected, "fresh-v51.sql differs from Python fresh schema"
+        assert owned.execute(object_sql).fetchall() == expected_objects, (
+            "fresh-v51.sql stored object DDL differs from Python fresh schema"
+        )
+        assert data_snapshot(owned) == expected_data, "fresh-v51-seed.sql differs from Python fresh defaults"
+        schema_version = owned.execute("PRAGMA schema_version").fetchone()[0]
+    # Python's init_db accepts the Rust-owned database without writing DDL,
+    # seed rows, or switching journal mode; a newer schema bump still needs
+    # both sides updated.
+    with closing(fleet_hub.init_db(owned_path)) as reopened:
+        assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert reopened.execute("PRAGMA schema_version").fetchone()[0] == schema_version
+        assert snapshot(reopened) == expected
+        assert data_snapshot(reopened) == expected_data
     conn = fleet_hub.init_db(directory / "lazy.db")
     assert snapshot(conn) == actual, "Python reopen changed lazy schema"
     conn.close()
@@ -504,5 +637,8 @@ if __name__ == "__main__":
             REQUIRED.write_text(
                 json.dumps(generate(Path(directory)), indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
+        capture_fresh()
+    elif sys.argv[1:] == ["--capture-fresh"]:
+        capture_fresh()
     else:
         fixtures(Path(sys.argv[1]))

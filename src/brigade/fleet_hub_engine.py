@@ -8,8 +8,10 @@ it is the instant rollback.
 `brigade-hub` takes the port, starts the Python hub as its managed loopback
 upstream and keeps every flag `fleet serve` already has. This module:
 
-1. migrates the database with the Python schema owner (`init_db`), so an
-   unknown newer `user_version` stops startup before anything binds;
+1. classifies the database schema without writing. Fresh and current-v51
+   databases are delegated to `brigade-hub`, whose Rust schema owner creates or
+   validates them; a newer `user_version` stops startup before anything binds.
+   Only legacy pre-v51 databases use the Python `init_db` migration fallback;
 2. finds the `brigade-hub` binary that `brigade setup --component brigade-hub`
    installed (or one named with `--hub-binary` and `--hub-sha256`) and checks
    its SHA-256 against the recorded checksum before running it;
@@ -35,6 +37,7 @@ import os
 import re
 import signal
 import socket as socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -321,6 +324,71 @@ def only_loopback(net: Path = Path("/sys/class/net")) -> bool:
     return bool(names) and all(name == "lo" for name in names)
 
 
+def schema_state(db_path: Path) -> tuple[str, int]:
+    """Classify the hub database without modifying it.
+
+    Returns ``("fresh", 0)``, ``("current", 51)`` or ``("legacy", version)``.
+    A newer schema is refused here, before the hub binary starts. The
+    classifier only reads: fresh creation and current-v51 validation belong to
+    the Rust schema owner in brigade-hub.
+    """
+    from . import fleet_hub
+
+    try:
+        info = db_path.lstat()
+    except FileNotFoundError:
+        return "fresh", 0
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise fleet_hub.FleetHubError("fleet hub database files must be regular files")
+    if info.st_size == 0:
+        return "fresh", 0
+    resolved = db_path.resolve()
+    conn = sqlite3.connect(f"{resolved.as_uri()}?mode=rw", uri=True, timeout=10)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if not isinstance(version, int) or version > fleet_hub.SCHEMA_VERSION:
+            raise fleet_hub.FleetHubUnsupportedSchema(
+                f"fleet hub database {db_path} has schema version {version}; this brigade supports {fleet_hub.SCHEMA_VERSION}"
+            )
+        if version == fleet_hub.SCHEMA_VERSION:
+            return "current", version
+        if version != 0:
+            return "legacy", version
+        objects = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND type IN ('table','index','trigger','view')"
+        ).fetchone()[0]
+        return ("fresh", 0) if objects == 0 else ("legacy", 0)
+    finally:
+        conn.close()
+
+
+def prepare_schema(db_path: Path) -> str:
+    """Route schema readiness to Rust, or migrate a legacy pre-v51 database with Python.
+
+    The returned line names the path that served the database so operators can
+    see whether Rust owned schema readiness or Python's legacy fallback ran.
+    """
+    from . import fleet_hub
+
+    state, version = schema_state(db_path)
+    if state == "fresh":
+        return (
+            f"{ENGINE_LOG} schema fresh: delegated to brigade-hub (Rust creates canonical "
+            f"v{fleet_hub.SCHEMA_VERSION}; Python init_db skipped)"
+        )
+    if state == "current":
+        return (
+            f"{ENGINE_LOG} schema current v{version}: delegated to brigade-hub (Rust validates "
+            "schema and ensures WAL; Python init_db skipped)"
+        )
+    conn = fleet_hub.init_db(db_path)
+    conn.close()
+    return (
+        f"{ENGINE_LOG} schema legacy v{version}: Python fleet_hub.init_db fallback migrated "
+        f"it to v{fleet_hub.SCHEMA_VERSION}"
+    )
+
+
 def exit_code(returncode: int) -> int:
     # A child killed by signal N reports -N; a shell reports 128 + N.
     return 128 - returncode if returncode < 0 else returncode
@@ -375,27 +443,14 @@ def run(
     db_path = Path(db_path).expanduser()
     try:
         try:
-            from . import fleet_hub
-
-            # The Python hub owns the schema (D6). Migrate, or refuse a newer
-            # file, before brigade-hub or its upstream opens it.
-            conn = fleet_hub.init_db(db_path)
-            try:
-                # init_db sets WAL only when it migrates, and `fleet restore`
-                # publishes its file in rollback-journal mode. brigade-hub's
-                # readers take no busy wait, so in that mode every Python write
-                # during startup refuses them. WAL persists in the file.
-                journal = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-            finally:
-                conn.close()
-            if str(journal).lower() != "wal":
-                raise EngineError(f"fleet hub database {db_path} could not switch to WAL (journal mode {journal})")
+            schema_message = prepare_schema(db_path)
         except EngineError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        except Exception as exc:  # noqa: BLE001 - init_db raises sqlite3, OS and hub errors alike
+        except Exception as exc:  # noqa: BLE001 - schema classification raises sqlite3, OS and hub errors alike
             print(f"error: fleet hub database: {exc}", file=sys.stderr)
             return 2
+        print(schema_message, flush=True)
         argv = hub_argv(
             binary.path,
             host=host,

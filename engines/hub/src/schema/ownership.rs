@@ -1,0 +1,466 @@
+//! Rust-owned schema readiness for fresh and current-v51 hub databases.
+//!
+//! Fresh databases are created from the canonical DDL and default rows captured
+//! from Python's fresh `init_db` (`schema/fresh-v51.sql` and
+//! `schema/fresh-v51-seed.sql`, checked by `lockstep.py`). Current v51
+//! databases are validated against the reviewed `required.json` contract.
+//! Pre-v51 databases are left untouched for Python's historical migrations and
+//! reported as `Ensured::Legacy`.
+use rusqlite::{Connection, OpenFlags};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const FRESH_V51_SQL: &str = include_str!("../../schema/fresh-v51.sql");
+pub const FRESH_V51_SEED_SQL: &str = include_str!("../../schema/fresh-v51-seed.sql");
+const BUSY_TIMEOUT: Duration = Duration::from_millis(30_000);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ensured {
+    /// Rust created the canonical v51 schema in a new or empty database.
+    Created,
+    /// The database already held a contract-valid v51 schema.
+    Current,
+    /// A pre-v51 database that still needs Python's historical migrations.
+    Legacy(i64),
+}
+
+/// Ensure schema readiness for `path`.
+///
+/// A missing, empty, or schema-less database gets the canonical v51 schema,
+/// WAL mode, and `user_version=51` in one write transaction. A v51 database is
+/// validated against the reviewed contract and switched to WAL if needed. A
+/// newer database is refused. A pre-v51 database is not modified.
+pub fn ensure(path: &Path) -> Result<Ensured, String> {
+    // Follow the same audit route as `ensure_open`; never touch the configured
+    // path when the read-only audit redirects database access elsewhere.
+    let target = crate::schema::audit::routed(path);
+    secure_storage(&target)?;
+    let outcome = ensure_open(path)?;
+    // SQLite creates `-wal` and `-shm` while opening; secure those too.
+    secure_storage(&target)?;
+    Ok(outcome)
+}
+
+fn ensure_open(path: &Path) -> Result<Ensured, String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = crate::schema::audit::open_bootstrap(path, flags)
+        .map_err(|error| format!("fleet hub database {}: {error}", path.display()))?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|error| error.to_string())?;
+    let supported = super::supported_version();
+    let version = user_version(&conn)?;
+    if version > supported {
+        return Err(unsupported(path, version, supported));
+    }
+    if version < 0 {
+        return Err(format!(
+            "fleet hub database {} has invalid schema version {version}",
+            path.display()
+        ));
+    }
+    if version == supported {
+        super::check(&conn)?;
+        ensure_wal(&conn)?;
+        return Ok(Ensured::Current);
+    }
+    if version != 0 || schema_objects(&conn)? != 0 {
+        return Ok(Ensured::Legacy(version));
+    }
+    // Fresh database: WAL is a file-level mode and cannot change inside the
+    // transaction that creates the schema.
+    ensure_wal(&conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|error| error.to_string())?;
+    let result = create_fresh(&conn, path, supported);
+    match result {
+        Ok(outcome) => {
+            if outcome == Ensured::Created {
+                conn.execute_batch("COMMIT")
+                    .map_err(|error| error.to_string())?;
+            } else {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            Ok(outcome)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn create_fresh(conn: &Connection, path: &Path, supported: i64) -> Result<Ensured, String> {
+    // Re-check under the write lock: another process may have finished first.
+    let version = user_version(conn)?;
+    if version > supported {
+        return Err(unsupported(path, version, supported));
+    }
+    if version == supported {
+        super::check(conn)?;
+        return Ok(Ensured::Current);
+    }
+    if version != 0 || schema_objects(conn)? != 0 {
+        return Ok(Ensured::Legacy(version));
+    }
+    conn.execute_batch(FRESH_V51_SQL)
+        .map_err(|error| format!("fresh v51 schema: {error}"))?;
+    conn.execute_batch(FRESH_V51_SEED_SQL)
+        .map_err(|error| format!("fresh v51 schema defaults: {error}"))?;
+    conn.pragma_update(None, "user_version", supported)
+        .map_err(|error| error.to_string())?;
+    // Validate before committing so a damaged canonical script rolls back whole.
+    super::check(conn)?;
+    Ok(Ensured::Created)
+}
+
+fn user_version(conn: &Connection) -> Result<i64, String> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
+fn schema_objects(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' \
+         AND type IN ('table','index','trigger','view')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn unsupported(path: &Path, version: i64, supported: i64) -> String {
+    format!(
+        "{}: fleet hub database {} has schema version {version}; this brigade supports {supported}",
+        super::NEWER_SCHEMA,
+        path.display()
+    )
+}
+
+fn ensure_wal(conn: &Connection) -> Result<(), String> {
+    let current: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if current.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        Err(format!(
+            "fleet hub database could not switch to WAL (journal mode {mode})"
+        ))
+    }
+}
+
+/// Match Python's `_secure_hub_database_storage`: private parent when created,
+/// regular database/sidecar files, and mode 0600 for the database files.
+fn secure_storage(path: &Path) -> Result<(), String> {
+    if path.file_name().is_none() {
+        return Err(format!(
+            "fleet hub database path has no file name: {}",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.exists() {
+        create_private_dir(parent)?;
+    }
+    let parent_info = std::fs::metadata(parent)
+        .map_err(|error| format!("could not inspect fleet hub database directory: {error}"))?;
+    if !parent_info.is_dir() {
+        return Err("fleet hub database parent must be a directory".into());
+    }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let candidate = PathBuf::from(name);
+        let creating = suffix.is_empty();
+        secure_file(&candidate, creating)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(parent: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(parent)
+        .map_err(|error| format!("could not secure fleet hub database directory: {error}"))?;
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("could not secure fleet hub database directory: {error}"))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(parent: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("could not secure fleet hub database directory: {error}"))
+}
+
+fn secure_file(path: &Path, create: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(info) => secure_existing(path, &info),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(path) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let info = std::fs::symlink_metadata(path).map_err(|error| {
+                        format!("could not inspect fleet hub database file: {error}")
+                    })?;
+                    secure_existing(path, &info)
+                }
+                Err(error) => Err(format!("could not create fleet hub database file: {error}")),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "could not inspect fleet hub database file: {error}"
+        )),
+    }
+}
+
+fn secure_existing(path: &Path, info: &std::fs::Metadata) -> Result<(), String> {
+    if !info.file_type().is_file() {
+        return Err("fleet hub database files must be regular files".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if info.permissions().mode() & 0o777 != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("could not secure fleet hub database file: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("hub-ownership-{}-{name}", std::process::id()))
+            .join("hub.db")
+    }
+
+    fn cleanup(path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    fn open(path: &Path) -> Connection {
+        Connection::open(path).unwrap()
+    }
+
+    fn pragma_i64(conn: &Connection, pragma: &str) -> i64 {
+        conn.pragma_query_value(None, pragma, |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_bootstrap_creates_canonical_v51_wal_and_reopens_idempotently() {
+        let path = temp_path("fresh");
+        cleanup(&path);
+        assert_eq!(ensure(&path).unwrap(), Ensured::Created);
+        {
+            let conn = open(&path);
+            assert_eq!(pragma_i64(&conn, "user_version"), 51);
+            let journal: String = conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal, "wal");
+            super::super::check(&conn).unwrap();
+            // Fresh Python objects include the optional v51 roster, local gates,
+            // and latest-status projection.
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN \
+                     ('fleet_master_roster_revisions','ci_local_gates','fleet_latest_status')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 3);
+            // Fresh init_db also seeds default policy, quota, roster and work rows.
+            for (table, expected) in [
+                ("fleet_policy_meta", 1),
+                ("fleet_policy_revisions", 1),
+                ("fleet_quota_meta", 1),
+                ("model_consumer_defaults", 2),
+                ("model_roster_meta", 1),
+                ("retired_models", 2),
+                ("work_schema_meta", 1),
+            ] {
+                let rows: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(rows, expected, "{table} default rows");
+            }
+            let policy_revision: i64 = conn
+                .query_row("SELECT revision FROM fleet_policy_revisions", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(policy_revision, 1);
+            let updated_at: String = conn
+                .query_row(
+                    "SELECT updated_at FROM model_roster_meta WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(updated_at.ends_with("+00:00"), "{updated_at}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(&path).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+            let dir = std::fs::metadata(path.parent().unwrap()).unwrap();
+            assert_eq!(dir.permissions().mode() & 0o777, 0o700);
+        }
+        let before = {
+            let conn = open(&path);
+            pragma_i64(&conn, "schema_version")
+        };
+        assert_eq!(ensure(&path).unwrap(), Ensured::Current);
+        let after = {
+            let conn = open(&path);
+            pragma_i64(&conn, "schema_version")
+        };
+        assert_eq!(before, after, "reopen changed schema");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn empty_existing_file_is_bootstrapped_and_secured() {
+        let path = temp_path("empty");
+        cleanup(&path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(&path).unwrap();
+        assert_eq!(ensure(&path).unwrap(), Ensured::Created);
+        {
+            let conn = open(&path);
+            assert_eq!(pragma_i64(&conn, "user_version"), 51);
+            super::super::check(&conn).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(&path).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn newer_schema_is_refused_with_newer_schema_message() {
+        let path = temp_path("newer");
+        cleanup(&path);
+        ensure(&path).unwrap();
+        {
+            let conn = open(&path);
+            conn.pragma_update(None, "user_version", 52_i64).unwrap();
+        }
+        let error = ensure(&path).unwrap_err();
+        assert!(error.contains(super::super::NEWER_SCHEMA), "{error}");
+        assert!(error.contains("schema version 52"), "{error}");
+        assert!(error.contains("supports 51"), "{error}");
+        let conn = open(&path);
+        assert_eq!(pragma_i64(&conn, "user_version"), 52);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn legacy_schema_is_reported_and_left_untouched() {
+        for (name, version) in [("legacy42", 42_i64), ("legacy0", 0_i64)] {
+            let path = temp_path(name);
+            cleanup(&path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            {
+                let conn = open(&path);
+                conn.execute_batch("CREATE TABLE legacy_probe (value TEXT)")
+                    .unwrap();
+                conn.pragma_update(None, "user_version", version).unwrap();
+            }
+            assert_eq!(ensure(&path).unwrap(), Ensured::Legacy(version));
+            let conn = open(&path);
+            assert_eq!(pragma_i64(&conn, "user_version"), version);
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE name='legacy_probe'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 1);
+            cleanup(&path);
+        }
+    }
+
+    #[test]
+    fn current_v51_is_validated_against_the_reviewed_contract() {
+        let path = temp_path("contract");
+        cleanup(&path);
+        ensure(&path).unwrap();
+        {
+            let conn = open(&path);
+            conn.execute_batch("DROP TABLE ci_local_gates").unwrap();
+        }
+        // Optional objects may be absent from an older v51 hub.
+        assert_eq!(ensure(&path).unwrap(), Ensured::Current);
+        {
+            let conn = open(&path);
+            conn.execute_batch("DROP TRIGGER fleet_questions_reply")
+                .unwrap();
+        }
+        let error = ensure(&path).unwrap_err();
+        assert!(error.contains("schema-changed"), "{error}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn restored_rollback_journal_database_is_switched_to_wal() {
+        let path = temp_path("wal");
+        cleanup(&path);
+        ensure(&path).unwrap();
+        {
+            let conn = open(&path);
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+        }
+        let before = pragma_i64(&open(&path), "schema_version");
+        assert_eq!(ensure(&path).unwrap(), Ensured::Current);
+        {
+            let conn = open(&path);
+            let mode: String = conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+            assert_eq!(pragma_i64(&conn, "schema_version"), before);
+        }
+        cleanup(&path);
+    }
+}
