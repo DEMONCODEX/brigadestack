@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -67,6 +68,54 @@ def _run_plugin(tmp_path: Path, events: Path, *extra: str) -> subprocess.Complet
     )
 
 
+def _assert_safe_repo_relative(path: str) -> None:
+    assert isinstance(path, str) and path
+    assert not path.startswith(("/", "\\"))
+    assert "\\" not in path and "\x00" not in path
+    assert not re.match(r"^[A-Za-z]:", path)
+    assert all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def _write_hardening_probe(tmp_path: Path) -> None:
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "data.txt").write_text("payload")
+    (tmp_path / "test_probe.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_outside_and_windows_shaped_paths(tmp_path):\n"
+        "    outside = tmp_path / 'outside.txt'\n"
+        "    outside.write_text('outside')\n"
+        "    assert outside.read_text() == 'outside'\n"
+        "    target = tmp_path / 'D:\\\\a\\\\_temp\\\\repo'\n"
+        "    if os.name == 'posix':\n"
+        "        target.mkdir()\n"
+        "        flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)\n"
+        "        descriptor = os.open(target.parent.anchor, flags)\n"
+        "        try:\n"
+        "            for component in (*target.parent.parts[1:], target.name):\n"
+        "                child = os.open(component, flags, dir_fd=descriptor)\n"
+        "                os.close(descriptor)\n"
+        "                descriptor = child\n"
+        "        finally:\n"
+        "            os.close(descriptor)\n"
+        "    else:\n"
+        "        assert target.name == 'repo'\n"
+        "\n"
+        "def test_reads_repo_data():\n"
+        "    with open('data.txt', encoding='utf-8') as handle:\n"
+        "        assert handle.read() == 'payload'\n"
+    )
+
+
+def _brigade_verify_binary() -> Path | None:
+    configured = os.environ.get("BRIGADE_VERIFY_BIN")
+    candidates: list[Path] = [Path(configured)] if configured else []
+    exe = "brigade-verify.exe" if os.name == "nt" else "brigade-verify"
+    candidates.extend([ROOT / "engines" / "verify" / "target" / profile / exe for profile in ("debug", "release")])
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
 def test_terminal_mapping_distinguishes_fail_error_skip_and_strict_xpass():
     t = plugin.terminal_for_phases
     passed = {"setup": "passed", "call": "passed", "teardown": "passed"}
@@ -112,6 +161,159 @@ def test_repo_relative_drops_absolute_and_escaping_paths(tmp_path):
     assert plugin._repo_relative("/etc/passwd", root) is None
     assert plugin._repo_relative(str(root.parent / "outside.py"), root) is None
     assert plugin._repo_relative(12345, root) is None  # fd, not a path
+
+
+def test_repo_relative_rejects_windows_shaped_bare_and_escaping_paths(tmp_path, monkeypatch):
+    root = (tmp_path / "repo").resolve()
+    root.mkdir()
+    monkeypatch.chdir(root)
+    for bad in (
+        "D:\\a\\_temp\\repo",
+        "D:/a/_temp/repo",
+        "D:relative",
+        "/etc/passwd",
+        "../outside.py",
+        "popen-gw0",
+        "pytest-0",
+        "pytest-of-runner",
+        "tmp",
+        "test_windows_rendering_keeps_a0",
+        "",
+    ):
+        assert plugin._repo_relative(bad, root) is None, bad
+    for shape in ("D:\\a\\_temp\\repo", "D:/a/_temp/repo", "\\\\server\\share", "../x", "/x", "a//b"):
+        assert not plugin._is_safe_relative_path(shape), shape
+    # A relative path that genuinely exists under the repo root stays relative.
+    (root / "data.txt").write_text("payload")
+    assert plugin._repo_relative("data.txt", root) == "data.txt"
+    (root / "src").mkdir()
+    (root / "src" / "foo.py").write_text("x = 1\n")
+    assert plugin._repo_relative("src/foo.py", root) == "src/foo.py"
+    assert plugin._repo_relative(str(root / "src" / "foo.py"), root) == "src/foo.py"
+
+
+def test_capture_rejects_host_shaped_paths_even_if_inserted_directly(tmp_path, monkeypatch):
+    root = (tmp_path / "repo").resolve()
+    root.mkdir()
+    events = root / "events.jsonl"
+    capture = plugin._Capture(root, events)
+    monkeypatch.chdir(root)
+    for bad in (
+        "D:\\a\\_temp\\repo",
+        "D:/a/_temp/repo",
+        "popen-gw0",
+        "pytest-0",
+        "tmp",
+        "../outside.py",
+        "/etc/passwd",
+        str(tmp_path / "outside.txt"),
+    ):
+        capture.note_open(bad)
+    capture.note_line("D:\\a\\_temp\\repo\\test.py", 1)
+    capture.note_line("popen-gw0/test.py", 2)
+    assert capture.touched == set()
+    assert capture.covered == {}
+    capture.touched.add("D:\\a\\_temp\\repo")
+    capture.covered["../popen-gw0/test.py"] = {1}
+    assert capture.payload() == ([], [])
+    (root / "pkg").mkdir()
+    (root / "pkg" / "mod.py").write_text("x = 1\n")
+    capture.note_open("pkg/mod.py")
+    capture.note_line(str(root / "pkg" / "mod.py"), 1)
+    touched, covered = capture.payload()
+    assert touched == ["pkg/mod.py"]
+    assert covered == [["pkg/mod.py", 1, 1]]
+
+
+def test_audit_hook_drops_relative_dirfd_components_but_keeps_cwd_opens(tmp_path, monkeypatch):
+    root = (tmp_path / "repo").resolve()
+    root.mkdir()
+    (root / "data.txt").write_text("payload")
+    capture = plugin._Capture(root, root / "events.jsonl")
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(plugin, "_ACTIVE_CAPTURES", {capture})
+    # os.open audit events pass mode=None; a relative component may belong to
+    # an arbitrary dir_fd (no-follow parent walk), not to the repo root.
+    for component in ("popen-gw0", "pytest-0", "pytest-of-runner", "tmp", "D:\\a\\_temp\\repo"):
+        plugin._audit_hook("open", (component, None, 128))
+    assert capture.touched == set()
+    # Built-in open passes a mode string: a real cwd-relative repo file stays.
+    plugin._audit_hook("open", ("data.txt", "r", 0))
+    assert capture.touched == {"data.txt"}
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside")
+    plugin._audit_hook("open", (str(outside), "r", 0))
+    plugin._audit_hook("open", (str(outside), None, 128))
+    assert capture.touched == {"data.txt"}
+
+
+def test_plugin_hardening_probe_emits_only_valid_repo_relative_paths(tmp_path):
+    _write_hardening_probe(tmp_path)
+    events = tmp_path / "events.jsonl"
+    result = _run_plugin(tmp_path, events)
+    assert result.returncode == 0, result.stdout + result.stderr
+    terminals = {row["nodeid"]: row for row in _lines(events) if row["event"] == "pass"}
+    assert set(terminals) == {
+        "test_probe.py::test_outside_and_windows_shaped_paths",
+        "test_probe.py::test_reads_repo_data",
+    }
+    for row in terminals.values():
+        for path in row.get("touched", []):
+            _assert_safe_repo_relative(path)
+        for path, _start, _end in row.get("covered", []):
+            _assert_safe_repo_relative(path)
+    weird = terminals["test_probe.py::test_outside_and_windows_shaped_paths"]
+    assert weird.get("touched") == ["test_probe.py"]
+    for forbidden in (
+        "popen-gw0",
+        "pytest-0",
+        "pytest-of-runner",
+        "tmp",
+        "test_windows_rendering_keeps_a0",
+        "D:\\a\\_temp\\repo",
+        "outside.txt",
+    ):
+        assert forbidden not in weird.get("touched", [])
+    normal = terminals["test_probe.py::test_reads_repo_data"]
+    assert "data.txt" in normal.get("touched", [])
+    assert any(path == "test_probe.py" for path, _start, _end in normal.get("covered", []))
+
+
+def test_plugin_hardening_probe_events_load_in_brigade_verify_edges_and_summarize(tmp_path):
+    binary = _brigade_verify_binary()
+    if binary is None:
+        pytest.skip("brigade-verify binary not built")
+    _write_hardening_probe(tmp_path)
+    events = tmp_path / "events.jsonl"
+    result = _run_plugin(tmp_path, events)
+    assert result.returncode == 0, result.stdout + result.stderr
+    edges = subprocess.run(
+        [str(binary), "edges", "--events", str(events)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert edges.returncode == 0, edges.stderr
+    edge_rows = json.loads(edges.stdout)
+    by_node = {row["nodeid"]: row for row in edge_rows}
+    assert "data.txt" in by_node["test_probe.py::test_reads_repo_data"]["touched"]
+    for row in edge_rows:
+        for path in row.get("touched", []):
+            _assert_safe_repo_relative(path)
+    summary = subprocess.run(
+        [str(binary), "summarize", "--events", str(events)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert summary.returncode == 0, summary.stderr
+    summary_rows = json.loads(summary.stdout)
+    assert set(summary_rows["terminal_nodeids"]) == {
+        "test_probe.py::test_outside_and_windows_shaped_paths",
+        "test_probe.py::test_reads_repo_data",
+    }
 
 
 def test_plugin_run_emits_rfc_events_with_dynamic_edges(tmp_path):
