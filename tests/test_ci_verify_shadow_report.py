@@ -10,6 +10,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -17,8 +19,11 @@ from scripts.ci_verify_shadow_report import (  # noqa: E402
     build_report,
     legacy_selected_files,
     main,
+    median_selection_rate,
     prepare,
+    selection_breakdown,
     shard_evidence,
+    summary_lines,
     validate_codes,
 )
 
@@ -349,6 +354,261 @@ def test_report_escapes_come_from_the_rust_shadow_report(tmp_path):
     assert report["shadow"]["escape_rate"] == 0.5
     assert report["shadow"]["legacy_escape_rate"] == 0.0
     assert report["codes"] == {"evaluate": "4", "shadow": "0"}
+
+
+def _report_with_plan(tmp_path, plan, shadow=None):
+    return build_report(
+        events_summary=SUMMARY,
+        edges=[],
+        plan=plan,
+        evaluate={"verdict": "fail", "selected_count": plan["selected"].__len__()},
+        shadow=shadow
+        if shadow is not None
+        else {
+            "planned_count": 1,
+            "canary_count": 1,
+            "selected_count": 2,
+            "legacy_count": 3,
+            "ground_truth_failed_count": 1,
+            "escape_rate": 1.0,
+            "legacy_escape_rate": 0.0,
+            "escapes": ["tests/test_a.py::test_y"],
+            "canary_caught": ["tests/test_a.py::test_y"],
+            "canary_selected": ["tests/test_a.py::test_y"],
+            "legacy_escapes": [],
+        },
+        legacy_plan=LEGACY_PLAN,
+        codes={"evaluate": "4", "shadow": "3"},
+        shards_expected=6,
+        shards_found=6,
+        observe_result="success",
+        input_errors=[],
+    )
+
+
+def test_report_selection_breakdown_separates_canary_from_tia_rate(tmp_path):
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [
+            {"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic"]},
+            {"nodeid": "tests/test_a.py::test_y", "sources": ["canary"]},
+        ],
+    }
+    report = _report_with_plan(tmp_path, plan)
+    selection = report["selection"]
+    assert selection["known_count"] == 3
+    assert selection["selected_count"] == 2
+    assert selection["selected_count_excluding_canary"] == 1
+    assert selection["canary_selected_count"] == 1
+    assert selection["selection_rate_excluding_canary"] == pytest.approx(1 / 3)
+    assert selection["selection_rate_including_canary"] == pytest.approx(2 / 3)
+    lines = summary_lines(report)
+    assert any("rate excluding canary 0.333" in line for line in lines)
+    assert any("canary=1" in line for line in lines)
+
+
+def test_report_canary_caught_failure_is_reported_and_counted_as_tia_escape(tmp_path):
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [
+            {"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic"]},
+            {"nodeid": "tests/test_a.py::test_y", "sources": ["canary"]},
+        ],
+    }
+    report = _report_with_plan(tmp_path, plan)
+    shadow = report["shadow"]
+    assert shadow["planned_count"] == 1
+    assert shadow["canary_count"] == 1
+    assert shadow["selected_count"] == 2
+    assert shadow["escapes"] == ["tests/test_a.py::test_y"]
+    assert shadow["canary_caught"] == ["tests/test_a.py::test_y"]
+    assert shadow["canary_caught_count"] == 1
+    assert shadow["canary_selected"] == ["tests/test_a.py::test_y"]
+    assert shadow["escape_rate"] == 1.0
+    assert any("canary_caught=1" in line for line in summary_lines(report))
+
+
+def test_report_defensively_surfaces_canary_caught_not_in_escapes(tmp_path):
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [{"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic"]}],
+    }
+    shadow = {
+        "planned_count": 1,
+        "canary_count": 1,
+        "selected_count": 2,
+        "legacy_count": 3,
+        "ground_truth_failed_count": 2,
+        "escape_rate": 0.0,
+        "legacy_escape_rate": 0.0,
+        "escapes": [],
+        "canary_caught": ["tests/test_a.py::test_y"],
+        "legacy_escapes": [],
+    }
+    report = _report_with_plan(tmp_path, plan, shadow)
+    assert report["shadow"]["escapes"] == ["tests/test_a.py::test_y"]
+    assert report["shadow"]["escape_rate"] == 0.5
+
+
+def test_report_true_tia_escape_stays_separate_from_canary(tmp_path):
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [{"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic"]}],
+    }
+    shadow = {
+        "planned_count": 1,
+        "canary_count": 1,
+        "selected_count": 2,
+        "legacy_count": 3,
+        "ground_truth_failed_count": 2,
+        "escape_rate": 0.5,
+        "legacy_escape_rate": 0.0,
+        "escapes": ["tests/test_unknown.py::test_z"],
+        "canary_caught": [],
+        "canary_selected": ["tests/test_b.py::TestThing::test_z"],
+        "legacy_escapes": [],
+    }
+    report = _report_with_plan(tmp_path, plan, shadow)
+    assert report["shadow"]["escapes"] == ["tests/test_unknown.py::test_z"]
+    assert report["shadow"]["canary_caught"] == []
+    assert report["shadow"]["escape_rate"] == 0.5
+
+
+def test_selection_breakdown_accepts_legacy_plan_fixture_without_sources():
+    plan = {
+        "changed_files": [],
+        "selected": [{"nodeid": "tests/test_a.py::test_x"}],
+    }
+    selection = selection_breakdown(plan, SUMMARY)
+    assert selection["selected_count"] == 1
+    assert selection["canary_selected_count"] == 0
+    assert selection["selected_count_excluding_canary"] == 1
+
+
+def _selection_report(excluding, including, *, status="ok", known_count=3):
+    return {
+        "status": status,
+        "selection": {
+            "known_count": known_count,
+            "selection_rate_excluding_canary": excluding,
+            "selection_rate_including_canary": including,
+        },
+    }
+
+
+def test_median_selection_rate_excludes_and_includes_canary():
+    reports = [
+        _selection_report(0.2, 0.3),
+        _selection_report(0.4, 0.5),
+        _selection_report(0.6, 0.7),
+    ]
+    assert median_selection_rate(reports) == pytest.approx(0.4)
+    assert median_selection_rate(reports, include_canary=True) == pytest.approx(0.5)
+    assert median_selection_rate([]) is None
+    assert median_selection_rate([{"selection": None}]) is None
+
+
+def test_median_selection_rate_ignores_incomplete_error_and_empty_known_reports():
+    reports = [
+        _selection_report(0.2, 0.3),
+        _selection_report(0.4, 0.5),
+        _selection_report(0.0, 0.0, status="incomplete"),
+        _selection_report(0.0, 0.0, status="error"),
+        _selection_report(0.0, 0.0, known_count=0),
+    ]
+    assert median_selection_rate(reports) == pytest.approx(0.3)
+    assert median_selection_rate(reports, include_canary=True) == pytest.approx(0.4)
+
+
+def test_selection_breakdown_counts_mixed_sources_as_tia_and_excludes_outside_known():
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [
+            {"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic", "canary"]},
+            {"nodeid": "tests/test_a.py::test_y", "sources": ["canary"]},
+            {"nodeid": "tests/test_b.py::test_skip", "sources": ["dynamic"]},
+        ],
+    }
+    selection = selection_breakdown(plan, SUMMARY)
+    assert selection["known_count"] == 3
+    assert selection["selected_count"] == 2
+    assert selection["selected_count_excluding_canary"] == 1
+    assert selection["canary_selected_count"] == 1
+    assert selection["selected_outside_known_count"] == 1
+    assert selection["selection_rate_excluding_canary"] == pytest.approx(1 / 3)
+    assert selection["selection_rate_including_canary"] == pytest.approx(2 / 3)
+
+
+def test_report_legacy_shadow_payload_without_canary_fields_stays_compatible(tmp_path):
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [{"nodeid": "tests/test_a.py::test_x"}],
+    }
+    shadow = {
+        "planned_count": 1,
+        "legacy_count": 2,
+        "ground_truth_failed_count": 3,
+        "escape_rate": 0.0,
+        "legacy_escape_rate": 0.0,
+        "escapes": [],
+        "legacy_escapes": [],
+    }
+    report = _report_with_plan(tmp_path, plan, shadow)
+    assert report["shadow"]["planned_count"] == 1
+    assert report["shadow"]["canary_count"] == 0
+    assert report["shadow"]["selected_count"] == 1
+    assert report["shadow"]["canary_caught"] == []
+    assert report["shadow"]["canary_caught_count"] == 0
+    assert report["shadow"]["canary_selected"] == []
+    assert report["shadow"]["escape_rate"] == 0.0
+
+
+def test_report_defensive_canary_escape_without_positive_failure_count_uses_worst_case_rate(tmp_path):
+    plan = {"changed_files": ["src/foo.py"], "selected": []}
+    shadow = {
+        "planned_count": 0,
+        "legacy_count": 0,
+        "ground_truth_failed_count": 0,
+        "escape_rate": 0.9,
+        "legacy_escape_rate": 0.0,
+        "escapes": [],
+        "canary_caught": ["tests/test_a.py::test_y"],
+        "legacy_escapes": [],
+    }
+    report = _report_with_plan(tmp_path, plan, shadow)
+    assert report["shadow"]["escapes"] == ["tests/test_a.py::test_y"]
+    assert report["shadow"]["escape_rate"] == 1.0
+
+
+def test_selection_breakdown_deduplicates_selected_and_known_entries():
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [
+            {"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic"]},
+            {"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic"]},
+            {"nodeid": "tests/test_a.py::test_y", "sources": ["canary"]},
+            {"nodeid": "tests/test_a.py::test_y", "sources": ["dynamic"]},
+        ],
+    }
+    summary = dict(SUMMARY, terminal_nodeids=SUMMARY["terminal_nodeids"] + ["tests/test_a.py::test_x"])
+    selection = selection_breakdown(plan, summary)
+    assert selection["known_count"] == 3
+    assert selection["selected_count"] == 2
+    assert selection["selected_count_excluding_canary"] == 2
+    assert selection["canary_selected_count"] == 0
+    assert selection["selection_rate_excluding_canary"] == pytest.approx(2 / 3)
+
+
+def test_median_selection_rate_ignores_non_finite_and_out_of_range_rates():
+    reports = [
+        _selection_report(0.2, 0.3),
+        _selection_report(float("nan"), float("nan")),
+        _selection_report(1.5, -0.1),
+    ]
+    reports[1]["selection"]["selection_rate_excluding_canary"] = float("nan")
+    reports[2]["selection"]["selection_rate_excluding_canary"] = 1.5
+    assert median_selection_rate(reports) == pytest.approx(0.2)
+    assert median_selection_rate([_selection_report(1.2, 0.0)]) is None
 
 
 def _write_json(path, value):
