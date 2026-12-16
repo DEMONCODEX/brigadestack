@@ -464,13 +464,28 @@ fn save_ledger(dir: &Path, ledger: &CustodyLedger) -> Result<()> {
     ensure_dir(&keys_dir(dir))?;
     let body = serde_json::to_string_pretty(ledger)?;
     let path = ledger_path(dir);
-    // Ledger is not secret, but keep the same sync discipline as the Hub
-    // sidecar publish: write, sync, (rename on Unix via temp would be
-    // nicer; a direct synced write is the documented slice behaviour).
-    std::fs::write(&path, body)
-        .with_context(|| format!("writing custody ledger {}", path.display()))?;
-    if let Ok(f) = std::fs::File::open(&path) {
-        f.sync_all().ok();
+    // Atomic replace: write a synced temp file beside the ledger, then
+    // rename over it, so a crash or full disk leaves either the old or
+    // the new ledger, never a truncated file that blocks recovery.
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&temp)
+            .with_context(|| format!("creating temp custody ledger {}", temp.display()))?;
+        if let Err(e) = f.write_all(body.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e).with_context(|| format!("writing custody ledger {}", temp.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e).with_context(|| format!("replacing custody ledger {}", path.display()));
+    }
+    // The rename is durable once the directory entry is synced; Windows
+    // cannot open a directory this way and NTFS journals the rename.
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        d.sync_all().ok();
     }
     Ok(())
 }
@@ -598,7 +613,7 @@ pub fn enroll_principal(
     {
         bail!("principal {principal_id} already has a custody record (active or tombstoned)");
     }
-    let secret: [u8; 32] = match test_secret {
+    let mut secret: [u8; 32] = match test_secret {
         Some(s) => s,
         None => {
             let mut s = [0u8; 32];
@@ -633,7 +648,10 @@ pub fn enroll_principal(
     ensure_dir(custody_dir)?;
     ensure_dir(&keys_dir(custody_dir))?;
     let secret_file = secret_path(custody_dir, &key_id);
-    write_secret_file(&secret_file, &secret)?;
+    let key_existed = secret_file.exists();
+    let written = write_secret_file(&secret_file, &secret);
+    secret.fill(0);
+    written?;
     save_ledger(custody_dir, &new_ledger)?;
     match index.enroll_principal(&record, policy_digest) {
         Ok(published) => {
@@ -646,14 +664,19 @@ pub fn enroll_principal(
             Ok((record, published))
         }
         Err(e) => {
-            // Best-effort rollback so a refused enroll leaves no usable key.
-            #[cfg(windows)]
-            if secret_file.exists() {
-                let mut p = std::fs::metadata(&secret_file)?.permissions();
-                p.set_readonly(false);
-                let _ = std::fs::set_permissions(&secret_file, p);
+            // Best-effort rollback so a refused enroll leaves no usable
+            // key, but never delete a key file this call did not create
+            // (a pre-existing key may belong to another principal record
+            // or an orphaned file).
+            if !key_existed {
+                #[cfg(windows)]
+                if secret_file.exists() {
+                    let mut p = std::fs::metadata(&secret_file)?.permissions();
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(&secret_file, p);
+                }
+                let _ = std::fs::remove_file(&secret_file);
             }
-            let _ = std::fs::remove_file(&secret_file);
             let _ = save_ledger(custody_dir, &ledger);
             Err(e).context("enrolling principal in receipt store (custody rolled back)")
         }
@@ -786,17 +809,38 @@ pub fn resync_ledger_from_store(
             recomputed
         );
     }
-    let existing = load_ledger(custody_dir, worktree_root)?;
-    let ahead = existing.generation > policy.generation
-        || (existing.generation == policy.generation
-            && !existing.publication_digest.is_empty()
-            && existing.publication_digest != policy.publication_digest);
-    if ahead && !accept_rollback {
-        bail!(
-            "custody ledger generation {} is ahead of (or diverges from) receipt store generation {}; resync would roll back current policy. Pass accept_rollback only as a conscious principal decision",
-            existing.generation,
-            policy.generation
-        );
+    let existing = match load_ledger(custody_dir, worktree_root) {
+        Ok(ledger) => Some(ledger),
+        Err(e) => {
+            // A damaged/unparseable ledger must not block recovery, but
+            // rebuilding from the store without knowing what the ledger
+            // held is a rollback decision and needs the explicit flag.
+            if !accept_rollback {
+                bail!(
+                    "custody ledger is unreadable ({e}); pass accept_rollback to rebuild it from the receipt store"
+                );
+            }
+            // Keep the damaged file beside the new ledger for audit.
+            let path = ledger_path(custody_dir);
+            if path.exists() {
+                let _ = std::fs::rename(&path, path.with_extension("json.corrupt"));
+            }
+            None
+        }
+    };
+    if let Some(existing) = &existing {
+        let ahead = existing.generation > policy.generation
+            || (existing.generation == policy.generation
+                && !existing.publication_digest.is_empty()
+                && existing.publication_digest != policy.publication_digest)
+            || (existing.generation == 0 && policy.generation > 0);
+        if ahead && !accept_rollback {
+            bail!(
+                "custody ledger generation {} is ahead of (or diverges from) receipt store generation {}; resync would roll back current policy. Pass accept_rollback only as a conscious principal decision",
+                existing.generation,
+                policy.generation
+            );
+        }
     }
     let ledger = CustodyLedger {
         schema: CUSTODY_SCHEMA.to_string(),
@@ -856,9 +900,10 @@ pub fn load_signing_key(
         bail!("secret key file {} is missing", path.display());
     }
     check_secret_file_permissions(&path)?;
-    let bytes =
+    let mut bytes =
         std::fs::read(&path).with_context(|| format!("reading secret key {}", path.display()))?;
     if bytes.len() != 32 {
+        bytes.fill(0);
         bail!(
             "secret key file {} has {} bytes, expected 32",
             path.display(),
@@ -867,20 +912,24 @@ pub fn load_signing_key(
     }
     let mut secret = [0u8; 32];
     secret.copy_from_slice(&bytes);
+    bytes.fill(0);
     let signing = SigningKey::from_bytes(&secret);
     let derived_pub = hex_encode(&signing.verifying_key().to_bytes());
     if derived_pub != store_record.public_key_hex {
+        secret.fill(0);
         bail!(
             "secret key in {} does not match principal {principal_id} record (key mismatch); signing refused",
             path.display()
         );
     }
-    Ok(KeyMaterial {
+    let material = KeyMaterial {
         principal_id: principal_id.to_string(),
         key_id: store_record.key_id.clone(),
         public_key_hex: derived_pub,
         secret,
-    })
+    };
+    secret.fill(0);
+    Ok(material)
 }
 
 /// Canonical bytes that are signed. Every envelope field and the payload
@@ -1442,6 +1491,86 @@ mod tests {
         assert_eq!(
             ledger.generation, 1,
             "explicit accept_rollback performs the conscious rollback"
+        );
+    }
+
+    #[test]
+    fn resync_repairs_corrupt_or_missing_ledger_only_with_accept_rollback() {
+        let (_dir, idx, custody) = setup();
+        let att = PrincipalSideAttestation::attest("admin").unwrap();
+        enroll_principal(
+            &idx,
+            &custody,
+            None,
+            &att,
+            "verifier-a",
+            "pd",
+            1,
+            Some([19u8; 32]),
+        )
+        .unwrap();
+        // Corrupt the ledger: normal ops refuse, resync without the flag
+        // refuses, resync with the flag rebuilds and preserves the bad file.
+        std::fs::write(ledger_path(&custody), b"{ not json").unwrap();
+        assert!(sign_receipt(&idx, &custody, None, "verifier-a", &receipt("{}")).is_err());
+        assert!(resync_ledger_from_store(&idx, &custody, None, &att, false).is_err());
+        let repaired = resync_ledger_from_store(&idx, &custody, None, &att, true).unwrap();
+        assert_eq!(repaired.generation, 1);
+        assert_eq!(repaired.principals.len(), 1);
+        assert!(
+            ledger_path(&custody)
+                .with_extension("json.corrupt")
+                .exists()
+        );
+        // Now the repaired ledger signs again.
+        assert!(sign_receipt(&idx, &custody, None, "verifier-a", &receipt("{}")).is_ok());
+        // Removing the ledger while the store has a published policy is
+        // also a rollback decision and needs the explicit flag.
+        std::fs::remove_file(ledger_path(&custody)).unwrap();
+        assert!(resync_ledger_from_store(&idx, &custody, None, &att, false).is_err());
+        assert!(resync_ledger_from_store(&idx, &custody, None, &att, true).is_ok());
+    }
+
+    #[test]
+    fn failed_enroll_does_not_delete_a_preexisting_key() {
+        let (_dir, idx, custody) = setup();
+        let att = PrincipalSideAttestation::attest("admin").unwrap();
+        enroll_principal(
+            &idx,
+            &custody,
+            None,
+            &att,
+            "verifier-a",
+            "pd",
+            1,
+            Some([20u8; 32]),
+        )
+        .unwrap();
+        let rec = idx.principal_record("verifier-a").unwrap().unwrap();
+        let path = secret_path(&custody, &rec.key_id);
+        // Enrolling a second principal with the already-bound key refuses;
+        // the rollback must leave principal A's key file intact.
+        assert!(
+            enroll_principal(
+                &idx,
+                &custody,
+                None,
+                &att,
+                "verifier-b",
+                "pd",
+                2,
+                Some([20u8; 32])
+            )
+            .is_err()
+        );
+        assert!(
+            path.exists(),
+            "pre-existing key must not be deleted by rollback"
+        );
+        let signed = sign_receipt(&idx, &custody, None, "verifier-a", &receipt("{}")).unwrap();
+        assert_eq!(
+            verify_signed_receipt(&idx, Some(&custody), None, &signed).unwrap(),
+            VerificationStatus::Current
         );
     }
 

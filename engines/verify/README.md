@@ -346,9 +346,14 @@ crate exists to produce.
   its own records before trusting it, and refuses to roll the ledger
   back to an older generation unless `--accept-rollback` is passed
   explicitly, so a store restored to a pre-revocation snapshot cannot
-  resurrect a revoked verifier through the repair path by default.
+  resurrect a revoked verifier through the repair path by default. The
+  ledger is replaced atomically (temp file plus rename); resync also
+  requires `--accept-rollback` to rebuild a missing or unreadable
+  ledger (a damaged file is kept beside it as `custody.json.corrupt`).
   Worktree containment is checked against the resolved repository root
-  (walking up to `.git`), not the caller's cwd subtree. Existing receipt databases migrate additively on
+  (walking up to `.git`), not the caller's cwd subtree. `verify-receipt`
+  uses the default custody directory when present for the cross-store
+  check, and warns on stderr when only the receipt store is available. Existing receipt databases migrate additively on
   writable open (new `verifier_principals` table plus meta keys); old
   receipts stay readable and a pre-2B database reads as generation 0
   with no published policy.

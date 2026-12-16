@@ -848,11 +848,24 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&signed)?);
         }
         Command::VerifyReceipt(args) => {
-            // Custody cross-check only when --custody-dir is passed; a
-            // reader verifying against the receipt store alone still gets
-            // signature + active-record + generation checks (library API
-            // verify with custody=None).
-            let custody_dir = args.custody_dir.clone();
+            // Prefer explicit --custody-dir; otherwise consult the default
+            // custody directory when present so the cross-store restore
+            // check runs by default on hosts that have custody. When no
+            // custody exists, verify against the store alone and say so on
+            // stderr so a Current result is not mistaken for the full
+            // two-store guarantee.
+            let custody_dir = match &args.custody_dir {
+                Some(d) => Some(d.clone()),
+                None => match brigade_verify_engine::default_custody_dir() {
+                    Ok(default_dir) if default_dir.exists() => Some(default_dir),
+                    _ => {
+                        eprintln!(
+                            "brigade-verify verify-receipt: no custody directory available; verified against the receipt store alone (no cross-store rollback check)"
+                        );
+                        None
+                    }
+                },
+            };
             // Verification is a read: open strictly read-only so it can
             // never create, migrate, or mutate the store.
             let index = ReceiptIndex::open_read_only(&args.db)?;
