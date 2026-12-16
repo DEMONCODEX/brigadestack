@@ -8,10 +8,11 @@ Python hub, so it is the instant rollback.
 `brigade-hub` takes the port, starts the Python hub as its managed loopback
 upstream and keeps every flag `fleet serve` already has. This module:
 
-1. classifies the database schema without writing. Fresh and current-v51
-   databases are delegated to `brigade-hub`, whose Rust schema owner creates or
-   validates them; a newer `user_version` stops startup before anything binds.
-   Only legacy pre-v51 databases use the Python `init_db` migration fallback;
+1. classifies the database schema without schema or row writes. Fresh and
+   current-v51 databases are delegated to `brigade-hub`, whose Rust schema owner
+   creates or validates them; a newer or invalid `user_version` stops startup
+   before anything binds. Only legacy pre-v51 databases use the Python
+   `init_db` migration fallback;
 2. finds the `brigade-hub` binary that `brigade setup --component brigade-hub`
    installed (or one named with `--hub-binary` and `--hub-sha256`) and checks
    its SHA-256 against the recorded checksum before running it;
@@ -325,12 +326,15 @@ def only_loopback(net: Path = Path("/sys/class/net")) -> bool:
 
 
 def schema_state(db_path: Path) -> tuple[str, int]:
-    """Classify the hub database without modifying it.
+    """Classify the hub database without writing its schema or rows.
 
     Returns ``("fresh", 0)``, ``("current", 51)`` or ``("legacy", version)``.
-    A newer schema is refused here, before the hub binary starts. The
-    classifier only reads: fresh creation and current-v51 validation belong to
-    the Rust schema owner in brigade-hub.
+    A newer or invalid (negative) schema version is refused here, before the
+    hub binary starts. Opening a WAL database read-write in SQLite may
+    checkpoint or create its ``-wal``/``-shm`` sidecars (or recover a hot
+    journal), but this classifier never executes schema DDL, seed inserts, or
+    changes ``user_version``; fresh creation and current-v51 validation belong
+    to the Rust schema owner in brigade-hub.
     """
     from . import fleet_hub
 
@@ -349,6 +353,10 @@ def schema_state(db_path: Path) -> tuple[str, int]:
         if not isinstance(version, int) or version > fleet_hub.SCHEMA_VERSION:
             raise fleet_hub.FleetHubUnsupportedSchema(
                 f"fleet hub database {db_path} has schema version {version}; this brigade supports {fleet_hub.SCHEMA_VERSION}"
+            )
+        if version < 0:
+            raise fleet_hub.FleetHubUnsupportedSchema(
+                f"fleet hub database {db_path} has invalid schema version {version}"
             )
         if version == fleet_hub.SCHEMA_VERSION:
             return "current", version

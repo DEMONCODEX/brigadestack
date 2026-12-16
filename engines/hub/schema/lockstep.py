@@ -533,6 +533,18 @@ def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def timestamp_cell_count(conn: sqlite3.Connection) -> int:
+    """Count timestamp cells in the seeded rows a fresh init_db leaves behind."""
+    count = 0
+    tables = conn.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    for (table,) in tables:
+        for row in conn.execute(f"SELECT * FROM {_quoted(table)}").fetchall():
+            count += sum(1 for value in row if _is_timestamp(value))
+    return count
+
+
 def dump_seed_sql(conn: sqlite3.Connection) -> str:
     """The default rows Python's fresh init_db inserts, with SQLite `now` timestamps.
 
@@ -624,6 +636,14 @@ def fixtures(directory: Path) -> None:
         )
         assert checked_in_seed == dump_seed_sql(fresh), (
             "fresh-v51-seed.sql drifted from Python fresh init_db; run lockstep.py --capture-fresh"
+        )
+        # Rust's seed substitution replaces the token everywhere in the file.
+        # Lock its occurrences to the timestamp cells so a future captured seed
+        # containing the token inside a text literal fails capture/review
+        # instead of being silently rewritten by Rust bootstrap.
+        assert checked_in_seed.count(_NOW_SQL) == timestamp_cell_count(fresh), (
+            "fresh-v51-seed.sql timestamp token count differs from Python fresh timestamp cells; "
+            "a captured text literal may contain the substitutable token"
         )
         expected = snapshot(fresh)
         expected_objects = fresh.execute(object_sql).fetchall()

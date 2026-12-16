@@ -1606,7 +1606,7 @@ async fn start_and_serve(
             ),
             Ensured::Legacy(still) => {
                 return Err(format!(
-                    "legacy schema version {still} was not migrated to v51 by Python startup"
+                    "legacy schema version {still} was not migrated to v{supported} by Python startup"
                 ));
             }
         }

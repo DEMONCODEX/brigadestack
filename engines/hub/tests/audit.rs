@@ -39,6 +39,72 @@ fn native_audit_records_writes_locks_and_route() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn native_audit_records_fresh_schema_bootstrap_writes_and_route() {
+    let dir = std::env::temp_dir().join(format!("hub-audit-bootstrap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("configured.db");
+    Connection::open(&db).unwrap();
+    let route = dir.join("routed.db");
+    let log = dir.join("audit.jsonl");
+    std::fs::File::create(&log).unwrap();
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "bootstrap_audit_child"])
+            .env("HUB_AUDIT_FILE", &log)
+            .env("HUB_AUDIT_DB", &db)
+            .env("HUB_AUDIT_DB_ROUTE", &route)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(records.iter().any(|r| r["kind"] == "ready"));
+    assert!(records.iter().filter(|r| r["kind"] == "write").count() >= 3);
+    assert!(records.iter().any(|r| r["kind"] == "begin"));
+    let routed = Connection::open(&route).unwrap();
+    assert_eq!(
+        routed
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        brigade_hub::schema::supported_version()
+    );
+    assert!(
+        routed
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap()
+            > 0
+    );
+    let untouched = Connection::open(&db).unwrap();
+    assert_eq!(
+        untouched
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+#[ignore = "subprocess entry for native_audit_records_fresh_schema_bootstrap_writes_and_route"]
+fn bootstrap_audit_child() {
+    let db = std::env::var_os("HUB_AUDIT_DB").unwrap();
+    let outcome = brigade_hub::schema::ownership::ensure(std::path::Path::new(&db), None).unwrap();
+    assert_eq!(outcome, brigade_hub::schema::ownership::Ensured::Created);
+}
+
+#[test]
 #[ignore = "subprocess entry for native_audit_records_writes_locks_and_route"]
 fn audit_child() {
     let db = std::env::var_os("HUB_AUDIT_DB").unwrap();
