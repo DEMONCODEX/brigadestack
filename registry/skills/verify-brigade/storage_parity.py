@@ -85,7 +85,7 @@ SEALED_LIFETIME = 7 * DAY
 
 DEFAULT_HUB_CMD = (
     "{python} {launcher} --clock-file {clock_file} -- "
-    "fleet serve --host {host} --port {port} --db {db} --token-file {token_file}"
+    "fleet serve --engine python --host {host} --port {port} --db {db} --token-file {token_file}"
 )
 OPERATOR = "agent:parity-operator"
 AGENT = "agent:parity-agent"

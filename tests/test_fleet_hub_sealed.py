@@ -515,7 +515,7 @@ def test_cli_require_sealed_reaches_serve(monkeypatch):
 
     seen = {}
     monkeypatch.setattr(fleet_hub, "run", lambda **kwargs: seen.update(kwargs) or 0)
-    assert cli.main(["fleet", "serve", "--host", "127.0.0.1", "--require-sealed"]) == 0
+    assert cli.main(["fleet", "serve", "--engine", "python", "--host", "127.0.0.1", "--require-sealed"]) == 0
     assert seen["require_sealed"] is True
 
 

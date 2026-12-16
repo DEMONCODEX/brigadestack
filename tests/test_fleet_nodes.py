@@ -561,9 +561,9 @@ class TestNodesCli:
 
         captured: dict = {}
         monkeypatch.setattr(fleet_hub, "run", lambda **kw: captured.update(kw) or 0)
-        assert cli.main(["fleet", "serve", "--host", "100.64.0.1"]) == 0
+        assert cli.main(["fleet", "serve", "--engine", "python", "--host", "100.64.0.1"]) == 0
         assert captured["allow_admin_writes"] is False
-        assert cli.main(["fleet", "serve", "--host", "100.64.0.1", "--allow-admin-writes"]) == 0
+        assert cli.main(["fleet", "serve", "--engine", "python", "--host", "100.64.0.1", "--allow-admin-writes"]) == 0
         assert captured["allow_admin_writes"] is True
 
     def test_serve_banner_names_the_mode(self, tmp_path, monkeypatch, capsys):

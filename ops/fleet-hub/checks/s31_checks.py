@@ -1239,7 +1239,7 @@ def restore_drive_script(operator: str, floor: int) -> str:
     the claim recovery floor, so the drive expects new claims at floor + 1."""
     return (
         f"BRIGADE_FLEET_OPERATOR_RECIPIENT={operator} "
-        "brigade fleet serve --host 127.0.0.1 --port 3774 --db /data/fleet-hub.db --token-file /data/token & "
+        "brigade fleet serve --engine python --host 127.0.0.1 --port 3774 --db /data/fleet-hub.db --token-file /data/token & "
         "sleep 5; BRIGADE_HUB_CONTRACT_ADMIN_TOKEN=$(cat /data/token) "
         f"python {DRIVE}/control-brigade.py hub-contract --hub-url http://127.0.0.1:3774 "
         f"--operator-recipient {operator} --claim-floor {int(floor)}"
@@ -1753,7 +1753,7 @@ def check_commit(args: argparse.Namespace, result: Result) -> None:
     try:
         script = (
             "printf 'fake-bench-token\\n' > /tmp/token; "
-            "brigade fleet serve --host 127.0.0.1 --port 3774 --db /tmp/bench.db --token-file /tmp/token "
+            "brigade fleet serve --engine python --host 127.0.0.1 --port 3774 --db /tmp/bench.db --token-file /tmp/token "
             "--allow-admin-writes & sleep 4; "
             "BRIGADE_BENCH_TOKEN=fake-bench-token "
             f"python /bench/load.py --url http://127.0.0.1:3774 --output /tmp/out.json --target python "

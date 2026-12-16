@@ -330,6 +330,10 @@ impl Config {
             "brigade".into(),
             "fleet".into(),
             "serve".into(),
+            // The managed upstream is always the Python hub. Without an explicit
+            // engine the CLI default (`auto`) would pick this Rust binary again.
+            "--engine".into(),
+            "python".into(),
             "--host".into(),
             Ipv4Addr::LOCALHOST.to_string(),
             "--port".into(),
@@ -2466,6 +2470,30 @@ mod tests {
         ] {
             assert!(args.iter().any(|a| a == flag));
         }
+    }
+    #[test]
+    fn managed_upstream_always_selects_python() {
+        // Default `fleet serve` is `--engine auto`; the managed upstream must
+        // pin Python explicitly or it would resolve back to this Rust hub.
+        let mut c =
+            Config::try_parse_from(["hub", "--host", "localhost", "--db", "fake.db"]).unwrap();
+        let args = c.python_args(1234);
+        let serve = args.iter().position(|a| a == "serve").unwrap();
+        assert_eq!(&args[serve + 1..serve + 3], ["--engine", "python"]);
+        assert!(!args.iter().any(|a| a == "auto" || a == "rust"));
+        assert!(
+            managed_args(&c)
+                .windows(2)
+                .any(|w| w == ["--engine", "python"])
+        );
+        c.test_clock_file = Some("clock.json".into());
+        let args = managed_args(&c);
+        let separator = args.iter().position(|a| a == "--").unwrap();
+        assert!(
+            args[separator..]
+                .windows(2)
+                .any(|w| w == ["--engine", "python"])
+        );
     }
     #[tokio::test]
     async fn proxy_preserves_error_bytes_and_authorization() {

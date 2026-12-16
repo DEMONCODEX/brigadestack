@@ -1,0 +1,1 @@
+- `brigade fleet serve` now defaults to `--engine auto`: on Linux it runs the Rust hub, `brigade-hub`, when a verified binary is installed or `BRIGADE_HUB_BINARY` names one with its checksum, and otherwise serves with the Python hub, logging which engine it chose. `--engine python` forces the Python hub and `--engine rust` still fails closed without the binary.

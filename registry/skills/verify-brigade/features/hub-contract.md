@@ -126,7 +126,7 @@ No `--target` is needed. Without one the helper makes a fresh directory under
 What the default run does:
 
 1. Writes a throwaway admin token, picks a free loopback port, and starts
-   `{brigade} fleet serve --host {host} --port {port} --db {db} --token-file {token_file}`
+   `{brigade} fleet serve --engine python --host {host} --port {port} --db {db} --token-file {token_file}`
    with every `BRIGADE_*` variable dropped and `HOME` pointed at the fake home,
    so the hub cannot read an operator token or config.
 2. Polls `GET /health` until the hub answers (`--startup-timeout`, default 30s).
@@ -319,8 +319,9 @@ digest change and all four controls writing. Each of the seven mutation kinds
 
 ## Gotchas
 
-- **Serve flags the drive leaves alone.** It launches `fleet serve` with only
-  `--host`, `--port`, `--db`, and `--token-file`. It does not exercise
+- **Serve flags the drive leaves alone.** It launches
+  `fleet serve --engine python` (the Python contract drive, pinned to
+  Python) with only `--host`, `--port`, `--db`, and `--token-file`. It does not exercise
   `--deck-config`, `--trust-forwarded-proto`, or `--trust-tailscale-identity`,
   which change deck and proxy-auth behavior outside the wire contract.
 - **The drive needs default hub flags.** `--allow-admin-writes` turns the
