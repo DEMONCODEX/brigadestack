@@ -77,12 +77,8 @@ pub fn open(path: &Path, flags: OpenFlags) -> Result<Connection, String> {
     open_with_vfs(path, flags, None)
 }
 
-pub(crate) fn open_with_vfs(
-    path: &Path,
-    flags: OpenFlags,
-    vfs: Option<&str>,
-) -> Result<Connection, String> {
-    let routed = match (
+pub(crate) fn routed(path: &Path) -> std::path::PathBuf {
+    match (
         std::env::var_os("HUB_AUDIT_DB"),
         std::env::var_os("HUB_AUDIT_DB_ROUTE"),
     ) {
@@ -94,7 +90,22 @@ pub(crate) fn open_with_vfs(
             std::path::PathBuf::from(route)
         }
         _ => path.to_path_buf(),
-    };
+    }
+}
+
+/// Startup schema-owner connection. It follows the audit database route so
+/// schema readiness never opens the configured path, but it is not a request
+/// connection: DDL is setup, not a write under the read-only request audit.
+pub fn open_bootstrap(path: &Path, flags: OpenFlags) -> Result<Connection, String> {
+    Connection::open_with_flags(routed(path), flags).map_err(|e| e.to_string())
+}
+
+pub(crate) fn open_with_vfs(
+    path: &Path,
+    flags: OpenFlags,
+    vfs: Option<&str>,
+) -> Result<Connection, String> {
+    let routed = routed(path);
     let c = match vfs {
         Some(vfs) => Connection::open_with_flags_and_vfs(routed, flags, vfs),
         None => Connection::open_with_flags(routed, flags),

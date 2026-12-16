@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+import re
 import runpy
 import sqlite3
 from pathlib import Path
@@ -15,6 +17,89 @@ LOCKSTEP = Path(__file__).resolve().parents[1] / "engines/hub/schema/lockstep.py
 
 def test_fresh_and_migrated_hub_schema_lockstep(tmp_path: Path) -> None:
     runpy.run_path(str(LOCKSTEP))["fixtures"](tmp_path)
+
+
+def test_fresh_v51_sql_is_accepted_by_python_init_db_without_ddl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fresh_sql = (LOCKSTEP.parent / "fresh-v51.sql").read_text(encoding="utf-8")
+    fresh_seed = (LOCKSTEP.parent / "fresh-v51-seed.sql").read_text(encoding="utf-8")
+    path = tmp_path / "hub.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(fresh_sql + "\n" + fresh_seed)
+        conn.execute(f"PRAGMA user_version={fleet_hub.SCHEMA_VERSION}")
+        conn.commit()
+        before_schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+        before_objects = conn.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+        ).fetchall()
+        before_data = {
+            table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+            for table in (
+                "fleet_policy_meta",
+                "fleet_policy_revisions",
+                "fleet_quota_meta",
+                "model_consumer_defaults",
+                "model_roster_meta",
+                "retired_models",
+                "work_schema_meta",
+            )
+        }
+        assert before_data == {
+            "fleet_policy_meta": 1,
+            "fleet_policy_revisions": 1,
+            "fleet_quota_meta": 1,
+            "model_consumer_defaults": 2,
+            "model_roster_meta": 1,
+            "retired_models": 2,
+            "work_schema_meta": 1,
+        }
+
+    statements: list[str] = []
+    real_connect = fleet_hub.sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fleet_hub.sqlite3, "connect", traced_connect)
+        with closing(fleet_hub.init_db(path)):
+            pass
+    writes = [
+        statement
+        for statement in statements
+        if re.match(r"\s*(CREATE|ALTER|DROP|BEGIN|INSERT|UPDATE|DELETE|PRAGMA\s+journal_mode)\b", statement, re.I)
+    ]
+    assert writes == []
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
+        assert conn.execute("PRAGMA schema_version").fetchone()[0] == before_schema
+        assert (
+            conn.execute(
+                "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).fetchall()
+            == before_objects
+        )
+        after_data = {table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in before_data}
+        assert after_data == before_data
+
+
+def test_fresh_seed_timestamps_use_the_substitutable_now_token() -> None:
+    # Rust fresh seeding replaces this exact SQLite expression with its own
+    # clock's isoformat timestamp, so a --test-clock-file stamps the seeded
+    # rows as Python's init_db would under hub_clock.py. A fractional-second
+    # (%f) form here would stamp wall-clock time instead and break storage
+    # parity for a Rust-created database.
+    lockstep = runpy.run_path(str(LOCKSTEP))
+    seed = (LOCKSTEP.parent / "fresh-v51-seed.sql").read_text(encoding="utf-8")
+    token = lockstep["_NOW_SQL"]
+    assert "%f" not in token
+    assert seed.count(token) == 8
+    assert "INSERT INTO" in seed
 
 
 def test_python_schema_bump_requires_rust_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

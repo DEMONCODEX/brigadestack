@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod ownership;
 // Python owns DDL during rollback. This module only inspects structure.
 use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use serde_json::{Value, json};

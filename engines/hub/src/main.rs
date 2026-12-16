@@ -1561,9 +1561,56 @@ async fn start_and_serve(
     database: String,
     child: &mut Option<Child>,
 ) -> Result<(), String> {
+    let path = std::path::PathBuf::from(&database);
+    use brigade_hub::schema::ownership::{Ensured, ensure};
+    let supported = brigade_hub::schema::supported_version();
+    // Native families read the acceptance clock. Under the read-only audit the
+    // managed child takes its clock from `HUB_AUDIT_CLOCK`, so they read it too.
+    // Fresh schema seeding must stamp from the same clock, before the upstream
+    // (and its Python `init_db` seeding under `hub_clock.py`) ever runs.
+    let native_clock = config.test_clock_file.clone().or_else(|| {
+        brigade_hub::schema::audit::enabled()
+            .then(|| std::env::var("HUB_AUDIT_CLOCK").ok())
+            .flatten()
+    });
+    let initial_schema =
+        ensure(&path, native_clock.as_deref()).map_err(|e| format!("fleet hub schema: {e}"))?;
+    match initial_schema {
+        Ensured::Created => eprintln!(
+            "schema ready: Rust created fresh v{supported} schema in {}",
+            path.display()
+        ),
+        Ensured::Current => eprintln!(
+            "schema ready: Rust validated current v{supported} schema in {}",
+            path.display()
+        ),
+        Ensured::Legacy(version) => eprintln!(
+            "schema fallback: database {} has legacy schema version {version}; Python migrations will run",
+            path.display()
+        ),
+    }
     let upstream = signals
         .before(upstream(config, &client, key, child))
         .await?;
+    if let Ensured::Legacy(version) = initial_schema {
+        match ensure(&path, native_clock.as_deref())
+            .map_err(|e| format!("fleet hub schema: {e}"))?
+        {
+            Ensured::Current => eprintln!(
+                "schema ready: Rust validated migrated v{supported} schema in {} (from legacy {version})",
+                path.display()
+            ),
+            Ensured::Created => eprintln!(
+                "schema ready: Rust created fresh v{supported} schema in {} after upstream startup",
+                path.display()
+            ),
+            Ensured::Legacy(still) => {
+                return Err(format!(
+                    "legacy schema version {still} was not migrated to v51 by Python startup"
+                ));
+            }
+        }
+    }
     let port = u16::try_from(config.port).map_err(|_| "port must be 0-65535")?;
     let address = tokio::net::lookup_host((config.host.as_str(), port))
         .await
@@ -1583,15 +1630,7 @@ async fn start_and_serve(
         "listening on {}",
         listener.local_addr().map_err(|e| e.to_string())?
     );
-    let path = std::path::PathBuf::from(&database);
     let modes = brigade_hub::modes::Modes::parse(&config.route_mode)?;
-    // Native families read the acceptance clock. Under the read-only audit the
-    // managed child takes its clock from `HUB_AUDIT_CLOCK`, so they read it too.
-    let native_clock = config.test_clock_file.clone().or_else(|| {
-        brigade_hub::schema::audit::enabled()
-            .then(|| std::env::var("HUB_AUDIT_CLOCK").ok())
-            .flatten()
-    });
     let admin = std::env::var("BRIGADE_FLEET_TOKEN")
         .ok()
         .filter(|v| !v.trim().is_empty())
