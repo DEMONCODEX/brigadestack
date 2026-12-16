@@ -33,6 +33,7 @@ impl Modes {
                     | "messages"
                     | "memory"
                     | "policy"
+                    | "work"
             );
             // Only health has a shadow comparator and housekeeping audit so far.
             let shadow = family == "health";
@@ -46,6 +47,7 @@ impl Modes {
                     | "messages"
                     | "memory"
                     | "policy"
+                    | "work"
                     | "cold"
                     | "browser"
             ) {
@@ -102,6 +104,7 @@ pub fn family(method: &str, path: &str, action: &str) -> &'static str {
             "policy"
         }
         (_, "/memory") => "memory",
+        (_, path) if path == "/work" || path.starts_with("/work/") => "work",
         _ if path == "/"
             || [
                 "/deck",
@@ -268,6 +271,7 @@ route_labels! {
         (Some("items"), Some(_), Some("prepared-handoff"), None, None) => "/work/items/:id/prepared-handoff",
         (Some("items"), Some(_), Some("transitions"), None, None) => "/work/items/:id/transitions",
         (Some("queue"), Some("burn"), None, None, None) => "/work/queue/burn",
+        (Some("queue"), Some("ready"), None, None, None) => "/work/queue/ready",
     }
     otherwise => OTHER_ROUTE
 }
@@ -449,6 +453,28 @@ mod tests {
         assert_eq!(family("GET", "/policyx", ""), "cold");
     }
     #[test]
+    fn work_is_opt_in_native_and_proxy_by_default() {
+        assert_eq!(Modes::default().get("work"), Mode::Proxy);
+        let native = Modes::parse(&["work=native".into()]).unwrap();
+        assert_eq!(native.get("work"), Mode::Native);
+        let proxy = Modes::parse(&["work=proxy".into()]).unwrap();
+        assert_eq!(proxy.get("work"), Mode::Proxy);
+        assert!(Modes::parse(&["work=shadow".into()]).is_err());
+        for (method, path) in [
+            ("GET", "/work"),
+            ("GET", "/work/items"),
+            ("GET", "/work/queue/ready"),
+            ("POST", "/work/items"),
+            ("PATCH", "/work/items/x"),
+            ("DELETE", "/work/items/x/links/y"),
+        ] {
+            assert_eq!(family(method, path, ""), "work", "{method} {path}");
+        }
+        assert_eq!(family("GET", "/workx", ""), "cold");
+        assert_eq!(family("GET", "/deck/work", ""), "browser");
+        assert_eq!(route_label("/work/queue/ready"), "/work/queue/ready");
+    }
+    #[test]
     fn proven_families_default_native_and_the_rest_proxy() {
         for family in [
             "health",
@@ -460,7 +486,7 @@ mod tests {
         ] {
             assert_eq!(Modes::default().get(family), Mode::Native, "{family}");
         }
-        for family in ["cold", "browser", "policy"] {
+        for family in ["cold", "browser", "policy", "work"] {
             assert_eq!(Modes::default().get(family), Mode::Proxy, "{family}");
         }
         // Memory has no default of its own: `get()` falls back to proxy, and

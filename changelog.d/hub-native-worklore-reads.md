@@ -1,0 +1,2 @@
+- Add the opt-in `work` route family (`--route-mode work=native`) serving native Rust Worklore GET reads for items, item detail/events, fleet events, campaigns, campaign detail, burn queue and claimable ready queue with Python-exact bytes, feature gate, auth, query validation, cursors and caller-node scoping.
+- Keep the default on the Python upstream and proxy every Worklore mutation, import, edge write and unported item subroute before any write; update hub docs and request-log route labels for `/work/queue/ready`.

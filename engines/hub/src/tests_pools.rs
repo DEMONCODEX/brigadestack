@@ -444,7 +444,7 @@ async fn request_log_labels_proxied_route_templates() {
             "browser",
             "/deck/actions/:id",
         ),
-        ("///work//items", "cold", "/work/items"),
+        ("///work//items", "work", "/work/items"),
         ("//unknown", "cold", "other"),
         ("//", "browser", "/"),
         (
@@ -452,7 +452,7 @@ async fn request_log_labels_proxied_route_templates() {
             "browser",
             "/deck/observed/:group",
         ),
-        ("/work/campaigns/fixture-id", "cold", "/work/campaigns/:key"),
+        ("/work/campaigns/fixture-id", "work", "/work/campaigns/:key"),
     ] {
         let (line, text) = log_request(&app, "GET", path, family).await;
         assert_eq!(line["method"], "GET", "{path}");
@@ -468,7 +468,7 @@ async fn request_log_replaces_ids_with_placeholders() {
         &app,
         "DELETE",
         "/work/items/fixture-item/links/fixture-link",
-        "cold",
+        "work",
     )
     .await;
     assert_eq!(line["method"], "DELETE");
@@ -484,7 +484,7 @@ async fn request_log_masks_unknown_path_and_method() {
         &app,
         "FIXTURE-METHOD",
         "/work/items/fixture-item/fixture-unknown",
-        "cold",
+        "work",
     )
     .await;
     assert_eq!(line["method"], "other");
