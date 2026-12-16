@@ -1,4 +1,4 @@
-//! Brigade Verify Engine, Phase 1A-1E.
+//! Brigade Verify Engine, Phase 1A-1E and the Phase 2A hermetic substrate.
 //!
 //! Shadow-mode only: this crate computes an incremental test plan from the
 //! union of dynamic coverage edges, static code-graph edges, explicit path
@@ -10,14 +10,22 @@
 //! and `docs/proposals/verify-engine-architecture.md` section 6, Phase 1.
 
 pub mod evaluate;
+pub mod hermetic;
 pub mod planner;
 pub mod protocol;
 pub mod receipt_index;
 pub mod server;
+pub mod sha256;
 pub mod shadow;
 pub mod snapshot;
 
 pub use evaluate::{Verdict, VerdictKind, evaluate};
+pub use hermetic::{
+    BaseResolution, BaseSourceKind, ControlFileRecord, ControlSource, CustodyClass, EnvSpec,
+    HermeticManifest, ManifestFile, ManifestLink, MaterializeOptions, PathPin, ScrubbedEnv,
+    SkippedEntry, SnapshotSource, build_scrubbed_env, materialize, process_env, resolve_base,
+    resolve_base_with_probe, seal_readonly, unseal_writable, validate_refspec, validate_repo_path,
+};
 pub use planner::{
     Edge, OwnershipRule, Plan, PlanInput, Selection, SelectionSource, normalize_path, plan,
 };
@@ -27,5 +35,6 @@ pub use protocol::{
 };
 pub use receipt_index::{Receipt, ReceiptIndex};
 pub use server::{ServeConfig, Transport, call, serve};
+pub use sha256::sha256_hex;
 pub use shadow::{ShadowReport, compare};
 pub use snapshot::{Snapshot, scan as scan_snapshot};

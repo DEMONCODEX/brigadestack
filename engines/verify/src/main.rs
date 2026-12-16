@@ -1,4 +1,4 @@
-//! `brigade-verify` CLI (Phase 1A-1E, shadow mode).
+//! `brigade-verify` CLI (Phase 1A-1E, Phase 2A hermetic substrate, shadow mode).
 //!
 //! Subcommands:
 //! - `plan`: print the incremental plan (dynamic + static + ownership union).
@@ -15,6 +15,11 @@
 //!   snapshot and answering plan/evaluate/status/receipt queries over
 //!   loopback TCP or stdio (newline-delimited JSON).
 //! - `call`: send one request to a running daemon and print its reply.
+//! - `snapshot`: materialize a hermetic read-only snapshot (tree plus
+//!   base-pinned control directory) and print its manifest (Phase 2A,
+//!   shadow/opt-in; executes nothing).
+//! - `scrubbed-env`: print the allowlist environment a hermetic runner
+//!   would use, with its deterministic fingerprint (Phase 2A).
 //!
 //! This binary never runs tests. Its evaluate verdict is computed in
 //! shadow mode and not obeyed: legacy selectors keep deciding until the
@@ -71,6 +76,70 @@ enum Command {
     Serve(ServeArgs),
     /// Send one JSON request to a running daemon and print its reply.
     Call(CallArgs),
+    /// Materialize a hermetic snapshot (Phase 2A, shadow mode): subject
+    /// tree read-only under <out>/tree, base-pinned policy and check
+    /// definitions read-only under <out>/control, manifest JSON printed
+    /// and written to <out>/manifest.json. Executes nothing.
+    /// Without --commit the working tree is snapshotted (dirty trees
+    /// included, recorded as tree_kind snapshot); with --commit the
+    /// committed tree is used. Custody is downgraded and recorded when
+    /// no merge base resolves (fallback: fetched default tip, HEAD,
+    /// worktree).
+    Snapshot(SnapshotArgs),
+    /// Print the scrubbed allowlist environment (Phase 2A): fixed keys
+    /// only, caller variables such as PYTEST_ADDOPTS and PYTHONPATH
+    /// never included, with a deterministic fingerprint for receipts.
+    ScrubbedEnv(ScrubbedEnvArgs),
+}
+
+#[derive(Debug, Args)]
+struct SnapshotArgs {
+    /// Workspace tree to snapshot.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Output directory (must be absent or empty).
+    #[arg(long)]
+    out: PathBuf,
+    /// Subject commit or tree-ish. Omit to snapshot the working tree.
+    #[arg(long)]
+    commit: Option<String>,
+    /// Default-branch reference for the merge base, e.g.
+    /// refs/remotes/origin/main. Omit for origin HEAD/main/master.
+    #[arg(long)]
+    default_ref: Option<String>,
+    /// Repo-relative control file pinned from the base. Repeatable.
+    /// Default: verify/required-check.json.
+    #[arg(long = "control-file")]
+    control_files: Vec<String>,
+    /// Interpreter whose bytes are pinned by hash in the manifest.
+    #[arg(long)]
+    interpreter: Option<PathBuf>,
+    /// PATH allowlist entry (directory or file). Repeatable. Omit for
+    /// platform system directories.
+    #[arg(long = "path-entry")]
+    path_entries: Vec<PathBuf>,
+    /// PYTHONHASHSEED value (default 0).
+    #[arg(long)]
+    pythonhashseed: Option<String>,
+    /// Scratch directory used as HOME/USERPROFILE and TEMP/TMP.
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ScrubbedEnvArgs {
+    /// Interpreter whose bytes are pinned by hash.
+    #[arg(long)]
+    interpreter: Option<PathBuf>,
+    /// PATH allowlist entry. Repeatable.
+    #[arg(long = "path-entry")]
+    path_entries: Vec<PathBuf>,
+    /// PYTHONHASHSEED value (default 0).
+    #[arg(long)]
+    pythonhashseed: Option<String>,
+    /// Scratch directory used as HOME/USERPROFILE and TEMP/TMP.
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -457,6 +526,35 @@ fn main() -> Result<()> {
                 idle_timeout_secs: args.idle_timeout_secs,
                 transport,
             })?;
+        }
+        Command::Snapshot(args) => {
+            let mut opts =
+                brigade_verify_engine::MaterializeOptions::new(args.root.clone(), args.out.clone());
+            opts.commit = args.commit.clone();
+            opts.default_ref = args.default_ref.clone();
+            opts.control_files = args.control_files.clone();
+            opts.env_spec = brigade_verify_engine::EnvSpec {
+                interpreter: args.interpreter.clone(),
+                path_entries: args.path_entries.clone(),
+                pythonhashseed: args.pythonhashseed.clone(),
+                scratch_dir: args.scratch_dir.clone(),
+                source_date_epoch: None,
+            };
+            let manifest = brigade_verify_engine::materialize(&opts)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        Command::ScrubbedEnv(args) => {
+            let env = brigade_verify_engine::build_scrubbed_env(
+                &brigade_verify_engine::EnvSpec {
+                    interpreter: args.interpreter.clone(),
+                    path_entries: args.path_entries.clone(),
+                    pythonhashseed: args.pythonhashseed.clone(),
+                    scratch_dir: args.scratch_dir.clone(),
+                    source_date_epoch: None,
+                },
+                &brigade_verify_engine::process_env(),
+            );
+            println!("{}", serde_json::to_string_pretty(&env)?);
         }
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {

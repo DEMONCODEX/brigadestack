@@ -1,18 +1,22 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1E of epic #3569: a shadow-mode incremental test planner, SQLite
+Phase 1A-1E and Phase 2A of epic #3569: a shadow-mode incremental test planner, SQLite
 receipt index, structured per-nodeid JSONL protocol ingestion, shared
 shadow verdict core in Rust, the Python pytest plugin that emits the
-protocol with dynamic `touched`/`covered` edges, and the `brigade-verify serve`
-daemon holding a stat-cached snapshot, alongside `engines/hub/` and
+protocol with dynamic `touched`/`covered` edges, the `brigade-verify serve`
+daemon holding a stat-cached snapshot, and the hermetic snapshot
+substrate (read-only snapshot materialization, base-pinned control
+directory, scrubbed environment), alongside `engines/hub/` and
 `engines/code-graph/`. Design source:
-`docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.3, 3.4,
-and the Phase 1 gate in section 6).
+`docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
+the threat model in section 4, and the Phase 1/2 gates in section 6).
 
 ## Status: shadow mode only
 
 This crate computes plans, ingests runner events into dynamic edges, and
-evaluates evidence against a plan in shadow. It does not run tests and
+evaluates evidence against a plan in shadow. Phase 2A adds hermetic
+snapshot materialization and a scrubbed-environment builder, still
+without executing checks. It does not run tests and
 does not replace any legacy selector. The Python gate keeps deciding until
 the RFC Phase 1/2 exit gates pass on measured data. Retiring the five
 legacy selectors is later work, gated on the escape-rate measurements this
@@ -212,6 +216,85 @@ crate exists to produce.
   plan, evaluate, receipt reads, the `call` client, clean shutdown,
   and idle-timeout exit) on both Windows and Linux.
 
+## What Phase 2A adds
+
+- **Hermetic snapshot materialization** (`src/hermetic.rs`):
+  `brigade-verify snapshot` builds `<out>/tree/` (read-only subject
+  snapshot), `<out>/control/` (read-only policy and check definitions),
+  and `<out>/manifest.json`. Without `--commit`, the subject snapshot
+  comes from the stat-cached working-tree scan, dirty files included
+  and recorded as `tree_kind: snapshot`; with `--commit <tree-ish>` it
+  comes from the committed tree (`git ls-tree -l` sizes gate every
+  read, then blobs stream through one `git cat-file --batch` process
+  fed by a writer thread so large trees cannot deadlock on pipe
+  buffers). The manifest records the snapshot SHA-256 digest over
+  canonical lines for every materialized file, link, skipped entry,
+  and control record, every skipped entry with its reason, and the
+  scrubbed environment with its fingerprint. Paths are validated
+  repo-relative (no escapes, Windows reserved or trailing-dot/space
+  segments, or case-insensitive collisions); in-tree symlinks are
+  materialized only when their target stays inside the snapshot
+  (lexically, then by canonicalization after all entries land),
+  escaping links, gitlinks, and files over 64 MiB are recorded in
+  `skipped`, and both trees plus `manifest.json` are sealed read-only.
+  Sealing protects file contents on both platforms and denies
+  directory writes on Unix; on Windows the readonly directory
+  attribute does not stop entry creation inside a directory, so
+  directory membership there rests on engine custody of the output
+  root (which must sit outside the subject root). Sealing is a
+  cooperative boundary on a single-user host: the owner can always
+  chmod, which is exactly the RFC section 4 residual risk Phase 2B
+  custody exists to close.
+- **Base-pinned control directory**: control files (default
+  `verify/required-check.json`, more via repeatable `--control-file`)
+  are read from the resolved base - merge base with the fetched
+  default branch (`refs/remotes/origin/HEAD`, then `origin/main`, then
+  `origin/master`, or `--default-ref`, which must itself be a
+  remote-tracking ref so a local ref cannot manufacture base custody
+  over subject content) - and written under `control/`
+  with their SHA-256 (matching the Python gate's `declaration_sha256`
+  rule). Copies inside `tree/` are subject files and are never
+  consulted for policy or executed as definitions. When no merge base
+  resolves (shallow clones, orphan branches), the fallback chain is
+  fetched default-branch tip, then local `HEAD`, then the working
+  tree, advancing when the primary control file is absent at a
+  candidate exactly as the Python gate does; the source is recorded
+  as `fallback_source` and the manifest's `custody_class` is
+  downgraded (`base_pinned`, `fallback_default_branch_tip`,
+  `fallback_head`, `fallback_worktree`, `none`) instead of silently
+  counting the same. A repository with no remote resolves to its own
+  HEAD (`fallback_source: no_remote`) at `fallback_head` custody.
+- **Scrubbed execution environment** (`build_scrubbed_env` /
+  `brigade-verify scrubbed-env`): an explicit allowlist replaces
+  caller-environment inheritance, so `PYTEST_ADDOPTS`,
+  `PYTEST_PLUGINS`, and `PYTHONPATH` cannot leak into a verdict. The
+  fixed keys are `PATH` (only `--path-entry` directories, or platform
+  system dirs), `LANG`/`LC_ALL=C.UTF-8`, `TZ=UTC`, `PYTHONHASHSEED`
+  (default `0`), `PYTHONNOUSERSITE=1`, and
+  `PYTHONDONTWRITEBYTECODE=1`, plus `SystemRoot` on Windows and the
+  scratch directory as `HOME` (Unix) or `USERPROFILE` (Windows) and
+  `TEMP`/`TMP`/`TMPDIR` when `--scratch-dir` is given. There is no
+  API to add arbitrary variables. The interpreter (`--interpreter`)
+  is pinned by SHA-256 of its resolved bytes (symlinks followed, so
+  `python3 -> python3.12` still pins content) and each PATH directory
+  by SHA-256 of its sorted immediate entry names; the combined
+  fingerprint is deterministic and recorded
+  in the manifest for receipt metadata. `ScrubbedEnv::apply` clears a
+  child `Command`'s environment and sets exactly the allowlist: that
+  is the runner-ready boundary later Phase 2 slices call. Phase 2A
+  executes nothing.
+- **Coverage**: Rust unit tests (custody ordering, hostile path
+  validation, env scrubbing, symlink-aware pins, SHA-256 vectors in
+  `src/sha256.rs`) plus `engines/verify/tests/phase2a.rs` over real
+  git histories on Windows and Linux (base-pinned control vs hostile
+  subject copy, read-only seal and platform directory guarantee,
+  merge-base-missing fallback advancing tip to HEAD to worktree,
+  `--default-ref` custody manufacture refusal, subdirectory roots,
+  gitlinks, oversized blobs, an 800-file batch regression, executable
+  control mode, committed symlinks, dirty working-tree snapshot,
+  no-remote resolution, traversal rejection, CLI determinism, and a
+  sentinel-labelled child-process environment).
+
 ## CLI
 
 ```text
@@ -257,6 +340,19 @@ brigade-verify serve --transport stdio --root .
 
 brigade-verify call --addr 127.0.0.1:51234 --request-json '{"op":"status"}'
 brigade-verify call --addr 127.0.0.1:51234 --request-json '{"op":"shutdown"}'
+
+brigade-verify snapshot --root . --out /tmp/verify-snap --commit HEAD \
+  --control-file verify/required-check.json \
+  --interpreter /usr/bin/python3 --path-entry /usr/bin
+  # prints the manifest; tree/ and control/ are sealed read-only and
+  # <out>/manifest.json records digests, custody, and the env fingerprint
+
+brigade-verify snapshot --root . --out /tmp/verify-snap
+  # omit --commit to snapshot the working tree (tree_kind: snapshot)
+
+brigade-verify scrubbed-env --path-entry /usr/bin --pythonhashseed 0
+  # prints {vars, digest, interpreter_pin, path_pins}; caller variables
+  # such as PYTEST_ADDOPTS and PYTHONPATH are never included
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
@@ -287,7 +383,10 @@ absolute by normalization and will not match repo-relative edges.
   on non-indeterminate cases, every disagreement triaged on the epic),
   then 14 consecutive days for the Phase 2 escape-rate gate. Legacy
   selectors keep deciding until those gates pass.
-- Hermetic snapshot execution and Verifier Principal signing (RFC Phase 2).
+- Verifier Principal signing and the TIA cutover (RFC Phase 2, later
+  slices). Phase 2A ships the hermetic snapshot substrate, env
+  scrubbing, and custody recording in shadow/opt-in mode only; it
+  executes no checks and retires no selector.
 - Per-nodeid CAS result cache and changed-line/mutation/quarantine signals
   (RFC Phase 3).
 - Retiring the five legacy selectors after the escape-rate gate passes
