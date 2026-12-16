@@ -47,7 +47,8 @@ fn native_audit_records_fresh_schema_bootstrap_writes_and_route() {
     Connection::open(&db).unwrap();
     let route = dir.join("routed.db");
     let log = dir.join("audit.jsonl");
-    std::fs::File::create(&log).unwrap();
+    // The audit log does not exist until the first event: bootstrap must
+    // create it like the Python audit launcher does, not fail on ENOENT.
     assert!(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "bootstrap_audit_child"])

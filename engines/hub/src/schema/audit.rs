@@ -18,7 +18,10 @@ fn emit(kind: &str, action: &str) -> std::io::Result<()> {
     let _guard = LOG
         .lock()
         .map_err(|_| std::io::Error::other("audit recorder poisoned"))?;
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     writeln!(
         file,
         "{}",
