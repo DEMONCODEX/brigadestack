@@ -2798,3 +2798,16 @@ def test_handoff_runs_rejects_non_positive_limit(tmp_path, capsys):
     out = capsys.readouterr()
     assert code == 0
     assert json.loads(out.out)["runs"] == []
+
+
+@pytest.mark.parametrize("bad_limit", ["0", "-1"])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_handoff_list_rejects_non_positive_limit(tmp_path, capsys, bad_limit, json_output):
+    cmd = ["handoff", "list", "--target", str(tmp_path), "--limit", bad_limit]
+    if json_output:
+        cmd.append("--json")
+    code = cli.main(cmd)
+    out = capsys.readouterr()
+    assert code == 2
+    assert out.out == ""
+    assert out.err == "error: --limit must be a positive integer\n"
