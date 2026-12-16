@@ -1535,7 +1535,17 @@ async fn start_and_serve(
     let path = std::path::PathBuf::from(&database);
     use brigade_hub::schema::ownership::{Ensured, ensure};
     let supported = brigade_hub::schema::supported_version();
-    let initial_schema = ensure(&path).map_err(|e| format!("fleet hub schema: {e}"))?;
+    // Native families read the acceptance clock. Under the read-only audit the
+    // managed child takes its clock from `HUB_AUDIT_CLOCK`, so they read it too.
+    // Fresh schema seeding must stamp from the same clock, before the upstream
+    // (and its Python `init_db` seeding under `hub_clock.py`) ever runs.
+    let native_clock = config.test_clock_file.clone().or_else(|| {
+        brigade_hub::schema::audit::enabled()
+            .then(|| std::env::var("HUB_AUDIT_CLOCK").ok())
+            .flatten()
+    });
+    let initial_schema =
+        ensure(&path, native_clock.as_deref()).map_err(|e| format!("fleet hub schema: {e}"))?;
     match initial_schema {
         Ensured::Created => eprintln!(
             "schema ready: Rust created fresh v{supported} schema in {}",
@@ -1554,7 +1564,9 @@ async fn start_and_serve(
         .before(upstream(config, &client, key, child))
         .await?;
     if let Ensured::Legacy(version) = initial_schema {
-        match ensure(&path).map_err(|e| format!("fleet hub schema: {e}"))? {
+        match ensure(&path, native_clock.as_deref())
+            .map_err(|e| format!("fleet hub schema: {e}"))?
+        {
             Ensured::Current => eprintln!(
                 "schema ready: Rust validated migrated v{supported} schema in {} (from legacy {version})",
                 path.display()
@@ -1590,13 +1602,6 @@ async fn start_and_serve(
         listener.local_addr().map_err(|e| e.to_string())?
     );
     let modes = brigade_hub::modes::Modes::parse(&config.route_mode)?;
-    // Native families read the acceptance clock. Under the read-only audit the
-    // managed child takes its clock from `HUB_AUDIT_CLOCK`, so they read it too.
-    let native_clock = config.test_clock_file.clone().or_else(|| {
-        brigade_hub::schema::audit::enabled()
-            .then(|| std::env::var("HUB_AUDIT_CLOCK").ok())
-            .flatten()
-    });
     let admin = std::env::var("BRIGADE_FLEET_TOKEN")
         .ok()
         .filter(|v| !v.trim().is_empty())

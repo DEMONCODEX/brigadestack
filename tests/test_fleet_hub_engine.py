@@ -847,7 +847,12 @@ def test_auto_falls_back_to_python_without_an_installed_hub(tmp_path, monkeypatc
     assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="auto"), environ=_empty_env(tmp_path)) == 0
     out = capsys.readouterr().out
     assert "auto chose python" in out
-    assert "brigade setup --component brigade-hub" in out
+    if sys.platform.startswith("linux"):
+        assert "brigade setup --component brigade-hub" in out
+    else:
+        # Off Linux the engine choice stops at the platform check, before any
+        # installed-hub lookup, so the setup hint is never reached.
+        assert "brigade-hub runs on Linux only" in out
     assert seen["host"] == "127.0.0.1"
 
 
@@ -866,7 +871,14 @@ def test_auto_falls_back_when_the_installed_hub_does_not_verify(tmp_path, monkey
     hub.write_text(hub.read_text() + "# changed after install\n")
     monkeypatch.setattr(fleet_hub, "run", lambda **_kwargs: 0)
     assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="auto"), environ=env) == 0
-    assert "does not match the checksum" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "auto chose python" in out
+    if sys.platform.startswith("linux"):
+        # The checksum check is `open_binary`'s, which is Linux-only (the
+        # tests that run a binary are marked @linux_only for the same reason).
+        assert "does not match the checksum" in out
+    else:
+        assert "brigade-hub runs on Linux only" in out
 
 
 def test_explicit_python_wins_over_an_installed_hub(tmp_path, monkeypatch):
@@ -879,7 +891,13 @@ def test_explicit_python_wins_over_an_installed_hub(tmp_path, monkeypatch):
 
 def test_explicit_rust_without_a_hub_fails_closed(tmp_path, capsys):
     assert fleet_cli._dispatch_serve(_serve_args(tmp_path, engine="rust"), environ=_empty_env(tmp_path)) == 2
-    assert "brigade setup --component brigade-hub" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    if sys.platform.startswith("linux"):
+        assert "brigade setup --component brigade-hub" in err
+    else:
+        # Off Linux `--engine rust` fails at the platform check, before the
+        # installed-hub lookup that carries the setup hint.
+        assert "--engine rust runs on Linux only" in err
 
 
 def test_resolve_binary_reads_brigade_hub_binary_and_its_sidecar(tmp_path):

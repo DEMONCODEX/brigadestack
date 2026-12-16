@@ -32,9 +32,12 @@ FRESH_SEED_SQL = Path(__file__).with_name("fresh-v51-seed.sql")
 FRESH_SEED_HEADER = (
     "-- Canonical default rows Python fresh init_db seeds (user_version 51).\n"
     "-- Do not edit by hand; regenerate with:\n"
-    "--   python3 engines/hub/schema/lockstep.py --capture-fresh\n\n"
+    "--   python3 engines/hub/schema/lockstep.py --capture-fresh\n"
+    "-- Timestamps use SQLite 'now' at second precision in this file; Rust replaces\n"
+    "-- that expression with its own clock's isoformat timestamp when it applies\n"
+    "-- the file, so a --test-clock-file stamps the seeded rows as Python would.\n\n"
 )
-_NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now')"
+_NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')"
 _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\+00:00$")
 DROP_STATUS_PROJECTION = Path(__file__).with_name("drop-status-projection.sql")
 ROSTER_COMPAT_FIXTURE = Path(__file__).with_name("roster-compat-v51.sql")
@@ -531,7 +534,13 @@ def _quoted(name: str) -> str:
 
 
 def dump_seed_sql(conn: sqlite3.Connection) -> str:
-    """The default rows Python's fresh init_db inserts, with SQLite `now` timestamps."""
+    """The default rows Python's fresh init_db inserts, with SQLite `now` timestamps.
+
+    The `_NOW_SQL` token is second-precision SQLite time. Rust substitutes its
+    clock's Python-`isoformat` timestamp for it (see ownership.rs), matching
+    what `fleet_hub._utc_now()` would seed under the same clock; executing this
+    file directly (lockstep fixtures) still yields a valid timestamp.
+    """
     lines = []
     tables = conn.execute(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -545,6 +554,19 @@ def dump_seed_sql(conn: sqlite3.Connection) -> str:
         for row in rows:
             values = ", ".join(_NOW_SQL if _is_timestamp(value) else _sql_literal(value) for value in row)
             lines.append(f"INSERT INTO {_quoted(table)} ({names}) VALUES ({values});")
+    # Python's fresh init_db also leaves one sqlite_sequence row behind: the
+    # fleet_message_sends backfill INSERT..SELECT runs (inserting nothing) and
+    # SQLite still creates its sequence entry at seq 0. Storage parity dumps
+    # sqlite_sequence by rowid, so a Rust-created database must create that
+    # row first, exactly here, or its row order differs from Python's.
+    if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sqlite_sequence'"
+    ).fetchone():
+        for name, seq in conn.execute("SELECT name, seq FROM sqlite_sequence ORDER BY rowid"):
+            lines.append(
+                f"INSERT INTO \"sqlite_sequence\" (\"name\", \"seq\") "
+                f"VALUES ({_sql_literal(name)}, {_sql_literal(seq)});"
+            )
     return FRESH_SEED_HEADER + "\n".join(lines) + ("\n" if lines else "")
 
 

@@ -12,7 +12,22 @@ use std::time::Duration;
 
 pub const FRESH_V51_SQL: &str = include_str!("../../schema/fresh-v51.sql");
 pub const FRESH_V51_SEED_SQL: &str = include_str!("../../schema/fresh-v51-seed.sql");
+/// The timestamp token `lockstep.py` writes into the seed file (`_NOW_SQL`).
+/// Executing the file directly still yields a valid second-precision
+/// timestamp, but Rust replaces the token with its own clock's Python
+/// `isoformat` timestamp (see `seed_sql`), matching what Python's
+/// `fleet_hub._utc_now()` seeds under the same clock -- acceptance clock file
+/// included, so seeded rows carry no fraction at a whole-second clock value
+/// and carry microseconds otherwise, exactly as Python would stamp them.
+const SEED_NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(30_000);
+
+/// The seed script with every seeded timestamp stamped from `clock` (the
+/// `--test-clock-file` path, if any) instead of SQLite's wall-clock `'now'`.
+fn seed_sql(clock: Option<&str>) -> String {
+    let stamp = crate::wire::iso_us(crate::wire::epoch_us(clock)).replace('\'', "''");
+    FRESH_V51_SEED_SQL.replace(SEED_NOW_SQL, &format!("'{stamp}'"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ensured {
@@ -29,19 +44,22 @@ pub enum Ensured {
 /// A missing, empty, or schema-less database gets the canonical v51 schema,
 /// WAL mode, and `user_version=51` in one write transaction. A v51 database is
 /// validated against the reviewed contract and switched to WAL if needed. A
-/// newer database is refused. A pre-v51 database is not modified.
-pub fn ensure(path: &Path) -> Result<Ensured, String> {
+/// newer database is refused. A pre-v51 database is not modified. `clock` is
+/// the acceptance clock file (`--test-clock-file`), when configured: fresh
+/// seeding stamps its default rows from that clock, as Python's `init_db`
+/// does under `hub_clock.py`, instead of the wall clock.
+pub fn ensure(path: &Path, clock: Option<&str>) -> Result<Ensured, String> {
     // Follow the same audit route as `ensure_open`; never touch the configured
     // path when the read-only audit redirects database access elsewhere.
     let target = crate::schema::audit::routed(path);
     secure_storage(&target)?;
-    let outcome = ensure_open(path)?;
+    let outcome = ensure_open(path, clock)?;
     // SQLite creates `-wal` and `-shm` while opening; secure those too.
     secure_storage(&target)?;
     Ok(outcome)
 }
 
-fn ensure_open(path: &Path) -> Result<Ensured, String> {
+fn ensure_open(path: &Path, clock: Option<&str>) -> Result<Ensured, String> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -73,7 +91,7 @@ fn ensure_open(path: &Path) -> Result<Ensured, String> {
     ensure_wal(&conn)?;
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|error| error.to_string())?;
-    let result = create_fresh(&conn, path, supported);
+    let result = create_fresh(&conn, path, supported, clock);
     match result {
         Ok(outcome) => {
             if outcome == Ensured::Created {
@@ -91,7 +109,12 @@ fn ensure_open(path: &Path) -> Result<Ensured, String> {
     }
 }
 
-fn create_fresh(conn: &Connection, path: &Path, supported: i64) -> Result<Ensured, String> {
+fn create_fresh(
+    conn: &Connection,
+    path: &Path,
+    supported: i64,
+    clock: Option<&str>,
+) -> Result<Ensured, String> {
     // Re-check under the write lock: another process may have finished first.
     let version = user_version(conn)?;
     if version > supported {
@@ -106,7 +129,7 @@ fn create_fresh(conn: &Connection, path: &Path, supported: i64) -> Result<Ensure
     }
     conn.execute_batch(FRESH_V51_SQL)
         .map_err(|error| format!("fresh v51 schema: {error}"))?;
-    conn.execute_batch(FRESH_V51_SEED_SQL)
+    conn.execute_batch(&seed_sql(clock))
         .map_err(|error| format!("fresh v51 schema defaults: {error}"))?;
     conn.pragma_update(None, "user_version", supported)
         .map_err(|error| error.to_string())?;
@@ -276,10 +299,65 @@ mod tests {
     }
 
     #[test]
+    fn fresh_bootstrap_seeds_timestamps_from_the_test_clock() {
+        // Python's fresh `init_db` stamps its default rows from
+        // `fleet_hub._utc_now()`; under `hub_clock.py` that is the acceptance
+        // clock file. Storage parity compares those rows, so Rust fresh
+        // seeding must stamp from `--test-clock-file` the same way, in
+        // Python `isoformat` shape: no fraction at a whole second, and
+        // microseconds (`%f`) otherwise.
+        for (name, clock_text, expected) in [
+            ("clockwhole", "1772409600\n", "2026-03-02T00:00:00+00:00"),
+            (
+                "clockquarter",
+                "1772409600.25\n",
+                "2026-03-02T00:00:00.250000+00:00",
+            ),
+        ] {
+            let path = temp_path(name);
+            cleanup(&path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let clock = path.parent().unwrap().join("clock");
+            std::fs::write(&clock, clock_text).unwrap();
+            assert_eq!(
+                ensure(&path, Some(clock.to_str().unwrap())).unwrap(),
+                Ensured::Created
+            );
+            let conn = open(&path);
+            let one = |sql: &str| -> String { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+            for sql in [
+                "SELECT updated_at FROM fleet_policy_meta WHERE singleton=1",
+                "SELECT created_at FROM fleet_policy_revisions WHERE revision=1",
+                "SELECT updated_at FROM fleet_quota_meta WHERE singleton=1",
+                "SELECT updated_at FROM model_roster_meta WHERE singleton=1",
+            ] {
+                assert_eq!(one(sql), expected, "{sql}");
+            }
+            let many = |sql: &str| -> Vec<String> {
+                let mut stmt = conn.prepare(sql).unwrap();
+                stmt.query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            assert_eq!(
+                many("SELECT updated_at FROM model_consumer_defaults ORDER BY consumer"),
+                [expected, expected]
+            );
+            assert_eq!(
+                many("SELECT created_at FROM retired_models ORDER BY family"),
+                [expected, expected]
+            );
+            drop(conn);
+            cleanup(&path);
+        }
+    }
+
+    #[test]
     fn fresh_bootstrap_creates_canonical_v51_wal_and_reopens_idempotently() {
         let path = temp_path("fresh");
         cleanup(&path);
-        assert_eq!(ensure(&path).unwrap(), Ensured::Created);
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Created);
         {
             let conn = open(&path);
             assert_eq!(pragma_i64(&conn, "user_version"), 51);
@@ -330,6 +408,17 @@ mod tests {
                 )
                 .unwrap();
             assert!(updated_at.ends_with("+00:00"), "{updated_at}");
+            // Python fresh init_db's fleet_message_sends backfill leaves a
+            // `sqlite_sequence` entry at seq 0; the captured seed reproduces
+            // it so a Rust-created database dumps in the same rowid order.
+            let seq: (String, i64) = conn
+                .query_row(
+                    "SELECT name, seq FROM sqlite_sequence WHERE name='fleet_message_sends'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(seq, ("fleet_message_sends".into(), 0));
         }
         #[cfg(unix)]
         {
@@ -343,7 +432,7 @@ mod tests {
             let conn = open(&path);
             pragma_i64(&conn, "schema_version")
         };
-        assert_eq!(ensure(&path).unwrap(), Ensured::Current);
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Current);
         let after = {
             let conn = open(&path);
             pragma_i64(&conn, "schema_version")
@@ -358,7 +447,7 @@ mod tests {
         cleanup(&path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::File::create(&path).unwrap();
-        assert_eq!(ensure(&path).unwrap(), Ensured::Created);
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Created);
         {
             let conn = open(&path);
             assert_eq!(pragma_i64(&conn, "user_version"), 51);
@@ -377,12 +466,12 @@ mod tests {
     fn newer_schema_is_refused_with_newer_schema_message() {
         let path = temp_path("newer");
         cleanup(&path);
-        ensure(&path).unwrap();
+        ensure(&path, None).unwrap();
         {
             let conn = open(&path);
             conn.pragma_update(None, "user_version", 52_i64).unwrap();
         }
-        let error = ensure(&path).unwrap_err();
+        let error = ensure(&path, None).unwrap_err();
         assert!(error.contains(super::super::NEWER_SCHEMA), "{error}");
         assert!(error.contains("schema version 52"), "{error}");
         assert!(error.contains("supports 51"), "{error}");
@@ -403,7 +492,7 @@ mod tests {
                     .unwrap();
                 conn.pragma_update(None, "user_version", version).unwrap();
             }
-            assert_eq!(ensure(&path).unwrap(), Ensured::Legacy(version));
+            assert_eq!(ensure(&path, None).unwrap(), Ensured::Legacy(version));
             let conn = open(&path);
             assert_eq!(pragma_i64(&conn, "user_version"), version);
             let tables: i64 = conn
@@ -422,19 +511,19 @@ mod tests {
     fn current_v51_is_validated_against_the_reviewed_contract() {
         let path = temp_path("contract");
         cleanup(&path);
-        ensure(&path).unwrap();
+        ensure(&path, None).unwrap();
         {
             let conn = open(&path);
             conn.execute_batch("DROP TABLE ci_local_gates").unwrap();
         }
         // Optional objects may be absent from an older v51 hub.
-        assert_eq!(ensure(&path).unwrap(), Ensured::Current);
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Current);
         {
             let conn = open(&path);
             conn.execute_batch("DROP TRIGGER fleet_questions_reply")
                 .unwrap();
         }
-        let error = ensure(&path).unwrap_err();
+        let error = ensure(&path, None).unwrap_err();
         assert!(error.contains("schema-changed"), "{error}");
         cleanup(&path);
     }
@@ -443,7 +532,7 @@ mod tests {
     fn restored_rollback_journal_database_is_switched_to_wal() {
         let path = temp_path("wal");
         cleanup(&path);
-        ensure(&path).unwrap();
+        ensure(&path, None).unwrap();
         {
             let conn = open(&path);
             let mode: String = conn
@@ -452,7 +541,7 @@ mod tests {
             assert_eq!(mode, "delete");
         }
         let before = pragma_i64(&open(&path), "schema_version");
-        assert_eq!(ensure(&path).unwrap(), Ensured::Current);
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Current);
         {
             let conn = open(&path);
             let mode: String = conn

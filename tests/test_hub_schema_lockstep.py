@@ -88,6 +88,20 @@ def test_fresh_v51_sql_is_accepted_by_python_init_db_without_ddl(
         assert after_data == before_data
 
 
+def test_fresh_seed_timestamps_use_the_substitutable_now_token() -> None:
+    # Rust fresh seeding replaces this exact SQLite expression with its own
+    # clock's isoformat timestamp, so a --test-clock-file stamps the seeded
+    # rows as Python's init_db would under hub_clock.py. A fractional-second
+    # (%f) form here would stamp wall-clock time instead and break storage
+    # parity for a Rust-created database.
+    lockstep = runpy.run_path(str(LOCKSTEP))
+    seed = (LOCKSTEP.parent / "fresh-v51-seed.sql").read_text(encoding="utf-8")
+    token = lockstep["_NOW_SQL"]
+    assert "%f" not in token
+    assert seed.count(token) == 8
+    assert "INSERT INTO" in seed
+
+
 def test_python_schema_bump_requires_rust_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lockstep = runpy.run_path(str(LOCKSTEP))
     monkeypatch.setattr(fleet_hub, "SCHEMA_VERSION", fleet_hub.SCHEMA_VERSION + 1)

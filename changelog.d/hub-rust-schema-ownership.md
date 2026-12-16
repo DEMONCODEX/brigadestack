@@ -1,1 +1,2 @@
 - The Rust hub now creates the canonical v51 schema for fresh databases and validates or switches current v51 databases to WAL itself, delegating only legacy pre-v51 migrations to Python's `init_db` fallback.
+- Rust fresh seeding stamps its default rows from the hub clock (`--test-clock-file` when set) in Python's `isoformat` shape, as Python's `init_db` does, instead of SQLite wall-clock time.
