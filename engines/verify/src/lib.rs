@@ -1,4 +1,4 @@
-//! Brigade Verify Engine, Phase 1A/1B.
+//! Brigade Verify Engine, Phase 1A-1E.
 //!
 //! Shadow-mode only: this crate computes an incremental test plan from the
 //! union of dynamic coverage edges, static code-graph edges, explicit path
@@ -13,7 +13,9 @@ pub mod evaluate;
 pub mod planner;
 pub mod protocol;
 pub mod receipt_index;
+pub mod server;
 pub mod shadow;
+pub mod snapshot;
 
 pub use evaluate::{Verdict, VerdictKind, evaluate};
 pub use planner::{
@@ -24,4 +26,6 @@ pub use protocol::{
     parse_batch,
 };
 pub use receipt_index::{Receipt, ReceiptIndex};
+pub use server::{ServeConfig, Transport, call, serve};
 pub use shadow::{ShadowReport, compare};
+pub use snapshot::{Snapshot, scan as scan_snapshot};

@@ -1,9 +1,10 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1D of epic #3569: a shadow-mode incremental test planner, SQLite
+Phase 1A-1E of epic #3569: a shadow-mode incremental test planner, SQLite
 receipt index, structured per-nodeid JSONL protocol ingestion, shared
-shadow verdict core in Rust, and the Python pytest plugin that emits the
-protocol with dynamic `touched`/`covered` edges, alongside `engines/hub/` and
+shadow verdict core in Rust, the Python pytest plugin that emits the
+protocol with dynamic `touched`/`covered` edges, and the `brigade-verify serve`
+daemon holding a stat-cached snapshot, alongside `engines/hub/` and
 `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.3, 3.4,
 and the Phase 1 gate in section 6).
@@ -159,6 +160,58 @@ crate exists to produce.
   nightly run is one day toward the 7-day verdict-agreement gate and
   the 14-day escape-rate gate.
 
+## What Phase 1E adds
+
+- **Daemon** (`brigade-verify serve`, `src/server.rs`): a long-lived,
+  read-only shadow server. It never runs tests and never writes
+  receipts (the receipt index is opened through SQLite's read-only
+  flag); killing it degrades to the one-shot CLI with identical
+  verdicts, only slower. Transports are std-only so they behave
+  identically on Windows and Linux: loopback TCP (default
+  `--bind 127.0.0.1:0`, with the bound address printed to stderr;
+  non-loopback binds are refused) and stdio (newline JSON on
+  stdin/stdout, ready line on stderr only so stdout is pure
+  protocol). Each TCP connection is served on its own thread, so a
+  stalled client blocks neither other clients nor shutdown. One
+  request per line, one response per line:
+  `{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`.
+  Malformed requests are error responses, never a dead daemon.
+- **Stat-cached snapshot** (`src/snapshot.rs`): the daemon indexes each
+  file's repo-relative path, size, mtime, and a content fingerprint
+  (FNV-1a-64 change detector, not a cryptographic digest) once, then
+  refreshes by re-statting the tree and re-reading only files whose
+  size, mtime, or (on Unix) ctime changed; a read that fails is
+  retried next refresh rather than cached as a hit, and unreadable
+  subtrees keep their previous entries and are reported in
+  `scan_errors` instead of masquerading as mass removals. Each
+  refresh reports the sorted added/removed/modified delta, how many
+  files it hashed versus reused, and a combined snapshot id. As with
+  any stat cache, a same-size edit preserving mtime and ctime can be
+  missed; the fingerprint is an invalidation signal, not proof of
+  content. Symlinked directories are never
+  followed, symlinked files are never read through, and `.git`,
+  `.brigade`, `.venv`, `__pycache__`, `node_modules`, and `target`
+  are skipped.
+- **Daemon ops**: `status`/`ping` (uptime, snapshot summary, last
+  refresh delta), `refresh` (rescan; returns the delta), `plan`, and
+  `evaluate` (planner inputs inline; `evaluate` takes the JSONL event
+  stream as an `events` string). `plan`/`evaluate` may omit
+  `changed_files`, in which case the delta from the most recent
+  refresh is used, and `"refresh":true` rescans first. `receipt`
+  supports read-only `get`/`list`/`count` against the SQLite index;
+  an absent index reads as empty instead of being created by a query.
+- **Lifecycle**: `{"op":"shutdown"}` replies and the daemon exits 0;
+  stdio exits 0 on stdin EOF; both transports exit 0 after
+  `--idle-timeout-secs` (default 300, 0 disables) without a request.
+  Request lines are capped at 16 MiB, enforced as bytes arrive on TCP.
+  `brigade-verify call --addr 127.0.0.1:PORT --request-json '{...}'`
+  is the one-shot client for the TCP transport.
+- **End-to-end coverage**: Rust unit tests for the snapshot cache and
+  request handling, plus `engines/verify/tests/phase1e.rs` driving the
+  real binary over loopback TCP and stdio (refresh delta feeding a
+  plan, evaluate, receipt reads, the `call` client, clean shutdown,
+  and idle-timeout exit) on both Windows and Linux.
+
 ## CLI
 
 ```text
@@ -193,6 +246,17 @@ brigade-verify evaluate <same plan flags> \
   # in the payload, so they can never be mistaken for gate receipts
   # exit 0 pass, 4 fail, 5 indeterminate (shadow measurement only;
   # the Python gate still decides in Phase 1)
+
+brigade-verify serve --root . --db .brigade/verify/receipts.db \
+  --bind 127.0.0.1:0 --idle-timeout-secs 300
+  # stderr prints the bound address, e.g.
+  # "brigade-verify serve listening on 127.0.0.1:51234 transport=tcp"
+
+brigade-verify serve --transport stdio --root .
+  # newline-delimited JSON requests on stdin, responses on stdout
+
+brigade-verify call --addr 127.0.0.1:51234 --request-json '{"op":"status"}'
+brigade-verify call --addr 127.0.0.1:51234 --request-json '{"op":"shutdown"}'
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
@@ -216,10 +280,8 @@ and resolvable `..`) before any comparison, on both the changed side and
 the edge side. Inputs must be repo-relative: absolute paths are kept
 absolute by normalization and will not match repo-relative edges.
 
-## What remains after Phase 1D
+## What remains after Phase 1E
 
-- Daemon (`brigade-verify serve`) with stat-cached snapshot (RFC Phase 1/4,
-  Phase 1E).
 - Letting the nightly measurement clocks run: 7 consecutive complete
   nightly reports for the Phase 1 verdict-agreement gate (100% agreement
   on non-indeterminate cases, every disagreement triaged on the epic),

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -65,6 +65,21 @@ impl ReceiptIndex {
              ON CONFLICT(key) DO NOTHING",
             params![SCHEMA_VERSION.to_string()],
         )?;
+        let index = Self { conn };
+        index.check_schema_version()?;
+        Ok(index)
+    }
+
+    /// Open an existing index strictly read-only: no file or directory
+    /// creation, no WAL pragma, no DDL. The daemon's receipt queries use
+    /// this so a query can never mutate the store. The schema-version
+    /// check still runs through read queries; a missing or foreign
+    /// schema is an error, never a silent empty result.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening receipt index read-only {}", path.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let index = Self { conn };
         index.check_schema_version()?;
         Ok(index)
