@@ -90,6 +90,121 @@ enum Command {
     /// only, caller variables such as PYTEST_ADDOPTS and PYTHONPATH
     /// never included, with a deterministic fingerprint for receipts.
     ScrubbedEnv(ScrubbedEnvArgs),
+    /// Manage Verifier Principal custody (Phase 2B): enroll/revoke/publish
+    /// are principal-side admin actions only. Keys live under the custody
+    /// dir (default ~/.brigade-verifier), never in the worktree.
+    Principal(PrincipalArgs),
+    /// Sign a receipt with the Verifier Principal Ed25519 key (Phase 2B).
+    /// With --store the signed envelope is stored as the receipt payload.
+    SignReceipt(SignReceiptArgs),
+    /// Verify a signed receipt envelope (Phase 2B): refuses unsigned,
+    /// tampered, revoked-signer, and cross-store-mismatch receipts;
+    /// superseded-generation receipts verify but are flagged stale.
+    VerifyReceipt(VerifyReceiptArgs),
+}
+
+#[derive(Debug, Args)]
+struct PrincipalArgs {
+    #[arg(long, default_value = ".brigade/verify/receipts.db")]
+    db: PathBuf,
+    /// Custody directory holding keys and the ledger. Must be absolute
+    /// and outside the worktree. Default: ~/.brigade-verifier.
+    #[arg(long)]
+    custody_dir: Option<PathBuf>,
+    #[arg(long, default_value = ".")]
+    worktree: PathBuf,
+    #[command(subcommand)]
+    action: PrincipalAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum PrincipalAction {
+    /// Enroll a new Verifier Principal (generates its Ed25519 key under
+    /// custody) and publish the active set at the next generation.
+    Enroll {
+        #[arg(long)]
+        principal_id: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long = "i-am-the-verifier-principal")]
+        principal_side: bool,
+        #[arg(long, default_value = "")]
+        policy_digest: String,
+    },
+    /// Revoke a principal (tombstone in both stores; never deleted).
+    Revoke {
+        #[arg(long)]
+        principal_id: String,
+        #[arg(long)]
+        actor: String,
+        #[arg(long = "i-am-the-verifier-principal")]
+        principal_side: bool,
+    },
+    /// Advance the generation with a new policy digest. Refuses when
+    /// --expected-generation is not the current generation.
+    Publish {
+        #[arg(long)]
+        policy_digest: String,
+        #[arg(long)]
+        expected_generation: i64,
+        #[arg(long)]
+        actor: String,
+        #[arg(long = "i-am-the-verifier-principal")]
+        principal_side: bool,
+    },
+    /// Print principal records and the published policy.
+    List,
+    /// Rewrite the custody ledger from the receipt store (admin repair
+    /// after restoring a store; conscious principal-side action only).
+    Resync {
+        #[arg(long)]
+        actor: String,
+        #[arg(long = "i-am-the-verifier-principal")]
+        principal_side: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct SignReceiptArgs {
+    #[arg(long, default_value = ".brigade/verify/receipts.db")]
+    db: PathBuf,
+    #[arg(long)]
+    custody_dir: Option<PathBuf>,
+    #[arg(long, default_value = ".")]
+    worktree: PathBuf,
+    #[arg(long)]
+    principal_id: String,
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    head: String,
+    #[arg(long, default_value = "pass")]
+    status: String,
+    #[arg(long)]
+    payload_json: Option<String>,
+    #[arg(long)]
+    payload_file: Option<PathBuf>,
+    #[arg(long)]
+    created_at_unix: Option<i64>,
+    /// Store the signed envelope as the receipt payload in the index.
+    #[arg(long)]
+    store: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifyReceiptArgs {
+    #[arg(long, default_value = ".brigade/verify/receipts.db")]
+    db: PathBuf,
+    #[arg(long)]
+    custody_dir: Option<PathBuf>,
+    #[arg(long, default_value = ".")]
+    worktree: PathBuf,
+    /// Receipt id whose stored payload is a signed envelope.
+    #[arg(long)]
+    id: Option<String>,
+    /// File holding a signed envelope JSON instead of a stored receipt.
+    #[arg(long)]
+    signed_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -555,6 +670,200 @@ fn main() -> Result<()> {
                 &brigade_verify_engine::process_env(),
             );
             println!("{}", serde_json::to_string_pretty(&env)?);
+        }
+        Command::Principal(args) => {
+            use brigade_verify_engine::custody::PrincipalSideAttestation;
+            let custody_dir = match &args.custody_dir {
+                Some(d) => d.clone(),
+                None => brigade_verify_engine::default_custody_dir()?,
+            };
+            let index = ReceiptIndex::open(&args.db)?;
+            let attest = |actor: &str, flag: bool| -> Result<PrincipalSideAttestation> {
+                if !flag {
+                    anyhow::bail!(
+                        "this action must run from the Verifier Principal side: pass --i-am-the-verifier-principal"
+                    );
+                }
+                PrincipalSideAttestation::attest(actor)
+            };
+            match &args.action {
+                PrincipalAction::Enroll {
+                    principal_id,
+                    actor,
+                    principal_side,
+                    policy_digest,
+                } => {
+                    let att = attest(actor, *principal_side)?;
+                    let (record, policy) = brigade_verify_engine::enroll_principal(
+                        &index,
+                        &custody_dir,
+                        Some(&args.worktree),
+                        &att,
+                        principal_id,
+                        policy_digest,
+                        now_unix(),
+                        None,
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "principal": record,
+                            "published_policy": policy,
+                        }))?
+                    );
+                }
+                PrincipalAction::Revoke {
+                    principal_id,
+                    actor,
+                    principal_side,
+                } => {
+                    let att = attest(actor, *principal_side)?;
+                    let (record, policy) = brigade_verify_engine::revoke_principal(
+                        &index,
+                        &custody_dir,
+                        Some(&args.worktree),
+                        &att,
+                        principal_id,
+                        now_unix(),
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "principal": record,
+                            "published_policy": policy,
+                        }))?
+                    );
+                }
+                PrincipalAction::Publish {
+                    policy_digest,
+                    expected_generation,
+                    actor,
+                    principal_side,
+                } => {
+                    let att = attest(actor, *principal_side)?;
+                    let policy = brigade_verify_engine::publish_policy(
+                        &index,
+                        &custody_dir,
+                        Some(&args.worktree),
+                        &att,
+                        policy_digest,
+                        *expected_generation,
+                        now_unix(),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&policy)?);
+                }
+                PrincipalAction::List => {
+                    let ledger =
+                        brigade_verify_engine::load_ledger(&custody_dir, Some(&args.worktree))?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "principals": index.list_principals()?,
+                            "published_policy": index.published_policy()?,
+                            "generation": index.current_generation()?,
+                            "custody_ledger_generation": ledger.generation,
+                        }))?
+                    );
+                }
+                PrincipalAction::Resync {
+                    actor,
+                    principal_side,
+                } => {
+                    let att = attest(actor, *principal_side)?;
+                    let ledger = brigade_verify_engine::resync_ledger_from_store(
+                        &index,
+                        &custody_dir,
+                        Some(&args.worktree),
+                        &att,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&ledger)?);
+                }
+            }
+        }
+        Command::SignReceipt(args) => {
+            let custody_dir = match &args.custody_dir {
+                Some(d) => d.clone(),
+                None => brigade_verify_engine::default_custody_dir()?,
+            };
+            let payload = match (&args.payload_json, &args.payload_file) {
+                (Some(p), None) => p.clone(),
+                (None, Some(f)) => std::fs::read_to_string(f)
+                    .with_context(|| format!("reading {}", f.display()))?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("pass only one of --payload-json and --payload-file")
+                }
+                (None, None) => anyhow::bail!("pass --payload-json or --payload-file"),
+            };
+            serde_json::from_str::<serde_json::Value>(&payload)
+                .with_context(|| "sign-receipt payload is not valid JSON")?;
+            let receipt = Receipt {
+                id: args.id.clone(),
+                head_sha: args.head.clone(),
+                status: args.status.clone(),
+                created_at_unix: args.created_at_unix.unwrap_or_else(now_unix),
+                payload_json: payload,
+            };
+            let index = ReceiptIndex::open(&args.db)?;
+            let signed = brigade_verify_engine::sign_receipt(
+                &index,
+                &custody_dir,
+                Some(&args.worktree),
+                &args.principal_id,
+                &receipt,
+            )?;
+            if args.store {
+                let envelope = serde_json::to_string(&signed)?;
+                let mut stored = receipt.clone();
+                stored.payload_json = envelope;
+                index.put(&stored)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&signed)?);
+        }
+        Command::VerifyReceipt(args) => {
+            // Custody cross-check only when --custody-dir is passed; a
+            // reader verifying against the receipt store alone still gets
+            // signature + active-record + generation checks (library API
+            // verify with custody=None).
+            let custody_dir = args.custody_dir.clone();
+            let index = ReceiptIndex::open(&args.db)?;
+            let signed: brigade_verify_engine::SignedReceipt = match (&args.id, &args.signed_file) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("pass only one of --id and --signed-file")
+                }
+                (None, Some(f)) => {
+                    let text = std::fs::read_to_string(f)
+                        .with_context(|| format!("reading {}", f.display()))?;
+                    serde_json::from_str(&text)
+                        .with_context(|| format!("parsing signed envelope in {}", f.display()))?
+                }
+                (Some(id), None) => {
+                    let receipt = index
+                        .get(id)?
+                        .with_context(|| format!("receipt {id} not found"))?;
+                    serde_json::from_str(&receipt.payload_json).map_err(|e| {
+                        anyhow::anyhow!(
+                            "receipt {id} is unsigned (payload is not a signed envelope): {e}"
+                        )
+                    })?
+                }
+                (None, None) => anyhow::bail!("pass --id or --signed-file"),
+            };
+            let status = brigade_verify_engine::verify_signed_receipt(
+                &index,
+                custody_dir.as_deref(),
+                Some(&args.worktree),
+                &signed,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "verified": true,
+                    "status": status,
+                    "signer_principal_id": signed.signer_principal_id,
+                    "key_id": signed.key_id,
+                    "generation": signed.generation,
+                }))?
+            );
         }
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {

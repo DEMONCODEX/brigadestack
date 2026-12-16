@@ -1,12 +1,14 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1E and Phase 2A of epic #3569: a shadow-mode incremental test planner, SQLite
+Phase 1A-1E, Phase 2A, and Phase 2B of epic #3569: a shadow-mode incremental test planner, SQLite
 receipt index, structured per-nodeid JSONL protocol ingestion, shared
 shadow verdict core in Rust, the Python pytest plugin that emits the
 protocol with dynamic `touched`/`covered` edges, the `brigade-verify serve`
-daemon holding a stat-cached snapshot, and the hermetic snapshot
+daemon holding a stat-cached snapshot, the hermetic snapshot
 substrate (read-only snapshot materialization, base-pinned control
-directory, scrubbed environment), alongside `engines/hub/` and
+directory, scrubbed environment), and Verifier Principal custody with
+Ed25519 receipt signing and generation-bound policy publication,
+alongside `engines/hub/` and
 `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
 the threat model in section 4, and the Phase 1/2 gates in section 6).
@@ -295,6 +297,68 @@ crate exists to produce.
   no-remote resolution, traversal rejection, CLI determinism, and a
   sentinel-labelled child-process environment).
 
+## What Phase 2B adds
+
+- **Verifier Principal custody** (`src/custody.rs`): a host-level Verifier
+  Principal identity distinct from the working agent, mirroring the Hub
+  memory verifier (`engines/hub/src/memory/verifier.rs`). Enrollment,
+  revocation, and policy publication are principal-side admin actions
+  only: the library requires an explicit `PrincipalSideAttestation` and
+  the CLI requires `--i-am-the-verifier-principal`. Principal records in
+  the receipt store are never deleted; revocation tombstones the record
+  (`active` to `revoked`) in both the receipt store and the custody
+  ledger, and a tombstoned id cannot be re-enrolled. Every custody copy
+  (secret key file, ledger record, receipt-store record) must match the
+  principal record - key id, public key, and status - or signing and
+  verification refuse with a mismatch error.
+- **Ed25519 key custody and signing** (`src/custody.rs`, `ed25519-dalek`
+  plus OS randomness from `getrandom`): signing keys live in a custody
+  directory under the principal's home (`~/.brigade-verifier` by
+  default), never inside the agent worktree and never under `.brigade/`;
+  in-worktree or `.brigade/` custody paths are refused. Secret files are
+  `0600` on Unix (and loose permissions are refused at load) and
+  readonly-protected on Windows, where the custody directory itself
+  relies on user-profile ACLs (documented residual, below). `sign-receipt`
+  signs a domain-separated canonical payload covering the receipt fields,
+  the payload SHA-256, signer, key id, generation, and policy digest;
+  `verify-receipt` refuses unsigned, tampered, revoked-signer,
+  key-mismatched, and future-generation envelopes. The read-only `serve`
+  daemon is unchanged and gains no custody or write surface; custody is
+  CLI/library only.
+- **Generation-bound policy publication** (`src/receipt_index.rs`): the
+  receipt store `meta` table durably records a monotonic generation, the
+  caller policy digest, and the SHA-256 publication digest over the
+  canonical (generation, policy digest, active principal set). The
+  custody ledger (`custody.json` beside the keys) carries the same
+  generation and digest, and every custody operation cross-checks both
+  stores. Advancing the generation is explicit (`principal publish`
+  with `--expected-generation`, or any enroll/revoke); a policy write
+  whose expected generation is not current is held (refused), never
+  applied as current. A receipt signed under a superseded generation
+  still verifies but is flagged `stale_generation`. Restoring either
+  store alone cannot resurrect a revoked verifier: generation or digest
+  disagreement holds signing and custody-aware verification until a
+  principal-side `principal resync` consciously rewrites the ledger from
+  the receipt store. Existing receipt databases migrate additively on
+  writable open (new `verifier_principals` table plus meta keys); old
+  receipts stay readable and a pre-2B database reads as generation 0
+  with no published policy.
+- **Honest single-user-host limit**: where the agent and the Verifier
+  Principal run as the same OS user (the common local case), custody
+  separation is procedural, not cryptographic - the same account that can
+  be refused by path checks can also read the key file directly. This
+  slice does not claim OS account separation. The RFC custody classes
+  (`verifier-same-account` and friends) are how a later cutover records
+  that limit in receipts.
+- **Coverage**: Rust unit tests in `src/custody.rs` (round-trip,
+  tamper/unsigned refusal, in-worktree and `.brigade/` refusal, tombstone
+  revocation, stale-generation flagging, stale-write refusal, ledger-
+  restore refusal, key-record mismatch, Unix `0600` plus loose-mode
+  refusal, Windows readonly secret) and `engines/verify/tests/phase2b.rs`
+  (CLI lifecycle, receipt-DB-restore resurrection refusal, additive v1
+  migration). Phase 2B is opt-in/shadow: the Python gate still decides
+  and nothing is cut over.
+
 ## CLI
 
 ```text
@@ -353,6 +417,31 @@ brigade-verify snapshot --root . --out /tmp/verify-snap
 brigade-verify scrubbed-env --path-entry /usr/bin --pythonhashseed 0
   # prints {vars, digest, interpreter_pin, path_pins}; caller variables
   # such as PYTEST_ADDOPTS and PYTHONPATH are never included
+
+brigade-verify principal --db .brigade/verify/receipts.db \
+  --custody-dir ~/.brigade-verifier enroll \
+  --principal-id verifier-a --actor admin --i-am-the-verifier-principal \
+  --policy-digest <sha256>
+  # principal-side only; generates the Ed25519 key under the custody dir
+  # (never in the worktree) and publishes generation 1
+
+brigade-verify sign-receipt --db .brigade/verify/receipts.db \
+  --custody-dir ~/.brigade-verifier --principal-id verifier-a \
+  --id r1 --head <sha> --status pass --payload-json '{"verdict":"pass"}' --store
+  # prints the signed envelope; --store keeps it as the receipt payload
+
+brigade-verify verify-receipt --db .brigade/verify/receipts.db \
+  --custody-dir ~/.brigade-verifier --id r1
+  # exit 0 current, or a stale_generation flag when the signing generation
+  # was superseded; unsigned/tampered/revoked receipts exit non-zero
+
+brigade-verify principal --db .brigade/verify/receipts.db \
+  --custody-dir ~/.brigade-verifier publish --policy-digest <sha256> \
+  --expected-generation 1 --actor admin --i-am-the-verifier-principal
+
+brigade-verify principal --db .brigade/verify/receipts.db \
+  --custody-dir ~/.brigade-verifier revoke --principal-id verifier-a \
+  --actor admin --i-am-the-verifier-principal
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
@@ -383,10 +472,12 @@ absolute by normalization and will not match repo-relative edges.
   on non-indeterminate cases, every disagreement triaged on the epic),
   then 14 consecutive days for the Phase 2 escape-rate gate. Legacy
   selectors keep deciding until those gates pass.
-- Verifier Principal signing and the TIA cutover (RFC Phase 2, later
-  slices). Phase 2A ships the hermetic snapshot substrate, env
-  scrubbing, and custody recording in shadow/opt-in mode only; it
-  executes no checks and retires no selector.
+- The TIA cutover and Python gate integration (RFC Phase 2, later
+  slices). Phase 2A ships the hermetic snapshot substrate and env
+  scrubbing; Phase 2B ships Verifier Principal custody, Ed25519 signing,
+  and generation-bound publication - all in shadow/opt-in mode only. The
+  custody surface executes no checks, signs no gate receipts by default,
+  and retires no selector.
 - Per-nodeid CAS result cache and changed-line/mutation/quarantine signals
   (RFC Phase 3).
 - Retiring the five legacy selectors after the escape-rate gate passes

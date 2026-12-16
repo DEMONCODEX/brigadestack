@@ -27,6 +27,100 @@ const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY,
              );
              CREATE INDEX IF NOT EXISTS receipts_head_idx ON receipts (head_sha, created_at_unix, id);";
 
+/// Phase 2B custody schema, applied additively on every writable open.
+/// Existing v1 databases gain these objects without losing receipts; a
+/// read-only open of a pre-2B database simply has no custody state.
+const CUSTODY_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS verifier_principals (
+                 principal_id TEXT PRIMARY KEY,
+                 key_id TEXT NOT NULL,
+                 public_key_hex TEXT NOT NULL,
+                 status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+                 created_at_unix INTEGER NOT NULL,
+                 updated_at_unix INTEGER NOT NULL,
+                 updated_by TEXT NOT NULL
+             );";
+
+pub const META_GENERATION_KEY: &str = "verifier_generation";
+pub const META_POLICY_DIGEST_KEY: &str = "verifier_policy_digest";
+pub const META_PUBLICATION_DIGEST_KEY: &str = "verifier_publication_digest";
+pub const META_POLICY_JSON_KEY: &str = "verifier_policy_json";
+
+/// Lifecycle status of a Verifier Principal record. Records are never
+/// deleted: revocation flips `active` to `revoked` and the row remains as
+/// the tombstone, mirroring `memory_verifiers` in the Hub verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalStatus {
+    Active,
+    Revoked,
+}
+
+impl PrincipalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrincipalStatus::Active => "active",
+            PrincipalStatus::Revoked => "revoked",
+        }
+    }
+}
+
+/// One Verifier Principal record as stored in the receipt index. The
+/// public key here is the reference every custody copy must match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalRecord {
+    pub principal_id: String,
+    pub key_id: String,
+    pub public_key_hex: String,
+    pub status: PrincipalStatus,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+    pub updated_by: String,
+}
+
+/// One active principal in a published policy snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePrincipal {
+    pub principal_id: String,
+    pub key_id: String,
+    pub public_key_hex: String,
+}
+
+/// The generation-bound policy publication stored in `meta`: the active
+/// verifier-principal set plus the caller policy digest, bound to a
+/// durable monotonic generation. `publication_digest` is SHA-256 over the
+/// canonical `(generation, policy_digest, active set)` lines, so a reader
+/// can check a publication against either store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedPolicy {
+    pub generation: i64,
+    pub policy_digest: String,
+    pub publication_digest: String,
+    pub active_principals: Vec<ActivePrincipal>,
+    pub updated_by: String,
+    pub updated_at_unix: i64,
+}
+
+/// Canonical publication digest over generation, policy digest, and the
+/// sorted active set. Shared by the receipt store and the custody ledger
+/// so both compute byte-identical digests.
+pub fn publication_digest(
+    generation: i64,
+    policy_digest: &str,
+    active: &[ActivePrincipal],
+) -> String {
+    let mut canonical =
+        format!("brigade-verify-policy-v1\ngeneration={generation}\npolicy={policy_digest}\n");
+    let mut sorted: Vec<&ActivePrincipal> = active.iter().collect();
+    sorted.sort_by(|a, b| a.principal_id.cmp(&b.principal_id));
+    for p in sorted {
+        canonical.push_str(&format!(
+            "principal={}\nkey_id={}\npublic_key={}\n",
+            p.principal_id, p.key_id, p.public_key_hex
+        ));
+    }
+    crate::sha256::sha256_hex(canonical.as_bytes())
+}
+
 /// One stored receipt. `payload_json` is the caller-supplied receipt body,
 /// validated as JSON at write time and stored verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +161,7 @@ impl ReceiptIndex {
         )?;
         let index = Self { conn };
         index.check_schema_version()?;
+        index.ensure_custody_schema()?;
         Ok(index)
     }
 
@@ -98,6 +193,7 @@ impl ReceiptIndex {
         )?;
         let index = Self { conn };
         index.check_schema_version()?;
+        index.ensure_custody_schema()?;
         Ok(index)
     }
 
@@ -196,6 +292,276 @@ impl ReceiptIndex {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    fn ensure_custody_schema(&self) -> Result<()> {
+        self.conn.execute_batch(CUSTODY_SCHEMA_SQL)?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, '0') ON CONFLICT(key) DO NOTHING",
+            params![META_GENERATION_KEY],
+        )?;
+        Ok(())
+    }
+
+    fn custody_table_exists(&self) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='verifier_principals'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Durable generation counter (0 before the first publication).
+    pub fn current_generation(&self) -> Result<i64> {
+        match self.meta_get(META_GENERATION_KEY)? {
+            Some(v) if !v.is_empty() => v
+                .parse()
+                .with_context(|| format!("verifier generation {v:?} is not an integer")),
+            _ => Ok(0),
+        }
+    }
+
+    /// The current generation-bound publication, if one was ever written.
+    /// A pre-2B database (no custody table) reads as never published.
+    pub fn published_policy(&self) -> Result<Option<PublishedPolicy>> {
+        match self.meta_get(META_POLICY_JSON_KEY)? {
+            Some(json) if !json.trim().is_empty() => Ok(Some(
+                serde_json::from_str(&json)
+                    .context("stored verifier policy publication is not valid JSON")?,
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    fn store_publication(&self, policy: &PublishedPolicy) -> Result<()> {
+        let json = serde_json::to_string(policy)?;
+        self.meta_set(META_GENERATION_KEY, &policy.generation.to_string())?;
+        self.meta_set(META_POLICY_DIGEST_KEY, &policy.policy_digest)?;
+        self.meta_set(META_PUBLICATION_DIGEST_KEY, &policy.publication_digest)?;
+        self.meta_set(META_POLICY_JSON_KEY, &json)?;
+        Ok(())
+    }
+
+    fn advance_publication(
+        &self,
+        policy_digest: &str,
+        updated_by: &str,
+        updated_at_unix: i64,
+        active: Vec<ActivePrincipal>,
+    ) -> Result<PublishedPolicy> {
+        let generation = self.current_generation()? + 1;
+        let digest = publication_digest(generation, policy_digest, &active);
+        let policy = PublishedPolicy {
+            generation,
+            policy_digest: policy_digest.to_string(),
+            publication_digest: digest,
+            active_principals: active,
+            updated_by: updated_by.to_string(),
+            updated_at_unix,
+        };
+        self.store_publication(&policy)?;
+        Ok(policy)
+    }
+
+    fn active_principals(&self) -> Result<Vec<ActivePrincipal>> {
+        if !self.custody_table_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT principal_id, key_id, public_key_hex FROM verifier_principals
+             WHERE status = 'active' ORDER BY principal_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ActivePrincipal {
+                principal_id: row.get(0)?,
+                key_id: row.get(1)?,
+                public_key_hex: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// All principal records including revoked tombstones, sorted by id.
+    /// A pre-2B database reads as empty rather than erroring.
+    pub fn list_principals(&self) -> Result<Vec<PrincipalRecord>> {
+        if !self.custody_table_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT principal_id, key_id, public_key_hex, status, created_at_unix, updated_at_unix, updated_by
+             FROM verifier_principals ORDER BY principal_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let status_s: String = row.get(3)?;
+            let status = match status_s.as_str() {
+                "active" => PrincipalStatus::Active,
+                "revoked" => PrincipalStatus::Revoked,
+                other => {
+                    return Err(rusqlite::Error::InvalidColumnType(
+                        3,
+                        format!("unknown principal status {other}"),
+                        rusqlite::types::Type::Text,
+                    ));
+                }
+            };
+            Ok(PrincipalRecord {
+                principal_id: row.get(0)?,
+                key_id: row.get(1)?,
+                public_key_hex: row.get(2)?,
+                status,
+                created_at_unix: row.get(4)?,
+                updated_at_unix: row.get(5)?,
+                updated_by: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn principal_record(&self, principal_id: &str) -> Result<Option<PrincipalRecord>> {
+        Ok(self
+            .list_principals()?
+            .into_iter()
+            .find(|r| r.principal_id == principal_id))
+    }
+
+    /// Enroll a Verifier Principal and publish the new active set at the
+    /// next generation. The row is the record every custody copy must
+    /// match. A revoked id can never be re-enrolled (tombstone); an active
+    /// duplicate or a key change under the same id is refused.
+    pub fn enroll_principal(
+        &self,
+        record: &PrincipalRecord,
+        policy_digest: &str,
+    ) -> Result<PublishedPolicy> {
+        if record.principal_id.trim().is_empty()
+            || record.key_id.trim().is_empty()
+            || record.public_key_hex.trim().is_empty()
+        {
+            bail!("principal_id, key_id, and public_key_hex must not be empty");
+        }
+        if record.status != PrincipalStatus::Active {
+            bail!("a newly enrolled principal must start active");
+        }
+        if !self.custody_table_exists()? {
+            bail!("verifier principal table is missing; open the index writable to migrate");
+        }
+        if let Some(existing) = self.principal_record(&record.principal_id)? {
+            match existing.status {
+                PrincipalStatus::Revoked => bail!(
+                    "principal {} is revoked (tombstone) and cannot be re-enrolled; use a new principal id",
+                    record.principal_id
+                ),
+                PrincipalStatus::Active => {
+                    bail!("principal {} is already enrolled", record.principal_id)
+                }
+            }
+        }
+        if self
+            .list_principals()?
+            .iter()
+            .any(|r| r.key_id == record.key_id)
+        {
+            bail!(
+                "key {} is already bound to another principal record",
+                record.key_id
+            );
+        }
+        self.conn.execute(
+            "INSERT INTO verifier_principals
+             (principal_id, key_id, public_key_hex, status, created_at_unix, updated_at_unix, updated_by)
+             VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6)",
+            params![
+                record.principal_id,
+                record.key_id,
+                record.public_key_hex,
+                record.created_at_unix,
+                record.updated_at_unix,
+                record.updated_by
+            ],
+        )?;
+        let active = self.active_principals()?;
+        self.advance_publication(
+            policy_digest,
+            &record.updated_by,
+            record.updated_at_unix,
+            active,
+        )
+    }
+
+    /// Revoke a principal: the row stays as a revoked tombstone (never
+    /// deleted), the active set is republished at the next generation, and
+    /// the prior policy digest is preserved.
+    pub fn revoke_principal(
+        &self,
+        principal_id: &str,
+        updated_by: &str,
+        updated_at_unix: i64,
+    ) -> Result<PublishedPolicy> {
+        let existing = self
+            .principal_record(principal_id)?
+            .with_context(|| format!("unknown verifier principal {principal_id}"))?;
+        if existing.status == PrincipalStatus::Revoked {
+            bail!("principal {principal_id} is already revoked");
+        }
+        let prior_digest = self
+            .published_policy()?
+            .map(|p| p.policy_digest)
+            .unwrap_or_default();
+        self.conn.execute(
+            "UPDATE verifier_principals SET status = 'revoked', updated_at_unix = ?2, updated_by = ?3
+             WHERE principal_id = ?1",
+            params![principal_id, updated_at_unix, updated_by],
+        )?;
+        let active = self.active_principals()?;
+        self.advance_publication(&prior_digest, updated_by, updated_at_unix, active)
+    }
+
+    /// Explicitly advance the generation with a new caller policy digest.
+    /// A write whose expected generation does not match the current
+    /// generation is held (refused) rather than passing as current - this
+    /// is what stops a restored copy of either store from publishing.
+    pub fn publish_policy(
+        &self,
+        policy_digest: &str,
+        expected_generation: i64,
+        updated_by: &str,
+        updated_at_unix: i64,
+    ) -> Result<PublishedPolicy> {
+        let current = self.current_generation()?;
+        if expected_generation != current {
+            bail!(
+                "policy write held: expected generation {expected_generation} does not match current generation {current}"
+            );
+        }
+        let active = self.active_principals()?;
+        self.advance_publication(policy_digest, updated_by, updated_at_unix, active)
     }
 
     pub fn count(&self) -> Result<i64> {

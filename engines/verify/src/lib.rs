@@ -9,6 +9,7 @@
 //! keeps deciding until the RFC Phase 1/2 exit gates pass. See `README.md`
 //! and `docs/proposals/verify-engine-architecture.md` section 6, Phase 1.
 
+pub mod custody;
 pub mod evaluate;
 pub mod hermetic;
 pub mod planner;
@@ -19,6 +20,12 @@ pub mod sha256;
 pub mod shadow;
 pub mod snapshot;
 
+pub use custody::{
+    CustodyLedger, KeyMaterial, PrincipalSideAttestation, SignedReceipt, VerificationStatus,
+    default_custody_dir, enroll_principal, load_ledger, load_signing_key, publish_policy,
+    resync_ledger_from_store, revoke_principal, sign_receipt, validate_custody_dir,
+    verify_signed_receipt, verify_with_public_key,
+};
 pub use evaluate::{Verdict, VerdictKind, evaluate};
 pub use hermetic::{
     BaseResolution, BaseSourceKind, ControlFileRecord, ControlSource, CustodyClass, EnvSpec,
@@ -33,7 +40,10 @@ pub use protocol::{
     Batch, CoveredRange, EventKind, EventsSummary, Meta, NodeEvent, NodeOutcome, TerminalOutcome,
     parse_batch,
 };
-pub use receipt_index::{Receipt, ReceiptIndex};
+pub use receipt_index::{
+    ActivePrincipal, PrincipalRecord, PrincipalStatus, PublishedPolicy, Receipt, ReceiptIndex,
+    publication_digest,
+};
 pub use server::{ServeConfig, Transport, call, serve};
 pub use sha256::sha256_hex;
 pub use shadow::{ShadowReport, compare};
