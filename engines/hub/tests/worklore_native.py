@@ -1,10 +1,13 @@
-"""Native Worklore GET reads preserve Python bytes for the ported routes."""
+# Native Worklore routes preserve Python bytes for the ported reads and writes.
+# Synthetic rejection fixtures retain a public example private path.
 
 import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -1188,7 +1191,20 @@ def seed_timestamp_c_forms(path: Path):
         conn.close()
 
 
-def send(hub, method, path, token=None, body=None, headers=None):
+def seed_writable(path: Path):
+    """Populated fixture without the pre-seeded dependency cycle so edge writes
+    can be exercised while read/projection breadth stays available."""
+    tokens = seed_populated(path)
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("DELETE FROM work_edges WHERE edge_id IN ('wle-3', 'wle-4')")
+        connection.commit()
+    finally:
+        connection.close()
+    return tokens
+
+
+def send(hub, method, path, token=None, body=None, headers=None, raw=None):
     origin = urlsplit(hub.url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=30)
     try:
@@ -1197,10 +1213,16 @@ def send(hub, method, path, token=None, body=None, headers=None):
             request_headers["Authorization"] = "Bearer " + token
         if headers:
             request_headers.update(headers)
+        if raw is not None:
+            payload = raw
+        elif body is not None:
+            payload = json.dumps(body).encode()
+        else:
+            payload = None
         connection.request(
             method,
             path,
-            body=json.dumps(body).encode() if body is not None else None,
+            body=payload,
             headers=request_headers,
         )
         received = connection.getresponse()
@@ -1894,6 +1916,951 @@ class WorkloreParity(unittest.TestCase):
             finally:
                 for hub in hubs:
                     hc.stop_hub(hub)
+
+
+class HubIdMap:
+    """Maps per-hub minted ids to shared labels for byte and row comparison."""
+
+    RANDOM = re.compile(r"(wl|wle|evt)-[0-9a-f]{24}")
+
+    def __init__(self):
+        self.maps = {"wl": {}, "wle": {}, "evt": {}}
+        self.counts = {"wl": 0, "wle": 0, "evt": 0}
+
+    def label(self, prefix, value):
+        table = self.maps[prefix]
+        if value not in table:
+            self.counts[prefix] += 1
+            table[value] = f"<{prefix}-{self.counts[prefix]}>"
+        return table[value]
+
+    def normalize(self, value):
+        if isinstance(value, str):
+            match = self.RANDOM.fullmatch(value)
+            if match:
+                return self.label(match.group(1), value)
+            return value
+        if isinstance(value, dict):
+            return {key: self.normalize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.normalize(item) for item in value]
+        return value
+
+    def mask_bytes(self, data):
+        out = data
+        pairs = []
+        for table in self.maps.values():
+            pairs.extend(table.items())
+        for value, label in sorted(pairs, key=lambda pair: len(pair[0]), reverse=True):
+            out = out.replace(value.encode(), label.encode())
+        return out
+
+
+class MutationPair:
+    def __init__(self, testcase, hubs, tokens):
+        self.testcase = testcase
+        self.hubs = hubs
+        self.tokens = tokens
+        self.ids = [HubIdMap(), HubIdMap()]
+
+    def compare(self, method, path, who="admin", body=None, headers=None, raw=None, path_for=None):
+        paths = [path_for(i) if callable(path_for) else path for i in range(2)]
+        responses = [
+            send(hub, method, paths[i], token_for(hub, self.tokens, who), body, headers, raw)
+            for i, hub in enumerate(self.hubs)
+        ]
+        masked = []
+        parsed = []
+        for i, response in enumerate(responses):
+            try:
+                value = json.loads(response.body)
+            except ValueError:
+                value = None
+            if value is not None:
+                self.ids[i].normalize(value)
+                masked.append(self.ids[i].mask_bytes(response.body))
+                parsed.append(self.ids[i].normalize(value))
+            else:
+                masked.append(response.body)
+                parsed.append(None)
+        case = (method, paths[0], who, body, headers, raw)
+        self.testcase.assertEqual(
+            responses[0].status,
+            responses[1].status,
+            (case, responses[0].body, responses[1].body),
+        )
+        self.testcase.assertEqual(masked[0], masked[1], case)
+        for header in ("content-type", "cache-control", "referrer-policy"):
+            self.testcase.assertEqual(
+                responses[0].headers.get(header),
+                responses[1].headers.get(header),
+                (case, header),
+            )
+        return responses[1], parsed[0]
+
+    def learn_events(self):
+        for i, hub in enumerate(self.hubs):
+            connection = sqlite3.connect(f"file:{Path(hub.state_dir) / 'hub.db'}?mode=ro", uri=True)
+            try:
+                for (event_id,) in connection.execute(
+                    "SELECT event_id FROM work_events ORDER BY seq"
+                ):
+                    if HubIdMap.RANDOM.fullmatch(event_id or ""):
+                        self.ids[i].label("evt", event_id)
+            finally:
+                connection.close()
+
+    def snapshot(self):
+        self.learn_events()
+        snapshots = []
+        for i, hub in enumerate(self.hubs):
+            ids = self.ids[i]
+            connection = sqlite3.connect(f"file:{Path(hub.state_dir) / 'hub.db'}?mode=ro", uri=True)
+            try:
+                def work_id(value, ids=ids):
+                    if (
+                        isinstance(value, str)
+                        and value.startswith("wl-")
+                        and HubIdMap.RANDOM.fullmatch(value)
+                    ):
+                        return ids.maps["wl"].get(value) or ids.label("wl", value)
+                    return value
+
+                items = []
+                for row in connection.execute(
+                    "SELECT work_id, title, description, kind, scope, status, priority, "
+                    "burn_eligible, burn_rank, token_appetite, execution_mode, acceptance_json, "
+                    "blocker, review_after, spend_by, ready_at, attempt_count, version, "
+                    "created_at, updated_at, archived_at FROM work_items"
+                ):
+                    items.append((work_id(row[0]),) + tuple(row[1:]))
+                events = []
+                for row in connection.execute(
+                    "SELECT seq, work_id, event_id, event_type, from_status, to_status, "
+                    "actor_type, actor_id, node_id, run_id, detail_json, occurred_at, received_at "
+                    "FROM work_events ORDER BY seq"
+                ):
+                    event_id = row[2]
+                    if isinstance(event_id, str) and HubIdMap.RANDOM.fullmatch(event_id):
+                        event_id = ids.label("evt", event_id)
+                    events.append(
+                        (row[0], work_id(row[1]), event_id) + tuple(row[3:])
+                    )
+                edges = []
+                for row in connection.execute(
+                    "SELECT edge_id, source_work_id, target_work_id, edge_type, created_at "
+                    "FROM work_edges"
+                ):
+                    source, target, edge_type = work_id(row[1]), work_id(row[2]), row[3]
+                    edge_id = row[0]
+                    if isinstance(edge_id, str) and HubIdMap.RANDOM.fullmatch(edge_id):
+                        edge_id = ids.maps["wle"].get(edge_id) or (
+                            f"<wle-rel:{source}|{target}|{edge_type}>"
+                        )
+                    edges.append((edge_id, source, target, edge_type, row[4]))
+                create_keys = []
+                for row in connection.execute(
+                    "SELECT actor_id, idempotency_key, fingerprint, work_id, received_at "
+                    "FROM work_create_keys"
+                ):
+                    create_keys.append(
+                        (row[0], row[1], row[2], work_id(row[3]), row[4])
+                    )
+                links = []
+                for row in connection.execute(
+                    "SELECT link_id, work_id, link_type, external_key, display_ref, url, "
+                    "external_state, external_updated_at, source_policy, source_acceptance_json, "
+                    "synced_at, stale_at FROM work_links"
+                ):
+                    links.append((row[0], work_id(row[1])) + tuple(row[2:]))
+                campaigns = []
+                for row in connection.execute(
+                    "SELECT campaign_key, work_id, created_at, created_by FROM work_campaigns"
+                ):
+                    campaigns.append((row[0], work_id(row[1]), row[2], row[3]))
+                campaign_members = []
+                for row in connection.execute(
+                    "SELECT campaign_key, repo, work_id, override, spec_fingerprint, created_at "
+                    "FROM work_campaign_members"
+                ):
+                    campaign_members.append(
+                        (row[0], row[1], work_id(row[2]), row[3], row[4], row[5])
+                    )
+                snapshots.append(
+                    {
+                        "items": sorted(items, key=lambda row: tuple(str(v) for v in row)),
+                        "events": events,
+                        "edges": sorted(edges, key=lambda row: tuple(str(v) for v in row)),
+                        "create_keys": sorted(
+                            create_keys, key=lambda row: tuple(str(v) for v in row)
+                        ),
+                        "links": sorted(links, key=lambda row: tuple(str(v) for v in row)),
+                        "campaigns": sorted(
+                            campaigns, key=lambda row: tuple(str(v) for v in row)
+                        ),
+                        "campaign_members": sorted(
+                            campaign_members, key=lambda row: tuple(str(v) for v in row)
+                        ),
+                    }
+                )
+            finally:
+                connection.close()
+        self.testcase.assertEqual(snapshots[0], snapshots[1])
+        return snapshots[1]
+
+
+class WorkloreMutationParity(unittest.TestCase):
+    maxDiff = None
+
+    def run_fixture(self, work, seed, *, env_overrides=None, gate=True):
+        work.mkdir(parents=True, exist_ok=True)
+        clock = work / "clock"
+        clock.write_text(str(START), encoding="utf-8")
+        template = work / "template.db"
+        tokens = seed(template)
+        overrides = dict(env_overrides or {})
+        if gate:
+            overrides.setdefault("BRIGADE_WORKLORE_ENABLED", "1")
+        hubs, _ = launch_pair(work, template, clock, env_overrides=overrides)
+        return tokens, hubs
+
+    def stop(self, hubs):
+        for hub in hubs:
+            hc.stop_hub(hub)
+
+    def test_auth_gate_body_bounds_and_unported_proxy_parity(self):
+        # Operator-node env makes node-a an operator and leaves node-b a plain node.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_writable, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                valid = {"title": "Auth item", "kind": "repo"}
+                # Auth ladder across admin, operator node, plain node, revoked,
+                # reserved actor id, bogus and missing tokens.
+                for who, expected in (
+                    ("admin", 201),
+                    ("node-a", 201),
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare("POST", "/work/items", who, valid)
+                    self.assertEqual(response.status, expected, who)
+
+                # Malformed bodies and validation errors, in Python's order.
+                bodies = [
+                    {},
+                    {"title": "t"},
+                    {"kind": "repo"},
+                    {"title": "t", "kind": "repo", "bogus": 1},
+                    {"title": 1, "kind": "repo"},
+                    {"title": "a\nb", "kind": "repo"},
+                    {"title": "t" * 241, "kind": "repo"},
+                    {"title": "t", "kind": "nope"},
+                    {"title": "t", "kind": "repo", "priority": "now"},
+                    {"title": "t", "kind": "repo", "burn_eligible": 2},
+                    {"title": "t", "kind": "repo", "burn_eligible": "1"},
+                    {"title": "t", "kind": "repo", "burn_rank": True},
+                    {"title": "t", "kind": "repo", "burn_rank": -1},
+                    {"title": "t", "kind": "repo", "burn_rank": 10001},
+                    {"title": "t", "kind": "repo", "burn_rank": 1.5},
+                    {"title": "t", "kind": "repo", "token_appetite": "huge"},
+                    {"title": "t", "kind": "repo", "execution_mode": "auto"},
+                    {"title": "t", "kind": "repo", "description": 3},
+                    {"title": "t", "kind": "repo", "description": "line\nbreak"},
+                    {"title": "t", "kind": "repo", "description": None},
+                    {"title": "t", "kind": "repo", "scope": "s" * 129},
+                    {"title": "t", "kind": "repo", "acceptance": "x"},
+                    {"title": "t", "kind": "repo", "acceptance": [""]},
+                    {"title": "t", "kind": "repo", "acceptance": ["   "]},
+                    {"title": "t", "kind": "repo", "acceptance": ["x"] * 21},
+                    {"title": "t", "kind": "repo", "acceptance": [1]},
+                    {"title": "t", "kind": "repo", "blocker": "x" * 2001},
+                    {"title": "t", "kind": "repo", "review_after": "tomorrow"},
+                    {"title": "t", "kind": "repo", "review_after": "2026-02-30T00:00:00Z"},
+                    {"title": "t", "kind": "repo", "review_after": "x" * 65},
+                    {"title": "t", "kind": "repo", "review_after": "2026-02-01T00:00:00"},
+                    {"title": "t", "kind": "repo", "spend_by": 5},
+                    {"title": "/home/alice/secret", "kind": "repo"},  # content-guard: allow home-path
+                    {"title": "t", "kind": "repo", "description": "ghp_aaaaaaaaaaaaaaaa"},
+                    {"title": "t", "kind": "repo", "description": "token:\u00a0" + "a" * 16},
+                ]
+                for body in bodies:
+                    pair.compare("POST", "/work/items", "admin", body)
+
+                raw_cases = [
+                    (b"{", None),
+                    (b"[]", None),
+                    (b"null", None),
+                    (b'"x"', None),
+                    (b"[" * 33 + b"]" * 33, None),
+                    (json.dumps({"title": "t", "kind": "repo", "x": [0] * 1001}).encode(), None),
+                    (b"", None),
+                    (b"x" * 262145, None),
+                ]
+                for raw, _ in raw_cases:
+                    pair.compare("POST", "/work/items", "admin", raw=raw)
+                # Missing Content-Length on POST is Python's framing refusal;
+                # http.client sends CL 0 for a bodyless POST, which is "missing body".
+                pair.compare("POST", "/work/items", "admin")
+
+                # Idempotency-Key header validation and replay.
+                for key, expected in (
+                    ("", 201),
+                    ("key-1", 201),
+                    ("k" * 257, 400),
+                    ("/home/alice/key", 400),  # content-guard: allow home-path
+                ):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items",
+                        "admin",
+                        {"title": "idem", "kind": "repo"},
+                        {"Idempotency-Key": key},
+                    )
+                    self.assertEqual(response.status, expected, key)
+                # Replay returns the stored item and an actor-scoped key.
+                same = {"title": "idem", "kind": "repo"}
+                pair.compare("POST", "/work/items", "admin", same, {"Idempotency-Key": "key-1"})
+                conflict, _ = pair.compare(
+                    "POST",
+                    "/work/items",
+                    "admin",
+                    {"title": "changed", "kind": "repo"},
+                    {"Idempotency-Key": "key-1"},
+                )
+                self.assertEqual(conflict.status, 409)
+                self.assertEqual(json.loads(conflict.body)["code"], "import-conflict")
+                pair.compare(
+                    "POST", "/work/items", "node-a", same, {"Idempotency-Key": "key-1"}
+                )
+
+                # Unported mutations stay on Python with identical bytes and no
+                # partial native handling.
+                unported = [
+                    ("POST", "/work/imports", {"adapter_id": "bad"}),
+                    ("POST", "/work/items/wl-01-ready/attempts", {"action": "nope"}),
+                    ("POST", "/work/items/wl-01-ready/completions", {"evidence_refs": []}),
+                    ("POST", "/work/items/wl-01-ready/links", {"link_type": "bogus"}),
+                    ("POST", "/work/items/wl-01-ready/execution", {"node_id": "x"}),
+                    ("POST", "/work/items/wl-01-ready/ownership", {"action": "nope"}),
+                    ("POST", "/work/items/wl-01-ready/merge-completion", {}),
+                    ("POST", "/work/items/wl-01-ready/required-checks", {}),
+                    ("POST", "/work/items/wl-01-ready/required-checks/compare", {}),
+                    ("POST", "/work/unknown", {}),
+                    ("PUT", "/work/items/wl-01-ready", {}),
+                ]
+                for method, path, body in unported:
+                    pair.compare(method, path, "admin", body)
+                    pair.compare(method, path, "node-b", body)
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+        # Disabled gate answers Python's 404 for mutations before auth or body.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work / "off", seed_writable, gate=False)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                for who in ("admin", "node-a", "bogus", "none"):
+                    response, _ = pair.compare("POST", "/work/items", who, {"title": "x", "kind": "repo"})
+                    self.assertEqual(response.status, 404)
+                    self.assertEqual(response.body, b'{"error": "not found"}')
+                pair.compare("DELETE", "/work/edges/missing", "admin")
+            finally:
+                self.stop(hubs)
+
+    def test_item_create_patch_transition_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_writable, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                # Minimal and fully specified creates.
+                _, created_min = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Alpha", "kind": "repo"}
+                )
+                self.assertEqual(created_min["item"]["status"], "captured")
+                self.assertEqual(created_min["item"]["priority"], "normal")
+                self.assertEqual(created_min["item"]["execution_mode"], "manual")
+                self.assertEqual(created_min["item"]["created_at"], iso(0))
+                self.assertEqual(created_min["item"]["updated_at"], iso(0))
+                _, created_full = pair.compare(
+                    "POST",
+                    "/work/items",
+                    "admin",
+                    {
+                        "title": "Caf\u00e9 \U0001f389",
+                        "kind": "research",
+                        "description": "caf\u00e9 description",
+                        "scope": "scope-z",
+                        "priority": "high",
+                        "burn_eligible": True,
+                        "burn_rank": 7,
+                        "token_appetite": "large",
+                        "execution_mode": "agent-with-review",
+                        "acceptance": ["one", "two"],
+                        "blocker": "waiting",
+                        "review_after": "2026-03-01T00:00:00Z",
+                        "spend_by": "2026-02-01T12:00:00+02:00",
+                    },
+                )
+                self.assertEqual(created_full["item"]["burn_eligible"], True)
+                pair.compare(
+                    "POST",
+                    "/work/items",
+                    "node-a",
+                    {
+                        "title": "Float flag",
+                        "kind": "fleet",
+                        "burn_eligible": 1.0,
+                        "burn_rank": 0,
+                        "acceptance": [],
+                    },
+                )
+                # Patch a fixed seeded item: happy path, CAS, headers, validation.
+                pair.compare(
+                    "PATCH",
+                    "/work/items/wl-14-events",
+                    "admin",
+                    {
+                        "title": "Patched",
+                        "priority": "urgent",
+                        "acceptance": ["ok"],
+                        "burn_eligible": True,
+                    },
+                    {"If-Match": "1"},
+                )
+                pair.compare(
+                    "PATCH",
+                    "/work/items/wl-13-links",
+                    "node-a",
+                    {"description": "patched by operator", "scope": None},
+                    {"If-Match": "1"},
+                )
+                for headers, who, path, body in (
+                    (None, "admin", "/work/items/wl-14-events", {"title": "x"}),
+                    ({"If-Match": ""}, "admin", "/work/items/wl-14-events", {"title": "x"}),
+                    ({"If-Match": "abc"}, "admin", "/work/items/wl-14-events", {"title": "x"}),
+                    ({"If-Match": "12345678901"}, "admin", "/work/items/wl-14-events", {"title": "x"}),
+                    ({"If-Match": "\u00b2"}, "admin", "/work/items/wl-14-events", {"title": "x"}),
+                    ({"If-Match": "1"}, "admin", "/work/items/wl-14-events", {"title": "x"}),
+                    ({"If-Match": "2"}, "node-b", "/work/items/wl-14-events", {"title": "x"}),
+                    ({"If-Match": "2"}, "admin", "/work/items/missing", {"title": "x"}),
+                    ({"If-Match": "2"}, "admin", "/work/items/wl-14-events", {"kind": "repo"}),
+                    ({"If-Match": "2"}, "admin", "/work/items/wl-14-events", {"bogus": 1}),
+                    ({"If-Match": "2"}, "admin", "/work/items/wl-14-events", {"title": "a\nb"}),
+                    (
+                        {"If-Match": "2"},
+                        "admin",
+                        "/work/items/wl-14-events",
+                        {"description": "/home/alice/file"},  # content-guard: allow home-path
+                    ),
+                ):
+                    pair.compare("PATCH", path, who, body, headers)
+                pair.compare(
+                    "PATCH",
+                    "/work/items/wl-14-events",
+                    "admin",
+                    {"description": None, "acceptance": None, "scope": ""},
+                    {"If-Match": "2"},
+                )
+                # Patch a created item by its learned id per hub.
+                created_label = created_min["item"]["work_id"]
+                pair.compare(
+                    "PATCH",
+                    "",
+                    "admin",
+                    {"scope": "from-created"},
+                    {"If-Match": "1"},
+                    path_for=lambda i: "/work/items/"
+                    + next(
+                        actual
+                        for actual, label in pair.ids[i].maps["wl"].items()
+                        if label == created_label
+                    ),
+                )
+
+                # Transitions: full lifecycle, validation, acceptance and CAS.
+                for to_status, version in (
+                    ("defining", 1),
+                    ("ready", 2),
+                    ("claimed", 3),
+                    ("running", 4),
+                    ("verifying", 5),
+                    ("completed", 6),
+                    ("archived", 7),
+                ):
+                    pair.compare(
+                        "POST",
+                        "/work/items/wl-14-events/transitions",
+                        "admin",
+                        {"to_status": to_status},
+                        {"If-Match": str(version)},
+                    )
+                transition_cases = [
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": "ready"}, {"If-Match": "8"}),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": "ready"}, {"If-Match": "7"}),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": "ready"}, None),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": "ready", "extra": 1}, None),
+                    ("/work/items/wl-14-events/transitions", "admin", {}, {"If-Match": "8"}),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": None}, {"If-Match": "8"}),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": 0}, {"If-Match": "8"}),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": 5}, {"If-Match": "8"}),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": "ready"}, {"If-Match": "\u00b2"}),
+                    ("/work/items/wl-14-events/transitions", "node-b", {"to_status": "ready"}, {"If-Match": "8"}),
+                    ("/work/items/wl-14-events/transitions", "admin", {"to_status": "ready"}, {"If-Match": "1"}),
+                    ("/work/items/missing/transitions", "admin", {"to_status": "ready"}, {"If-Match": "1"}),
+                ]
+                for path, who, body, headers in transition_cases:
+                    pair.compare("POST", path, who, body, headers)
+                # Acceptance required on deferred -> ready, then legal cancellation.
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-06-noacc/transitions",
+                    "admin",
+                    {"to_status": "deferred"},
+                    {"If-Match": "1"},
+                )
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-06-noacc/transitions",
+                    "admin",
+                    {"to_status": "ready"},
+                    {"If-Match": "2"},
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(json.loads(response.body)["code"], "acceptance-required")
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-06-noacc/transitions",
+                    "admin",
+                    {"to_status": "canceled"},
+                    {"If-Match": "2"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-06-noacc/transitions",
+                    "admin",
+                    {"to_status": "archived"},
+                    {"If-Match": "3"},
+                )
+                # Transition with operator node token.
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-02-imported/transitions",
+                    "node-a",
+                    {"to_status": "deferred"},
+                    {"If-Match": "1"},
+                )
+                # Graph claim gate: blocks edge holds target open-blocked, then
+                # canceling the blocker lets the claim through.
+                pair.compare(
+                    "POST",
+                    "/work/edges",
+                    "admin",
+                    {"source": "wl-01-ready", "target": "wl-12-attempt", "type": "blocks"},
+                )
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-12-attempt/transitions",
+                    "admin",
+                    {"to_status": "claimed"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "open-blockers")
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-01-ready/transitions",
+                    "admin",
+                    {"to_status": "canceled"},
+                    {"If-Match": "1"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-12-attempt/transitions",
+                    "admin",
+                    {"to_status": "claimed"},
+                    {"If-Match": "1"},
+                )
+                # Parent-child edge always makes the child non-startable.
+                pair.compare(
+                    "POST",
+                    "/work/edges",
+                    "admin",
+                    {"source": "wl-05-manual", "target": "wl-04-blocked", "type": "parent-child"},
+                )
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-05-manual/transitions",
+                    "admin",
+                    {"to_status": "claimed"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "parent-not-startable")
+
+                # GET detail and events reflect native writes byte for byte.
+                pair.learn_events()
+                pair.compare("GET", "/work/items/wl-14-events", "admin")
+                pair.compare("GET", "/work/items/wl-06-noacc", "admin")
+                pair.compare("GET", "/work/items/wl-14-events/events", "admin")
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_edge_writes_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_writable, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                first, _ = pair.compare(
+                    "POST",
+                    "/work/edges",
+                    "admin",
+                    {"source": "wl-01-ready", "target": "wl-05-manual", "type": "blocks"},
+                )
+                self.assertEqual(first.status, 201)
+                edge_ids = [list(pair.ids[i].maps["wle"].keys())[0] for i in range(2)]
+                duplicate, _ = pair.compare(
+                    "POST",
+                    "/work/edges",
+                    "node-a",
+                    {"source": "wl-01-ready", "target": "wl-05-manual", "type": "blocks"},
+                )
+                self.assertEqual(duplicate.status, 200)
+                self.assertFalse(json.loads(duplicate.body)["created"])
+                error_cases = [
+                    ("admin", {"source": "wl-01-ready", "target": "wl-01-ready", "type": "blocks"}, 409),
+                    ("admin", {"source": "missing", "target": "wl-01-ready", "type": "blocks"}, 404),
+                    ("admin", {"source": "wl-01-ready", "target": "missing", "type": "blocks"}, 404),
+                    ("admin", {"source": "wl-01-ready", "target": "wl-05-manual", "type": "discovered-from"}, 400),
+                    ("admin", {"source": "wl-01-ready", "target": "wl-05-manual"}, 400),
+                    ("admin", {"source": 1, "target": "wl-05-manual", "type": "blocks"}, 400),
+                    ("admin", {"source": "wl-01-ready", "target": "wl-05-manual", "type": "blocks", "extra": 1}, 400),
+                    ("node-b", {"source": "wl-01-ready", "target": "wl-06-noacc", "type": "blocks"}, 403),
+                    ("admin", {"source": "wl-05-manual", "target": "wl-01-ready", "type": "blocks"}, 409),
+                ]
+                for who, body, expected in error_cases:
+                    response, _ = pair.compare("POST", "/work/edges", who, body)
+                    self.assertEqual(response.status, expected, body)
+                # Batch: existing duplicate, new, duplicate in batch, parent-child.
+                batch_body = {
+                    "edges": [
+                        {"source": "wl-01-ready", "target": "wl-05-manual", "type": "blocks"},
+                        {"source": "wl-02-imported", "target": "wl-04-blocked", "type": "blocks"},
+                        {"source": "wl-02-imported", "target": "wl-04-blocked", "type": "blocks"},
+                        {"source": "wl-03-claimed", "target": "wl-06-noacc", "type": "parent-child"},
+                    ]
+                }
+                batch, _ = pair.compare("POST", "/work/edges", "admin", batch_body)
+                self.assertEqual(batch.status, 200)
+                self.assertEqual(json.loads(batch.body), {"created": 2, "unchanged": 2})
+                # Atomic batch failure leaves no partial edge behind.
+                failed, _ = pair.compare(
+                    "POST",
+                    "/work/edges",
+                    "admin",
+                    {
+                        "edges": [
+                            {"source": "wl-06-noacc", "target": "wl-05-manual", "type": "blocks"},
+                            {"source": "wl-06-noacc", "target": "missing", "type": "blocks"},
+                        ]
+                    },
+                )
+                self.assertEqual(failed.status, 404)
+                for body in (
+                    {"edges": "x"},
+                    {"edges": [1]},
+                    {"edges": [{"source": "a", "target": "b", "type": "blocks", "extra": 1}]},
+                    {"edges": [{"source": "a", "target": "b"}]},
+                    {"edges": [{"source": "a", "target": "b", "type": "nope"}]},
+                    {"edges": [{"source": "wl-01-ready", "target": "wl-01-ready", "type": "blocks"}]},
+                    {"edges": [{"source": "wl-01-ready", "target": "wl-02-imported", "type": "blocks"}]},
+                    {"edges": [], "extra": 1},
+                ):
+                    pair.compare("POST", "/work/edges", "admin", body)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/edges",
+                    "admin",
+                    {"edges": [{"source": "a", "target": "b", "type": "blocks"}] * 1001},
+                )
+                self.assertEqual(response.status, 400)
+                # DELETE with percent-encoded id, then missing.
+                response, _ = pair.compare(
+                    "DELETE",
+                    "",
+                    "admin",
+                    path_for=lambda i: "/work/edges/" + quote(edge_ids[i], safe=""),
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.body)["edge"]["source"], "wl-01-ready")
+                pair.compare("DELETE", "/work/edges/missing", "admin")
+                pair.compare("DELETE", "/work/edges/missing", "node-b")
+                pair.compare(
+                    "DELETE",
+                    "/work/edges/missing",
+                    "admin",
+                    body={"not": "object skip"},
+                )
+                pair.compare("DELETE", "/work/edges/missing", "admin", raw=b"[]")
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_campaign_create_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_writable, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                offer = {
+                    "allowed_nodes": ["node-b", "node-a"],
+                    "per_node_concurrency": 2,
+                    "attempt_budget": {"cap": 3, "source_ref": "budget-1"},
+                    "authorization_ref": "auth-1",
+                    "exclusions": ["github.com/Owner/Excluded"],
+                    "lease_seconds": 120,
+                }
+                body = {
+                    "campaign_key": "camp-new",
+                    "title": "Camp New",
+                    "description": "shared spec",
+                    "acceptance": ["done"],
+                    "priority": "high",
+                    "members": [
+                        {"repo": "github.com/Owner/Repo", "override": "override-a"},
+                        {"repo": "Owner/Other"},
+                    ],
+                    "offer": offer,
+                }
+                response, _ = pair.compare("POST", "/work/campaigns", "admin", body)
+                self.assertEqual(response.status, 201)
+                payload = json.loads(response.body)
+                self.assertTrue(payload["created"])
+                self.assertEqual(payload["added"], ["owner/repo", "owner/other"])
+                self.assertEqual(payload["campaign"]["offer"]["allowed_nodes"], ["node-a", "node-b"])
+                self.assertEqual(payload["campaign"]["offer"]["lease_seconds"], 120)
+                self.assertEqual(payload["campaign"]["summary"]["total"], 2)
+                self.assertEqual(payload["campaign"]["summary"]["unowned"], 2)
+                # Re-create with same spec adds only the missing member, after
+                # normalizing repository identity and keeping the stored title.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/campaigns",
+                    "node-a",
+                    {
+                        "campaign_key": "camp-new",
+                        "title": "Ignored title",
+                        "description": "shared spec",
+                        "acceptance": ["done"],
+                        "members": [
+                            {"repo": "OWNER/REPO", "override": "override-a"},
+                            {"repo": "owner/third"},
+                        ],
+                    },
+                )
+                payload = json.loads(response.body)
+                self.assertEqual(response.status, 200)
+                self.assertFalse(payload["created"])
+                self.assertEqual(payload["added"], ["owner/third"])
+                self.assertEqual(payload["existing"], ["owner/repo"])
+                self.assertEqual(payload["campaign"]["title"], "Camp New")
+                # Override conflict on an existing member is reported, not raised.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/campaigns",
+                    "admin",
+                    {
+                        "campaign_key": "camp-new",
+                        "title": "Camp New",
+                        "description": "shared spec",
+                        "acceptance": ["done"],
+                        "members": [{"repo": "owner/repo", "override": "different"}],
+                    },
+                )
+                self.assertEqual(json.loads(response.body)["override_conflicts"], ["owner/repo"])
+                # Spec change, immutable offer, and closed campaign refusals.
+                spec_changed, _ = pair.compare(
+                    "POST",
+                    "/work/campaigns",
+                    "admin",
+                    {
+                        "campaign_key": "camp-new",
+                        "title": "Camp New",
+                        "description": "changed spec",
+                        "acceptance": ["done"],
+                        "members": [{"repo": "owner/repo"}],
+                    },
+                )
+                self.assertEqual(spec_changed.status, 409)
+                self.assertEqual(json.loads(spec_changed.body)["code"], "campaign-spec-changed")
+                offer_conflict, _ = pair.compare(
+                    "POST",
+                    "/work/campaigns",
+                    "admin",
+                    {**body, "offer": {**offer, "per_node_concurrency": 1}},
+                )
+                self.assertEqual(offer_conflict.status, 409)
+                self.assertEqual(json.loads(offer_conflict.body)["code"], "campaign-offer-conflict")
+                closed, _ = pair.compare(
+                    "POST",
+                    "/work/campaigns",
+                    "admin",
+                    {
+                        "campaign_key": "camp-2",
+                        "title": "Done",
+                        "description": "done spec",
+                        "acceptance": ["finished"],
+                        "members": [{"repo": "owner/extra"}],
+                    },
+                )
+                self.assertEqual(closed.status, 409)
+                self.assertEqual(json.loads(closed.body)["code"], "campaign-closed")
+                # Existing seeded campaign re-create reads member ownership,
+                # drift, exclusions and links in the summary.
+                same_offer = {
+                    "allowed_nodes": ["node-a"],
+                    "per_node_concurrency": 1,
+                    "attempt_budget": {"cap": 2, "source_ref": "budget-ref"},
+                    "authorization_ref": "auth-ref",
+                    "exclusions": ["owner/excluded"],
+                    "lease_seconds": 300,
+                }
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/campaigns",
+                    "admin",
+                    {
+                        "campaign_key": "camp-1",
+                        "title": "Campaign One",
+                        "description": "campaign spec",
+                        "acceptance": ["all done"],
+                        "members": [{"repo": "owner/alpha"}, {"repo": "owner/new"}],
+                        "offer": same_offer,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                payload = json.loads(response.body)
+                self.assertEqual(payload["added"], ["owner/new"])
+                self.assertEqual(
+                    payload["existing"], ["owner/alpha"]
+                )
+                self.assertGreaterEqual(payload["campaign"]["summary"]["total"], 5)
+                # Validation ladder.
+                invalid_bodies = [
+                    {},
+                    {"campaign_key": "k", "title": "t"},
+                    {"campaign_key": "k", "title": "t", "members": [], "extra": 1},
+                    {"campaign_key": "latest", "title": "t", "members": [{"repo": "a/b"}]},
+                    {"campaign_key": "bad key", "title": "t", "members": [{"repo": "a/b"}]},
+                    {"campaign_key": 1, "title": "t", "members": [{"repo": "a/b"}]},
+                    {"campaign_key": "k1", "title": "", "members": [{"repo": "a/b"}]},
+                    {"campaign_key": "k1", "title": "t", "members": "x"},
+                    {"campaign_key": "k1", "title": "t", "members": []},
+                    {"campaign_key": "k1", "title": "t", "members": [1]},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b", "x": 1}]},
+                    {"campaign_key": "k1", "title": "t", "members": [{}]},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "nope"}]},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/../b"}]},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}, {"repo": "A/B"}]},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b", "override": 1}]},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "acceptance": []},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "priority": "now"},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "offer": None},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "offer": {}},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "offer": {
+                        "allowed_nodes": [], "per_node_concurrency": 1,
+                        "attempt_budget": {"cap": 1, "source_ref": "r"},
+                        "authorization_ref": "a", "exclusions": []}},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "offer": {
+                        "allowed_nodes": ["node-a"], "per_node_concurrency": 33,
+                        "attempt_budget": {"cap": 1, "source_ref": "r"},
+                        "authorization_ref": "a", "exclusions": []}},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "offer": {
+                        "allowed_nodes": ["node-a"], "per_node_concurrency": 1,
+                        "attempt_budget": {"cap": 1, "source_ref": "r"},
+                        "authorization_ref": "a", "exclusions": ["x/y", "X/Y"]}},
+                    {"campaign_key": "k1", "title": "t", "members": [{"repo": "a/b"}], "offer": {
+                        "allowed_nodes": ["node-a"], "per_node_concurrency": 1,
+                        "attempt_budget": {"cap": 1, "source_ref": "r"},
+                        "authorization_ref": "a", "exclusions": [], "extra": 1}},
+                ]
+                for invalid in invalid_bodies:
+                    pair.compare("POST", "/work/campaigns", "admin", invalid)
+                pair.compare("POST", "/work/campaigns", "node-b", body)
+                pair.snapshot()
+                pair.compare("GET", "/work/campaigns/camp-new", "admin")
+                pair.compare("GET", "/work/campaigns/camp-1", "admin")
+                pair.compare("GET", "/work/campaigns", "admin")
+            finally:
+                self.stop(hubs)
+
+    def test_mutation_request_log_labels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_writable, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                pair.compare("POST", "/work/items", "admin", {"title": "Log item", "kind": "repo"})
+                pair.compare(
+                    "PATCH",
+                    "/work/items/wl-14-events",
+                    "admin",
+                    {"title": "Logged"},
+                    {"If-Match": "1"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/transitions",
+                    "admin",
+                    {"to_status": "defining"},
+                    {"If-Match": "2"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/edges",
+                    "admin",
+                    {"source": "wl-01-ready", "target": "wl-05-manual", "type": "blocks"},
+                )
+                pair.compare("DELETE", "/work/edges/missing", "admin")
+                for hub in hubs:
+                    lines = [
+                        json.loads(line)
+                        for line in hub.log.read_text().splitlines()
+                        if line.startswith("{") and '"event":"request"' in line
+                    ]
+                    work_lines = [line for line in lines if line.get("route", "").startswith("/work")]
+                    self.assertTrue(work_lines)
+                    self.assertTrue(all(line["family"] == "work" for line in work_lines))
+                    seen = {(line["method"], line["route"]) for line in work_lines}
+                    for method, route in (
+                        ("POST", "/work/items"),
+                        ("PATCH", "/work/items/:id"),
+                        ("POST", "/work/items/:id/transitions"),
+                        ("POST", "/work/edges"),
+                        ("DELETE", "/work/edges/:id"),
+                    ):
+                        self.assertIn((method, route), seen, (route, seen))
+            finally:
+                self.stop(hubs)
 
 
 if __name__ == "__main__":

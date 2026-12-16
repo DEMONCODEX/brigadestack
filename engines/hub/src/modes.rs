@@ -257,6 +257,8 @@ route_labels! {
     {
         (Some("campaigns"), None, None, None, None) => "/work/campaigns",
         (Some("campaigns"), Some(_), None, None, None) => "/work/campaigns/:key",
+        (Some("edges"), None, None, None, None) => "/work/edges",
+        (Some("edges"), Some(_), None, None, None) => "/work/edges/:id",
         (Some("events"), None, None, None, None) => "/work/events",
         (Some("imports"), None, None, None, None) => "/work/imports",
         (Some("items"), None, None, None, None) => "/work/items",
@@ -337,6 +339,8 @@ mod tests {
             ("/deck/actions/aa_fixture", "/deck/actions/:id"),
             ("/deck/observed/fixture", "/deck/observed/:group"),
             ("/work/campaigns/%66ixture", "/work/campaigns/:key"),
+            ("/work/edges", "/work/edges"),
+            ("/work/edges/fixture", "/work/edges/:id"),
             ("/work/items/fixture", "/work/items/:id"),
             ("/work/items/fixture/attempts", "/work/items/:id/attempts"),
             (

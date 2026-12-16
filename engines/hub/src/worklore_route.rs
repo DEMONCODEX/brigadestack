@@ -1,17 +1,25 @@
-//! Native Worklore read seam. Selected by `--route-mode work=native`; the
-//! default stays proxy. Only the ported GET reads run natively; mutations and
-//! unported subroutes return `Proxy` to the Python upstream.
-use crate::registration::{Reply, digest};
+//! Native Worklore seam. Selected by `--route-mode work=native`; the default
+//! stays proxy. Ported GET reads and phase-1 mutations run natively; every
+//! unported subroute, method or mutation returns `Proxy` before any write so
+//! the request stays on the Python upstream.
+use crate::registration::{Reply, digest, quote};
 use axum::{
     body::Body,
     http::{Response, request::Parts},
 };
 use brigade_hub::{
     claims,
+    policy::PyValue,
+    policy_write::{self, BodyFailure},
     read::ReaderPool,
-    worklore::{self, Outcome},
+    telemetry::{Stage, mark},
+    worklore::{self, MutationRoute, Outcome, write},
+    writer,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WORKLORE_BODY_BYTES: i64 = 262144;
 
 #[derive(Clone)]
 pub struct Worklore {
@@ -22,6 +30,8 @@ pub struct Worklore {
     pub admin: String,
     /// Acceptance clock shared with the managed upstream.
     pub clock: Option<String>,
+    /// Native Worklore writes share the hub writer.
+    pub writer: Option<writer::Writer>,
 }
 
 fn key(parts: &Parts) -> Option<String> {
@@ -34,18 +44,90 @@ fn key(parts: &Parts) -> Option<String> {
         .map(digest)
 }
 
+fn header(parts: &Parts, name: &str) -> Option<String> {
+    parts.headers.get(name).map(|value| {
+        value
+            .as_bytes()
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect()
+    })
+}
+
+enum BodyDecision {
+    Object(PyValue),
+    Plain(u16, String),
+    Proxy,
+}
+
+fn plain(status: u16, message: &str) -> Response<Body> {
+    Reply::error(status, message).response()
+}
+
+fn outcome_response(outcome: Outcome) -> Option<Response<Body>> {
+    match outcome {
+        Outcome::Json(status, body) => Some(
+            Reply {
+                status,
+                body: body.to_json(),
+            }
+            .response(),
+        ),
+        Outcome::Proxy => None,
+    }
+}
+
+fn parse_mutation_body(parts: &Parts, raw: &[u8]) -> BodyDecision {
+    let method = parts.method.as_str();
+    let empty_delete = method == "DELETE";
+    let Some(content_length) = parts.headers.get("content-length") else {
+        if empty_delete {
+            return BodyDecision::Object(PyValue::Object(Vec::new()));
+        }
+        return BodyDecision::Plain(400, "bad Content-Length or Transfer-Encoding".into());
+    };
+    let Ok(raw_length) = content_length.to_str() else {
+        return BodyDecision::Plain(400, "bad Content-Length".into());
+    };
+    let Ok(length) = raw_length.trim().parse::<i64>() else {
+        return BodyDecision::Plain(400, "bad Content-Length".into());
+    };
+    if length > WORKLORE_BODY_BYTES {
+        return BodyDecision::Plain(
+            413,
+            format!("request body exceeds {WORKLORE_BODY_BYTES} bytes"),
+        );
+    }
+    if length == 0 && empty_delete {
+        return BodyDecision::Object(PyValue::Object(Vec::new()));
+    }
+    if length <= 0 {
+        return BodyDecision::Plain(400, "missing body".into());
+    }
+    if raw.len() as i64 != length {
+        return BodyDecision::Plain(400, "incomplete body".into());
+    }
+    match policy_write::parse_body(raw) {
+        Ok(value) if matches!(value, PyValue::Object(_)) => BodyDecision::Object(value),
+        Ok(_) => BodyDecision::Plain(400, "body is not valid JSON".into()),
+        Err(BodyFailure::Plain(status, message)) => BodyDecision::Plain(status, message),
+        Err(BodyFailure::Proxy) => BodyDecision::Proxy,
+    }
+}
+
 impl Worklore {
     pub fn route(method: &str, path: &str) -> bool {
-        method == "GET" && (path == "/work" || path.starts_with("/work/"))
+        (method == "GET" && (path == "/work" || path.starts_with("/work/")))
+            || (matches!(method, "POST" | "PATCH" | "DELETE") && path.starts_with("/work/"))
     }
     /// Python checks the Worklore feature gate before `_caller`; a disabled
     /// gate answers `404 {"error": "not found"}` for every `/work` request.
     pub async fn auth(&self, parts: &Parts) -> Result<Option<String>, Box<Response<Body>>> {
         if !worklore::enabled() {
-            return Err(Box::new(Reply::error(404, "not found").response()));
+            return Err(Box::new(plain(404, "not found")));
         }
         let Some(key) = key(parts) else {
-            return Err(Box::new(Reply::error(401, "unauthorized").response()));
+            return Err(Box::new(plain(401, "unauthorized")));
         };
         let admin = self.admin.clone();
         match self
@@ -65,8 +147,20 @@ impl Worklore {
         }
     }
     /// `None` leaves the request to the Python upstream with the request
-    /// intact (unported GET subroutes and unknown `/work` paths).
-    pub async fn handle(&self, parts: &Parts, caller: Option<String>) -> Option<Response<Body>> {
+    /// intact (unported `/work` GETs and mutations, unknown `/work` paths).
+    pub async fn handle(
+        &self,
+        parts: &Parts,
+        caller: Option<String>,
+        body: &[u8],
+    ) -> Option<Response<Body>> {
+        if parts.method.as_str() == "GET" {
+            return self.handle_read(parts, caller).await;
+        }
+        self.handle_mutation(parts, caller, body).await
+    }
+
+    async fn handle_read(&self, parts: &Parts, caller: Option<String>) -> Option<Response<Body>> {
         let path = parts.uri.path().to_owned();
         let query = parts.uri.query().map(str::to_owned);
         let clock = self.clock.clone();
@@ -94,6 +188,75 @@ impl Worklore {
             Err(_) => Some(crate::busy("reader-timeout")),
         }
     }
+
+    async fn handle_mutation(
+        &self,
+        parts: &Parts,
+        caller: Option<String>,
+        body: &[u8],
+    ) -> Option<Response<Body>> {
+        let method = parts.method.as_str();
+        let route = write::classify(method, parts.uri.path());
+        if route == MutationRoute::Proxy {
+            return None;
+        }
+        let parsed = match parse_mutation_body(parts, body) {
+            BodyDecision::Object(value) => value,
+            BodyDecision::Plain(status, message) => {
+                return Some(plain(status, &message));
+            }
+            BodyDecision::Proxy => return None,
+        };
+        let operator_nodes = worklore::operator_nodes();
+        let auth_caller = write::Caller::from_node(caller, &operator_nodes);
+        if let Err(error) = write::guard(&auth_caller) {
+            return outcome_response(error.outcome());
+        }
+        let writer = self.writer.clone()?;
+        let key = key(parts)?;
+        let command = write::WriteCommand {
+            route,
+            body: parsed,
+            headers: write::RequestHeaders {
+                if_match: header(parts, "if-match"),
+                idempotency_key: header(parts, "idempotency-key"),
+            },
+            key,
+            admin: self.admin.clone(),
+            operator_nodes,
+            clock: self.clock.clone(),
+            seeds: Box::new(write::OsSeeds),
+        };
+        let budget = writer::Budget {
+            events: 1,
+            bytes: (body.len() + 512 * 1024).min(8 * 1024 * 1024),
+            durable: true,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        mark(parts, Stage::Writer);
+        let result = match writer.submit(command, budget).await {
+            Ok(rx) => rx.await.unwrap_or(Err(writer::Failure {
+                status: 503,
+                reason: "writer-stopped",
+            })),
+            Err(error) => Err(error),
+        };
+        Some(match result {
+            Ok(value) => Reply {
+                status: value["status"].as_u64().unwrap() as u16,
+                body: value["body"].as_str().unwrap().into(),
+            }
+            .response(),
+            Err(error) => Reply::new(
+                error.status,
+                &[
+                    ("error", quote("hub busy")),
+                    ("reason", quote(error.reason)),
+                ],
+            )
+            .response(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -103,13 +266,16 @@ mod tests {
     use axum::http::Request;
 
     #[test]
-    fn route_matches_only_get_work_paths() {
+    fn route_matches_get_and_mutation_work_paths() {
         assert!(Worklore::route("GET", "/work"));
         assert!(Worklore::route("GET", "/work/items"));
         assert!(Worklore::route("GET", "/work/queue/ready"));
-        assert!(!Worklore::route("POST", "/work/items"));
-        assert!(!Worklore::route("PATCH", "/work/items/x"));
-        assert!(!Worklore::route("DELETE", "/work/items/x"));
+        assert!(Worklore::route("POST", "/work/items"));
+        assert!(Worklore::route("PATCH", "/work/items/x"));
+        assert!(Worklore::route("DELETE", "/work/edges/x"));
+        assert!(Worklore::route("POST", "/work/campaigns"));
+        assert!(!Worklore::route("POST", "/work"));
+        assert!(!Worklore::route("PUT", "/work/items"));
         assert!(!Worklore::route("GET", "/workx"));
         assert!(!Worklore::route("GET", "/deck/work"));
     }
@@ -128,5 +294,55 @@ mod tests {
         assert!(key(&make(Some("bearer token"))).is_none());
         assert!(key(&make(Some("Bearer  token"))).is_some());
         assert!(key(&make(Some("Bearer token"))).is_some());
+    }
+
+    #[test]
+    fn mutation_body_framing_and_empty_delete_match_python() {
+        let make = |method: &str, header: Option<&str>| {
+            let mut builder = Request::builder().method(method).uri("/work/items");
+            if let Some(value) = header {
+                builder = builder.header("content-length", value);
+            }
+            builder.body(Body::empty()).unwrap().into_parts().0
+        };
+        match parse_mutation_body(&make("POST", None), b"") {
+            BodyDecision::Plain(status, message) => {
+                assert_eq!(status, 400);
+                assert_eq!(message, "bad Content-Length or Transfer-Encoding");
+            }
+            _ => panic!("expected framing refusal"),
+        }
+        match parse_mutation_body(&make("DELETE", None), b"") {
+            BodyDecision::Object(value) => assert!(value.as_object().is_some()),
+            _ => panic!("expected empty delete object"),
+        }
+        match parse_mutation_body(&make("POST", Some("0")), b"") {
+            BodyDecision::Plain(status, message) => {
+                assert_eq!(status, 400);
+                assert_eq!(message, "missing body");
+            }
+            _ => panic!("expected missing body"),
+        }
+        match parse_mutation_body(&make("POST", Some("262145")), b"") {
+            BodyDecision::Plain(status, message) => {
+                assert_eq!(status, 413);
+                assert_eq!(message, "request body exceeds 262144 bytes");
+            }
+            _ => panic!("expected size refusal"),
+        }
+        match parse_mutation_body(&make("POST", Some("2")), b"hi") {
+            BodyDecision::Plain(status, message) => {
+                assert_eq!(status, 400);
+                assert_eq!(message, "body is not valid JSON");
+            }
+            _ => panic!("expected json refusal"),
+        }
+        match parse_mutation_body(&make("POST", Some("2")), b"[]") {
+            BodyDecision::Plain(status, message) => {
+                assert_eq!(status, 400);
+                assert_eq!(message, "body is not valid JSON");
+            }
+            _ => panic!("expected non-object refusal"),
+        }
     }
 }

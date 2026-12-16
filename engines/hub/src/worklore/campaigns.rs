@@ -28,7 +28,7 @@ const HELD_STATES: [&str; 2] = ["owned", "handoff-pending"];
 const ATTEMPT_LIMIT: i64 = 2;
 const BUDGET_CAP_MAX: i64 = 100000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub allowed_nodes: Vec<String>,
     pub per_node_concurrency: i64,

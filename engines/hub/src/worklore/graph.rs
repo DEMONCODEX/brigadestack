@@ -22,7 +22,7 @@ const BURN_SCAN_MAX: usize = 2000;
 const BURN_SCAN_CHUNK: usize = 200;
 const ACCEPTANCE_MAX_ITEMS: usize = 20;
 const ATTEMPT_LIMIT: i64 = 2;
-const TERMINAL_STATUSES: [&str; 3] = ["completed", "canceled", "archived"];
+pub(crate) const TERMINAL_STATUSES: [&str; 3] = ["completed", "canceled", "archived"];
 const EXCLUSION_BUCKETS: [&str; 19] = [
     "acceptance-required",
     "not-ready",
@@ -47,11 +47,11 @@ const EXCLUSION_BUCKETS: [&str; 19] = [
 const ITEM_COLUMNS: &str = "work_id, title, description, kind, scope, status, priority, burn_eligible, burn_rank, token_appetite, execution_mode, acceptance_json, blocker, review_after, spend_by, ready_at, attempt_count, version, created_at, updated_at, archived_at";
 
 #[derive(Clone, Debug)]
-struct Edge {
-    source: String,
-    target: String,
-    kind: String,
-    id: String,
+pub(crate) struct Edge {
+    pub(crate) source: String,
+    pub(crate) target: String,
+    pub(crate) kind: String,
+    pub(crate) id: String,
 }
 
 fn table_exists(c: &Connection, name: &str) -> WResult<bool> {
@@ -73,21 +73,21 @@ fn graph_too_large() -> WErr {
 }
 
 #[derive(Clone, Debug)]
-struct RawEdge {
-    source: String,
-    target: String,
-    kind: String,
-    id: String,
+pub(crate) struct RawEdge {
+    pub(crate) source: String,
+    pub(crate) target: String,
+    pub(crate) kind: String,
+    pub(crate) id: String,
 }
 
 #[derive(Clone, Debug)]
-struct Task {
-    id: String,
-    text: PyValue,
-    projected_status: String,
-    priority: PyValue,
-    created_at: PyValue,
-    created_sort: String,
+pub(crate) struct Task {
+    pub(crate) id: String,
+    pub(crate) text: PyValue,
+    pub(crate) projected_status: String,
+    pub(crate) priority: PyValue,
+    pub(crate) created_at: PyValue,
+    pub(crate) created_sort: String,
 }
 
 struct Ledger {
@@ -177,7 +177,7 @@ fn load_ledger(c: &Connection, linked_only: bool) -> WResult<Ledger> {
     Ok(Ledger { edges, tasks })
 }
 
-fn normalize_edges(raw: &[RawEdge]) -> Vec<Edge> {
+pub(crate) fn normalize_edges(raw: &[RawEdge]) -> Vec<Edge> {
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
     for edge in raw {
@@ -267,7 +267,7 @@ fn propagate(seeds: &HashSet<String>, children: &HashMap<String, Vec<String>>) -
     reached
 }
 
-fn cycle_nodes(edges: &[Edge]) -> HashSet<String> {
+pub(crate) fn cycle_nodes(edges: &[Edge]) -> HashSet<String> {
     let mut adjacency: HashMap<String, HashSet<String>> = HashMap::new();
     for edge in edges {
         if edge.kind == "blocks" || edge.kind == "parent-child" {
@@ -351,7 +351,10 @@ fn cycle_nodes(edges: &[Edge]) -> HashSet<String> {
     cyclic
 }
 
-fn dependency_refusals(edges: &[Edge], tasks: &HashMap<String, Task>) -> HashMap<String, String> {
+pub(crate) fn dependency_refusals(
+    edges: &[Edge],
+    tasks: &HashMap<String, Task>,
+) -> HashMap<String, String> {
     let children = children_by_parent(edges);
     let mut missing: HashSet<String> = children
         .keys()
