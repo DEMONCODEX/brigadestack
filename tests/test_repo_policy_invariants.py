@@ -106,7 +106,7 @@ _LEGACY_JSON_UNICODE_BASELINE: dict[str, int] = {
     "src/brigade/work_cmd/imports.py": 2,
     "src/brigade/work_cmd/ledger/tasks_plans.py": 2,
     "src/brigade/work_cmd/reviews.py": 2,
-    "src/brigade/work_cmd/scanners.py": 1,
+    "src/brigade/work_cmd/scanner_health.py": 1,
     "src/brigade/work_cmd/services.py": 1,
     "src/brigade/work_cmd/session/lifecycle.py": 2,
     "src/brigade/work_cmd/session/task_ops.py": 1,
