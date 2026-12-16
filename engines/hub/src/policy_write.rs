@@ -261,7 +261,7 @@ struct PyJsonParser<'a> {
     pos: usize,
 }
 
-impl<'a> PyJsonParser<'a> {
+impl PyJsonParser<'_> {
     fn skip_ws(&mut self) {
         while matches!(self.raw.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             self.pos += 1;

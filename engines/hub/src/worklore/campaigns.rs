@@ -795,7 +795,7 @@ mod tests {
             "private-data",
             "ownership metadata must not contain absolute paths",
         );
-        let error = offer_error(&with("allowed_nodes", r#"["/home/alice"]"#));
+        let error = offer_error(&with("allowed_nodes", r#"["/home/alice"]"#)); // <!-- content-guard: allow home-path -->
         assert_error(
             error,
             "private-data",
