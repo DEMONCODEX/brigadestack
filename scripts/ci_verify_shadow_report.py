@@ -30,6 +30,13 @@ measurement day. Verdict agreement is ``pass`` exactly when the
 ground-truth failure list is empty; ``indeterminate`` verdicts are
 counted separately and never as agreement. Escape rates come from the
 Rust ``shadow`` report over the same ground truth.
+
+Phase 2C keeps ``schema_version`` at 1 with additive fields.
+``shadow.planned_count`` is the true TIA (non-canary) selection count;
+``shadow.canary_count`` and ``shadow.selected_count`` (``planned_count +
+canary_count``) are new. Consumers that compared ``shadow.planned_count``
+with ``plan.selected_count`` should use ``shadow.selected_count`` for the
+canary-inclusive total and the top-level ``selection`` block for rates.
 """
 
 from __future__ import annotations
@@ -134,6 +141,7 @@ def selection_breakdown(plan: dict, events_summary: dict) -> dict:
     known = known_nodeids(events_summary)
     known_set = set(known)
     selected_known: set[str] = set()
+    tia_ids: set[str] = set()
     canary_only_ids: set[str] = set()
     outside_known: set[str] = set()
     for item in selected:
@@ -157,8 +165,10 @@ def selection_breakdown(plan: dict, events_summary: dict) -> dict:
         if canary_only:
             canary_only_ids.add(nodeid)
         else:
-            # A TIA source on any duplicate entry keeps the nodeid as TIA.
-            canary_only_ids.discard(nodeid)
+            # A TIA source on any duplicate entry keeps the nodeid as TIA,
+            # regardless of duplicate order.
+            tia_ids.add(nodeid)
+    canary_only_ids -= tia_ids
     total = len(selected_known)
     canary = len(canary_only_ids)
     tia = total - canary
@@ -377,6 +387,7 @@ def build_report(
             valid_failures = (
                 isinstance(ground_truth_failed_count, int)
                 and not isinstance(ground_truth_failed_count, bool)
+                and ground_truth_failed_count >= len(escapes)
                 and ground_truth_failed_count > 0
             )
             # With a missing or inconsistent failure count, report the

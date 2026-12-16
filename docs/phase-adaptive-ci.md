@@ -624,8 +624,11 @@ from the same run; only complete `ok` reports with a non-empty known set
 enter the median). `evaluate` also defaults to the same canary rate, so a
 failing canary-selected nodeid fails the shadow verdict; `--canary-bps 0`
 keeps a measurement TIA-only, and receipts record per-nodeid sources in
-`selected_sources`. The `brigade-verify serve` daemon remains TIA-only and
-unchanged in this slice. Like
+`selected_sources`. The report schema stays at version 1 with additive
+fields: `shadow.planned_count` counts true TIA-only selection, with
+`shadow.canary_count` and `shadow.selected_count` as the new canary and
+canary-inclusive counts. The `brigade-verify serve` daemon remains TIA-only
+and unchanged in this slice. Like
 `--cov-context=test` below, per-test tracing stays off the PR critical path;
 the nightly run is measurement only and legacy selectors keep deciding.
 

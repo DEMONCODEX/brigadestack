@@ -580,6 +580,27 @@ def test_report_defensive_canary_escape_without_positive_failure_count_uses_wors
     assert report["shadow"]["escape_rate"] == 1.0
 
 
+def test_report_defensive_canary_escape_with_inconsistent_failure_count_is_clamped(tmp_path):
+    plan = {"changed_files": ["src/foo.py"], "selected": []}
+    shadow = {
+        "planned_count": 0,
+        "legacy_count": 0,
+        "ground_truth_failed_count": 2,
+        "escape_rate": 0.9,
+        "legacy_escape_rate": 0.0,
+        "escapes": ["tests/test_b.py::test_z"],
+        "canary_caught": ["tests/test_a.py::test_y", "tests/test_a.py::test_x"],
+        "legacy_escapes": [],
+    }
+    report = _report_with_plan(tmp_path, plan, shadow)
+    assert report["shadow"]["escapes"] == [
+        "tests/test_a.py::test_x",
+        "tests/test_a.py::test_y",
+        "tests/test_b.py::test_z",
+    ]
+    assert report["shadow"]["escape_rate"] == 1.0
+
+
 def test_selection_breakdown_deduplicates_selected_and_known_entries():
     plan = {
         "changed_files": ["src/foo.py"],
@@ -597,6 +618,25 @@ def test_selection_breakdown_deduplicates_selected_and_known_entries():
     assert selection["selected_count_excluding_canary"] == 2
     assert selection["canary_selected_count"] == 0
     assert selection["selection_rate_excluding_canary"] == pytest.approx(2 / 3)
+
+
+def test_selection_breakdown_duplicate_tia_then_canary_stays_tia():
+    plan = {
+        "changed_files": ["src/foo.py"],
+        "selected": [
+            {"nodeid": "tests/test_a.py::test_x", "sources": ["dynamic"]},
+            {"nodeid": "tests/test_a.py::test_x", "sources": ["canary"]},
+            {"nodeid": "tests/test_a.py::test_y", "sources": ["dynamic"]},
+            {"nodeid": "tests/test_a.py::test_y", "sources": ["canary"]},
+        ],
+    }
+    selection = selection_breakdown(plan, SUMMARY)
+    assert selection["known_count"] == 3
+    assert selection["selected_count"] == 2
+    assert selection["selected_count_excluding_canary"] == 2
+    assert selection["canary_selected_count"] == 0
+    assert selection["selection_rate_excluding_canary"] == pytest.approx(2 / 3)
+    assert selection["selection_rate_including_canary"] == pytest.approx(2 / 3)
 
 
 def test_median_selection_rate_ignores_non_finite_and_out_of_range_rates():

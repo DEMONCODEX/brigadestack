@@ -415,7 +415,13 @@ crate exists to produce.
   canary coverage can never mask an escape as TIA selection. In
   `compare_with_canary`, `only_in_planned`/`only_in_legacy` compare the total
   selection (TIA plus canary) with legacy; `compare()` with no canary is
-  unchanged.
+  unchanged. The nightly report's `schema_version` stays 1 because these
+  fields are additive: `shadow.planned_count` now counts true TIA-only
+  selection, while `shadow.canary_count` and `shadow.selected_count`
+  (`planned_count + canary_count`) are new. Consumers that compared
+  `shadow.planned_count` with `plan.selected_count` should use
+  `shadow.selected_count` for the canary-inclusive total and the top-level
+  `selection` block for rates.
 - **Selection-rate metrics** (`scripts/ci_verify_shadow_report.py`): every
   shadow report JSON carries a `selection` block with `known_count`,
   `selected_count`, `selected_count_excluding_canary`,
