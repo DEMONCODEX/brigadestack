@@ -810,17 +810,34 @@ def test_the_memory_config_reaches_the_hub_and_the_parser_takes_the_flag(tmp_pat
     assert args.memory_config == config
 
 
-def test_engine_python_runs_the_python_hub(tmp_path, monkeypatch):
+def test_engine_python_runs_the_python_hub(tmp_path, monkeypatch, capsys):
     seen: dict[str, object] = {}
     monkeypatch.setattr(fleet_hub, "run", lambda **kwargs: seen.update(kwargs) or 0)
     assert fleet_cli._dispatch_serve(_serve_args(tmp_path), environ={}) == 0
     assert seen["host"] == "127.0.0.1"
+    # `--engine python` forces Python: no auto selection happens.
+    assert "auto chose python" not in capsys.readouterr().out
 
 
-def test_default_engine_is_python():
+def test_default_engine_is_auto():
     parser = argparse.ArgumentParser()
     fleet_cli.register(parser.add_subparsers(dest="command"))
-    assert parser.parse_args(["fleet", "serve", "--host", "127.0.0.1"]).engine == "python"
+    assert parser.parse_args(["fleet", "serve", "--host", "127.0.0.1"]).engine == "auto"
+
+
+def test_default_engine_serves_python_and_logs_the_auto_choice(tmp_path, monkeypatch, capsys):
+    """The parser default is `auto`, so a default serve with no verified binary falls back to Python."""
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(fleet_hub, "run", lambda **kwargs: seen.update(kwargs) or 0)
+    parser = argparse.ArgumentParser()
+    fleet_cli.register(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["fleet", "serve", "--host", "127.0.0.1"])
+    assert args.engine == "auto"
+    assert fleet_cli._dispatch_serve(args, environ=_empty_env(tmp_path)) == 0
+    out = capsys.readouterr().out
+    assert "auto chose python" in out
+    assert "brigade setup --component brigade-hub" in out
+    assert seen["host"] == "127.0.0.1"
 
 
 def _empty_env(tmp_path: Path) -> dict[str, str]:
@@ -926,6 +943,13 @@ def test_auto_falls_back_when_home_is_unset(tmp_path):
     engine, notice = fleet_hub_engine.select_engine(_serve_args(tmp_path, engine="auto"), environ={})
     assert engine == "python"
     assert "component data root requires HOME" in notice
+
+
+def test_select_engine_defaults_to_auto_without_an_engine_attribute(tmp_path):
+    # The CLI parser default is `auto`; the getattr fallback must match it.
+    engine, notice = fleet_hub_engine.select_engine(argparse.Namespace(), environ=_empty_env(tmp_path))
+    assert engine == "python"
+    assert "auto chose python" in notice
 
 
 @pytest.mark.parametrize("engine", ["rust", "auto"])

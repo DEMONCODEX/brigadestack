@@ -619,7 +619,7 @@ class TestCli:
             return 0
 
         monkeypatch.setattr(fleet_hub, "run", fake_run)
-        assert cli.main(["fleet", "serve", "--host", "100.64.0.1"]) == 0
+        assert cli.main(["fleet", "serve", "--engine", "python", "--host", "100.64.0.1"]) == 0
         assert captured["host"] == "100.64.0.1"
         assert captured["port"] == fleet_cli.DEFAULT_PORT == 3774
         assert captured["db_path"] == Path.home() / ".brigade" / "fleet-hub.db"

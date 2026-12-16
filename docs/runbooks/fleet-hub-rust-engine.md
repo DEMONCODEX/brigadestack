@@ -12,15 +12,16 @@ Both engines serve the same `fleet-hub.db`. The Python hub stays the schema
 owner and runs on as the Rust hub's managed loopback upstream, so a rollback
 is a restart with `--engine python`, on the same file.
 
-`--engine auto` runs the Rust hub on Linux when a verified `brigade-hub` is
-installed (or `BRIGADE_HUB_BINARY` names one with its checksum), and otherwise
-serves with the Python hub, logging which it chose. `--engine python` (the
-default) always forces the Python hub, and `--engine rust` always requires the
-Rust one, failing closed when it is missing or unverified.
+`--engine auto` is the default: it runs the Rust hub on Linux when a verified
+`brigade-hub` is installed (or `BRIGADE_HUB_BINARY` names one with its
+checksum), and otherwise serves with the Python hub, logging which it chose.
+`--engine python` forces the Python hub (the rollback/opt-out), and
+`--engine rust` always requires the Rust one, failing closed when it is
+missing or unverified.
 
 ## What `--engine auto` does
 
-`auto` is opt-in. It runs the Rust engine only when all of these hold: this is
+`auto` is the default. It runs the Rust engine only when all of these hold: this is
 Linux; a `brigade-hub` resolves from the installed state or
 `BRIGADE_HUB_BINARY`; its SHA-256 matches the recorded checksum; and the file
 passes the ownership and mode checks. Otherwise it runs the Python hub and
@@ -65,7 +66,7 @@ before S10, and the service manager restarts both.
 
 | Setting | Where | Meaning |
 |---|---|---|
-| `--engine auto|rust|python` | `ExecStart` | `auto` runs `brigade-hub` when a verified one is installed, else Python. `rust` requires it and fails closed. `python` (default) always forces the Python hub. |
+| `--engine auto|rust|python` | `ExecStart` | `auto` is the default: it runs `brigade-hub` when a verified one is installed, else Python. `rust` requires it and fails closed. `python` forces Python (the rollback/opt-out). |
 | `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health`, `metrics`, `registration`, `heartbeat`, `claims` and `messages` default to `native`; naming one of the last four `proxy` rolls that family back to the Python upstream. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `memory` accepts `native` or `proxy` but stays opt-in: without a `memory` route mode `/memory` answers 404 from the Python upstream, and `memory=proxy` answers 503 `memory-unavailable`. `cold` and `browser` default to `proxy` and accept `proxy` only. `shadow` is refused for every family but `health`. |
 | `--memory-config PATH` | `ExecStart` | The `hub.toml` that `brigade-hub` reads `[memory]` from, instead of the one beside the database. A file named here that cannot be read or does not validate stops startup. The hub log names the file it read. |
 | `--hub-binary PATH` with `--hub-sha256 HEX` or `--hub-sha256-file PATH` | `ExecStart` | Run this binary instead of the one `brigade setup --component brigade-hub` installed. The checksum file may be `sha256sum` output. |

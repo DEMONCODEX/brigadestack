@@ -183,7 +183,8 @@ def test_hub_contract_holds_on_the_in_repo_hub(tmp_path):
 
     hub = payload["hub"]
     assert hub["mode"] == "launched"
-    assert hub["argv"][-10:-8] == ["fleet", "serve"], hub["argv"]
+    assert hub["argv"][-12:-10] == ["fleet", "serve"], hub["argv"]
+    assert hub["argv"][-10:-8] == ["--engine", "python"], hub["argv"]
     state_dir = Path(hub["state_dir"])
     assert state_dir.parent == (root / "targets").resolve()
     token_file = state_dir / "admin-token"

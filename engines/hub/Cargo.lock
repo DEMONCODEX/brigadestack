@@ -157,6 +157,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "subtle",

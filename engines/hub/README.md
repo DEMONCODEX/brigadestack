@@ -177,10 +177,10 @@ value wins. `health`, `metrics`, `registration`, `heartbeat`, `claims` and
 `shadow` on `GET /health`. `/ready` always stays local. `metrics` accepts
 `native` only. `registration`, `heartbeat`, `claims` and `messages` accept
 `native` or `proxy`: naming one `proxy` is the rollback override that hands
-that family back to the Python upstream. `memory` accepts `native` or
-`proxy` but stays opt-in, with its own rule below. `cold` and `browser`
-accept `proxy` only and default to it. `health` is the only family that has a
-shadow read audit, so `shadow` is refused for the rest. Selecting an
+that family back to the Python upstream. `memory` and `policy` accept
+`native` or `proxy` but stay opt-in, with their own rules below. `cold` and
+`browser` accept `proxy` only and default to it. `health` is the only family
+that has a shadow read audit, so `shadow` is refused for the rest. Selecting an
 unavailable native or shadow handler refuses startup. Long-poll requests
 cannot be shadowed.
 
@@ -226,6 +226,31 @@ JSON pointer and SHA-256 body digests, with no bodies.
 Request JSON logs count streamed bytes through completion or disconnect and
 include a generated request ID, family, status, elapsed seconds and credential
 kind. Labels and logs omit request queries, identities and bearer material.
+
+### Native policy reads (Slice 5, opt-in)
+
+The three policy reads are ported first as the opt-in `policy` family:
+`--route-mode policy=native` serves `GET /policy`, `GET /policy/status` and
+`GET /policy/inventory` natively. The default stays `proxy`; naming
+`policy=proxy` is the rollback override. `POST /policy`, `/work/*`,
+`/work/items/*` and every `/deck/*`/dashboard/browser route stay on the Python
+upstream in the `cold` family. There is no shadow mode for `policy` yet.
+
+Responses preserve Python bytes: ordered JSON objects with `json.dumps`
+spacing and ASCII escapes, stored documents in their stored key order, Python
+`int()` query parsing (`limit`, `history`), the policy-shaped 401 for a missing
+bearer versus the generic `_caller` 401 for an unknown or revoked token, and
+both admin and node tokens can read the same documents. Reads run on the
+handler pool in one query-only snapshot; a lookup-pool timeout returns 503
+`credential-lookup` and a reader timeout returns 503 `reader-timeout`.
+
+Three Python-only edges leave the request to the upstream instead of guessing:
+an out-of-range history `limit` (`list_revisions` currently raises an uncaught
+`FleetHubError` there), `GET /policy/status` while `work_items` has rows (the
+Worklore burn evaluator is not ported yet), and `GET /policy/inventory` before
+Python's optional `fleet_model_inventory_*` tables exist (the reader cannot
+create them). `GET /policy/status` still reports the empty/unknown queue shape
+when `work_items` is empty, including pending autotick rows and route denials.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`

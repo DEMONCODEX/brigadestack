@@ -1,9 +1,9 @@
 """`brigade fleet serve --engine rust`: the Rust hub in front of the Python hub (S10).
 
-`--engine auto` selects this engine only on Linux, when a verified
-`brigade-hub` is installed or `BRIGADE_HUB_BINARY` names one, and otherwise
-serves with the Python hub. `--engine python` always forces the Python hub, so
-it is the instant rollback.
+`--engine auto` (the default) selects this engine only on Linux, when a
+verified `brigade-hub` is installed or `BRIGADE_HUB_BINARY` names one, and
+otherwise serves with the Python hub. `--engine python` always forces the
+Python hub, so it is the instant rollback.
 
 `brigade-hub` takes the port, starts the Python hub as its managed loopback
 upstream and keeps every flag `fleet serve` already has. This module:
@@ -183,7 +183,7 @@ def select_engine(args: argparse.Namespace, *, environ: Mapping[str, str] | None
     SHA-256, and passes `open_binary`; every other case falls back to `python`
     with the reason, so a broken install still serves.
     """
-    engine = getattr(args, "engine", "python")
+    engine = getattr(args, "engine", "auto")
     if engine != "auto":
         return engine, ""
     environ = os.environ if environ is None else environ

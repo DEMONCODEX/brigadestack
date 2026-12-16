@@ -5,6 +5,7 @@ mod heartbeat;
 mod memory_config;
 mod memory_route;
 mod messages_route;
+mod policy_route;
 mod registration;
 mod response;
 
@@ -73,7 +74,14 @@ const RESTART_MAX: Duration = Duration::from_secs(30);
 const RESTART_STABLE: Duration = Duration::from_secs(60);
 /// Families whose native handlers keep serving while the upstream is down.
 /// Health and metrics are always local and do not count.
-const RESTART_FAMILIES: [&str; 5] = ["registration", "heartbeat", "claims", "messages", "memory"];
+const RESTART_FAMILIES: [&str; 6] = [
+    "registration",
+    "heartbeat",
+    "claims",
+    "messages",
+    "memory",
+    "policy",
+];
 
 /// Block or unblock SIGTERM and SIGINT on the calling thread. `main` blocks
 /// them first, the descriptor-limit re-exec keeps them blocked (the mask and
@@ -330,6 +338,10 @@ impl Config {
             "brigade".into(),
             "fleet".into(),
             "serve".into(),
+            // The managed upstream is always the Python hub. Without an explicit
+            // engine the CLI default (`auto`) would pick this Rust binary again.
+            "--engine".into(),
+            "python".into(),
             "--host".into(),
             Ipv4Addr::LOCALHOST.to_string(),
             "--port".into(),
@@ -404,6 +416,7 @@ struct App {
     lookup: Option<admission::Lookup>,
     registration: Option<registration::Registration>,
     claims: Option<claims_route::Claims>,
+    policy: Option<policy_route::Policy>,
     heartbeat: Option<heartbeat::Heartbeat>,
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
@@ -431,6 +444,7 @@ impl App {
             lookup: None,
             registration: None,
             claims: None,
+            policy: None,
             heartbeat: None,
             messages: None,
             memory: None,
@@ -1016,6 +1030,16 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         },
         None => None,
     };
+    let policy = app
+        .policy
+        .as_ref()
+        .filter(|_| policy_route::Policy::route(parts.method.as_str(), parts.uri.path()))
+        .filter(|_| !query_names_token(parts.uri.query()));
+    if let Some(route) = policy {
+        if let Err(refusal) = route.auth(&parts).await {
+            return *refusal;
+        }
+    }
     let heartbeat = app
         .heartbeat
         .as_ref()
@@ -1127,6 +1151,11 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
                 Ok(response) => return response,
                 Err(returned) => body = returned,
             }
+        }
+    }
+    if let Some(route) = policy {
+        if let Some(response) = route.handle(&parts).await {
+            return response;
         }
     }
     let header_timeout = long_poll_deadline(req_path(&parts), &body);
@@ -1844,6 +1873,14 @@ async fn start_and_serve(
             stale_after: heartbeat::stale_after(config.deck_config.as_deref()).await?,
         });
     }
+    if native("policy") {
+        state.policy = Some(policy_route::Policy {
+            readers: readers.clone(),
+            lookups: lookups.clone(),
+            admin: registration::digest(&admin),
+            clock: native_clock.clone(),
+        });
+    }
     if native("claims") {
         state.claims = Some(claims_route::Claims {
             readers,
@@ -2505,6 +2542,30 @@ mod tests {
         ] {
             assert!(args.iter().any(|a| a == flag));
         }
+    }
+    #[test]
+    fn managed_upstream_always_selects_python() {
+        // Default `fleet serve` is `--engine auto`; the managed upstream must
+        // pin Python explicitly or it would resolve back to this Rust hub.
+        let mut c =
+            Config::try_parse_from(["hub", "--host", "localhost", "--db", "fake.db"]).unwrap();
+        let args = c.python_args(1234);
+        let serve = args.iter().position(|a| a == "serve").unwrap();
+        assert_eq!(&args[serve + 1..serve + 3], ["--engine", "python"]);
+        assert!(!args.iter().any(|a| a == "auto" || a == "rust"));
+        assert!(
+            managed_args(&c)
+                .windows(2)
+                .any(|w| w == ["--engine", "python"])
+        );
+        c.test_clock_file = Some("clock.json".into());
+        let args = managed_args(&c);
+        let separator = args.iter().position(|a| a == "--").unwrap();
+        assert!(
+            args[separator..]
+                .windows(2)
+                .any(|w| w == ["--engine", "python"])
+        );
     }
     #[tokio::test]
     async fn proxy_preserves_error_bytes_and_authorization() {

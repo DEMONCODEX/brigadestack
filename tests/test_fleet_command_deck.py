@@ -1506,7 +1506,18 @@ class TestDeckCli:
         flag = tmp_path / "flag.json"
         env = tmp_path / "env.json"
         monkeypatch.setenv("BRIGADE_FLEET_DECK_CONFIG", str(env))
-        argv = ["fleet", "serve", "--host", "127.0.0.1", "--db", str(tmp_path / "x.db"), "--deck-config", str(flag)]
+        argv = [
+            "fleet",
+            "serve",
+            "--engine",
+            "python",
+            "--host",
+            "127.0.0.1",
+            "--db",
+            str(tmp_path / "x.db"),
+            "--deck-config",
+            str(flag),
+        ]
         assert cli.main(argv) == 0
         assert captured["deck_config_path"] == flag
         monkeypatch.delenv("BRIGADE_FLEET_DECK_CONFIG")
