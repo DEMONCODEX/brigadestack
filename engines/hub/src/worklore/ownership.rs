@@ -436,14 +436,26 @@ mod tests {
             "2025-01-01T12+00",
             "2025-W01-3T12:00:00Z",
             "2025-01-01T12:00:00+00:00",
+            "2025-01-01T12:00:00 Z",
+            "2025-01-01T12 Z",
+            "2025-01-01T12 +00:00",
+            "20250101T120Z",
+            "2025-01-01T120Z",
+            "2025-01-01T12:34:56:123456+00:00",
+            "2025-01-01T12:00:00.123456.789Z",
         ] {
             assert!(expired(&snapshot(expired_value), now), "{expired_value}");
         }
         for not_expired in [
             "20260102T000000+0000",
+            "20260102T120Z",
+            "2026-01-02T12:00:00 Z",
+            "2026-01-02T12:34:56:123456+00:00",
             "20250101",
             "2025-01-01T12:00:00",
+            "2025-01-01T12:34:56:123456",
             "2025-02-30T00:00:00+00:00",
+            "2025-01-01T12:00:00.123456.789",
             "2025-01-01T12:00:00z",
             "",
         ] {
@@ -459,6 +471,19 @@ mod tests {
         assert!(!review_after_future(&PyValue::s("2025-W01-3"), now));
         assert!(!review_after_future(&PyValue::s("2025-01-01T12"), now));
         assert!(!review_after_future(&PyValue::s("20250101T120000"), now));
+        assert!(!review_after_future(
+            &PyValue::s("2025-01-01T12:00:00 Z"),
+            now
+        ));
+        assert!(!review_after_future(&PyValue::s("2025-01-01T120Z"), now));
+        assert!(!review_after_future(
+            &PyValue::s("2025-01-01T12:34:56:123456+02:30"),
+            now
+        ));
+        assert!(!review_after_future(
+            &PyValue::s("2025-01-01T12:00:00.123456.789Z"),
+            now
+        ));
         assert!(review_after_future(&PyValue::s("2026-W01-5"), now));
         assert!(review_after_future(&PyValue::s("2025-02-30"), now));
         assert!(review_after_future(

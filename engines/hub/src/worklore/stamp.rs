@@ -168,97 +168,117 @@ fn parse_date(chars: &[char]) -> Option<i64> {
     Some(crate::wire::days_from_civil(year, month, day))
 }
 
-/// Parse up to three two-digit clock components with consistent `:` separation,
-/// plus an optional `.`/`,` fraction after any component (CPython's C parser
-/// accepts the fraction there and always stores it as fractional seconds).
-fn parse_clock_components(chars: &[char]) -> Option<([i64; 3], i64, usize)> {
-    let len = chars.len();
-    let mut comps = [0i64; 3];
-    let mut micros = 0i64;
-    let mut pos = 0usize;
-    let mut count = 0usize;
-    let mut has_sep: Option<bool> = None;
-    loop {
-        if pos + 2 > len {
-            return None;
-        }
-        comps[count] = ascii_digits(&chars[pos..pos + 2])?;
-        pos += 2;
-        count += 1;
-        if pos < len && matches!(chars[pos], '.' | ',') {
-            pos += 1;
-            let start = pos;
-            while pos < len && chars[pos].is_ascii_digit() {
-                pos += 1;
-            }
-            let digits = &chars[start..pos];
-            if digits.is_empty() {
-                // CPython accepts an empty fraction only when a timezone
-                // follows (e.g. "12:00:00.+02:00"), never at end of input.
-                if pos >= len {
-                    return None;
-                }
-            } else {
-                let parsed = ascii_digits(&digits[..digits.len().min(6)])?;
-                micros = if digits.len() >= 6 {
-                    parsed
-                } else {
-                    parsed * [100000, 10000, 1000, 100, 10][digits.len() - 1]
-                };
-            }
-            break;
-        }
-        if pos >= len {
-            break;
-        }
-        if chars[pos] == ':' {
-            if has_sep == Some(false) || count >= 3 {
-                return None;
-            }
-            has_sep = Some(true);
-            pos += 1;
-            continue;
-        }
-        if chars[pos].is_ascii_digit() {
-            if has_sep == Some(true) || count >= 3 {
-                break;
-            }
-            if has_sep.is_none() {
-                has_sep = Some(false);
-            }
-            continue;
-        }
-        break;
-    }
-    Some((comps, micros, pos))
+fn byte_or_zero(input: &[u8], pos: usize) -> u8 {
+    input.get(pos).copied().unwrap_or(0)
 }
 
-fn parse_time(chars: &[char]) -> Option<(i64, i64, i64, i64, Option<i64>)> {
-    if chars.len() < 2 {
+/// `parse_hh_mm_ss_ff` from CPython 3.12's `_datetimemodule.c`. Returns the
+/// parsed hour/minute/second, microseconds, and whether the C parser returned
+/// a non-zero success code (trailing non-NUL data before `end`).
+fn parse_hh_mm_ss_ff(input: &[u8], start: usize, end: usize) -> Option<([i64; 3], i64, bool)> {
+    let mut vals = [0i64; 3];
+    let mut micros = 0i64;
+    let mut pos = start;
+    let mut has_separator = true;
+    for index in 0..3 {
+        for _ in 0..2 {
+            let byte = *input.get(pos)?;
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            vals[index] = vals[index] * 10 + i64::from(byte - b'0');
+            pos += 1;
+        }
+        let marker = byte_or_zero(input, pos);
+        pos += 1;
+        if index == 0 {
+            has_separator = marker == b':';
+        }
+        if pos >= end {
+            return Some((vals, micros, marker != 0));
+        } else if has_separator && marker == b':' {
+            continue;
+        } else if marker == b'.' || marker == b',' {
+            break;
+        } else if !has_separator {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    // CPython's loop only falls through to the fraction parser with pos < end.
+    if pos >= end {
         return None;
     }
-    let ([hour, minute, second], micros, mut pos) = parse_clock_components(chars)?;
-    let mut tz: Option<i64> = None;
-    if pos < chars.len() {
-        let marker = chars[pos];
-        if marker == 'Z' {
-            if pos + 1 != chars.len() {
-                return None;
-            }
-            tz = Some(0);
-            pos = chars.len();
-        } else if marker == '+' || marker == '-' {
-            let sign = if marker == '-' { -1i64 } else { 1 };
-            pos += 1;
-            let ([tz_hour, tz_minute, tz_second], tz_micros, end) =
-                parse_clock_components(&chars[pos..])?;
-            if end != chars.len() - pos {
-                return None;
-            }
-            let seconds = tz_hour
-                .checked_mul(3600)?
-                .checked_add(tz_minute.checked_mul(60)?)?
-                .checked_add(tz_second)?;
+    let to_parse = (end - pos).min(6);
+    if to_parse == 0 {
+        return None;
+    }
+    for _ in 0..to_parse {
+        let byte = *input.get(pos)?;
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        micros = micros * 10 + i64::from(byte - b'0');
+        pos += 1;
+    }
+    if to_parse < 6 {
+        let correction = [100000i64, 10000, 1000, 100, 10];
+        micros *= correction[to_parse - 1];
+    }
+    while pos < input.len() && input[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    Some((vals, micros, byte_or_zero(input, pos) != 0))
+}
+
+/// `parse_isoformat_time` from CPython 3.12's `_datetimemodule.c`.
+fn parse_time(time: &str) -> Option<(i64, i64, i64, i64, Option<i64>)> {
+    let bytes = time.as_bytes();
+    let len = bytes.len();
+    let mut tzinfo_pos = 0usize;
+    loop {
+        let byte = byte_or_zero(bytes, tzinfo_pos);
+        if matches!(byte, b'Z' | b'+' | b'-') {
+            break;
+        }
+        tzinfo_pos += 1;
+        if tzinfo_pos >= len {
+            break;
+        }
+    }
+    let (time_vals, micros, time_rv_nonzero) = parse_hh_mm_ss_ff(bytes, 0, tzinfo_pos)?;
+    let [hour, minute, second] = time_vals;
+    let tz = if tzinfo_pos == len {
+        if time_rv_nonzero {
+            return None;
+        }
+        None
+    } else if bytes.get(tzinfo_pos) == Some(&b'Z') {
+        if byte_or_zero(bytes, tzinfo_pos + 1) != 0 {
+            return None;
+        }
+        Some(0)
+    } else {
+        let sign = if bytes[tzinfo_pos] == b'-' {
+            -1i64
+        } else {
+            1i64
+        };
+        let (tz_vals, tz_micros, tz_rv_nonzero) = parse_hh_mm_ss_ff(bytes, tzinfo_pos + 1, len)?;
+        if tz_rv_nonzero {
+            return None;
+        }
+        let [tz_hour, tz_minute, tz_second] = tz_vals;
+        let seconds = tz_hour
+            .checked_mul(3600)?
+            .checked_add(tz_minute.checked_mul(60)?)?
+            .checked_add(tz_second)?;
+        // CPython's tzinfo_from_isoformat_results returns UTC before
+        // applying tzusec when the whole-second offset is zero.
+        if seconds == 0 {
+            Some(0)
+        } else {
             let total = seconds
                 .checked_mul(1_000_000)?
                 .checked_add(tz_micros)?
@@ -266,15 +286,9 @@ fn parse_time(chars: &[char]) -> Option<(i64, i64, i64, i64, Option<i64>)> {
             if total.abs() >= 24 * 3600 * 1_000_000 {
                 return None;
             }
-            tz = Some(total);
-            pos = chars.len();
-        } else {
-            return None;
+            Some(total)
         }
-    }
-    if pos != chars.len() {
-        return None;
-    }
+    };
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
@@ -289,11 +303,12 @@ pub(super) fn parse_py_datetime(raw: &str) -> Option<Stamp> {
     let date_end = separator.min(chars.len());
     let days = parse_date(&chars[..date_end])?;
     let (hour, minute, second, micros, tz) = if separator < chars.len() {
-        // CPython rejects a trailing separator with no time component.
-        if separator + 1 >= chars.len() {
-            return None;
-        }
-        parse_time(&chars[separator + 1..])?
+        let time_char = separator + 1;
+        let time_byte = raw
+            .char_indices()
+            .nth(time_char)
+            .map_or(raw.len(), |(offset, _)| offset);
+        parse_time(&raw[time_byte..])?
     } else {
         (0, 0, 0, 0, None)
     };
@@ -340,6 +355,33 @@ mod tests {
             ("2025-01-01 05:56,74", 1_735_710_960_740_000),
             ("2025-01-01T12:00:00.+02:00", 1_735_725_600_000_000),
             ("2025-01-01T12:34+02.5", 1_735_727_639_500_000),
+            // CPython C parser shapes from the independent re-review.
+            ("2025-01-01T12:00:00 Z", 1_735_732_800_000_000),
+            ("2025-01-01T12 Z", 1_735_732_800_000_000),
+            ("2025-01-01T12 +02:00", 1_735_725_600_000_000),
+            ("20250101T120Z", 1_735_732_800_000_000),
+            ("2025-01-01T120Z", 1_735_732_800_000_000),
+            ("2025-01-01T120+02:00", 1_735_725_600_000_000),
+            ("20250101T120+02:00", 1_735_725_600_000_000),
+            ("2025-01-01T12:34:56:123456", 1_735_734_896_123_456),
+            ("2025-01-01T12:34:56:123456+02:30", 1_735_725_896_123_456),
+            ("2025-01-01T12:34:56:123Z", 1_735_734_896_123_000),
+            ("2025-01-01T12:00:00.123456.789Z", 1_735_732_800_123_456),
+            (
+                "2025-01-01T12:00:00.123456.789+02:00",
+                1_735_725_600_123_456,
+            ),
+            ("20250101T12345678", 1_735_734_896_780_000),
+            ("2025-01-01T12-01", 1_735_736_400_000_000),
+            ("2025-01-01T123000+02:00", 1_735_727_400_000_000),
+            ("2025-01-01T12:34:56:123456.789Z", 1_735_734_896_123_456),
+            ("2025-01-01T12:34.5+02:00", 1_735_727_640_500_000),
+            ("2025-01-01T12.5Z", 1_735_732_800_500_000),
+            ("2025-01-01T12:00:00+02:00.5", 1_735_725_599_500_000),
+            // CPython returns UTC before applying tzusec when tzoffset == 0.
+            ("2026-01-01X12:00:+00,5", 1_767_268_800_000_000),
+            ("2025-01-01T12:00:00+00.5", 1_735_732_800_000_000),
+            ("2025-01-01T12:00:00-00:00:00.5", 1_735_732_800_000_000),
         ];
         for &(raw, expected) in cases {
             assert_eq!(parse_as_datetime_us(raw), Some(expected), "{raw}");
@@ -366,6 +408,15 @@ mod tests {
             "2025-01-01T12:00:00.",
             "2025-01-01T12Z0200",
             "2025-01-01T12:00:00+02Z",
+            "2025-01-01T12:00:00 :123",
+            "2025-01-01T12  Z",
+            "2025-01-01T12:00:00.123456.789",
+            "2025-01-01T12:34:56.123456.789",
+            "2025-01-01T12:00:00 Z ",
+            "2025-01-01T12:00:00Z ",
+            "2025-01-01T12:00:00 \u{00a0}Z",
+            "20250101T120000Z ",
+            "2025-01-01T12:00:00+020",
         ] {
             assert_eq!(parse_as_datetime_us(raw), None, "{raw}");
         }

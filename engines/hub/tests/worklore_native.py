@@ -1008,6 +1008,186 @@ def seed_timestamps(path: Path):
         conn.close()
 
 
+def seed_timestamp_c_forms(path: Path):
+    """Fixture for CPython C fromisoformat-only timestamp shapes.
+
+    The parity harness clock wrapper forces Python's pure-Python _pydatetime,
+    which lacks these C-parser forms; this fixture uses far past/future years
+    so it can run both hubs on the normal production C datetime path.
+    """
+    conn = fleet_hub.init_db(path)
+    try:
+        seed_nodes(conn)
+        seq = 1
+        past_forms = [
+            ("wl-tsc-space-z", "2000-01-01T12:00:00 Z"),
+            ("wl-tsc-hour-space-z", "2000-01-01T12 Z"),
+            ("wl-tsc-hour-space-offset", "2000-01-01T12 +02:00"),
+            ("wl-tsc-basic-short-z", "20000101T120Z"),
+            ("wl-tsc-sep-short-z", "2000-01-01T120Z"),
+            ("wl-tsc-colon-frac", "2000-01-01T12:34:56:123456"),
+            ("wl-tsc-colon-frac-offset", "2000-01-01T12:34:56:123456+02:30"),
+            ("wl-tsc-multi-frac-z", "2000-01-01T12:00:00.123456.789Z"),
+        ]
+        future_forms = [
+            ("wl-tsc-future-space-z", "9000-01-01T12:00:00 Z"),
+            ("wl-tsc-future-short-z", "9000-01-01T120Z"),
+            ("wl-tsc-future-colon-frac", "9000-01-01T12:34:56:123456"),
+            ("wl-tsc-future-multi-frac-z", "9000-01-01T12:00:00.123456.789Z"),
+        ]
+        invalid_forms = [
+            ("wl-tsc-invalid-multi-no-tz", "2000-01-01T12:00:00.123456.789"),
+            ("wl-tsc-invalid-double-space", "2000-01-01T12  Z"),
+        ]
+        for rank, (work_id, review_after) in enumerate(
+            past_forms + future_forms + invalid_forms, start=1
+        ):
+            insert_item(
+                conn,
+                work_id,
+                title=work_id,
+                status="ready",
+                burn_eligible=1,
+                burn_rank=rank,
+                acceptance_json='["x"]',
+                review_after=review_after,
+                ready_at=iso(0),
+                created_at=iso(rank),
+                updated_at=iso(rank),
+            )
+
+        insert_item(
+            conn,
+            "wl-tsc-camp",
+            title="C Timestamp Campaign",
+            description="tsc spec",
+            kind="fleet",
+            status="captured",
+            execution_mode="manual",
+            acceptance_json='["tsc done"]',
+            created_at=iso(0),
+            updated_at=iso(0),
+        )
+        conn.execute(
+            "INSERT INTO work_campaigns (campaign_key, work_id, created_at, created_by) VALUES (?,?,?,?)",
+            ("camp-tsc", "wl-tsc-camp", iso(0), "admin"),
+        )
+        spec = worklore_campaigns.spec_fingerprint("tsc spec", ["tsc done"])
+        offer = {
+            "allowed_nodes": ["node-a", "node-b"],
+            "per_node_concurrency": 5,
+            "attempt_budget": {"cap": 2, "source_ref": "budget-ref"},
+            "authorization_ref": "auth-ref",
+            "exclusions": [],
+            "lease_seconds": 300,
+        }
+        insert_event(
+            conn,
+            "wl-tsc-camp",
+            "evt-tsc-offer",
+            "campaign-offered",
+            seq,
+            occurred_at=iso(0),
+            detail={"offer": offer},
+        )
+        seq += 1
+
+        def member(repo, work_id, review_after=None, *, expires_at=None):
+            insert_item(
+                conn,
+                work_id,
+                title=f"C Timestamp Campaign [{repo}]",
+                description="",
+                kind="repo",
+                status="ready",
+                burn_eligible=1,
+                burn_rank=100,
+                execution_mode="agent",
+                acceptance_json='["tsc done"]',
+                review_after=review_after,
+                created_at=iso(0),
+                updated_at=iso(0),
+            )
+            conn.execute(
+                "INSERT INTO work_campaign_members (campaign_key, repo, work_id, override, "
+                "spec_fingerprint, created_at) VALUES (?,?,?,?,?,?)",
+                (
+                    "camp-tsc",
+                    repo,
+                    work_id,
+                    "",
+                    worklore_campaigns.member_fingerprint(spec, ""),
+                    iso(0),
+                ),
+            )
+            if expires_at is not None:
+                nonlocal seq
+                owned = ownership_snapshot(
+                    state="owned",
+                    generation=1,
+                    revision=1,
+                    owner_node="node-b",
+                    holder_hash="d" * 64,
+                    campaign_key="camp-tsc",
+                    campaign_repo=repo,
+                    campaign_offer_event="evt-tsc-offer",
+                    expires_at=expires_at,
+                    last_seq=seq,
+                    updated_at=iso(0),
+                )
+                insert_event(
+                    conn,
+                    work_id,
+                    f"own-taken-{work_id}",
+                    "ownership-taken",
+                    seq,
+                    occurred_at=iso(0),
+                    detail={"action": "take", "authority": {}, "ownership": owned},
+                )
+                seq += 1
+
+        member("owner/tsc-m-basic-short-z", "wl-tsc-m-basic-short-z", "20000101T120Z")
+        member("owner/tsc-m-colon-frac", "wl-tsc-m-colon-frac", "2000-01-01T12:34:56:123456")
+        member(
+            "owner/tsc-m-multi-frac-z",
+            "wl-tsc-m-multi-frac-z",
+            "2000-01-01T12:00:00.123456.789Z",
+        )
+        member("owner/tsc-m-future-space-z", "wl-tsc-m-future-space-z", "9000-01-01T12:00:00 Z")
+        member("owner/tsc-m-future-short-z", "wl-tsc-m-future-short-z", "9000-01-01T120Z")
+        member("owner/tsc-m-exp-space-z", "wl-tsc-m-exp-space-z", expires_at="2000-01-01T12:00:00 Z")
+        member(
+            "owner/tsc-m-exp-colon-frac",
+            "wl-tsc-m-exp-colon-frac",
+            expires_at="2000-01-01T12:34:56:123456+00:00",
+        )
+        member(
+            "owner/tsc-m-exp-multi-frac-z",
+            "wl-tsc-m-exp-multi-frac-z",
+            expires_at="2000-01-01T12:00:00.123456.789Z",
+        )
+        member("owner/tsc-m-exp-short-z", "wl-tsc-m-exp-short-z", expires_at="2000-01-01T120Z")
+        member(
+            "owner/tsc-m-exp-future-space-z",
+            "wl-tsc-m-exp-future-space-z",
+            expires_at="9000-01-01T12:00:00 Z",
+        )
+        member(
+            "owner/tsc-m-exp-future-colon-frac",
+            "wl-tsc-m-exp-future-colon-frac",
+            expires_at="9000-01-01T12:34:56:123456+00:00",
+        )
+        conn.commit()
+        return {
+            "node-a": NODE_TOKENS["node-a"],
+            "node-b": NODE_TOKENS["node-b"],
+            "revoked": NODE_TOKENS["revoked"],
+            "reserved": NODE_TOKENS["reserved"],
+        }
+    finally:
+        conn.close()
+
+
 def send(hub, method, path, token=None, body=None, headers=None):
     origin = urlsplit(hub.url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=30)
@@ -1037,7 +1217,7 @@ def send(hub, method, path, token=None, body=None, headers=None):
 def launch_pair(
     work: Path,
     template: Path,
-    clock: Path,
+    clock: Path | None,
     *,
     env_overrides=None,
 ):
@@ -1047,6 +1227,7 @@ def launch_pair(
         overrides["BRIGADE_HUB_PYTHON"] = os.environ["BRIGADE_HUB_PYTHON"]
     if env_overrides:
         overrides.update(env_overrides)
+    clock_arg = f" --test-clock-file {clock}" if clock is not None else ""
     for native in (False, True):
         state = work / ("native" if native else "proxy")
         state.mkdir()
@@ -1056,8 +1237,8 @@ def launch_pair(
             if extra.exists():
                 shutil.copyfile(extra, Path(str(state / "hub.db") + suffix))
         command = (
-            f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
-            f"--test-clock-file {clock} --route-mode work=" + ("native" if native else "proxy")
+            f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}"
+            f"{clock_arg} --route-mode work=" + ("native" if native else "proxy")
         )
         hubs.append(
             hc.launch_hub(
@@ -1104,16 +1285,19 @@ class WorkloreParity(unittest.TestCase):
             )
         return responses[1]
 
-    def run_fixture(self, work: Path, seed, *, env_overrides=None, gate=True):
+    def run_fixture(self, work: Path, seed, *, env_overrides=None, gate=True, use_clock=True):
         work.mkdir(parents=True, exist_ok=True)
         clock = work / "clock"
-        clock.write_text(str(START), encoding="utf-8")
+        if use_clock:
+            clock.write_text(str(START), encoding="utf-8")
         template = work / "template.db"
         tokens = seed(template)
         overrides = dict(env_overrides or {})
         if gate:
             overrides.setdefault("BRIGADE_WORKLORE_ENABLED", "1")
-        hubs, _ = launch_pair(work, template, clock, env_overrides=overrides)
+        hubs, _ = launch_pair(
+            work, template, clock if use_clock else None, env_overrides=overrides
+        )
         return tokens, hubs
 
     def test_reads_byte_parity_populated(self):
@@ -1283,12 +1467,31 @@ class WorkloreParity(unittest.TestCase):
                     pem("ENCRYPTED "),
                     "token:\u00a0" + "a" * 16,
                     "token\u00a0:" + "a" * 16,
+                    "\u017fecret:" + "a" * 16,
+                    "\u017fecret:" + "\u017f" * 16,
+                    "secret:" + "\u212a" * 16,
+                    "api_\u212aey:" + "a" * 16,
+                    "to\u212aen:" + "a" * 16,
+                    "ap\u0130_key:" + "a" * 16,
+                    "ap\u0131_key:" + "a" * 16,
                 ]:
                     encoded = quote(credential, safe="")
                     for field in ("work_id", "event_type"):
                         response = compare("GET", f"/work/events?{field}={encoded}")
                         self.assertEqual(response.status, 400, (field, credential))
                         self.assertEqual(json.loads(response.body)["code"], "private-data")
+                for allowed in [
+                    "\u00e9AKIA" + "A" * 16,
+                    "\u00e9sk-" + "a" * 20,
+                    "AKIA" + "A" * 16 + "\u00e9",
+                    "AKIA" + "A" * 16 + "\u0662",
+                    "AKIA" + "A" * 16 + "\u00b2",
+                    "token\u00e9:" + "a" * 16,
+                ]:
+                    encoded = quote(allowed, safe="")
+                    for field in ("work_id", "event_type"):
+                        response = compare("GET", f"/work/events?{field}={encoded}")
+                        self.assertEqual(response.status, 200, (field, allowed))
                 for query in [
                     "limit=1",
                     "limit=2",
@@ -1396,6 +1599,28 @@ class WorkloreParity(unittest.TestCase):
                         base[:4] + "\r\n" + base[4:],
                     ):
                         compare("GET", route + quote(variant, safe=""))
+                events_filter_cursor = cursor_of(
+                    {"kind": "events", "values": {"occurred_at": "x", "seq": "1"}}
+                )
+                self.assertEqual(len(events_filter_cursor), 75)
+                for variant in (
+                    events_filter_cursor,
+                    "==" + events_filter_cursor,
+                    events_filter_cursor[:1] + "==" + events_filter_cursor[1:],
+                    events_filter_cursor[:4] + "==" + events_filter_cursor[4:],
+                    events_filter_cursor[:10] + "!!" + events_filter_cursor[10:],
+                    events_filter_cursor + "!!",
+                    events_filter_cursor + "==!!",
+                ):
+                    response = compare(
+                        "GET", f"/work/events?cursor={quote(variant, safe='')}"
+                    )
+                    self.assertEqual(response.status, 200, variant)
+                response = compare(
+                    "GET",
+                    f"/work/events?cursor={quote('=' + events_filter_cursor, safe='')}",
+                )
+                self.assertEqual(response.status, 400)
                 for seq in ("\u0661", "\u0662\u0665", "\u00b2"):
                     event_cursor = cursor_of(
                         {"kind": "events", "values": {"occurred_at": "2026-01-01T00:00:01+00:00", "seq": seq}}
@@ -1481,6 +1706,87 @@ class WorkloreParity(unittest.TestCase):
                     "wl-ts-m-exp-week",
                 ):
                     self.assertIn(work_id, burn_ids)
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+    def test_timestamp_c_parser_forms_parity(self):
+        from datetime import datetime, timedelta, timezone
+
+        from brigade import worklore_validate
+
+        oracle = {
+            "2000-01-01T12:00:00 Z": 946728000000000,
+            "2000-01-01T12 Z": 946728000000000,
+            "2000-01-01T12 +02:00": 946720800000000,
+            "20000101T120Z": 946728000000000,
+            "2000-01-01T120Z": 946728000000000,
+            "2000-01-01T12:34:56:123456": 946730096123456,
+            "2000-01-01T12:34:56:123456+02:30": 946721096123456,
+            "2000-01-01T12:00:00.123456.789Z": 946728000123456,
+        }
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        for raw, expected in oracle.items():
+            parsed = worklore_validate.as_datetime(raw).astimezone(timezone.utc)
+            micros = (parsed - epoch) // timedelta(microseconds=1)
+            self.assertEqual(micros, expected, raw)
+        for raw in (
+            "2000-01-01T12:00:00.123456.789",
+            "2000-01-01T12  Z",
+        ):
+            with self.assertRaises(ValueError, msg=raw):
+                worklore_validate.as_datetime(raw)
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work, seed_timestamp_c_forms, use_clock=False)
+            try:
+                for who in ("admin", "node-a", "node-b"):
+                    for route in (
+                        "/work/queue/burn?limit=100",
+                        "/work/queue/ready?limit=100",
+                    ):
+                        response = self.compare(hubs, tokens, "GET", route, who)
+                        self.assertEqual(response.status, 200)
+                for route in (
+                    "/work/campaigns",
+                    "/work/campaigns/camp-tsc",
+                ):
+                    response = self.compare(hubs, tokens, "GET", route, "admin")
+                    self.assertEqual(response.status, 200)
+                burn = json.loads(
+                    self.compare(hubs, tokens, "GET", "/work/queue/burn?limit=100", "admin").body
+                )
+                burn_ids = {item["work_id"] for item in burn["items"]}
+                for work_id in (
+                    "wl-tsc-space-z",
+                    "wl-tsc-hour-space-z",
+                    "wl-tsc-hour-space-offset",
+                    "wl-tsc-basic-short-z",
+                    "wl-tsc-sep-short-z",
+                    "wl-tsc-colon-frac",
+                    "wl-tsc-colon-frac-offset",
+                    "wl-tsc-multi-frac-z",
+                    "wl-tsc-m-basic-short-z",
+                    "wl-tsc-m-colon-frac",
+                    "wl-tsc-m-multi-frac-z",
+                    "wl-tsc-m-exp-space-z",
+                    "wl-tsc-m-exp-colon-frac",
+                    "wl-tsc-m-exp-multi-frac-z",
+                    "wl-tsc-m-exp-short-z",
+                ):
+                    self.assertIn(work_id, burn_ids)
+                for work_id in (
+                    "wl-tsc-future-space-z",
+                    "wl-tsc-future-short-z",
+                    "wl-tsc-future-colon-frac",
+                    "wl-tsc-future-multi-frac-z",
+                    "wl-tsc-invalid-multi-no-tz",
+                    "wl-tsc-invalid-double-space",
+                    "wl-tsc-m-future-space-z",
+                    "wl-tsc-m-future-short-z",
+                ):
+                    self.assertNotIn(work_id, burn_ids)
             finally:
                 for hub in hubs:
                     hc.stop_hub(hub)
