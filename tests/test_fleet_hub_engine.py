@@ -836,7 +836,12 @@ def test_default_engine_serves_python_and_logs_the_auto_choice(tmp_path, monkeyp
     assert fleet_cli._dispatch_serve(args, environ=_empty_env(tmp_path)) == 0
     out = capsys.readouterr().out
     assert "auto chose python" in out
-    assert "brigade setup --component brigade-hub" in out
+    if sys.platform.startswith("linux"):
+        assert "brigade setup --component brigade-hub" in out
+    else:
+        # Off Linux the engine choice stops at the platform check, before any
+        # installed-hub lookup, so the setup hint is never reached.
+        assert "brigade-hub runs on Linux only" in out
     assert seen["host"] == "127.0.0.1"
 
 
