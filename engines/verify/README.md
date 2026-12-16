@@ -319,9 +319,9 @@ crate exists to produce.
   `0600` on Unix (and loose permissions are refused at load) and
   readonly-protected on Windows. On Windows the custody directory
   itself relies on user-profile ACLs, which std cannot verify; the
-  explicit check is a refusal of the shared `PUBLIC` tree
-  (`C:\Users\Public`) and of case-variant `.brigade/` paths, not a DACL
-  verification (documented residual, below). `sign-receipt`
+  explicit check is a refusal of the shared `PUBLIC` profile tree and of
+  case-variant `.brigade/` paths, not a DACL verification (documented
+  residual, below). `sign-receipt`
   signs a domain-separated canonical payload covering the receipt fields,
   the payload SHA-256, signer, key id, generation, and policy digest;
   `verify-receipt` refuses unsigned, tampered, revoked-signer,
