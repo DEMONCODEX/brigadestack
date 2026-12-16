@@ -1,4 +1,4 @@
-//! `brigade-verify` CLI (Phase 1A-1D, shadow mode).
+//! `brigade-verify` CLI (Phase 1A-1E, shadow mode).
 //!
 //! Subcommands:
 //! - `plan`: print the incremental plan (dynamic + static + ownership union).
@@ -11,6 +11,10 @@
 //! - `evaluate`: run the shared shadow verdict core over JSONL evidence
 //!   against a plan; optionally store the verdict plus edges as a receipt.
 //! - `receipt`: put/get/list receipts in the SQLite index.
+//! - `serve`: run the read-only shadow daemon holding a stat-cached
+//!   snapshot and answering plan/evaluate/status/receipt queries over
+//!   loopback TCP or stdio (newline-delimited JSON).
+//! - `call`: send one request to a running daemon and print its reply.
 //!
 //! This binary never runs tests. Its evaluate verdict is computed in
 //! shadow mode and not obeyed: legacy selectors keep deciding until the
@@ -33,7 +37,7 @@ use brigade_verify_engine::{compare, evaluate, parse_batch, plan};
 #[command(
     name = "brigade-verify",
     version,
-    about = "Brigade verify engine (Phase 1A-1D shadow planner and evaluator)"
+    about = "Brigade verify engine (Phase 1A-1E shadow planner, evaluator, and daemon)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -60,6 +64,46 @@ enum Command {
     Evaluate(EvaluateArgs),
     /// Work with the SQLite receipt index.
     Receipt(ReceiptArgs),
+    /// Run the shadow daemon: stat-cached snapshot plus read-only
+    /// plan/evaluate/status/receipt queries over loopback TCP or stdio.
+    /// Exit codes: 0 on clean shutdown (shutdown op, idle timeout, or
+    /// stdio EOF), 1 on a bind or scan failure.
+    Serve(ServeArgs),
+    /// Send one JSON request to a running daemon and print its reply.
+    Call(CallArgs),
+}
+
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Workspace tree to snapshot.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// SQLite receipt index queried (read-only) by the daemon.
+    #[arg(long, default_value = ".brigade/verify/receipts.db")]
+    db: PathBuf,
+    /// Loopback bind address for the tcp transport. Port 0 picks a free
+    /// port; the bound address is printed to stderr.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    bind: String,
+    /// tcp (loopback listener) or stdio (newline JSON on stdin/stdout).
+    #[arg(long, default_value = "tcp", value_parser = clap::builder::PossibleValuesParser::new(["tcp", "stdio"]))]
+    transport: String,
+    /// Exit after this many seconds without a request. 0 disables.
+    #[arg(long, default_value_t = 300)]
+    idle_timeout_secs: u64,
+}
+
+#[derive(Debug, Args)]
+struct CallArgs {
+    /// Daemon address, e.g. 127.0.0.1:51234 (from the serve stderr line).
+    #[arg(long)]
+    addr: String,
+    /// One JSON request object, e.g. {"op":"status"}.
+    #[arg(long)]
+    request_json: Option<String>,
+    /// File holding one JSON request object.
+    #[arg(long)]
+    request_file: Option<PathBuf>,
 }
 
 /// Inputs shared by `plan` and `shadow`.
@@ -400,6 +444,33 @@ fn main() -> Result<()> {
             }
         }
         Command::Receipt(args) => receipt_action(&args.db, &args.action)?,
+        Command::Serve(args) => {
+            let transport = match args.transport.as_str() {
+                "tcp" => brigade_verify_engine::Transport::Tcp,
+                "stdio" => brigade_verify_engine::Transport::Stdio,
+                other => anyhow::bail!("unknown transport {other:?}"),
+            };
+            brigade_verify_engine::serve(&brigade_verify_engine::ServeConfig {
+                root: args.root.clone(),
+                db: args.db.clone(),
+                bind: args.bind.clone(),
+                idle_timeout_secs: args.idle_timeout_secs,
+                transport,
+            })?;
+        }
+        Command::Call(args) => {
+            let request = match (&args.request_json, &args.request_file) {
+                (Some(json), None) => json.clone(),
+                (None, Some(file)) => std::fs::read_to_string(file)
+                    .with_context(|| format!("reading {}", file.display()))?,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("pass only one of --request-json and --request-file")
+                }
+                (None, None) => anyhow::bail!("pass --request-json or --request-file"),
+            };
+            let response = brigade_verify_engine::call(&args.addr, &request)?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
     }
     Ok(())
 }
