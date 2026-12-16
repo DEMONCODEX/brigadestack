@@ -196,6 +196,42 @@ fn cli_enroll_sign_verify_publish_revoke_lifecycle() {
     ]);
     assert!(!out.status.success(), "tampered receipt must be refused");
 
+    // Row/envelope binding: copying the genuine r1 envelope onto a
+    // different row id and head must not verify as that row.
+    let out = run(&[
+        "receipt",
+        "--db",
+        db_s,
+        "put",
+        "--id",
+        "r2",
+        "--head",
+        "victim-head",
+        "--status",
+        "pass",
+        "--payload-file",
+        signed_file.to_str().unwrap(),
+        "--created-at-unix",
+        "7",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = run(&[
+        "verify-receipt",
+        "--db",
+        db_s,
+        "--custody-dir",
+        cust_s,
+        "--worktree",
+        wt_s,
+        "--id",
+        "r2",
+    ]);
+    assert!(
+        !out.status.success(),
+        "envelope copied onto another row must be refused: {}",
+        stdout(&out)
+    );
+
     // Policy publish with a stale expected generation holds.
     let out = run(&[
         "principal",

@@ -23,8 +23,8 @@ pub mod snapshot;
 pub use custody::{
     CustodyLedger, KeyMaterial, PrincipalSideAttestation, SignedReceipt, VerificationStatus,
     default_custody_dir, enroll_principal, load_ledger, load_signing_key, publish_policy,
-    resync_ledger_from_store, revoke_principal, sign_receipt, validate_custody_dir,
-    verify_signed_receipt, verify_with_public_key,
+    resolve_repo_root, resync_ledger_from_store, revoke_principal, sign_receipt,
+    validate_custody_dir, verify_signed_receipt, verify_with_public_key,
 };
 pub use evaluate::{Verdict, VerdictKind, evaluate};
 pub use hermetic::{

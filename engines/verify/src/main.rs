@@ -161,6 +161,10 @@ enum PrincipalAction {
         actor: String,
         #[arg(long = "i-am-the-verifier-principal")]
         principal_side: bool,
+        /// Consciously accept rolling the ledger back to an older store
+        /// generation (only for a deliberate, understood restore).
+        #[arg(long = "accept-rollback")]
+        accept_rollback: bool,
     },
 }
 
@@ -677,7 +681,6 @@ fn main() -> Result<()> {
                 Some(d) => d.clone(),
                 None => brigade_verify_engine::default_custody_dir()?,
             };
-            let index = ReceiptIndex::open(&args.db)?;
             let attest = |actor: &str, flag: bool| -> Result<PrincipalSideAttestation> {
                 if !flag {
                     anyhow::bail!(
@@ -686,14 +689,44 @@ fn main() -> Result<()> {
                 }
                 PrincipalSideAttestation::attest(actor)
             };
+            // Attestation is checked BEFORE the store is opened, so a
+            // rejected agent-side call creates/upgrades nothing. `list`
+            // is a read: it opens strictly read-only.
+            let attestation: Option<PrincipalSideAttestation> = match &args.action {
+                PrincipalAction::Enroll {
+                    actor,
+                    principal_side,
+                    ..
+                } => Some(attest(actor, *principal_side)?),
+                PrincipalAction::Revoke {
+                    actor,
+                    principal_side,
+                    ..
+                } => Some(attest(actor, *principal_side)?),
+                PrincipalAction::Publish {
+                    actor,
+                    principal_side,
+                    ..
+                } => Some(attest(actor, *principal_side)?),
+                PrincipalAction::Resync {
+                    actor,
+                    principal_side,
+                    ..
+                } => Some(attest(actor, *principal_side)?),
+                PrincipalAction::List => None,
+            };
+            let index = if matches!(args.action, PrincipalAction::List) {
+                ReceiptIndex::open_read_only(&args.db)?
+            } else {
+                ReceiptIndex::open(&args.db)?
+            };
             match &args.action {
                 PrincipalAction::Enroll {
                     principal_id,
-                    actor,
-                    principal_side,
                     policy_digest,
+                    ..
                 } => {
-                    let att = attest(actor, *principal_side)?;
+                    let att = attestation.clone().expect("attested above");
                     let (record, policy) = brigade_verify_engine::enroll_principal(
                         &index,
                         &custody_dir,
@@ -712,12 +745,8 @@ fn main() -> Result<()> {
                         }))?
                     );
                 }
-                PrincipalAction::Revoke {
-                    principal_id,
-                    actor,
-                    principal_side,
-                } => {
-                    let att = attest(actor, *principal_side)?;
+                PrincipalAction::Revoke { principal_id, .. } => {
+                    let att = attestation.clone().expect("attested above");
                     let (record, policy) = brigade_verify_engine::revoke_principal(
                         &index,
                         &custody_dir,
@@ -737,10 +766,9 @@ fn main() -> Result<()> {
                 PrincipalAction::Publish {
                     policy_digest,
                     expected_generation,
-                    actor,
-                    principal_side,
+                    ..
                 } => {
-                    let att = attest(actor, *principal_side)?;
+                    let att = attestation.clone().expect("attested above");
                     let policy = brigade_verify_engine::publish_policy(
                         &index,
                         &custody_dir,
@@ -766,15 +794,15 @@ fn main() -> Result<()> {
                     );
                 }
                 PrincipalAction::Resync {
-                    actor,
-                    principal_side,
+                    accept_rollback, ..
                 } => {
-                    let att = attest(actor, *principal_side)?;
+                    let att = attestation.clone().expect("attested above");
                     let ledger = brigade_verify_engine::resync_ledger_from_store(
                         &index,
                         &custody_dir,
                         Some(&args.worktree),
                         &att,
+                        *accept_rollback,
                     )?;
                     println!("{}", serde_json::to_string_pretty(&ledger)?);
                 }
@@ -825,7 +853,9 @@ fn main() -> Result<()> {
             // signature + active-record + generation checks (library API
             // verify with custody=None).
             let custody_dir = args.custody_dir.clone();
-            let index = ReceiptIndex::open(&args.db)?;
+            // Verification is a read: open strictly read-only so it can
+            // never create, migrate, or mutate the store.
+            let index = ReceiptIndex::open_read_only(&args.db)?;
             let signed: brigade_verify_engine::SignedReceipt = match (&args.id, &args.signed_file) {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("pass only one of --id and --signed-file")
@@ -840,11 +870,26 @@ fn main() -> Result<()> {
                     let receipt = index
                         .get(id)?
                         .with_context(|| format!("receipt {id} not found"))?;
-                    serde_json::from_str(&receipt.payload_json).map_err(|e| {
-                        anyhow::anyhow!(
-                            "receipt {id} is unsigned (payload is not a signed envelope): {e}"
-                        )
-                    })?
+                    let parsed: brigade_verify_engine::SignedReceipt =
+                        serde_json::from_str(&receipt.payload_json).map_err(|e| {
+                            anyhow::anyhow!(
+                                "receipt {id} is unsigned (payload is not a signed envelope): {e}"
+                            )
+                        })?;
+                    // Bind the stored row to the envelope: the row
+                    // columns must equal the signed inner receipt, so a
+                    // genuine envelope copied onto another row id/head/
+                    // status cannot ride along as verified.
+                    if parsed.receipt.id != receipt.id
+                        || parsed.receipt.head_sha != receipt.head_sha
+                        || parsed.receipt.status != receipt.status
+                        || parsed.receipt.created_at_unix != receipt.created_at_unix
+                    {
+                        anyhow::bail!(
+                            "receipt row {id} does not match its signed envelope (id/head/status/created_at_unix differ); refusing"
+                        );
+                    }
+                    parsed
                 }
                 (None, None) => anyhow::bail!("pass --id or --signed-file"),
             };

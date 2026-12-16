@@ -361,6 +361,22 @@ impl ReceiptIndex {
         Ok(())
     }
 
+    /// Run `f` inside one IMMEDIATE transaction so a principal row change
+    /// and its generation-bound publication commit or roll back together.
+    fn in_immediate_tx<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     fn advance_publication(
         &self,
         policy_digest: &str,
@@ -493,26 +509,28 @@ impl ReceiptIndex {
                 record.key_id
             );
         }
-        self.conn.execute(
-            "INSERT INTO verifier_principals
-             (principal_id, key_id, public_key_hex, status, created_at_unix, updated_at_unix, updated_by)
-             VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6)",
-            params![
-                record.principal_id,
-                record.key_id,
-                record.public_key_hex,
-                record.created_at_unix,
+        self.in_immediate_tx(|idx| {
+            idx.conn.execute(
+                "INSERT INTO verifier_principals
+                 (principal_id, key_id, public_key_hex, status, created_at_unix, updated_at_unix, updated_by)
+                 VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6)",
+                params![
+                    record.principal_id,
+                    record.key_id,
+                    record.public_key_hex,
+                    record.created_at_unix,
+                    record.updated_at_unix,
+                    record.updated_by
+                ],
+            )?;
+            let active = idx.active_principals()?;
+            idx.advance_publication(
+                policy_digest,
+                &record.updated_by,
                 record.updated_at_unix,
-                record.updated_by
-            ],
-        )?;
-        let active = self.active_principals()?;
-        self.advance_publication(
-            policy_digest,
-            &record.updated_by,
-            record.updated_at_unix,
-            active,
-        )
+                active,
+            )
+        })
     }
 
     /// Revoke a principal: the row stays as a revoked tombstone (never
@@ -534,13 +552,15 @@ impl ReceiptIndex {
             .published_policy()?
             .map(|p| p.policy_digest)
             .unwrap_or_default();
-        self.conn.execute(
-            "UPDATE verifier_principals SET status = 'revoked', updated_at_unix = ?2, updated_by = ?3
-             WHERE principal_id = ?1",
-            params![principal_id, updated_at_unix, updated_by],
-        )?;
-        let active = self.active_principals()?;
-        self.advance_publication(&prior_digest, updated_by, updated_at_unix, active)
+        self.in_immediate_tx(|idx| {
+            idx.conn.execute(
+                "UPDATE verifier_principals SET status = 'revoked', updated_at_unix = ?2, updated_by = ?3
+                 WHERE principal_id = ?1",
+                params![principal_id, updated_at_unix, updated_by],
+            )?;
+            let active = idx.active_principals()?;
+            idx.advance_publication(&prior_digest, updated_by, updated_at_unix, active)
+        })
     }
 
     /// Explicitly advance the generation with a new caller policy digest.
@@ -560,8 +580,10 @@ impl ReceiptIndex {
                 "policy write held: expected generation {expected_generation} does not match current generation {current}"
             );
         }
-        let active = self.active_principals()?;
-        self.advance_publication(policy_digest, updated_by, updated_at_unix, active)
+        self.in_immediate_tx(|idx| {
+            let active = idx.active_principals()?;
+            idx.advance_publication(policy_digest, updated_by, updated_at_unix, active)
+        })
     }
 
     pub fn count(&self) -> Result<i64> {

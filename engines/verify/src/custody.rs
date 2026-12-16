@@ -138,6 +138,16 @@ pub struct KeyMaterial {
     secret: [u8; 32],
 }
 
+impl Drop for KeyMaterial {
+    fn drop(&mut self) {
+        for b in &mut self.secret {
+            std::hint::black_box(*b);
+            *b = 0;
+        }
+        std::hint::black_box(&self.secret);
+    }
+}
+
 impl fmt::Debug for KeyMaterial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyMaterial")
@@ -186,10 +196,37 @@ pub fn validate_custody_dir(custody_dir: &Path, worktree_root: Option<&Path>) ->
     }
     for c in custody_dir.components() {
         if let Component::Normal(s) = c {
-            if s == ".brigade" {
+            // Windows and default macOS filesystems are case-insensitive,
+            // so `.BRIGADE` is the same directory as `.brigade` there.
+            let is_brigade = if cfg!(any(windows, target_os = "macos")) {
+                s.to_string_lossy().eq_ignore_ascii_case(".brigade")
+            } else {
+                s == ".brigade"
+            };
+            if is_brigade {
                 bail!(
                     "custody dir {} must not be under a .brigade/ directory",
                     custody_dir.display()
+                );
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Refuse the well-known shared Public tree, where another local
+        // user could read or replace key/ledger files. This is narrower
+        // than DACL verification (std exposes no ACL API): profile ACLs
+        // remain the protection, but a world-shared location is refused
+        // outright instead of assumed safe.
+        if let Some(public) = std::env::var_os("PUBLIC").filter(|v| !v.is_empty()) {
+            let public = PathBuf::from(public);
+            let dir_cmp = canonicalize_ancestor(&lexical_normalize(custody_dir));
+            let pub_cmp = canonicalize_ancestor(&lexical_normalize(&public));
+            if dir_cmp == pub_cmp || dir_cmp.starts_with(&pub_cmp) {
+                bail!(
+                    "custody dir {} must not be under the shared PUBLIC directory {}",
+                    custody_dir.display(),
+                    public.display()
                 );
             }
         }
@@ -204,6 +241,10 @@ pub fn validate_custody_dir(custody_dir: &Path, worktree_root: Option<&Path>) ->
                     .join(root),
             )
         };
+        // Resolve upward to the repository root (the ancestor holding
+        // `.git`) so a caller standing in a subdirectory still gets the
+        // whole-worktree containment check, not just their cwd subtree.
+        let root_abs = resolve_repo_root(&root_abs);
         let dir_abs = lexical_normalize(custody_dir);
         // Compare canonical forms (symlink resolution). A not-yet-created
         // custody dir canonicalizes via its nearest existing ancestor so
@@ -219,6 +260,20 @@ pub fn validate_custody_dir(custody_dir: &Path, worktree_root: Option<&Path>) ->
         }
     }
     Ok(())
+}
+
+/// Walk up from `start` to the nearest ancestor containing a `.git`
+/// entry (directory or worktree file). Returns `start` unchanged when no
+/// ancestor is a repository root.
+pub fn resolve_repo_root(start: &Path) -> PathBuf {
+    let mut cur = Some(start);
+    while let Some(p) = cur {
+        if p.join(".git").exists() {
+            return p.to_path_buf();
+        }
+        cur = p.parent();
+    }
+    start.to_path_buf()
 }
 
 fn canonicalize_ancestor(path: &Path) -> PathBuf {
@@ -280,17 +335,31 @@ fn restrict_dir(_dir: &Path) -> Result<()> {
 
 #[allow(clippy::permissions_set_readonly_false)] // Windows-only block: clearing our own readonly before rewrite
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    // Clear readonly first so a rewrite over a protected file works.
+    // Refuse to follow a pre-planted symlink/reparse point, and create
+    // the replacement exclusively so the Unix 0600 mode applies from the
+    // first byte rather than after a truncate of a looser file.
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            bail!(
+                "refusing to write secret through symlink {}",
+                path.display()
+            );
+        }
+    }
     #[cfg(windows)]
     if path.exists() {
         // Clear the readonly attribute protect_secret_file set last time
-        // so the truncate-write below can proceed.
+        // so the exclusive recreate below can proceed.
         let mut perms = std::fs::metadata(path)?.permissions();
         perms.set_readonly(false);
         let _ = std::fs::set_permissions(path, perms);
     }
+    if path.exists() {
+        std::fs::remove_file(path)
+            .with_context(|| format!("replacing secret file {}", path.display()))?;
+    }
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -679,26 +748,62 @@ pub fn publish_policy(
 
 /// Resync helper for the documented recovery path: rewrite the ledger from
 /// the receipt store (or refuse if the receipt store has no publication).
-/// This is the repair an admin runs after restoring a store; it never
-/// silently picks the older generation as current because the caller must
-/// consciously invoke it as the principal.
+/// The store's publication digest is recomputed from its own records
+/// before it is trusted. When the existing ledger is AHEAD of the store
+/// (higher generation, or a different digest at the same generation) -
+/// the signature of a store restored to a pre-revocation snapshot - the
+/// resync refuses unless `accept_rollback` is explicitly set, so a stale
+/// store cannot silently resurrect a revoked verifier through the repair
+/// path. A conscious rollback is exactly what the flag is for; it is
+/// never the default.
 pub fn resync_ledger_from_store(
     index: &ReceiptIndex,
     custody_dir: &Path,
     worktree_root: Option<&Path>,
     attestation: &PrincipalSideAttestation,
+    accept_rollback: bool,
 ) -> Result<CustodyLedger> {
     validate_custody_dir(custody_dir, worktree_root)?;
     let _ = attestation;
     let Some(policy) = index.published_policy()? else {
         bail!("receipt store has no published policy to resync from");
     };
+    let principals = index.list_principals()?;
+    let active: Vec<ActivePrincipal> = principals
+        .iter()
+        .filter(|p| p.status == PrincipalStatus::Active)
+        .map(|p| ActivePrincipal {
+            principal_id: p.principal_id.clone(),
+            key_id: p.key_id.clone(),
+            public_key_hex: p.public_key_hex.clone(),
+        })
+        .collect();
+    let recomputed = publication_digest(policy.generation, &policy.policy_digest, &active);
+    if recomputed != policy.publication_digest {
+        bail!(
+            "receipt store publication digest {} does not recompute from its own records ({}); refusing to resync from a tampered store",
+            policy.publication_digest,
+            recomputed
+        );
+    }
+    let existing = load_ledger(custody_dir, worktree_root)?;
+    let ahead = existing.generation > policy.generation
+        || (existing.generation == policy.generation
+            && !existing.publication_digest.is_empty()
+            && existing.publication_digest != policy.publication_digest);
+    if ahead && !accept_rollback {
+        bail!(
+            "custody ledger generation {} is ahead of (or diverges from) receipt store generation {}; resync would roll back current policy. Pass accept_rollback only as a conscious principal decision",
+            existing.generation,
+            policy.generation
+        );
+    }
     let ledger = CustodyLedger {
         schema: CUSTODY_SCHEMA.to_string(),
         generation: policy.generation,
         policy_digest: policy.policy_digest.clone(),
         publication_digest: policy.publication_digest.clone(),
-        principals: index.list_principals()?,
+        principals,
     };
     save_ledger(custody_dir, &ledger)?;
     Ok(ledger)
@@ -714,6 +819,20 @@ pub fn load_signing_key(
     principal_id: &str,
 ) -> Result<KeyMaterial> {
     validate_custody_dir(custody_dir, worktree_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if custody_dir.exists() {
+            let mode = std::fs::metadata(custody_dir)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                bail!(
+                    "custody directory {} has group/other permissions (mode {:o}); expected 0700-class",
+                    custody_dir.display(),
+                    mode & 0o777
+                );
+            }
+        }
+    }
     let ledger = load_ledger(custody_dir, worktree_root)?;
     cross_check(&ledger, index)?;
     let store_record = index
@@ -774,19 +893,27 @@ pub fn canonical_signing_payload(
     policy_digest: &str,
     payload_sha256: &str,
 ) -> Vec<u8> {
-    format!(
-        "{SIGNING_DOMAIN}\nreceipt_id={}\nhead_sha={}\nstatus={}\ncreated_at_unix={}\npayload_sha256={}\nsigner={}\nkey_id={}\ngeneration={}\npolicy_digest={}\n",
-        receipt.id,
-        receipt.head_sha,
-        receipt.status,
-        receipt.created_at_unix,
-        payload_sha256,
-        signer_principal_id,
-        key_id,
-        generation,
-        policy_digest
-    )
-    .into_bytes()
+    // Length-prefixed fields: free-text fields (id/head/status) may carry
+    // newlines, so a plain newline-delimited encoding would be ambiguous
+    // by construction. Each field is `name=<byte-len>:<bytes>\n`.
+    let mut out = format!("{SIGNING_DOMAIN}\n").into_bytes();
+    let fields: [(&str, String); 9] = [
+        ("receipt_id", receipt.id.clone()),
+        ("head_sha", receipt.head_sha.clone()),
+        ("status", receipt.status.clone()),
+        ("created_at_unix", receipt.created_at_unix.to_string()),
+        ("payload_sha256", payload_sha256.to_string()),
+        ("signer", signer_principal_id.to_string()),
+        ("key_id", key_id.to_string()),
+        ("generation", generation.to_string()),
+        ("policy_digest", policy_digest.to_string()),
+    ];
+    for (name, value) in fields {
+        out.extend_from_slice(format!("{name}={}:\n", value.len()).as_bytes());
+        out.extend_from_slice(value.as_bytes());
+        out.push(b'\n');
+    }
+    out
 }
 
 /// Sign a receipt under the current published generation. Refuses when
@@ -1175,6 +1302,166 @@ mod tests {
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(sign_receipt(&idx, &custody, None, "verifier-a", &receipt("{}")).is_err());
+    }
+
+    #[test]
+    fn future_generation_and_envelope_field_tampering_refused() {
+        let (_dir, idx, custody) = setup();
+        let att = PrincipalSideAttestation::attest("admin").unwrap();
+        enroll_principal(
+            &idx,
+            &custody,
+            None,
+            &att,
+            "verifier-a",
+            "pd",
+            1,
+            Some([15u8; 32]),
+        )
+        .unwrap();
+        let signed = sign_receipt(&idx, &custody, None, "verifier-a", &receipt("{}")).unwrap();
+        // Future generation.
+        let mut t = signed.clone();
+        t.generation = 99;
+        assert!(verify_signed_receipt(&idx, Some(&custody), None, &t).is_err());
+        // key_id tamper.
+        let mut t = signed.clone();
+        t.key_id = "ed25519-00000000000000000000000000000000".into();
+        assert!(verify_signed_receipt(&idx, Some(&custody), None, &t).is_err());
+        // generation tamper (downward, still breaks the signature).
+        let mut t = signed.clone();
+        t.generation = 0;
+        assert!(verify_signed_receipt(&idx, Some(&custody), None, &t).is_err());
+        // policy_digest tamper.
+        let mut t = signed.clone();
+        t.policy_digest = "forged".into();
+        assert!(verify_signed_receipt(&idx, Some(&custody), None, &t).is_err());
+        // signer tamper.
+        let mut t = signed.clone();
+        t.signer_principal_id = "verifier-b".into();
+        assert!(verify_signed_receipt(&idx, Some(&custody), None, &t).is_err());
+    }
+
+    #[test]
+    fn newline_bearing_fields_round_trip_without_collision() {
+        let (_dir, idx, custody) = setup();
+        let att = PrincipalSideAttestation::attest("admin").unwrap();
+        enroll_principal(
+            &idx,
+            &custody,
+            None,
+            &att,
+            "verifier-a",
+            "pd\nwith-newlines",
+            1,
+            Some([16u8; 32]),
+        )
+        .unwrap();
+        let mut r = receipt("{}");
+        r.id = "r1\nstatus=pass".into();
+        let signed = sign_receipt(&idx, &custody, None, "verifier-a", &r).unwrap();
+        assert_eq!(
+            verify_signed_receipt(&idx, Some(&custody), None, &signed).unwrap(),
+            VerificationStatus::Current
+        );
+        // A field-shifted forgery must not verify.
+        let mut t = signed.clone();
+        t.receipt.id = "r1".into();
+        t.receipt.status = "pass".into();
+        assert!(verify_signed_receipt(&idx, Some(&custody), None, &t).is_err());
+    }
+
+    #[test]
+    fn equal_generation_digest_mismatch_is_held() {
+        let (_dir, idx, custody) = setup();
+        let att = PrincipalSideAttestation::attest("admin").unwrap();
+        enroll_principal(
+            &idx,
+            &custody,
+            None,
+            &att,
+            "verifier-a",
+            "pd",
+            1,
+            Some([17u8; 32]),
+        )
+        .unwrap();
+        let signed = sign_receipt(&idx, &custody, None, "verifier-a", &receipt("{}")).unwrap();
+        // Tamper only the ledger publication digest (same generation).
+        let mut ledger = load_ledger(&custody, None).unwrap();
+        ledger.publication_digest = "0".repeat(64);
+        save_ledger(&custody, &ledger).unwrap();
+        assert!(verify_signed_receipt(&idx, Some(&custody), None, &signed).is_err());
+        assert!(sign_receipt(&idx, &custody, None, "verifier-a", &receipt("{}")).is_err());
+    }
+
+    #[test]
+    fn resync_refuses_rollback_unless_explicitly_accepted() {
+        let (_dir, idx, custody) = setup();
+        let att = PrincipalSideAttestation::attest("admin").unwrap();
+        enroll_principal(
+            &idx,
+            &custody,
+            None,
+            &att,
+            "verifier-a",
+            "pd",
+            1,
+            Some([18u8; 32]),
+        )
+        .unwrap();
+        let ledger_gen1 = std::fs::read_to_string(ledger_path(&custody)).unwrap();
+        revoke_principal(&idx, &custody, None, &att, "verifier-a", 2).unwrap();
+        // Simulate a store restored to generation 1 by hand: a fresh
+        // in-memory store is not used here; instead verify the guard by
+        // pointing resync at a store whose generation is behind the
+        // ledger. Build that state with a second in-memory index that
+        // enrolls the same principal at generation 1.
+        let idx_old = ReceiptIndex::open_in_memory().unwrap();
+        let rec = idx_old.principal_record("verifier-a").unwrap();
+        assert!(rec.is_none());
+        let _ = ledger_gen1;
+        // Ledger (gen 2, revoked) is ahead of idx_old (no policy): resync
+        // refuses for missing policy, and with a gen-1 policy it refuses
+        // rollback without the explicit flag.
+        assert!(resync_ledger_from_store(&idx_old, &custody, None, &att, false).is_err());
+        // Enroll in the old store at gen 1, then resync must refuse
+        // (ledger gen 2 ahead) without accept_rollback.
+        let store_rec = idx
+            .principal_record("verifier-a")
+            .unwrap()
+            .expect("tombstone record");
+        let mut active_rec = store_rec.clone();
+        active_rec.status = PrincipalStatus::Active;
+        idx_old.enroll_principal(&active_rec, "pd").unwrap();
+        assert!(
+            resync_ledger_from_store(&idx_old, &custody, None, &att, false).is_err(),
+            "resync must not silently roll the ledger back to gen 1"
+        );
+        let ledger = resync_ledger_from_store(&idx_old, &custody, None, &att, true).unwrap();
+        assert_eq!(
+            ledger.generation, 1,
+            "explicit accept_rollback performs the conscious rollback"
+        );
+    }
+
+    #[test]
+    fn worktree_resolution_walks_up_to_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let sub = root.join("engines").join("verify");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        // Custody inside the repo but outside the subdir cwd must refuse.
+        assert!(validate_custody_dir(&root.join("verifier-keys"), Some(&sub)).is_err());
+        assert_eq!(resolve_repo_root(&sub), root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn brigade_case_variant_refused_on_windows() {
+        let (dir, _idx, _custody) = setup();
+        assert!(validate_custody_dir(&dir.path().join("x/.BRIGADE/keys"), None).is_err());
     }
 
     #[cfg(windows)]

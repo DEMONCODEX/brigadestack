@@ -317,8 +317,11 @@ crate exists to produce.
   default), never inside the agent worktree and never under `.brigade/`;
   in-worktree or `.brigade/` custody paths are refused. Secret files are
   `0600` on Unix (and loose permissions are refused at load) and
-  readonly-protected on Windows, where the custody directory itself
-  relies on user-profile ACLs (documented residual, below). `sign-receipt`
+  readonly-protected on Windows. On Windows the custody directory
+  itself relies on user-profile ACLs, which std cannot verify; the
+  explicit check is a refusal of the shared `PUBLIC` tree
+  (`C:\Users\Public`) and of case-variant `.brigade/` paths, not a DACL
+  verification (documented residual, below). `sign-receipt`
   signs a domain-separated canonical payload covering the receipt fields,
   the payload SHA-256, signer, key id, generation, and policy digest;
   `verify-receipt` refuses unsigned, tampered, revoked-signer,
@@ -339,7 +342,13 @@ crate exists to produce.
   store alone cannot resurrect a revoked verifier: generation or digest
   disagreement holds signing and custody-aware verification until a
   principal-side `principal resync` consciously rewrites the ledger from
-  the receipt store. Existing receipt databases migrate additively on
+  the receipt store. Resync recomputes the store publication digest from
+  its own records before trusting it, and refuses to roll the ledger
+  back to an older generation unless `--accept-rollback` is passed
+  explicitly, so a store restored to a pre-revocation snapshot cannot
+  resurrect a revoked verifier through the repair path by default.
+  Worktree containment is checked against the resolved repository root
+  (walking up to `.git`), not the caller's cwd subtree. Existing receipt databases migrate additively on
   writable open (new `verifier_principals` table plus meta keys); old
   receipts stay readable and a pre-2B database reads as generation 0
   with no published policy.
