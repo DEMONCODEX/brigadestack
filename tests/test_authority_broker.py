@@ -81,7 +81,10 @@ def test_capability_round_trip_and_rebind():
 
 
 def test_handoff_never_puts_secret_in_env_construction():
-    source = Path(scanners_mod.__file__).read_text(encoding="utf-8")
+    scanner_modules = ("scanners", *scanners_mod._MODULE_NAMES)
+    source = "\n".join(
+        (Path(scanners_mod.__file__).parent / f"{name}.py").read_text(encoding="utf-8") for name in scanner_modules
+    )
     notify = Path(__file__).resolve().parents[1] / "src" / "brigade" / "trust_gate.py"
     text = notify.read_text(encoding="utf-8")
     assert "BRIGADE_AUTHORITY_KEY_FILE" not in scanners_mod._SCANNER_CHILD_ENV_ALLOWLIST
