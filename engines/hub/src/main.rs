@@ -1035,11 +1035,13 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         .as_ref()
         .filter(|_| policy_route::Policy::route(parts.method.as_str(), parts.uri.path()))
         .filter(|_| !query_names_token(parts.uri.query()));
-    if let Some(route) = policy {
-        if let Err(refusal) = route.auth(&parts).await {
-            return *refusal;
-        }
-    }
+    let policy = match policy {
+        Some(route) => match route.auth(&parts).await {
+            Ok(caller) => Some((route, caller)),
+            Err(refusal) => return *refusal,
+        },
+        None => None,
+    };
     let heartbeat = app
         .heartbeat
         .as_ref()
@@ -1153,8 +1155,13 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             }
         }
     }
-    if let Some(route) = policy {
-        if let Some(response) = route.handle(&parts).await {
+    if let Some((route, caller)) = policy {
+        let response = if parts.method.as_str() == "GET" {
+            route.handle(&parts).await
+        } else {
+            route.handle_post(&parts, caller, &body).await
+        };
+        if let Some(response) = response {
             return response;
         }
     }
@@ -1786,8 +1793,11 @@ async fn start_and_serve(
     }
     state.lookup = Some(admission::Lookup::new(lookups.clone(), &admin));
     let native = |family| state.modes.get(family) == brigade_hub::modes::Mode::Native;
-    let families =
-        native("registration") || native("claims") || native("messages") || native("heartbeat");
+    let families = native("registration")
+        || native("claims")
+        || native("messages")
+        || native("heartbeat")
+        || native("policy");
     let memory_store = match &state.memory {
         Some(memory_route::MemoryRoute::Store(store)) => Some(store.clone()),
         _ => None,
@@ -1879,6 +1889,8 @@ async fn start_and_serve(
             lookups: lookups.clone(),
             admin: registration::digest(&admin),
             clock: native_clock.clone(),
+            writer: writer.clone(),
+            allow_admin_writes: config.allow_admin_writes,
         });
     }
     if native("claims") {

@@ -78,7 +78,7 @@ before S10, and the service manager restarts both.
 | Setting | Where | Meaning |
 |---|---|---|
 | `--engine auto|rust|python` | `ExecStart` | `auto` is the default: it runs `brigade-hub` when a verified one is installed, else Python. `rust` requires it and fails closed. `python` forces Python (the rollback/opt-out). |
-| `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health`, `metrics`, `registration`, `heartbeat`, `claims` and `messages` default to `native`; naming one of the last four `proxy` rolls that family back to the Python upstream. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `memory` accepts `native` or `proxy` but stays opt-in: without a `memory` route mode `/memory` answers 404 from the Python upstream, and `memory=proxy` answers 503 `memory-unavailable`. `cold` and `browser` default to `proxy` and accept `proxy` only. `shadow` is refused for every family but `health`. |
+| `--route-mode FAMILY=MODE` | `ExecStart`, repeatable | `brigade-hub` route modes. `health`, `metrics`, `registration`, `heartbeat`, `claims` and `messages` default to `native`; naming one of the last four `proxy` rolls that family back to the Python upstream. `health` accepts `native`, `proxy` or `shadow`. `metrics` accepts `native` only. `memory` accepts `native` or `proxy` but stays opt-in: without a `memory` route mode `/memory` answers 404 from the Python upstream, and `memory=proxy` answers 503 `memory-unavailable`. `policy` also stays opt-in: `policy=native` serves the three policy reads and the `POST /policy` admin `preview`, `save` and `rollback` actions natively, leaves the remaining policy actions on the Python upstream, and `policy=proxy` rolls the family back. `cold` and `browser` default to `proxy` and accept `proxy` only. `shadow` is refused for every family but `health`. |
 | `--memory-config PATH` | `ExecStart` | The `hub.toml` that `brigade-hub` reads `[memory]` from, instead of the one beside the database. A file named here that cannot be read or does not validate stops startup. The hub log names the file it read. |
 | `--hub-binary PATH` with `--hub-sha256 HEX` or `--hub-sha256-file PATH` | `ExecStart` | Run this binary instead of the one `brigade setup --component brigade-hub` installed. The checksum file may be `sha256sum` output. |
 | `BRIGADE_HUB_BINARY` | unit `Environment=` | A `brigade-hub` to use instead of the installed one, verified with `--hub-sha256`, `--hub-sha256-file`, or the `<binary>.sha256` beside it. |
@@ -173,8 +173,11 @@ phase 3 rollout (`--route-mode heartbeat=native` in S6 step 2a,
 an earlier `proxy`. To stage the cutover one family at a time again, pin
 the families not yet cut over to `proxy` and remove each pin after its
 gate passes. Phase 4 is unchanged: memory stays opt-in with
-`--route-mode memory=native`. Each change is the same drop-in edit, then
-`systemctl daemon-reload` and a restart.
+`--route-mode memory=native`. `policy` also stays opt-in: add
+`--route-mode policy=native` to serve the policy reads and admin `preview`,
+`save` and `rollback` writes natively; the remaining POST actions stay on
+the Python upstream, and `policy=proxy` rolls the family back. Each change is
+the same drop-in edit, then `systemctl daemon-reload` and a restart.
 
 ## Rollback
 

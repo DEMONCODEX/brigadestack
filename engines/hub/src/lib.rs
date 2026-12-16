@@ -6,6 +6,8 @@ pub mod memory_verifier_generation;
 /// One OS random source for registration tokens, memory ids and message ids.
 pub mod platform;
 pub mod policy;
+pub mod policy_doc;
+pub mod policy_write;
 pub mod read;
 pub mod schema;
 pub mod writer;

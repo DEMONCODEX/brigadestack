@@ -194,10 +194,10 @@ batches read the writer's atomics when the process starts a writer and passes
 the writer finished, except aborted batches, a counter. Lock wait runs from taking a
 command off the queue to holding the hub write lock, the arbiter turn included, and
 is recorded when the wait fails too. With `registration`, `heartbeat`,
-`claims` and `messages` all proxied, the front starts
+`claims`, `messages` and `policy` all proxied, the front starts
 no writer, because the Python upstream commits every write, so these six stay
 `NaN` with a help line that says so. A native `registration`, `heartbeat`,
-`claims` or `messages` family starts that writer, and the six read it. Reader
+`claims`, `messages` or `policy` family starts that writer, and the six read it. Reader
 queue depth sums the jobs waiting in the handler and memory reader pools, as it
 did before the credential pool split; it does not include credential lookups.
 The reader counters, `brigade_hub_reader_jobs_total`,
@@ -229,22 +229,45 @@ Request JSON logs count streamed bytes through completion or disconnect and
 include a generated request ID, family, status, elapsed seconds and credential
 kind. Labels and logs omit request queries, identities and bearer material.
 
-### Native policy reads (Slice 5, opt-in)
+### Native policy routes (Slice 5, opt-in)
 
-The three policy reads are ported first as the opt-in `policy` family:
-`--route-mode policy=native` serves `GET /policy`, `GET /policy/status` and
-`GET /policy/inventory` natively. The default stays `proxy`; naming
-`policy=proxy` is the rollback override. `POST /policy`, `/work/*`,
-`/work/items/*` and every `/deck/*`/dashboard/browser route stay on the Python
-upstream in the `cold` family. There is no shadow mode for `policy` yet.
+The opt-in `policy` family serves the policy reads and the admin policy writes
+natively: `--route-mode policy=native` handles `GET /policy`,
+`GET /policy/status`, `GET /policy/inventory` and `POST /policy` actions
+`preview`, `save` and `rollback`. The default stays `proxy`; naming
+`policy=proxy` is the rollback override. Every other `POST /policy` action
+(`resolve`, `prepare`, `acknowledge`, routing, reservations, observations,
+delegations, `refresh`, `quota-ingest`, `inventory-ingest`) is authenticated
+and checked natively, then handed back to the Python upstream before any
+write. `/work/*`, `/work/items/*` and every `/deck/*`/dashboard/browser route
+stay on the Python upstream in the `cold` family. There is no shadow mode for
+`policy` yet.
 
-Responses preserve Python bytes: ordered JSON objects with `json.dumps`
-spacing and ASCII escapes, stored documents in their stored key order, Python
-`int()` query parsing (`limit`, `history`), the policy-shaped 401 for a missing
-bearer versus the generic `_caller` 401 for an unknown or revoked token, and
-both admin and node tokens can read the same documents. Reads run on the
-handler pool in one query-only snapshot; a lookup-pool timeout returns 503
-`credential-lookup` and a reader timeout returns 503 `reader-timeout`.
+Previews and writes preserve Python bytes: ordered JSON objects with
+`json.dumps` spacing and ASCII escapes, stored documents and canonical digests,
+Python `int()` query parsing (`limit`, `history`), the policy-shaped 401 for a
+missing bearer versus the generic `_caller` 401 for an unknown or revoked
+token, admin-only document writes, node-token `node_id` spoof refusal, and the
+`--allow-admin-writes` refusal for node actions posted with the admin token.
+The missing-bearer 401 uses the policy-shaped error body for both GET and
+POST. A `token` query parameter is left to the front's existing refusal.
+Reads run on the handler pool in one query-only snapshot; a lookup-pool
+timeout returns 503 `credential-lookup` and a reader timeout returns 503
+`reader-timeout`.
+
+Admin `preview` writes nothing and reports conflicts, validation errors, pin
+violations, the leaf diff and the affected consumers, repositories and
+sessions. Admin `save` and `rollback` run as one durable command on the shared
+hub writer with the Python schema's compare-and-swap on `expected_version`,
+canonical document validation and digesting, pinned-seat refusal, the memory
+verifier sidecar check (`fleet-hub-memory-verifiers.json` beside the database),
+the 14-day idle-session sweep, and the same `fleet_policy_revisions` and
+`fleet_policy_meta` rows Python writes. Rollback appends a new monotonic
+revision carrying `rolled_back_from` and `restored_revision`; `revision` or
+`to_revision` follows Python's truthy fallback. Invalid save/rollback bodies,
+memory policy prechecks (`422 invalid-memory-policy`), stale versions
+(`409 revision-conflict`) and verifier refusals match Python's status and
+payload bytes.
 
 Three Python-only edges leave the request to the upstream instead of guessing:
 an out-of-range history `limit` (`list_revisions` currently raises an uncaught

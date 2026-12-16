@@ -371,7 +371,7 @@ async fn absolute_form_doubled_leading_slashes_serve_as_single() {
 }
 
 #[tokio::test]
-async fn request_log_labels_proxied_cold_policy() {
+async fn request_log_labels_proxied_policy_post() {
     let listener = TcpListener::bind((Ipv4Addr::from([127, 0, 0, 1]), 0))
         .await
         .unwrap();
@@ -388,7 +388,7 @@ async fn request_log_labels_proxied_cold_policy() {
         &app,
         "POST",
         "//policy?fixture_query=fixture%2Bvalue&empty=",
-        "cold",
+        "policy",
     )
     .await;
     assert!(!text.contains("fixture_query"));
@@ -405,7 +405,7 @@ async fn request_log_labels_immediate_admission_refusal() {
     let _slots: Vec<_> = (0..8)
         .map(|_| app.budgets.admit(None, "/policy", "", None).unwrap())
         .collect();
-    let (line, _) = log_request(&app, "POST", "/policy", "cold").await;
+    let (line, _) = log_request(&app, "POST", "/policy", "policy").await;
     assert_eq!(line["status"], 503);
     assert_eq!(line["stage"], "replying");
     assert_eq!(line["method"], "POST");

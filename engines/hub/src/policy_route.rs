@@ -1,7 +1,9 @@
-//! Native route seam for the policy reads (`GET /policy`, `/policy/status`,
-//! `/policy/inventory`). Selected by `--route-mode policy=native`; the default
-//! stays proxy. `POST /policy` and the browser routes stay on Python.
-use crate::registration::{Reply, digest};
+//! Native route seam for the policy family (`GET /policy`, `/policy/status`,
+//! `/policy/inventory`, and `POST /policy`). Selected by
+//! `--route-mode policy=native`; the default stays proxy. Admin POST actions
+//! `preview`, `save` and `rollback` run natively; every other action returns
+//! `Proxy` to the Python upstream before any write.
+use crate::registration::{Reply, digest, quote};
 use axum::{
     body::Body,
     http::{Response, request::Parts},
@@ -9,9 +11,13 @@ use axum::{
 use brigade_hub::{
     claims::{self, ReadConnection},
     policy::{self, Outcome},
+    policy_write::{self, BodyFailure, PolicyWriteCommand, PostDecision, WriteAction},
     read::ReaderPool,
+    telemetry::{Stage, mark},
+    writer,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const MISSING_BEARER_BODY: &str =
     r#"{"error": {"code": "auth-failed", "message": "unauthorized"}}"#;
@@ -24,6 +30,9 @@ pub struct Policy {
     /// Admin token digest.
     pub admin: String,
     pub clock: Option<String>,
+    /// Native POST `/policy` writes share the hub writer.
+    pub writer: Option<writer::Writer>,
+    pub allow_admin_writes: bool,
 }
 
 fn key(parts: &Parts) -> Option<String> {
@@ -44,14 +53,33 @@ fn missing_bearer() -> Response<Body> {
     .response()
 }
 
+fn plain_error(status: u16, message: &str) -> Response<Body> {
+    Reply::error(status, message).response()
+}
+
+fn outcome_response(outcome: Outcome) -> Option<Response<Body>> {
+    match outcome {
+        Outcome::Json(status, body) => Some(
+            Reply {
+                status,
+                body: body.to_json(),
+            }
+            .response(),
+        ),
+        Outcome::Proxy => None,
+    }
+}
+
 impl Policy {
     pub fn route(method: &str, path: &str) -> bool {
-        method == "GET" && matches!(path, "/policy" | "/policy/status" | "/policy/inventory")
+        (method == "GET" && matches!(path, "/policy" | "/policy/status" | "/policy/inventory"))
+            || (method == "POST" && path == "/policy")
     }
     /// `refuse_missing_bearer` then `_caller`: a missing bearer gets the
     /// policy-shaped 401, any presented token is checked against admin/node
     /// rows on the lookup pool and gets the generic `_caller` refusal.
-    pub async fn auth(&self, parts: &Parts) -> Result<(), Box<Response<Body>>> {
+    /// `Ok(None)` is the admin token, `Ok(Some(node))` a live node.
+    pub async fn auth(&self, parts: &Parts) -> Result<Option<String>, Box<Response<Body>>> {
         let Some(key) = key(parts) else {
             return Err(Box::new(missing_bearer()));
         };
@@ -61,7 +89,7 @@ impl Policy {
             .submit(move |c| claims::caller(&ReadConnection(c), &key, &admin, false, false))
             .await
         {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(caller)) => Ok(caller),
             Ok(Err(refusal)) => Err(Box::new(
                 Reply {
                     status: refusal.0,
@@ -101,6 +129,95 @@ impl Policy {
             Err(_) => Some(crate::busy("reader-timeout")),
         }
     }
+    /// Native `POST /policy` dispatch. `None` leaves the request to Python
+    /// (unported actions and serde-exotic bodies) with the buffered body intact.
+    pub async fn handle_post(
+        &self,
+        parts: &Parts,
+        caller: Option<String>,
+        body: &[u8],
+    ) -> Option<Response<Body>> {
+        let Some(content_length) = parts.headers.get("content-length") else {
+            return Some(plain_error(400, "bad Content-Length or Transfer-Encoding"));
+        };
+        let raw_length = content_length.to_str().ok().map(str::trim).unwrap_or("");
+        let length = match raw_length.parse::<i64>() {
+            Ok(length) => length,
+            Err(_) => return Some(plain_error(400, "bad Content-Length")),
+        };
+        if length <= 0 {
+            return Some(plain_error(400, "missing body"));
+        }
+        let parsed = match policy_write::parse_body(body) {
+            Ok(parsed) => parsed,
+            Err(BodyFailure::Plain(status, message)) => {
+                return Some(plain_error(status, &message));
+            }
+            Err(BodyFailure::Proxy) => return None,
+        };
+        let decision = policy_write::classify_post(&parsed, &caller, self.allow_admin_writes);
+        match decision {
+            PostDecision::Reject(outcome) => outcome_response(outcome),
+            PostDecision::Proxy => None,
+            PostDecision::Preview => {
+                let result = self
+                    .readers
+                    .submit(move |c| Ok(policy_write::preview(c, &parsed)))
+                    .await;
+                match result {
+                    Ok(outcome) => outcome_response(outcome),
+                    Err(_) => Some(crate::busy("reader-timeout")),
+                }
+            }
+            PostDecision::Save | PostDecision::Rollback => {
+                let Some(writer) = self.writer.clone() else {
+                    // Native startup always wires the writer; tests without one
+                    // preserve proxy behavior instead of writing unsafely.
+                    return None;
+                };
+                let key = key(parts).expect("authorized before the body was read");
+                let action = if matches!(decision, PostDecision::Save) {
+                    WriteAction::Save
+                } else {
+                    WriteAction::Rollback
+                };
+                let command = PolicyWriteCommand {
+                    action,
+                    body: parsed,
+                    key,
+                    admin: self.admin.clone(),
+                    allow_admin_writes: self.allow_admin_writes,
+                    clock: self.clock.clone(),
+                };
+                let budget = writer::Budget {
+                    events: 1,
+                    bytes: (body.len() + 512 * 1024).min(8 * 1024 * 1024),
+                    durable: true,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                };
+                mark(parts, Stage::Writer);
+                let result = match writer.submit(command, budget).await {
+                    Ok(rx) => rx.await.unwrap_or(Err(writer::Failure {
+                        status: 503,
+                        reason: "writer-stopped",
+                    })),
+                    Err(e) => Err(e),
+                };
+                Some(match result {
+                    Ok(v) => Reply {
+                        status: v["status"].as_u64().unwrap() as u16,
+                        body: v["body"].as_str().unwrap().into(),
+                    }
+                    .response(),
+                    Err(e) => Reply::new(
+                        e.status,
+                        &[("error", quote("hub busy")), ("reason", quote(e.reason))],
+                    )
+                    .response(),
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -110,8 +227,8 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use std::time::Duration;
 
-    fn auth_parts(token: Option<&str>) -> Parts {
-        let mut builder = Request::builder().method("GET").uri("/policy");
+    fn auth_parts(method: &str, token: Option<&str>) -> Parts {
+        let mut builder = Request::builder().method(method).uri("/policy");
         if let Some(token) = token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -170,11 +287,13 @@ mod tests {
     }
 
     #[test]
-    fn route_names_only_the_three_policy_reads() {
+    fn route_names_the_policy_reads_and_post() {
         assert!(Policy::route("GET", "/policy"));
         assert!(Policy::route("GET", "/policy/status"));
         assert!(Policy::route("GET", "/policy/inventory"));
-        assert!(!Policy::route("POST", "/policy"));
+        assert!(Policy::route("POST", "/policy"));
+        assert!(!Policy::route("PUT", "/policy"));
+        assert!(!Policy::route("POST", "/policy/status"));
         assert!(!Policy::route("GET", "/policy/other"));
         assert!(!Policy::route("GET", "/policyX"));
     }
@@ -189,9 +308,11 @@ mod tests {
             lookups: pool,
             admin: digest("admin-token"),
             clock: None,
+            writer: None,
+            allow_admin_writes: false,
         };
 
-        let missing = policy.auth(&auth_parts(None)).await.err().unwrap();
+        let missing = policy.auth(&auth_parts("POST", None)).await.err().unwrap();
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             missing.headers().get("content-type").unwrap(),
@@ -205,7 +326,7 @@ mod tests {
         assert_eq!(body_text(*missing).await, MISSING_BEARER_BODY);
 
         let invalid = policy
-            .auth(&auth_parts(Some("bogus-token")))
+            .auth(&auth_parts("GET", Some("bogus-token")))
             .await
             .err()
             .unwrap();
@@ -213,7 +334,7 @@ mod tests {
         assert_eq!(body_text(*invalid).await, r#"{"error": "unauthorized"}"#);
 
         let revoked = policy
-            .auth(&auth_parts(Some("revoked-token")))
+            .auth(&auth_parts("GET", Some("revoked-token")))
             .await
             .err()
             .unwrap();
@@ -224,13 +345,81 @@ mod tests {
         );
 
         // Admin and node tokens both read the same policy document.
-        assert!(policy.auth(&auth_parts(Some("admin-token"))).await.is_ok());
-        assert!(policy.auth(&auth_parts(Some("node-token"))).await.is_ok());
+        assert!(
+            policy
+                .auth(&auth_parts("GET", Some("admin-token")))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            policy
+                .auth(&auth_parts("POST", Some("node-token")))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("node-a")
+        );
         let admin = policy.handle(&read_parts()).await.unwrap();
         let node = policy.handle(&read_parts()).await.unwrap();
         assert_eq!(admin.status(), StatusCode::OK);
         assert_eq!(node.status(), StatusCode::OK);
         assert_eq!(body_text(admin).await, body_text(node).await);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn post_body_framing_and_proxy_decisions() {
+        let path = temp_db();
+        let pool =
+            Arc::new(ReaderPool::open_unchecked(&path, 1, 8, Duration::from_secs(2)).unwrap());
+        let policy = Policy {
+            readers: pool.clone(),
+            lookups: pool,
+            admin: digest("admin-token"),
+            clock: None,
+            writer: None,
+            allow_admin_writes: false,
+        };
+        let make = |body: &'static str, length: Option<&'static str>, token: Option<&str>| {
+            let mut builder = Request::builder().method("POST").uri("/policy");
+            if let Some(length) = length {
+                builder = builder.header("content-length", length);
+            }
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            builder.body(Body::from(body)).unwrap().into_parts().0
+        };
+        // Missing content-length and malformed JSON are plain refusals.
+        let response = policy
+            .handle_post(&make("{}", None, Some("admin-token")), None, b"{}")
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_text(response).await,
+            r#"{"error": "bad Content-Length or Transfer-Encoding"}"#
+        );
+        let response = policy
+            .handle_post(&make("{", Some("1"), Some("admin-token")), None, b"{")
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_text(response).await,
+            r#"{"error": "body is not valid JSON"}"#
+        );
+        // An unported action returns None so main proxies it.
+        let body = br#"{"action":"refresh"}"#;
+        let response = policy
+            .handle_post(
+                &make(r#"{"action":"refresh"}"#, Some("21"), Some("admin-token")),
+                None,
+                body,
+            )
+            .await;
+        assert!(response.is_none());
         let _ = std::fs::remove_file(path);
     }
 }
