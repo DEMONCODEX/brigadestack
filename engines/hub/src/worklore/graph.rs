@@ -4,7 +4,8 @@
 use super::campaigns::member_excluded;
 use super::ownership::CandidateAuthority;
 use super::query::{
-    Query, bounded_cursor, decode_cursor, encode_cursor, parse_limit, precheck_limit_len,
+    Query, bounded_cursor, cursor_int, decode_cursor, encode_cursor, parse_limit,
+    precheck_limit_len,
 };
 use super::store::{LinkSummary, Row, link_summary, query, row_to_item, sql_text};
 use super::{WErr, WResult, py_int, py_object, py_str, py_text, utc_now};
@@ -682,13 +683,7 @@ pub fn burn_queue(
     };
     let mut after = match &cursor {
         Some(cursor) => {
-            let raw_rank = cursor.get("burn_rank").unwrap_or("");
-            if raw_rank.is_empty() || !raw_rank.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(WErr::field_bound("cursor is invalid"));
-            }
-            let burn_rank = raw_rank
-                .parse::<i64>()
-                .map_err(|_| WErr::field_bound("request field is out of bounds"))?;
+            let burn_rank = cursor_int(cursor.get("burn_rank").unwrap_or(""))?;
             Some(BurnKey {
                 burn_rank,
                 spend_by: cursor.get("spend_by").unwrap_or("").to_string(),
@@ -756,4 +751,44 @@ pub fn burn_queue(
             next_cursor.map_or(PyValue::Null, PyValue::Str),
         ),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_after_follows_python_fromisoformat_forms() {
+        let now = "2026-01-01T00:00:00+00:00";
+        for past in [
+            "20250101",
+            "2025-W01-3",
+            "2025-01-01T12",
+            "20250101T120000",
+            "2025-01-01T12:00:00.123456789",
+            "2025-01-01T12:00:00+02:30",
+            "20260101",
+        ] {
+            let value = PyValue::s(past);
+            assert!(
+                !review_after_future(Some(&value), now),
+                "expected not future: {past}"
+            );
+        }
+        for future in [
+            "20260102",
+            "2026-W01-5",
+            "2026-01-02T00",
+            "20260102T000000",
+            "2025-02-30",
+            "2025-01-01T12:00:00z",
+            "not-a-timestamp",
+        ] {
+            let value = PyValue::s(future);
+            assert!(
+                review_after_future(Some(&value), now),
+                "expected fail-closed future: {future}"
+            );
+        }
+    }
 }

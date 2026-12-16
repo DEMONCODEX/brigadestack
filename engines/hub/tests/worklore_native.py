@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "registry/skills/verify-brigade"))
@@ -856,6 +856,158 @@ def seed_populated(path: Path):
         conn.close()
 
 
+def seed_timestamps(path: Path):
+    """Fixture exercising Python fromisoformat forms in burn, ready and campaigns."""
+    conn = fleet_hub.init_db(path)
+    try:
+        seed_nodes(conn)
+        seq = 1
+        review_forms = [
+            ("wl-ts-basic-past", "20250101"),
+            ("wl-ts-week-past", "2025-W01-3"),
+            ("wl-ts-hour-past", "2025-01-01T12"),
+            ("wl-ts-basicdt-past", "20250101T120000"),
+            ("wl-ts-frac-past", "2025-01-01T12:00:00.123456789"),
+            ("wl-ts-offset-past", "2025-01-01T12:00:00+02:30"),
+            ("wl-ts-equal", "20260101"),
+            ("wl-ts-basic-future", "20260102"),
+            ("wl-ts-week-future", "2026-W01-5"),
+            ("wl-ts-hour-future", "2026-01-02T00"),
+            ("wl-ts-basicdt-future", "20260102T000000"),
+            ("wl-ts-invalid-cal", "2025-02-30"),
+            ("wl-ts-lower-z", "2025-01-01T12:00:00z"),
+        ]
+        for rank, (work_id, review_after) in enumerate(review_forms, start=1):
+            insert_item(
+                conn,
+                work_id,
+                title=work_id,
+                status="ready",
+                burn_eligible=1,
+                burn_rank=rank,
+                acceptance_json='["x"]',
+                review_after=review_after,
+                ready_at=iso(0),
+                created_at=iso(rank),
+                updated_at=iso(rank),
+            )
+
+        # Campaign with members whose review_after and ownership expires_at
+        # values use the same Python timestamp forms.
+        insert_item(
+            conn,
+            "wl-ts-camp",
+            title="Timestamp Campaign",
+            description="ts spec",
+            kind="fleet",
+            status="captured",
+            execution_mode="manual",
+            acceptance_json='["ts done"]',
+            created_at=iso(0),
+            updated_at=iso(0),
+        )
+        conn.execute(
+            "INSERT INTO work_campaigns (campaign_key, work_id, created_at, created_by) VALUES (?,?,?,?)",
+            ("camp-ts", "wl-ts-camp", iso(0), "admin"),
+        )
+        spec = worklore_campaigns.spec_fingerprint("ts spec", ["ts done"])
+        offer = {
+            "allowed_nodes": ["node-a", "node-b"],
+            "per_node_concurrency": 5,
+            "attempt_budget": {"cap": 2, "source_ref": "budget-ref"},
+            "authorization_ref": "auth-ref",
+            "exclusions": [],
+            "lease_seconds": 300,
+        }
+        insert_event(
+            conn,
+            "wl-ts-camp",
+            "evt-ts-offer",
+            "campaign-offered",
+            seq,
+            occurred_at=iso(0),
+            detail={"offer": offer},
+        )
+        seq += 1
+
+        def member(repo, work_id, review_after=None, *, expires_at=None, status="ready"):
+            insert_item(
+                conn,
+                work_id,
+                title=f"Timestamp Campaign [{repo}]",
+                description="",
+                kind="repo",
+                status=status,
+                burn_eligible=1,
+                burn_rank=100,
+                execution_mode="agent",
+                acceptance_json='["ts done"]',
+                review_after=review_after,
+                created_at=iso(0),
+                updated_at=iso(0),
+            )
+            conn.execute(
+                "INSERT INTO work_campaign_members (campaign_key, repo, work_id, override, "
+                "spec_fingerprint, created_at) VALUES (?,?,?,?,?,?)",
+                (
+                    "camp-ts",
+                    repo,
+                    work_id,
+                    "",
+                    worklore_campaigns.member_fingerprint(spec, ""),
+                    iso(0),
+                ),
+            )
+            if expires_at is not None:
+                nonlocal seq
+                owned = ownership_snapshot(
+                    state="owned",
+                    generation=1,
+                    revision=1,
+                    owner_node="node-b",
+                    holder_hash="c" * 64,
+                    campaign_key="camp-ts",
+                    campaign_repo=repo,
+                    campaign_offer_event="evt-ts-offer",
+                    expires_at=expires_at,
+                    last_seq=seq,
+                    updated_at=iso(0),
+                )
+                insert_event(
+                    conn,
+                    work_id,
+                    f"own-taken-{work_id}",
+                    "ownership-taken",
+                    seq,
+                    occurred_at=iso(0),
+                    detail={"action": "take", "authority": {}, "ownership": owned},
+                )
+                seq += 1
+
+        member("owner/ts-basic-past", "wl-ts-m-basic-past", "20250101")
+        member("owner/ts-week-past", "wl-ts-m-week-past", "2025-W01-3")
+        member("owner/ts-equal", "wl-ts-m-equal", "20260101")
+        member("owner/ts-week-future", "wl-ts-m-week-future", "2026-W01-5")
+        member("owner/ts-hour-future", "wl-ts-m-hour-future", "2026-01-02T00")
+        member("owner/ts-invalid", "wl-ts-m-invalid", "2025-02-30")
+        member("owner/ts-lower-z", "wl-ts-m-lower-z", "2025-01-01T12:00:00z")
+        member("owner/ts-exp-basic", "wl-ts-m-exp-basic", expires_at="20250101T120000+0000")
+        member("owner/ts-exp-hour", "wl-ts-m-exp-hour", expires_at="2025-01-01T12+00")
+        member("owner/ts-exp-week", "wl-ts-m-exp-week", expires_at="2025-W01-3T12:00:00Z")
+        member("owner/ts-exp-naive", "wl-ts-m-exp-naive", expires_at="20250101")
+        member("owner/ts-exp-invalid", "wl-ts-m-exp-invalid", expires_at="2025-02-30T00:00:00+00:00")
+        member("owner/ts-exp-lower-z", "wl-ts-m-exp-lower-z", expires_at="2025-01-01T12:00:00z")
+        conn.commit()
+        return {
+            "node-a": NODE_TOKENS["node-a"],
+            "node-b": NODE_TOKENS["node-b"],
+            "revoked": NODE_TOKENS["revoked"],
+            "reserved": NODE_TOKENS["reserved"],
+        }
+    finally:
+        conn.close()
+
+
 def send(hub, method, path, token=None, body=None, headers=None):
     origin = urlsplit(hub.url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=30)
@@ -1057,6 +1209,9 @@ class WorkloreParity(unittest.TestCase):
                     "limit=",
                     "limit=%2B2",
                     "limit=050",
+                    "limit=%D9%A1",
+                    "limit=%EF%BC%91",
+                    "limit=%C2%B2",
                     "cursor=invalid",
                     "cursor=",
                     "cursor=" + "A" * 600,
@@ -1089,6 +1244,9 @@ class WorkloreParity(unittest.TestCase):
                     "limit=51",
                     "limit=0",
                     "limit=abc",
+                    "limit=%D9%A1",
+                    "limit=%EF%BC%91",
+                    "limit=%C2%B2",
                     "unknown=1",
                 ]:
                     compare("GET", f"/work/campaigns?{query}")
@@ -1110,14 +1268,35 @@ class WorkloreParity(unittest.TestCase):
                     "event_type=bad%01type",
                     "limit=2",
                     "limit=0",
+                    "limit=%D9%A1",
+                    "limit=%EF%BC%91",
+                    "limit=%C2%B2",
                     "unknown=1",
                 ]:
                     compare("GET", f"/work/events?{query}")
+                def pem(label):
+                    return "-----BEGIN " + label + "PRIVATE KEY-----"
+
+                for credential in [
+                    pem(""),
+                    pem("RSA "),
+                    pem("ENCRYPTED "),
+                    "token:\u00a0" + "a" * 16,
+                    "token\u00a0:" + "a" * 16,
+                ]:
+                    encoded = quote(credential, safe="")
+                    for field in ("work_id", "event_type"):
+                        response = compare("GET", f"/work/events?{field}={encoded}")
+                        self.assertEqual(response.status, 400, (field, credential))
+                        self.assertEqual(json.loads(response.body)["code"], "private-data")
                 for query in [
                     "limit=1",
                     "limit=2",
                     "limit=101",
                     "limit=abc",
+                    "limit=%D9%A1",
+                    "limit=%EF%BC%91",
+                    "limit=%C2%B2",
                     "unknown=1",
                 ]:
                     compare("GET", f"/work/queue/burn?{query}")
@@ -1128,12 +1307,24 @@ class WorkloreParity(unittest.TestCase):
                     "links_limit=0",
                     "links_limit=abc",
                     "links_limit=99999999999",
+                    "links_limit=%D9%A1",
+                    "links_limit=%EF%BC%91",
+                    "links_limit=%C2%B2",
                     "links_cursor=invalid",
                     "links_cursor=",
                     "unknown=1",
                 ]:
                     compare("GET", f"/work/items/wl-13-links?{query}")
-                for query in ["limit=1", "limit=2", "limit=0", "cursor=invalid", "unknown=1"]:
+                for query in [
+                    "limit=1",
+                    "limit=2",
+                    "limit=0",
+                    "limit=%D9%A1",
+                    "limit=%EF%BC%91",
+                    "limit=%C2%B2",
+                    "cursor=invalid",
+                    "unknown=1",
+                ]:
                     compare("GET", f"/work/items/wl-14-events/events?{query}")
 
                 # Follow real cursors across pages for each paginated route.
@@ -1188,6 +1379,39 @@ class WorkloreParity(unittest.TestCase):
                     compare("GET", f"/work/items/wl-14-events/events?cursor={value}")
                     compare("GET", f"/work/items/wl-13-links?links_cursor={value}")
 
+                # Python non-strict base64 padding/whitespace and Unicode seq
+                # digit cursor parity.
+                items_cursor = json.loads(compare("GET", "/work/items?limit=1").body)["next_cursor"]
+                burned_cursor = json.loads(compare("GET", "/work/queue/burn?limit=1").body)["next_cursor"]
+                for base, route in (
+                    (items_cursor, "/work/items?cursor="),
+                    (burned_cursor, "/work/queue/burn?cursor="),
+                ):
+                    for variant in (
+                        base,
+                        base + "=",
+                        base + "==",
+                        base[:4] + " " + base[4:],
+                        base[:4] + "\n" + base[4:],
+                        base[:4] + "\r\n" + base[4:],
+                    ):
+                        compare("GET", route + quote(variant, safe=""))
+                for seq in ("\u0661", "\u0662\u0665", "\u00b2"):
+                    event_cursor = cursor_of(
+                        {"kind": "events", "values": {"occurred_at": "2026-01-01T00:00:01+00:00", "seq": seq}}
+                    )
+                    item_event_cursor = cursor_of({"kind": "item-events", "values": {"seq": seq}})
+                    burn_cursor = cursor_of(
+                        {
+                            "kind": "burn",
+                            "values": {"burn_rank": seq, "spend_by": "", "ready_at": "", "work_id": ""},
+                        }
+                    )
+                    compare("GET", f"/work/events?cursor={event_cursor}")
+                    compare("GET", f"/work/events?work_id=wl-14-events&cursor={event_cursor}")
+                    compare("GET", f"/work/items/wl-14-events/events?cursor={item_event_cursor}")
+                    compare("GET", f"/work/queue/burn?cursor={burn_cursor}")
+
                 # Unported mutation proxy parity (invalid creates and a
                 # deterministic PATCH of an existing item).
                 compare("POST", "/work/items", "admin", {"title": "x"})
@@ -1217,6 +1441,46 @@ class WorkloreParity(unittest.TestCase):
                 )
                 compare("PATCH", "/work/items/wl-03-claimed", "node-a", {"title": "x"}, {"If-Match": "3"})
                 compare("DELETE", "/work/items/missing/links/x", "admin")
+            finally:
+                for hub in hubs:
+                    hc.stop_hub(hub)
+
+    def test_timestamp_forms_burn_ready_campaign_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work, seed_timestamps)
+            try:
+                for who in ("admin", "node-a", "node-b"):
+                    for route in (
+                        "/work/queue/burn?limit=100",
+                        "/work/queue/ready?limit=100",
+                    ):
+                        compare_response = self.compare(hubs, tokens, "GET", route, who)
+                        self.assertEqual(compare_response.status, 200)
+                for route in (
+                    "/work/campaigns",
+                    "/work/campaigns/camp-ts",
+                ):
+                    response = self.compare(hubs, tokens, "GET", route, "admin")
+                    self.assertEqual(response.status, 200)
+                # The Python oracle treats basic ISO dates as past, so these
+                # items are admitted to burn.
+                burn = json.loads(self.compare(hubs, tokens, "GET", "/work/queue/burn?limit=100", "admin").body)
+                burn_ids = {item["work_id"] for item in burn["items"]}
+                for work_id in (
+                    "wl-ts-basic-past",
+                    "wl-ts-week-past",
+                    "wl-ts-hour-past",
+                    "wl-ts-basicdt-past",
+                    "wl-ts-equal",
+                    "wl-ts-m-basic-past",
+                    "wl-ts-m-week-past",
+                    "wl-ts-m-equal",
+                    "wl-ts-m-exp-basic",
+                    "wl-ts-m-exp-hour",
+                    "wl-ts-m-exp-week",
+                ):
+                    self.assertIn(work_id, burn_ids)
             finally:
                 for hub in hubs:
                     hc.stop_hub(hub)

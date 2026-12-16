@@ -8,7 +8,8 @@ use super::campaigns::{
 };
 use super::store::{get_item, query, sql_text};
 use super::{
-    WErr, WResult, parse_iso_us, parse_stored, py_int, py_object, py_str, py_text, status_for,
+    WErr, WResult, parse_datetime_with_tz, parse_iso_us, parse_stored, py_int, py_object, py_str,
+    py_text, status_for,
 };
 use crate::policy::PyValue;
 use rusqlite::Connection;
@@ -104,21 +105,8 @@ pub fn current_public(c: &Connection, work_id: &str) -> WResult<PyValue> {
     }
 }
 
-fn has_timezone(raw: &str) -> bool {
-    if raw.ends_with('Z') || raw.ends_with('z') {
-        return true;
-    }
-    let bytes = raw.as_bytes();
-    bytes
-        .iter()
-        .enumerate()
-        .skip(10)
-        .any(|(_, byte)| *byte == b'+' || *byte == b'-')
-}
-
 fn parse_with_tz(raw: &str) -> Option<(i64, bool)> {
-    let value = parse_iso_us(raw)?;
-    Some((value, has_timezone(raw)))
+    parse_datetime_with_tz(raw)
 }
 
 /// `worklore_ownership.expired`: only a valid explicit campaign deadline expires.
@@ -430,4 +418,52 @@ fn at_capacity(
         }
     }
     Ok(active >= cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(expires_at: &str) -> PyValue {
+        py_object(vec![("expires_at", PyValue::s(expires_at))])
+    }
+
+    #[test]
+    fn expired_follows_python_fromisoformat_and_timezone_rules() {
+        let now = "2026-01-01T00:00:00+00:00";
+        for expired_value in [
+            "20250101T120000+0000",
+            "2025-01-01T12+00",
+            "2025-W01-3T12:00:00Z",
+            "2025-01-01T12:00:00+00:00",
+        ] {
+            assert!(expired(&snapshot(expired_value), now), "{expired_value}");
+        }
+        for not_expired in [
+            "20260102T000000+0000",
+            "20250101",
+            "2025-01-01T12:00:00",
+            "2025-02-30T00:00:00+00:00",
+            "2025-01-01T12:00:00z",
+            "",
+        ] {
+            assert!(!expired(&snapshot(not_expired), now), "{not_expired}");
+        }
+        assert!(!expired(&PyValue::Null, now));
+    }
+
+    #[test]
+    fn ownership_review_after_follows_python_fromisoformat_forms() {
+        let now = "2026-01-01T00:00:00+00:00";
+        assert!(!review_after_future(&PyValue::s("20250101"), now));
+        assert!(!review_after_future(&PyValue::s("2025-W01-3"), now));
+        assert!(!review_after_future(&PyValue::s("2025-01-01T12"), now));
+        assert!(!review_after_future(&PyValue::s("20250101T120000"), now));
+        assert!(review_after_future(&PyValue::s("2026-W01-5"), now));
+        assert!(review_after_future(&PyValue::s("2025-02-30"), now));
+        assert!(review_after_future(
+            &PyValue::s("2025-01-01T12:00:00z"),
+            now
+        ));
+    }
 }

@@ -301,7 +301,11 @@ unknown bearer gets the generic `401 {"error": "unauthorized"}`, a revoked
 node `401 {"error": "unauthorized: node token revoked"}`, and a node token
 whose id is the reserved `admin` actor `403 forbidden`. Query parsing,
 allowed-key validation, bounded limits and cursors, and error payloads match
-Python. The feature gate and operator-node checks for mutations stay Python's.
+Python, including Python 3.12 `datetime.fromisoformat` timestamp acceptance
+for burn/campaign eligibility, credential-shaped value detection, and
+Unicode-decimal limit/cursor parsing. The parity harness
+(`engines/hub/tests/worklore_native.py`) runs in `hub-python`. The feature gate
+and operator-node checks for mutations stay Python's.
 
 Reads run on the handler pool in one query-only snapshot; bearer digests use
 the lookup pool. A lookup timeout returns 503 `credential-lookup` and a reader

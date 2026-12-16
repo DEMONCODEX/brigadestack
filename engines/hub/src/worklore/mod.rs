@@ -15,6 +15,7 @@ mod campaigns;
 mod graph;
 mod ownership;
 mod query;
+mod stamp;
 mod store;
 
 pub use query::{Cursor, Query};
@@ -340,9 +341,13 @@ pub fn utc_now(clock: Option<&str>) -> String {
 /// Parse an ISO-8601 timestamp to microseconds since the epoch. Naive values
 /// are treated as UTC, matching `worklore_validate.as_datetime`.
 pub fn parse_iso_us(raw: &str) -> Option<i64> {
-    let text = raw.strip_suffix('Z').map(|s| format!("{s}+00:00"));
-    let value = text.as_deref().unwrap_or(raw);
-    crate::policy::parse_iso_us(value)
+    stamp::parse_as_datetime_us(raw)
+}
+
+/// Parse with Python 3.12 `datetime.fromisoformat` directly, reporting whether
+/// the value carried an explicit timezone (`worklore_ownership.expired`).
+pub fn parse_datetime_with_tz(raw: &str) -> Option<(i64, bool)> {
+    stamp::parse_py_datetime(raw).map(|stamp| (stamp.micros, stamp.has_tz))
 }
 
 /// Python `worklore_http.enabled()`: recognized `BRIGADE_WORKLORE_ENABLED`
@@ -636,6 +641,18 @@ mod tests {
         assert_eq!(private.code, "private-data");
         let credential = query::require_text("ghp_aaaaaaaaaaaaaaaa", "work_id", 256).unwrap_err();
         assert_eq!(credential.code, "private-data");
+        for label in ["", "RSA "] {
+            let pem = format!("-----BEGIN {label}PRIVATE KEY-----");
+            let error = query::require_text(&pem, "work_id", 256).unwrap_err();
+            assert_eq!(error.code, "private-data", "{pem}");
+            assert_eq!(
+                error.message,
+                "work_id must not contain a credential-shaped value"
+            );
+        }
+        let unicode_ws = format!("token:\u{00a0}{}", "a".repeat(16));
+        let error = query::require_text(&unicode_ws, "event_type", 256).unwrap_err();
+        assert_eq!(error.code, "private-data");
     }
 
     #[test]
