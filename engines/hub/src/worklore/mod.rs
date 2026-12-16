@@ -146,6 +146,7 @@ pub fn py_str(value: &PyValue) -> String {
         PyValue::Bool(false) => "False".into(),
         PyValue::Int(v) => v.to_string(),
         PyValue::UInt(v) => v.to_string(),
+        PyValue::BigInt(v) => v.clone(),
         PyValue::Float(v) => crate::wire::py_float(*v),
         PyValue::Str(s) => s.clone(),
         PyValue::Array(_) | PyValue::Object(_) => {
@@ -163,6 +164,7 @@ fn write_repr(value: &PyValue, out: &mut String) {
         PyValue::Bool(false) => out.push_str("False"),
         PyValue::Int(v) => out.push_str(&v.to_string()),
         PyValue::UInt(v) => out.push_str(&v.to_string()),
+        PyValue::BigInt(v) => out.push_str(v),
         PyValue::Float(v) => out.push_str(&crate::wire::py_float(*v)),
         PyValue::Str(s) => {
             out.push('\'');
@@ -208,6 +210,7 @@ pub fn py_int(value: &PyValue) -> Option<i64> {
     match value {
         PyValue::Int(v) => Some(*v),
         PyValue::UInt(v) => i64::try_from(*v).ok(),
+        PyValue::BigInt(v) => v.parse().ok(),
         PyValue::Bool(v) => Some(i64::from(*v)),
         PyValue::Float(v) if v.is_finite() => Some(*v as i64),
         PyValue::Str(s) => s.trim().parse::<i64>().ok(),
@@ -282,6 +285,7 @@ fn write_compact(value: &PyValue, out: &mut String, sort_keys: bool, ensure_asci
         PyValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         PyValue::Int(v) => out.push_str(&v.to_string()),
         PyValue::UInt(v) => out.push_str(&v.to_string()),
+        PyValue::BigInt(v) => out.push_str(v),
         PyValue::Float(v) => out.push_str(&crate::wire::py_float(*v)),
         PyValue::Str(s) => out.push_str(&json_string(s, ensure_ascii)),
         PyValue::Array(items) => {

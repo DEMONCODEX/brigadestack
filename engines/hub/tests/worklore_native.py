@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -1236,6 +1237,37 @@ def send(hub, method, path, token=None, body=None, headers=None, raw=None):
         connection.close()
 
 
+def send_raw(hub, method, path, token=None, headers=None, body=b""):
+    """Send one raw HTTP/1.1 request and decode the response like http.client."""
+    origin = urlsplit(hub.url)
+    connection = socket.create_connection((origin.hostname, origin.port), timeout=30)
+    try:
+        lines = [
+            f"{method} {path} HTTP/1.1",
+            f"Host: {origin.hostname}:{origin.port}",
+            "Connection: close",
+        ]
+        if token is not None:
+            lines.append("Authorization: Bearer " + token)
+        if headers:
+            lines.extend(headers)
+        payload = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+        connection.sendall(payload)
+        connection.settimeout(30)
+        response = http.client.HTTPResponse(connection)
+        response.begin()
+        data = response.read()
+        result = SimpleNamespace(
+            status=response.status,
+            body=data,
+            headers={k.lower(): v for k, v in response.getheaders()},
+        )
+        response.close()
+        return result
+    finally:
+        connection.close()
+
+
 def launch_pair(
     work: Path,
     template: Path,
@@ -2152,6 +2184,31 @@ class WorkloreMutationParity(unittest.TestCase):
                     response, _ = pair.compare("POST", "/work/items", who, valid)
                     self.assertEqual(response.status, expected, who)
 
+                # Auth ladder across the other ported mutation routes.
+                for method, path, auth_body, authorized_status in (
+                    ("PATCH", "/work/items/wl-14-events", {"title": "Auth patch"}, 400),
+                    (
+                        "POST",
+                        "/work/items/wl-01-ready/transitions",
+                        {"to_status": "ready", "extra": 1},
+                        400,
+                    ),
+                    ("POST", "/work/edges", {"source": "wl-01-ready"}, 400),
+                    ("DELETE", "/work/edges/missing", None, 404),
+                    ("POST", "/work/campaigns", {"campaign_key": "auth"}, 400),
+                ):
+                    for who, expected in (
+                        ("admin", authorized_status),
+                        ("node-a", authorized_status),
+                        ("node-b", 403),
+                        ("revoked", 401),
+                        ("reserved", 403),
+                        ("bogus", 401),
+                        ("none", 401),
+                    ):
+                        response, _ = pair.compare(method, path, who, auth_body)
+                        self.assertEqual(response.status, expected, (method, path, who))
+
                 # Malformed bodies and validation errors, in Python's order.
                 bodies = [
                     {},
@@ -2208,6 +2265,36 @@ class WorkloreMutationParity(unittest.TestCase):
                 # Missing Content-Length on POST is Python's framing refusal;
                 # http.client sends CL 0 for a bodyless POST, which is "missing body".
                 pair.compare("POST", "/work/items", "admin")
+                # Raw framing checks: no Content-Length, and chunked
+                # Transfer-Encoding (which Python refuses before reading).
+                for label, extra_headers, raw_body, expected_body in (
+                    (
+                        "missing-cl",
+                        [],
+                        b"",
+                        b'{"error": "bad Content-Length or Transfer-Encoding"}',
+                    ),
+                    (
+                        "te-chunked",
+                        ["Transfer-Encoding: chunked"],
+                        b"2\r\n{}\r\n0\r\n\r\n",
+                        b'{"error":"bad Content-Length or Transfer-Encoding"}',
+                    ),
+                ):
+                    raw_responses = [
+                        send_raw(hub, "POST", "/work/items", hub.admin_token, extra_headers, raw_body)
+                        for hub in hubs
+                    ]
+                    for response in raw_responses:
+                        self.assertEqual(response.status, 400, label)
+                        self.assertEqual(response.body, expected_body, label)
+                    self.assertEqual(raw_responses[0].body, raw_responses[1].body, label)
+                    for header in ("content-type", "cache-control", "referrer-policy"):
+                        self.assertEqual(
+                            raw_responses[0].headers.get(header),
+                            raw_responses[1].headers.get(header),
+                            (label, header),
+                        )
 
                 # Idempotency-Key header validation and replay.
                 for key, expected in (
@@ -2518,6 +2605,91 @@ class WorkloreMutationParity(unittest.TestCase):
             finally:
                 self.stop(hubs)
 
+    def test_number_lexeme_and_big_integer_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_writable, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                # Python json.loads('-0') is int 0, so this create succeeds.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items",
+                    "admin",
+                    raw=b'{"title":"Neg zero","kind":"repo","burn_rank":-0}',
+                )
+                self.assertEqual(response.status, 201)
+                self.assertEqual(parsed["item"]["burn_rank"], 0)
+                # Integer literals beyond u64/i64 stay integers, not floats.
+                for literal in ("100000000000000000000", "-100000000000000000000"):
+                    raw = (
+                        '{"title":"Huge","kind":"repo","burn_rank":' + literal + "}"
+                    ).encode()
+                    response, parsed = pair.compare("POST", "/work/items", "admin", raw=raw)
+                    self.assertEqual(response.status, 400, literal)
+                    self.assertEqual(parsed["code"], "field-bound")
+                    self.assertEqual(parsed["error"], "burn_rank must be 0 to 10000")
+                # Patch keeps the same integer lexeme semantics and messages.
+                response, parsed = pair.compare(
+                    "PATCH",
+                    "/work/items/wl-14-events",
+                    "admin",
+                    raw=b'{"burn_rank":-0}',
+                    headers={"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["burn_rank"], 0)
+                self.assertEqual(parsed["item"]["version"], 2)
+                for literal in (
+                    "100000000000000000000",
+                    "-100000000000000000000",
+                ):
+                    raw = ("{\"burn_rank\":" + literal + "}").encode()
+                    response, parsed = pair.compare(
+                        "PATCH",
+                        "/work/items/wl-14-events",
+                        "admin",
+                        raw=raw,
+                        headers={"If-Match": "2"},
+                    )
+                    self.assertEqual(response.status, 400, literal)
+                    self.assertEqual(parsed["code"], "field-bound")
+                    self.assertEqual(parsed["error"], "burn_rank must be 0 to 10000")
+                response, parsed = pair.compare(
+                    "PATCH",
+                    "/work/items/wl-14-events",
+                    "admin",
+                    raw=b'{"burn_rank":-0.0}',
+                    headers={"If-Match": "2"},
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["error"], "burn_rank must be an integer")
+                # Invalid transitions render Python int() as a decimal string.
+                for literal, rendered in (
+                    ("100000000000000000000", "100000000000000000000"),
+                    ("-100000000000000000000", "-100000000000000000000"),
+                    ("-0", ""),
+                ):
+                    raw = ('{"to_status":' + literal + "}").encode()
+                    response, parsed = pair.compare(
+                        "POST",
+                        "/work/items/wl-14-events/transitions",
+                        "admin",
+                        raw=raw,
+                        headers={"If-Match": "2"},
+                    )
+                    self.assertEqual(response.status, 400, literal)
+                    self.assertEqual(parsed["code"], "invalid-transition")
+                    self.assertEqual(
+                        parsed["error"],
+                        f"cannot transition from captured to {rendered}",
+                    )
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
     def test_edge_writes_parity(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -2801,8 +2973,91 @@ class WorkloreMutationParity(unittest.TestCase):
                         "attempt_budget": {"cap": 1, "source_ref": "r"},
                         "authorization_ref": "a", "exclusions": [], "extra": 1}},
                 ]
+                def offer_body(**overrides):
+                    campaign_offer = {
+                        "allowed_nodes": ["node-a"],
+                        "per_node_concurrency": 1,
+                        "attempt_budget": {"cap": 2, "source_ref": "budget-ref"},
+                        "authorization_ref": "auth-ref",
+                        "exclusions": [],
+                    }
+                    campaign_offer.update(overrides)
+                    return {
+                        "campaign_key": "k1",
+                        "title": "t",
+                        "members": [{"repo": "a/b"}],
+                        "offer": campaign_offer,
+                    }
+
+                invalid_bodies.extend(
+                    [
+                        offer_body(allowed_nodes=["/etc/passwd"]),
+                        offer_body(allowed_nodes=["   "]),
+                        offer_body(allowed_nodes=["\u2028"]),
+                        offer_body(allowed_nodes=["C:\\foo"]),
+                        offer_body(allowed_nodes=["\\\\server\\share"]),
+                        offer_body(allowed_nodes=["/home/alice"]),  # content-guard: allow home-path
+                        offer_body(allowed_nodes=["bad node"]),
+                        offer_body(authorization_ref="/etc/passwd"),
+                        offer_body(authorization_ref="C:\\foo"),
+                        offer_body(authorization_ref="   "),
+                        offer_body(authorization_ref="owner/repo"),
+                        offer_body(attempt_budget={"cap": 2, "source_ref": "/etc/passwd"}),
+                        offer_body(attempt_budget={"cap": 2, "source_ref": "C:\\foo"}),
+                        offer_body(attempt_budget={"cap": 2, "source_ref": "   "}),
+                        offer_body(attempt_budget={"cap": 2, "source_ref": "\u2029"}),
+                        # Multi-error ordering: nodes -> budget object ->
+                        # exclusions -> concurrency -> cap -> source_ref ->
+                        # authorization_ref -> lease_seconds.
+                        offer_body(per_node_concurrency=0, exclusions="bad"),
+                        offer_body(per_node_concurrency=33, exclusions=["x/y", "X/Y"]),
+                        offer_body(per_node_concurrency=0, attempt_budget="bad"),
+                        offer_body(
+                            per_node_concurrency=0,
+                            attempt_budget={"cap": 1, "source_ref": "/etc/passwd"},
+                        ),
+                        offer_body(
+                            attempt_budget={"cap": 0, "source_ref": "/etc/passwd"},
+                            exclusions="bad",
+                        ),
+                        offer_body(attempt_budget={"cap": 0, "source_ref": "/etc/passwd"}),
+                        offer_body(
+                            attempt_budget={"cap": 1, "source_ref": "/etc/passwd"},
+                            authorization_ref="   ",
+                        ),
+                        offer_body(authorization_ref="   ", lease_seconds=0),
+                        offer_body(
+                            per_node_concurrency=0,
+                            attempt_budget={"cap": 1, "source_ref": "budget-ref"},
+                            authorization_ref="/etc/passwd",
+                        ),
+                        offer_body(
+                            attempt_budget={
+                                "cap": 1,
+                                "source_ref": "budget-ref",
+                                "extra": 1,
+                            },
+                            exclusions="bad",
+                        ),
+                        offer_body(attempt_budget={"cap": 1}, exclusions="bad"),
+                        offer_body(allowed_nodes=["bad node"], attempt_budget="bad"),
+                        offer_body(allowed_nodes=["/etc/passwd"], attempt_budget="bad"),
+                        offer_body(exclusions=["a/b", "A/B"], attempt_budget="bad"),
+                        offer_body(exclusions=["/etc/passwd"]),
+                        offer_body(per_node_concurrency=10**20),
+                        offer_body(attempt_budget={"cap": 10**20, "source_ref": "budget-ref"}),
+                        offer_body(lease_seconds=-(10**20)),
+                    ]
+                )
                 for invalid in invalid_bodies:
                     pair.compare("POST", "/work/campaigns", "admin", invalid)
+                raw_neg_zero = (
+                    b'{"campaign_key":"k1","title":"t","members":[{"repo":"a/b"}],'
+                    b'"offer":{"allowed_nodes":["node-a"],"per_node_concurrency":-0,'
+                    b'"attempt_budget":{"cap":1,"source_ref":"budget-ref"},'
+                    b'"authorization_ref":"auth-ref","exclusions":[]}}'
+                )
+                pair.compare("POST", "/work/campaigns", "admin", raw=raw_neg_zero)
                 pair.compare("POST", "/work/campaigns", "node-b", body)
                 pair.snapshot()
                 pair.compare("GET", "/work/campaigns/camp-new", "admin")

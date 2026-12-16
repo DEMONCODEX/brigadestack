@@ -417,6 +417,31 @@ pub fn contains_controls(value: &str) -> bool {
         .any(|ch| ch < '\u{20}' || ('\u{7f}'..='\u{9f}').contains(&ch))
 }
 
+/// Python `_ABSOLUTE_PATH_RE = re.compile(r"(?<![\w./-])(?:/|[A-Za-z]:[\\/]|\\\\")`
+/// applied to ownership metadata.
+pub fn contains_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    for (index, ch) in value.char_indices() {
+        let blocked = value[..index]
+            .chars()
+            .next_back()
+            .is_some_and(|prev| py_word_char(prev) || matches!(prev, '.' | '/' | '-'));
+        if blocked {
+            continue;
+        }
+        if ch == '/' || (ch == '\\' && bytes.get(index + 1) == Some(&b'\\')) {
+            return true;
+        }
+        if ch.is_ascii_alphabetic()
+            && bytes.get(index + 1) == Some(&b':')
+            && matches!(bytes.get(index + 2), Some(b'/' | b'\\'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn contains_private_path(value: &str) -> bool {
     let lowered = value.to_lowercase();
     for marker in [

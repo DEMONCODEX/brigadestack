@@ -644,6 +644,10 @@ fn burn_rank(value: &PyValue) -> TResult<i64> {
             Ok(_) => return field_bound(format!("burn_rank must be 0 to {BURN_RANK_MAX}")),
             Err(_) => return field_bound(format!("burn_rank must be 0 to {BURN_RANK_MAX}")),
         },
+        PyValue::BigInt(v) => match v.parse::<i64>() {
+            Ok(parsed) if (0..=BURN_RANK_MAX).contains(&parsed) => parsed,
+            _ => return field_bound(format!("burn_rank must be 0 to {BURN_RANK_MAX}")),
+        },
         _ => return field_bound("burn_rank must be an integer"),
     };
     if !(0..=BURN_RANK_MAX).contains(&parsed) {
@@ -2532,7 +2536,7 @@ mod tests {
     ) -> WriteCommand {
         WriteCommand {
             route,
-            body: serde_json::from_str(body).unwrap(),
+            body: crate::policy_write::parse_body(body.as_bytes()).unwrap(),
             headers: RequestHeaders {
                 if_match: if_match.map(str::to_string),
                 idempotency_key: idempotency_key.map(str::to_string),
@@ -2784,5 +2788,105 @@ mod tests {
         assert_eq!(status, 409);
         assert_eq!(body["code"], "campaign-spec-changed");
         assert_eq!(count(&conn, "work_campaign_members"), 2);
+    }
+
+    #[test]
+    fn json_number_lexemes_and_big_integers_match_python() {
+        let conn = setup();
+        let create_zero = command(
+            MutationRoute::CreateItem,
+            r#"{"title":"Neg zero","kind":"repo","burn_rank":-0}"#,
+            None,
+            None,
+        );
+        let (status, body) = run(&conn, &create_zero);
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["item"]["burn_rank"], 0);
+        let zero_id = body["item"]["work_id"].as_str().unwrap().to_string();
+
+        for raw in [
+            r#"{"title":"Huge","kind":"repo","burn_rank":100000000000000000000}"#,
+            r#"{"title":"Neg huge","kind":"repo","burn_rank":-100000000000000000000}"#,
+        ] {
+            let (status, body) = run(&conn, &command(MutationRoute::CreateItem, raw, None, None));
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(body["code"], "field-bound");
+            assert_eq!(body["error"], "burn_rank must be 0 to 10000");
+        }
+        let (status, body) = run(
+            &conn,
+            &command(
+                MutationRoute::CreateItem,
+                r#"{"title":"Float zero","kind":"repo","burn_rank":-0.0}"#,
+                None,
+                None,
+            ),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"], "burn_rank must be an integer");
+
+        let patch_zero = command(
+            MutationRoute::PatchItem(zero_id.clone()),
+            r#"{"burn_rank":-0}"#,
+            Some("1"),
+            None,
+        );
+        let (status, body) = run(&conn, &patch_zero);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["item"]["burn_rank"], 0);
+        assert_eq!(body["item"]["version"], 2);
+        for raw in [
+            r#"{"burn_rank":100000000000000000000}"#,
+            r#"{"burn_rank":-100000000000000000000}"#,
+        ] {
+            let (status, body) = run(
+                &conn,
+                &command(
+                    MutationRoute::PatchItem(zero_id.clone()),
+                    raw,
+                    Some("2"),
+                    None,
+                ),
+            );
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(body["code"], "field-bound");
+            assert_eq!(body["error"], "burn_rank must be 0 to 10000");
+        }
+        let (status, body) = run(
+            &conn,
+            &command(
+                MutationRoute::PatchItem(zero_id.clone()),
+                r#"{"burn_rank":1.0}"#,
+                Some("2"),
+                None,
+            ),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"], "burn_rank must be an integer");
+
+        for (raw, expected) in [
+            (
+                r#"{"to_status":100000000000000000000}"#,
+                "cannot transition from captured to 100000000000000000000",
+            ),
+            (
+                r#"{"to_status":-100000000000000000000}"#,
+                "cannot transition from captured to -100000000000000000000",
+            ),
+            (r#"{"to_status":-0}"#, "cannot transition from captured to "),
+        ] {
+            let (status, body) = run(
+                &conn,
+                &command(
+                    MutationRoute::Transition(zero_id.clone()),
+                    raw,
+                    Some("2"),
+                    None,
+                ),
+            );
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(body["code"], "invalid-transition");
+            assert_eq!(body["error"], expected);
+        }
     }
 }

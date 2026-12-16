@@ -297,16 +297,23 @@ The native phase-1 mutation routes are `POST /work/items`,
 (single edge and `{"edges": [...]}` batch), `DELETE /work/edges/:id`, and
 `POST /work/campaigns`. They run as replayable commands on the same shared hub
 writer as the other native families, so schema, transaction, timeout and audit
-behavior match those routes. Responses and stored rows preserve Python's
-payloads: `If-Match` CAS and required-header rules, `Idempotency-Key` item
-creation (same actor and key returns the stored item, changed payload is
+behavior match those routes. Responses and stored rows match Python for the
+ported contract: `If-Match` CAS and required-header rules, `Idempotency-Key`
+item creation (same actor and key returns the stored item, changed payload is
 `import-conflict`), `created`/`updated`/`transitioned` events with the next
 global event sequence, acceptance and claimability checks (open blockers,
 parent/child rules and dependency cycles), atomically validated edge batches,
-and campaign creation/re-creation with spec fingerprint, immutable offer,
-closed-campaign, member override-conflict and ownership-summary rules. The
-256 KiB Worklore body bound, DELETE empty-body rule, Python JSON structural
-bounds, and Python error payloads apply before any write.
+campaign creation/re-creation with spec fingerprint, immutable offer,
+closed-campaign, member override-conflict and ownership-summary rules, and
+Python's number-lexeme semantics (integer literals such as `-0` and values
+beyond 64 bits stay integers; Python accepts JSON values outside serde_json's
+number or string model on the upstream via `Proxy`). The 256 KiB Worklore
+body bound, DELETE empty-body rule, Content-Length/Transfer-Encoding framing,
+Python JSON structural bounds, ownership `_text` checks and validation order,
+and Python error payloads apply before any write. A SQLite failure during a
+native write returns the shared writer's `503 {"error": "hub busy", ...}`
+envelope rather than Python's `500 internal-error`; the stored rows still roll
+back atomically.
 
 The feature gate matches `worklore_http.enabled()` and runs before auth:
 `BRIGADE_WORKLORE_ENABLED` when recognized (`1`/`true`/`yes`/`on` or

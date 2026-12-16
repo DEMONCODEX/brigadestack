@@ -80,12 +80,20 @@ fn outcome_response(outcome: Outcome) -> Option<Response<Body>> {
 fn parse_mutation_body(parts: &Parts, raw: &[u8]) -> BodyDecision {
     let method = parts.method.as_str();
     let empty_delete = method == "DELETE";
-    let Some(content_length) = parts.headers.get("content-length") else {
-        if empty_delete {
+    let has_transfer_encoding = parts
+        .headers
+        .get_all("transfer-encoding")
+        .iter()
+        .next()
+        .is_some();
+    let content_lengths: Vec<_> = parts.headers.get_all("content-length").iter().collect();
+    if has_transfer_encoding || content_lengths.len() != 1 {
+        if empty_delete && content_lengths.is_empty() && !has_transfer_encoding {
             return BodyDecision::Object(PyValue::Object(Vec::new()));
         }
         return BodyDecision::Plain(400, "bad Content-Length or Transfer-Encoding".into());
-    };
+    }
+    let content_length = content_lengths[0];
     let Ok(raw_length) = content_length.to_str() else {
         return BodyDecision::Plain(400, "bad Content-Length".into());
     };
