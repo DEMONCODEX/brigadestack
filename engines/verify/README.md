@@ -1,14 +1,15 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1E, Phase 2A, and Phase 2B of epic #3569: a shadow-mode incremental test planner, SQLite
-receipt index, structured per-nodeid JSONL protocol ingestion, shared
-shadow verdict core in Rust, the Python pytest plugin that emits the
-protocol with dynamic `touched`/`covered` edges, the `brigade-verify serve`
-daemon holding a stat-cached snapshot, the hermetic snapshot
-substrate (read-only snapshot materialization, base-pinned control
-directory, scrubbed environment), and Verifier Principal custody with
-Ed25519 receipt signing and generation-bound policy publication,
-alongside `engines/hub/` and
+Phase 1A-1E, Phase 2A, Phase 2B, and Phase 2C of epic #3569: a shadow-mode
+incremental test planner, SQLite receipt index, structured per-nodeid JSONL
+protocol ingestion, shared shadow verdict core in Rust, the Python pytest plugin
+that emits the protocol with dynamic `touched`/`covered` edges, the
+`brigade-verify serve` daemon holding a stat-cached snapshot, the hermetic
+snapshot substrate (read-only snapshot materialization, base-pinned control
+directory, scrubbed environment), Verifier Principal custody with Ed25519
+receipt signing and generation-bound policy publication, and deterministic TIA
+canary guardrails with shadow cutover-readiness metrics, alongside
+`engines/hub/` and
 `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
 the threat model in section 4, and the Phase 1/2 gates in section 6).
@@ -18,7 +19,9 @@ the threat model in section 4, and the Phase 1/2 gates in section 6).
 This crate computes plans, ingests runner events into dynamic edges, and
 evaluates evidence against a plan in shadow. Phase 2A adds hermetic
 snapshot materialization and a scrubbed-environment builder, still
-without executing checks. It does not run tests and
+without executing checks. Phase 2C adds deterministic canary sampling and
+canary-aware escape and selection-rate accounting, still shadow/opt-in
+only. It does not run tests and
 does not replace any legacy selector. The Python gate keeps deciding until
 the RFC Phase 1/2 exit gates pass on measured data. Retiring the five
 legacy selectors is later work, gated on the escape-rate measurements this
@@ -373,6 +376,78 @@ crate exists to produce.
   migration). Phase 2B is opt-in/shadow: the Python gate still decides
   and nothing is cut over.
 
+## What Phase 2C adds
+
+- **Deterministic canary sampling** (`src/planner.rs`, RFC 3.4 guardrail c):
+  `plan_with_canary(input, &CanaryConfig)` samples unselected known nodeids
+  with a stable SHA-256 threshold over `seed + NUL + nodeid` (first 64 digest
+  bits modulo 10_000 compared with the basis-point rate), so results are
+  identical across processes, platforms, and hash iteration orders. The CLI
+  `plan`, `shadow`, and `evaluate` surfaces default to 100 bps (1%);
+  `--canary-bps 0` explicitly disables sampling and `--canary-bps 10000`
+  samples every unselected known nodeid. `--canary-seed` overrides the seed;
+  by default the seed is derived from `brigade-verify-canary-v1` plus the
+  normalized, sorted changed files, so the same changed set and seed are
+  reproducible; pass an explicit seed (for example a run id or date) when a
+  nightly should rotate its sample. Canary selections carry the distinct
+  `canary` source, have no matched files, and are applied only after required
+  selections: dynamic, static, ownership, changed-file, and unobserved/new
+  nodeids are never displaced or double-counted. `plan(input)` remains the
+  no-canary library helper, so the `brigade-verify serve` daemon stays
+  TIA-only and unchanged in this slice (sibling Phase 2B owns `server.rs`);
+  `plan_with_canary` is the opt-in surface. Library callers passing a `bps`
+  above 10000 sample all unselected known nodeids (matching `canary_sampled`);
+  the CLI rejects `--canary-bps > 10000` as a usage error. `plan`, `shadow`,
+  and `evaluate` all default to 100 bps; `evaluate` therefore evaluates the
+  canary-inclusive plan by default (a failing canary-selected nodeid makes
+  the verdict fail). Stored shadow receipts keep the existing `selected`
+  nodeid list and add `selected_sources` (`nodeid` plus `sources`) so canary
+  and TIA provenance remains auditable. Pass `--canary-bps 0` for a true
+  TIA-only evaluate or receipt.
+- **Canary-aware escape accounting** (`src/shadow.rs`,
+  `scripts/ci_verify_shadow_report.py`): `compare_with_canary` takes true TIA
+  selection and canary-only selection separately. A failure caught only by
+  the canary is still counted in `escapes` (a TIA escape) and is also listed
+  in `canary_caught`; canary selections are reported separately in
+  `canary_selected` with `planned_count` (TIA), `canary_count`, and
+  `selected_count` (inclusive). The shadow report helper preserves existing
+  fields and defensively adds any `canary_caught` missing from `escapes`, so
+  canary coverage can never mask an escape as TIA selection. In
+  `compare_with_canary`, `only_in_planned`/`only_in_legacy` compare the total
+  selection (TIA plus canary) with legacy; `compare()` with no canary is
+  unchanged. The nightly report's `schema_version` stays 1 because these
+  fields are additive: `shadow.planned_count` now counts true TIA-only
+  selection, while `shadow.canary_count` and `shadow.selected_count`
+  (`planned_count + canary_count`) are new. Consumers that compared
+  `shadow.planned_count` with `plan.selected_count` should use
+  `shadow.selected_count` for the canary-inclusive total and the top-level
+  `selection` block for rates.
+- **Selection-rate metrics** (`scripts/ci_verify_shadow_report.py`): every
+  shadow report JSON carries a `selection` block with `known_count`,
+  `selected_count`, `selected_count_excluding_canary`,
+  `canary_selected_count`, `selected_outside_known_count`,
+  `selection_rate_excluding_canary` (the Phase 2 under-40% median gate
+  input), and `selection_rate_including_canary`; the step summary prints the
+  same breakdown and `canary_caught` count. Numerators and denominator use
+  the same run's known nodeids (excluding skipped and conflicted), deduplicated,
+  so rates never exceed 1.0; selected nodeids outside `known` are counted
+  separately in `selected_outside_known_count` (note `plan.selected_count` is
+  the raw plan list while `selection.selected_count` counts known nodeids).
+  Mixed-source entries that include a TIA source stay TIA, matching
+  `compare_with_canary`. The helper stays non-failing in every mode; a
+  defensive `canary_caught` entry missing from `escapes` is added back and
+  the escape rate is recomputed (worst-case 1.0 if the failure count is
+  missing or inconsistent). `median_selection_rate(reports)` computes the
+  median across complete (`status == "ok"`) nightly report artifacts with a
+  non-empty known set and finite in-range rates, ignoring incomplete and
+  fallback error reports.
+- **Coverage**: Rust unit tests (fixed SHA-256 canary vector, seed
+  derivation, disable/full-rate required-selection preservation, canary
+  caught vs true TIA escape cases) and `engines/verify/tests/phase2c.rs`
+  driving the real CLI on Windows and Linux; Python tests for the canary and
+  selection fields in `tests/test_ci_verify_shadow_report.py`. No gate,
+  selector, workflow, custody, or signing behavior changes in this slice.
+
 ## CLI
 
 ```text
@@ -381,12 +456,16 @@ brigade-verify plan \
   --dynamic dynamic-edges.json \
   --static-affected code-graph-affected.json \
   --known known-nodeids.txt \
-  --ownership ownership.json
+  --ownership ownership.json \
+  --canary-bps 100 --canary-seed <optional-seed>
+  # --canary-bps defaults to 100 (1% of unselected known nodeids);
+  # 0 disables canary sampling, 10000 samples all unselected known nodeids
 
 brigade-verify shadow <same plan flags> \
   --legacy legacy-selection.txt \
   --ground-truth nightly-failures.txt
-  # exit 3 iff the new planner escaped a ground-truth failure
+  # exit 3 iff the new planner escaped a ground-truth failure (including
+  # failures caught only by the canary; see canary_caught in the report)
   # (2 is clap's usage-error code and is never produced for an escape)
 
 brigade-verify receipt --db .brigade/verify/receipts.db put \

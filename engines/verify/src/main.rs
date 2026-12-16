@@ -1,9 +1,12 @@
-//! `brigade-verify` CLI (Phase 1A-1E, Phase 2A hermetic substrate, shadow mode).
+//! `brigade-verify` CLI (Phase 1A-1E, Phase 2A hermetic substrate, Phase 2C
+//! TIA canary guardrails, shadow mode).
 //!
 //! Subcommands:
-//! - `plan`: print the incremental plan (dynamic + static + ownership union).
+//! - `plan`: print the incremental plan (dynamic + static + ownership union,
+//!   plus a deterministic canary sample of unselected known nodeids).
 //! - `shadow`: compare the plan against a legacy selection using ground
-//!   truth failures from a full/nightly run; reports escape rates.
+//!   truth failures from a full/nightly run; reports escape rates and
+//!   counts canary-caught failures as TIA escapes separately.
 //! - `edges`: ingest per-nodeid JSONL events and print the dynamic edges
 //!   they support (the format `plan --dynamic` consumes).
 //! - `summarize`: print final per-nodeid outcomes (the ground-truth
@@ -33,10 +36,12 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use brigade_verify_engine::evaluate::VerdictKind;
-use brigade_verify_engine::planner::{Edge, OwnershipRule, PlanInput};
+use brigade_verify_engine::planner::{
+    CanaryConfig, Edge, OwnershipRule, PlanInput, SelectionSource,
+};
 use brigade_verify_engine::protocol::Batch;
 use brigade_verify_engine::receipt_index::{Receipt, ReceiptIndex};
-use brigade_verify_engine::{compare, evaluate, parse_batch, plan};
+use brigade_verify_engine::{compare_with_canary, evaluate, parse_batch, plan_with_canary};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -294,7 +299,7 @@ struct CallArgs {
     request_file: Option<PathBuf>,
 }
 
-/// Inputs shared by `plan` and `shadow`.
+/// Inputs shared by `plan`, `shadow`, and `evaluate`.
 #[derive(Debug, Clone, Args)]
 struct PlanArgs {
     /// Changed files, comma-separated. Repeatable.
@@ -320,6 +325,14 @@ struct PlanArgs {
     /// "nodeid_prefixes": [...]}].
     #[arg(long)]
     ownership: Option<PathBuf>,
+    /// Deterministic canary sampling rate in basis points (100 = 1% of
+    /// unselected known nodeids; 0 disables canary sampling; max 10000).
+    #[arg(long, default_value_t = 100)]
+    canary_bps: u16,
+    /// Explicit canary seed. Omit to derive it deterministically from the
+    /// normalized sorted changed files (--changed/--changed-file).
+    #[arg(long)]
+    canary_seed: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -477,6 +490,19 @@ fn read_ownership(path: &Option<PathBuf>) -> Result<Vec<OwnershipRule>> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
+fn canary_config(args: &PlanArgs) -> Result<CanaryConfig> {
+    if args.canary_bps > 10_000 {
+        anyhow::bail!(
+            "--canary-bps must be between 0 and 10000 (got {})",
+            args.canary_bps
+        );
+    }
+    Ok(CanaryConfig {
+        bps: args.canary_bps,
+        seed: args.canary_seed.clone(),
+    })
+}
+
 fn build_input(args: &PlanArgs) -> Result<PlanInput> {
     let mut changed = args.changed.clone();
     if let Some(f) = &args.changed_file {
@@ -562,16 +588,33 @@ fn main() -> Result<()> {
     match &cli.command {
         Command::Plan(args) => {
             let input = build_input(args)?;
-            let p = plan(&input);
+            let p = plan_with_canary(&input, &canary_config(args)?);
             println!("{}", serde_json::to_string_pretty(&p)?);
         }
         Command::Shadow(args) => {
             let input = build_input(&args.plan)?;
-            let p = plan(&input);
-            let planned: Vec<String> = p.selected.iter().map(|s| s.nodeid.clone()).collect();
+            let p = plan_with_canary(&input, &canary_config(&args.plan)?);
+            // Keep true TIA selection and canary-only selection separate:
+            // a canary-caught failure is still a TIA escape.
+            let mut planned: Vec<String> = Vec::new();
+            let mut canary: Vec<String> = Vec::new();
+            for selection in &p.selected {
+                // Canary-only selections are the ones with no other source;
+                // an overlapping TIA + canary entry stays true TIA coverage.
+                let canary_only = !selection.sources.is_empty()
+                    && selection
+                        .sources
+                        .iter()
+                        .all(|source| *source == SelectionSource::Canary);
+                if canary_only {
+                    canary.push(selection.nodeid.clone());
+                } else {
+                    planned.push(selection.nodeid.clone());
+                }
+            }
             let legacy = read_lines(&args.legacy)?;
             let failed = read_lines(&args.ground_truth)?;
-            let report = compare(planned, legacy, failed);
+            let report = compare_with_canary(planned, canary, legacy, failed);
             println!("{}", serde_json::to_string_pretty(&report)?);
             // Exit 3 only on a planner escape, so a shadow job can gate on
             // it without parsing JSON. The code is deliberately distinct
@@ -593,7 +636,7 @@ fn main() -> Result<()> {
         }
         Command::Evaluate(args) => {
             let input = build_input(&args.plan)?;
-            let p = plan(&input);
+            let p = plan_with_canary(&input, &canary_config(&args.plan)?);
             let batch = read_events(&args.events.events)?;
             let verdict = evaluate(&p, &batch);
             // Validate and store BEFORE printing anything: a failed
@@ -606,6 +649,13 @@ fn main() -> Result<()> {
                         "dynamic_edges": batch.dynamic_edges(),
                         "changed_files": p.changed_files,
                         "selected": p.selected.iter().map(|s| s.nodeid.as_str()).collect::<Vec<_>>(),
+                        // Keep selection provenance (notably canary vs TIA)
+                        // in the receipt payload for later audit.
+                        "selected_sources": p
+                            .selected
+                            .iter()
+                            .map(|s| serde_json::json!({"nodeid": s.nodeid, "sources": s.sources}))
+                            .collect::<Vec<_>>(),
                     });
                     let receipt = Receipt {
                         id: id.clone(),

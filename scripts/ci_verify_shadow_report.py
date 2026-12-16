@@ -30,12 +30,20 @@ measurement day. Verdict agreement is ``pass`` exactly when the
 ground-truth failure list is empty; ``indeterminate`` verdicts are
 counted separately and never as agreement. Escape rates come from the
 Rust ``shadow`` report over the same ground truth.
+
+Phase 2C keeps ``schema_version`` at 1 with additive fields.
+``shadow.planned_count`` is the true TIA (non-canary) selection count;
+``shadow.canary_count`` and ``shadow.selected_count`` (``planned_count +
+canary_count``) are new. Consumers that compared ``shadow.planned_count``
+with ``plan.selected_count`` should use ``shadow.selected_count`` for the
+canary-inclusive total and the top-level ``selection`` block for rates.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -87,8 +95,8 @@ def nodeid_file(nodeid: str) -> str:
     return nodeid.split("::", 1)[0]
 
 
-def prepare(events_summary: dict, legacy_plan: dict, out_dir: Path) -> dict:
-    """Write known/ground-truth/legacy nodeid lists for the Rust CLI.
+def known_nodeids(events_summary: dict) -> list[str]:
+    """Known nodeids: terminal nodeids excluding skipped and conflicted ones.
 
     Skipped and conflicted nodeids are excluded from ``known``: a skipped
     test executed nothing, so it has no dynamic edge, and feeding it to
@@ -103,7 +111,125 @@ def prepare(events_summary: dict, legacy_plan: dict, out_dir: Path) -> dict:
     excluded = set(_str_list(events_summary.get("skipped_nodeids"))) | set(
         _str_list(events_summary.get("conflicted_nodeids"))
     )
-    known = [nodeid for nodeid in _str_list(events_summary.get("terminal_nodeids")) if nodeid not in excluded]
+    known: list[str] = []
+    seen: set[str] = set()
+    for nodeid in _str_list(events_summary.get("terminal_nodeids")):
+        if nodeid in excluded or nodeid in seen:
+            continue
+        seen.add(nodeid)
+        known.append(nodeid)
+    return known
+
+
+def _rate(part: int, whole: int) -> float:
+    return part / whole if whole > 0 else 0.0
+
+
+def selection_breakdown(plan: dict, events_summary: dict) -> dict:
+    """Per-run selection counts and rates for the Phase 2 gate.
+
+    Entries whose ``sources`` are canary-only are counted separately from
+    true TIA selections (an entry that also has a TIA source stays TIA):
+    the excluding-canary rate measures the true TIA selection (the under-40%
+    median gate), and the including-canary rate shows the canary's cost.
+    Both numerators and the denominator use the known nodeids from the same
+    nightly run, so the rates cannot exceed 1. Selected nodeids outside
+    ``known`` (for example a skipped nodeid still carrying an edge) are
+    counted in ``selected_outside_known_count`` instead of the gate rate.
+    """
+    selected = plan.get("selected") if isinstance(plan.get("selected"), list) else []
+    known = known_nodeids(events_summary)
+    known_set = set(known)
+    selected_known: set[str] = set()
+    tia_ids: set[str] = set()
+    canary_only_ids: set[str] = set()
+    outside_known: set[str] = set()
+    for item in selected:
+        sources: object = None
+        if isinstance(item, str):
+            if not item:
+                continue
+            nodeid = item
+        elif isinstance(item, dict):
+            nodeid = item.get("nodeid")
+            if not isinstance(nodeid, str) or not nodeid:
+                continue
+            sources = item.get("sources")
+        else:
+            continue
+        if nodeid not in known_set:
+            outside_known.add(nodeid)
+            continue
+        selected_known.add(nodeid)
+        canary_only = isinstance(sources, list) and bool(sources) and all(source == "canary" for source in sources)
+        if canary_only:
+            canary_only_ids.add(nodeid)
+        else:
+            # A TIA source on any duplicate entry keeps the nodeid as TIA,
+            # regardless of duplicate order.
+            tia_ids.add(nodeid)
+    canary_only_ids -= tia_ids
+    total = len(selected_known)
+    canary = len(canary_only_ids)
+    tia = total - canary
+    return {
+        "known_count": len(known),
+        "selected_count": total,
+        "selected_count_excluding_canary": tia,
+        "canary_selected_count": canary,
+        "selected_outside_known_count": len(outside_known),
+        "selection_rate_excluding_canary": _rate(tia, len(known)),
+        "selection_rate_including_canary": _rate(total, len(known)),
+    }
+
+
+def median_selection_rate(reports: Sequence[dict], *, include_canary: bool = False) -> float | None:
+    """Median per-run selection rate across shadow reports (None if none).
+
+    Only complete ``ok`` reports with a non-empty known set count: an
+    incomplete or fallback error report carries zeroed selection fields and
+    must not drag the median toward a false pass. ``include_canary`` selects
+    the canary-inclusive rate; the default is the excluding-canary rate that
+    the Phase 2 under-40% median gate measures.
+    """
+    key = "selection_rate_including_canary" if include_canary else "selection_rate_excluding_canary"
+    rates: list[float] = []
+    for report in reports:
+        if not isinstance(report, dict) or report.get("status") != "ok":
+            continue
+        selection = report.get("selection")
+        if not isinstance(selection, dict):
+            continue
+        known = selection.get("known_count")
+        if not isinstance(known, int) or isinstance(known, bool) or known <= 0:
+            continue
+        value = selection.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and 0.0 <= value <= 1.0
+        ):
+            rates.append(float(value))
+    if not rates:
+        return None
+    rates.sort()
+    middle = len(rates) // 2
+    if len(rates) % 2:
+        return rates[middle]
+    return (rates[middle - 1] + rates[middle]) / 2
+
+
+def prepare(events_summary: dict, legacy_plan: dict, out_dir: Path) -> dict:
+    """Write known/ground-truth/legacy nodeid lists for the Rust CLI.
+
+    Skipped and conflicted nodeids are excluded from ``known``; see
+    :func:`known_nodeids`.
+    """
+    excluded = set(_str_list(events_summary.get("skipped_nodeids"))) | set(
+        _str_list(events_summary.get("conflicted_nodeids"))
+    )
+    known = known_nodeids(events_summary)
     ground_truth = _str_list(events_summary.get("failed_nodeids"))
     legacy_files = legacy_selected_files(legacy_plan)
     legacy = [nodeid for nodeid in known if nodeid_file(nodeid) in legacy_files]
@@ -246,6 +372,46 @@ def build_report(
 
     selected = plan.get("selected") if isinstance(plan.get("selected"), list) else []
     legacy_files = legacy_selected_files(legacy_plan)
+    selection = selection_breakdown(plan, events_summary)
+    shadow_summary = None
+    if shadow:
+        escapes = _str_list(shadow.get("escapes"))
+        canary_caught = _str_list(shadow.get("canary_caught"))
+        # Canary-caught failures are TIA escapes: if an older or partial shadow
+        # payload omitted one from escapes, surface it rather than masking it.
+        added = [nodeid for nodeid in canary_caught if nodeid not in escapes]
+        ground_truth_failed_count = shadow.get("ground_truth_failed_count", 0)
+        escape_rate = shadow.get("escape_rate", 0.0)
+        if added:
+            escapes = sorted(set(escapes) | set(added))
+            valid_failures = (
+                isinstance(ground_truth_failed_count, int)
+                and not isinstance(ground_truth_failed_count, bool)
+                and ground_truth_failed_count >= len(escapes)
+                and ground_truth_failed_count > 0
+            )
+            # With a missing or inconsistent failure count, report the
+            # worst-case rate rather than masking known escapes as 0.0.
+            escape_rate = len(escapes) / ground_truth_failed_count if valid_failures else (1.0 if escapes else 0.0)
+        planned_count = shadow.get("planned_count", 0)
+        canary_count = shadow.get("canary_count", 0)
+        shadow_summary = {
+            "planned_count": planned_count,
+            "canary_count": canary_count,
+            "selected_count": shadow.get(
+                "selected_count",
+                planned_count + canary_count if isinstance(planned_count, int) and isinstance(canary_count, int) else 0,
+            ),
+            "legacy_count": shadow.get("legacy_count", 0),
+            "ground_truth_failed_count": ground_truth_failed_count,
+            "escape_rate": escape_rate,
+            "legacy_escape_rate": shadow.get("legacy_escape_rate", 0.0),
+            "escapes": escapes,
+            "canary_caught": canary_caught,
+            "canary_caught_count": len(canary_caught),
+            "canary_selected": _str_list(shadow.get("canary_selected")),
+            "legacy_escapes": _str_list(shadow.get("legacy_escapes")),
+        }
 
     report: dict = {
         "schema_version": SCHEMA_VERSION,
@@ -274,6 +440,7 @@ def build_report(
             "selected_count": len(selected),
             "changed_files": _str_list(plan.get("changed_files")),
         },
+        "selection": selection,
         "legacy": {
             "mode": legacy_plan.get("mode", "unknown") if legacy_plan else "unknown",
             "selected_files": len(legacy_files),
@@ -295,17 +462,7 @@ def build_report(
             "ground_truth_failed_count": len(failed),
             "result": agreement,
         },
-        "shadow": {
-            "planned_count": shadow.get("planned_count", 0),
-            "legacy_count": shadow.get("legacy_count", 0),
-            "ground_truth_failed_count": shadow.get("ground_truth_failed_count", 0),
-            "escape_rate": shadow.get("escape_rate", 0.0),
-            "legacy_escape_rate": shadow.get("legacy_escape_rate", 0.0),
-            "escapes": _str_list(shadow.get("escapes")),
-            "legacy_escapes": _str_list(shadow.get("legacy_escapes")),
-        }
-        if shadow
-        else None,
+        "shadow": shadow_summary,
         "codes": codes,
     }
     return report
@@ -329,13 +486,24 @@ def summary_lines(report: dict) -> list[str]:
         f"missing={ev['missing_count']}, unexpected_failed={ev['unexpected_failed_count']})",
         f"- verdict agreement: {agreement['result']} (ground-truth failures={agreement['ground_truth_failed_count']})",
     ]
+    selection = report.get("selection")
+    if isinstance(selection, dict):
+        lines.append(
+            f"- selection: tia={selection['selected_count_excluding_canary']}/{selection['known_count']} "
+            f"(rate excluding canary {selection['selection_rate_excluding_canary']}), "
+            f"canary={selection['canary_selected_count']}, "
+            f"including canary={selection['selected_count']} "
+            f"(rate {selection['selection_rate_including_canary']}), "
+            f"outside_known={selection.get('selected_outside_known_count', 0)}"
+        )
     shadow = report["shadow"]
     if shadow is None:
         lines.append("- escapes: unavailable (no shadow report)")
     else:
         lines.append(
             f"- escapes: planned={len(shadow['escapes'])} (rate {shadow['escape_rate']}), "
-            f"legacy={len(shadow['legacy_escapes'])} (rate {shadow['legacy_escape_rate']})"
+            f"legacy={len(shadow['legacy_escapes'])} (rate {shadow['legacy_escape_rate']}), "
+            f"canary_caught={len(shadow.get('canary_caught', []))}"
         )
     if report["errors"]:
         lines.append(f"- errors: {len(report['errors'])} (see verify-shadow-report.json)")
@@ -465,6 +633,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
             "edges_count": 0,
             "plan": {"selected_count": 0, "changed_files": []},
+            "selection": {
+                "known_count": 0,
+                "selected_count": 0,
+                "selected_count_excluding_canary": 0,
+                "canary_selected_count": 0,
+                "selected_outside_known_count": 0,
+                "selection_rate_excluding_canary": 0.0,
+                "selection_rate_including_canary": 0.0,
+            },
             "legacy": {},
             "evaluate": {
                 "verdict": None,

@@ -1,13 +1,15 @@
-//! Brigade Verify Engine, Phase 1A-1E and the Phase 2A hermetic substrate.
+//! Brigade Verify Engine, Phase 1A-1E, Phase 2A hermetic substrate, and
+//! Phase 2C TIA canary guardrails.
 //!
 //! Shadow-mode only: this crate computes an incremental test plan from the
 //! union of dynamic coverage edges, static code-graph edges, explicit path
-//! ownership, and unobserved nodeids; parses the structured per-nodeid
-//! JSONL runner protocol (and the legacy CI telemetry shape) into dynamic
-//! edges; and evaluates evidence against a plan with one pure core. It does
-//! not run tests and does not replace any legacy selector: the Python gate
-//! keeps deciding until the RFC Phase 1/2 exit gates pass. See `README.md`
-//! and `docs/proposals/verify-engine-architecture.md` section 6, Phase 1.
+//! ownership, unobserved nodeids, and deterministic canary sampling; parses
+//! the structured per-nodeid JSONL runner protocol (and the legacy CI
+//! telemetry shape) into dynamic edges; and evaluates evidence against a
+//! plan with one pure core. It does not run tests and does not replace any
+//! legacy selector: the Python gate keeps deciding until the RFC Phase 1/2
+//! exit gates pass. See `README.md` and
+//! `docs/proposals/verify-engine-architecture.md` section 6, Phase 1/2.
 
 pub mod custody;
 pub mod evaluate;
@@ -34,7 +36,8 @@ pub use hermetic::{
     resolve_base_with_probe, seal_readonly, unseal_writable, validate_refspec, validate_repo_path,
 };
 pub use planner::{
-    Edge, OwnershipRule, Plan, PlanInput, Selection, SelectionSource, normalize_path, plan,
+    CANARY_SEED_DOMAIN, CanaryConfig, Edge, OwnershipRule, Plan, PlanInput, Selection,
+    SelectionSource, canary_sampled, canary_seed, normalize_path, plan, plan_with_canary,
 };
 pub use protocol::{
     Batch, CoveredRange, EventKind, EventsSummary, Meta, NodeEvent, NodeOutcome, TerminalOutcome,
@@ -46,5 +49,5 @@ pub use receipt_index::{
 };
 pub use server::{ServeConfig, Transport, call, serve};
 pub use sha256::sha256_hex;
-pub use shadow::{ShadowReport, compare};
+pub use shadow::{ShadowReport, compare, compare_with_canary};
 pub use snapshot::{Snapshot, scan as scan_snapshot};

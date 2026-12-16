@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sha256::sha256_hex;
+
+/// Domain separator for the default canary seed derived from plan inputs.
+pub const CANARY_SEED_DOMAIN: &str = "brigade-verify-canary-v1";
+
 /// Normalize a repo-relative path for comparison: forward slashes, no
 /// surrounding whitespace, and lexical collapsing of empty, `.`, and
 /// resolvable `..` segments (`src//foo.py`, `./src/foo.py`, and
@@ -94,6 +99,7 @@ pub enum SelectionSource {
     Static,
     ChangedFile,
     Unobserved,
+    Canary,
 }
 
 impl SelectionSource {
@@ -104,8 +110,73 @@ impl SelectionSource {
             Self::Static => "static",
             Self::ChangedFile => "changed_file",
             Self::Unobserved => "unobserved",
+            Self::Canary => "canary",
         }
     }
+}
+
+/// Deterministic canary sampling configuration (RFC 3.4 guardrail c).
+///
+/// `bps` is the sampling rate in basis points (1/100 of a percent): 100
+/// samples 1% of unselected known nodeids, 0 explicitly disables the canary,
+/// and 10_000 (or any larger library value) samples every unselected known
+/// nodeid. Sampling only ever adds selections that no required source
+/// (dynamic, static, ownership, changed-file, or unobserved) already
+/// selected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanaryConfig {
+    pub bps: u16,
+    /// Explicit seed. When omitted, the seed is derived deterministically
+    /// from the normalized, sorted plan changed files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+}
+
+impl Default for CanaryConfig {
+    fn default() -> Self {
+        Self {
+            bps: 100,
+            seed: None,
+        }
+    }
+}
+
+impl CanaryConfig {
+    /// Explicit disable: no canary selections.
+    pub fn disabled() -> Self {
+        Self { bps: 0, seed: None }
+    }
+}
+
+/// Deterministic canary threshold over SHA-256(seed + NUL + nodeid).
+///
+/// The first 64 bits of the digest are reduced modulo 10_000 and compared
+/// against `bps`, so the result is identical across processes, platforms,
+/// and hash-map iteration orders. It never uses a process-randomized hasher.
+pub fn canary_sampled(seed: &str, nodeid: &str, bps: u16) -> bool {
+    if bps == 0 {
+        return false;
+    }
+    if bps >= 10_000 {
+        return true;
+    }
+    let digest = sha256_hex(format!("{seed}\0{nodeid}").as_bytes());
+    let prefix = u64::from_str_radix(&digest[..16], 16).expect("sha256 hex prefix");
+    prefix % 10_000 < u64::from(bps)
+}
+
+/// Effective canary seed: the explicit seed when given, otherwise a stable
+/// derivation from the normalized, sorted changed files in the plan inputs.
+pub fn canary_seed(seed: Option<&str>, changed_files: &BTreeSet<String>) -> String {
+    if let Some(explicit) = seed {
+        return explicit.to_string();
+    }
+    let mut derived = String::from(CANARY_SEED_DOMAIN);
+    for path in changed_files {
+        derived.push('\n');
+        derived.push_str(path);
+    }
+    derived
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -179,9 +250,18 @@ fn nodeid_file_part(nodeid: &str) -> String {
     normalize_path(nodeid.split("::").next().unwrap_or(nodeid))
 }
 
-/// Compute the incremental plan. Pure and deterministic: output is sorted by
-/// nodeid, matched files are sorted, and duplicate inputs collapse.
+/// Compute the incremental plan without canary sampling. Pure and
+/// deterministic: output is sorted by nodeid, matched files are sorted, and
+/// duplicate inputs collapse. Callers that want the default 1% canary use
+/// [`plan_with_canary`].
 pub fn plan(input: &PlanInput) -> Plan {
+    plan_with_canary(input, &CanaryConfig::disabled())
+}
+
+/// Compute the incremental plan with deterministic canary sampling of
+/// unselected known nodeids (RFC 3.4 guardrail c). Required selections are
+/// computed first and canary never displaces or duplicates them.
+pub fn plan_with_canary(input: &PlanInput, canary: &CanaryConfig) -> Plan {
     let changed: BTreeSet<String> = normalize_all(&input.changed_files);
     let known: BTreeSet<String> = input
         .known_nodeids
@@ -291,6 +371,21 @@ pub fn plan(input: &PlanInput) -> Plan {
                 .or_insert_with(empty_acc)
                 .sources
                 .insert(SelectionSource::Unobserved);
+        }
+    }
+
+    // Canary sample (RFC 3.4 guardrail c): only known nodeids that no
+    // required source selected. Unobserved/new nodeids were just selected
+    // above, so they are never displaced by the canary.
+    if canary.bps > 0 {
+        let seed = canary_seed(canary.seed.as_deref(), &changed);
+        for nodeid in &known {
+            if !acc.contains_key(nodeid) && canary_sampled(&seed, nodeid, canary.bps) {
+                acc.entry(nodeid.clone())
+                    .or_insert_with(empty_acc)
+                    .sources
+                    .insert(SelectionSource::Canary);
+            }
         }
     }
 
@@ -464,6 +559,150 @@ mod tests {
         let p = plan(&PlanInput::default());
         assert!(p.selected.is_empty());
         assert!(p.source_counts.is_empty());
+    }
+
+    fn canary_input(ids: &[String]) -> PlanInput {
+        PlanInput {
+            changed_files: vec!["src/foo.py".into()],
+            dynamic_edges: ids
+                .iter()
+                .map(|id| Edge::new(id.clone(), vec!["src/other.py".into()]))
+                .collect(),
+            known_nodeids: ids.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn canary_sampling_matches_fixed_sha256_vector() {
+        let nodeids: Vec<String> = (0..200)
+            .map(|i| format!("tests/test_canary.py::test_{i:03}"))
+            .collect();
+        let p = plan_with_canary(
+            &canary_input(&nodeids),
+            &CanaryConfig {
+                bps: 100,
+                seed: Some("fixed-canary-seed".into()),
+            },
+        );
+        assert_eq!(
+            ids(&p),
+            vec![
+                "tests/test_canary.py::test_017",
+                "tests/test_canary.py::test_092",
+                "tests/test_canary.py::test_131",
+            ]
+        );
+        for selection in &p.selected {
+            assert_eq!(selection.sources, vec![SelectionSource::Canary]);
+            assert!(selection.matched_files.is_empty());
+        }
+        assert_eq!(p.source_counts.get("canary"), Some(&3));
+        // Repeating the call is byte-for-byte deterministic within a process.
+        let again = plan_with_canary(
+            &canary_input(&nodeids),
+            &CanaryConfig {
+                bps: 100,
+                seed: Some("fixed-canary-seed".into()),
+            },
+        );
+        assert_eq!(p, again);
+    }
+
+    #[test]
+    fn canary_zero_disables_and_full_rate_never_displaces_required() {
+        let nodeids: Vec<String> = (0..20)
+            .map(|i| format!("tests/test_canary.py::test_{i:03}"))
+            .collect();
+        let disabled = plan_with_canary(
+            &canary_input(&nodeids),
+            &CanaryConfig {
+                bps: 0,
+                seed: Some("seed".into()),
+            },
+        );
+        assert!(disabled.selected.is_empty());
+
+        let full = plan_with_canary(
+            &canary_input(&nodeids),
+            &CanaryConfig {
+                bps: 10_000,
+                seed: Some("seed".into()),
+            },
+        );
+        assert_eq!(full.selected.len(), nodeids.len());
+        assert_eq!(full.source_counts.get("canary"), Some(&nodeids.len()));
+
+        // A dynamically selected nodeid keeps only its required source and a
+        // nodeid with no observation stays Unobserved, even at 100% canary.
+        let mut input = canary_input(&nodeids);
+        input
+            .dynamic_edges
+            .push(Edge::new(nodeids[0].clone(), vec!["src/foo.py".into()]));
+        input.dynamic_edges.retain(|e| e.nodeid != nodeids[1]);
+        let p = plan_with_canary(
+            &input,
+            &CanaryConfig {
+                bps: 10_000,
+                seed: Some("seed".into()),
+            },
+        );
+        let dynamic = p.selected.iter().find(|s| s.nodeid == nodeids[0]).unwrap();
+        assert_eq!(dynamic.sources, vec![SelectionSource::Dynamic]);
+        let unobserved = p.selected.iter().find(|s| s.nodeid == nodeids[1]).unwrap();
+        assert_eq!(unobserved.sources, vec![SelectionSource::Unobserved]);
+        assert_eq!(p.source_counts.get("canary"), Some(&(nodeids.len() - 2)));
+    }
+
+    #[test]
+    fn canary_bps_above_10000_samples_every_unselected_known_nodeid() {
+        let nodeids: Vec<String> = (0..10)
+            .map(|i| format!("tests/test_canary.py::test_{i:03}"))
+            .collect();
+        let full = plan_with_canary(
+            &canary_input(&nodeids),
+            &CanaryConfig {
+                bps: 20_000,
+                seed: Some("seed".into()),
+            },
+        );
+        assert_eq!(full.selected.len(), nodeids.len());
+        assert_eq!(full.source_counts.get("canary"), Some(&nodeids.len()));
+        assert!(canary_sampled("seed", &nodeids[0], 20_000));
+    }
+
+    #[test]
+    fn canary_seed_defaults_to_sorted_normalized_changed_files() {
+        let changed: BTreeSet<String> = ["src/z.rs", "src/a.rs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            canary_seed(None, &changed),
+            "brigade-verify-canary-v1\nsrc/a.rs\nsrc/z.rs"
+        );
+        assert_eq!(canary_seed(Some(""), &changed), "");
+        assert_eq!(canary_seed(Some("explicit"), &changed), "explicit");
+
+        let nodeids: Vec<String> = (0..50)
+            .map(|i| format!("tests/test_canary.py::test_{i:03}"))
+            .collect();
+        let input = canary_input(&nodeids);
+        let derived = plan_with_canary(
+            &input,
+            &CanaryConfig {
+                bps: 500,
+                seed: None,
+            },
+        );
+        let explicit = plan_with_canary(
+            &input,
+            &CanaryConfig {
+                bps: 500,
+                seed: Some("brigade-verify-canary-v1\nsrc/foo.py".into()),
+            },
+        );
+        assert_eq!(derived, explicit);
     }
 
     #[test]
