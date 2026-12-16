@@ -1,12 +1,15 @@
 //! Campaign reads matching `worklore_campaigns` and the member rollups.
 
 use super::ownership::current_public;
-use super::query::{Query, assert_no_private_data, contains_controls, parse_limit};
+use super::query::{
+    Query, assert_no_private_data, contains_absolute_path, contains_controls, parse_limit,
+};
 use super::store::{Row, get_item, query, sql_text};
 use super::{
     WErr, WResult, compact_json, parse_stored, py_int, py_object, py_str, py_text, sha256_hex,
 };
 use crate::policy::PyValue;
+use crate::wire::py_trim;
 use rusqlite::{Connection, types::Value as Sql};
 use std::collections::HashSet;
 
@@ -28,7 +31,7 @@ const HELD_STATES: [&str; 2] = ["owned", "handoff-pending"];
 const ATTEMPT_LIMIT: i64 = 2;
 const BUDGET_CAP_MAX: i64 = 100000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub allowed_nodes: Vec<String>,
     pub per_node_concurrency: i64,
@@ -94,6 +97,9 @@ fn integer_field(value: &PyValue, minimum: i64, maximum: i64) -> WResult<i64> {
         PyValue::UInt(v) => {
             i64::try_from(*v).map_err(|_| field_bound("ownership integer is out of bounds"))?
         }
+        PyValue::BigInt(v) => v
+            .parse::<i64>()
+            .map_err(|_| field_bound("ownership integer is out of bounds"))?,
         PyValue::Bool(_)
         | PyValue::Float(_)
         | PyValue::Str(_)
@@ -133,8 +139,27 @@ fn safe_text_value(
     Ok(text.to_string())
 }
 
+/// `worklore_ownership._text`: `safe_text` followed by the absolute-path,
+/// single-line and blank checks in that order.
+fn ownership_text(value: &PyValue, field: &str, max_len: usize) -> WResult<String> {
+    let text = safe_text_value(value, field, max_len, 1)?;
+    if contains_absolute_path(&text) {
+        return Err(WErr::new(
+            "private-data",
+            "ownership metadata must not contain absolute paths",
+        ));
+    }
+    if text.contains('\u{2028}') || text.contains('\u{2029}') {
+        return Err(field_bound("ownership text must be a single line"));
+    }
+    if py_trim(&text).is_empty() {
+        return Err(field_bound("ownership text must not be blank"));
+    }
+    Ok(text)
+}
+
 fn ownership_node(value: &PyValue) -> WResult<String> {
-    let text = safe_text_value(value, "node", 128, 1)?;
+    let text = ownership_text(value, "node", 128)?;
     let bytes = text.as_bytes();
     if text == "admin"
         || text == "unknown"
@@ -151,10 +176,7 @@ fn ownership_node(value: &PyValue) -> WResult<String> {
 }
 
 fn ownership_reference(value: &PyValue) -> WResult<String> {
-    let text = safe_text_value(value, "reference", 128, 1)?;
-    if text.chars().any(|c| c == '\u{2028}' || c == '\u{2029}') || text.trim().is_empty() {
-        return Err(field_bound("ownership text must be a single line"));
-    }
+    let text = ownership_text(value, "reference", 128)?;
     let valid = !text.is_empty()
         && text.len() <= 128
         && text
@@ -242,7 +264,8 @@ pub fn parse_offer(raw: &PyValue) -> WResult<Offer> {
         ));
     }
     nodes.sort();
-    let per_node_concurrency = integer_field(get("per_node_concurrency").unwrap(), 1, 32)?;
+    // Python parse_offer order: nodes, budget object shape, exclusions, then
+    // per_node_concurrency, cap, source_ref, authorization_ref, lease_seconds.
     let budget_raw = get("attempt_budget").unwrap();
     let PyValue::Object(budget_entries) = budget_raw else {
         return Err(field_bound("ownership field must be an object"));
@@ -263,9 +286,6 @@ pub fn parse_offer(raw: &PyValue) -> WResult<Offer> {
             .map(|(_, value)| value)
             .unwrap()
     };
-    let cap = integer_field(budget_get("cap"), 1, BUDGET_CAP_MAX)?;
-    let source_ref = ownership_reference(budget_get("source_ref"))?;
-    let authorization_ref = ownership_reference(get("authorization_ref").unwrap())?;
     let exclusions_raw = get("exclusions").unwrap();
     let PyValue::Array(exclusion_items) = exclusions_raw else {
         return Err(field_bound("ownership array is out of bounds"));
@@ -282,6 +302,10 @@ pub fn parse_offer(raw: &PyValue) -> WResult<Offer> {
             "campaign exclusions must be distinct repository identities",
         ));
     }
+    let per_node_concurrency = integer_field(get("per_node_concurrency").unwrap(), 1, 32)?;
+    let cap = integer_field(budget_get("cap"), 1, BUDGET_CAP_MAX)?;
+    let source_ref = ownership_reference(budget_get("source_ref"))?;
+    let authorization_ref = ownership_reference(get("authorization_ref").unwrap())?;
     exclusions.sort();
     let lease_seconds = match get("lease_seconds") {
         Some(value) => integer_field(value, 1, 3600)?,
@@ -715,4 +739,221 @@ pub fn member_spec_and_override(c: &Connection, work_id: &str) -> WResult<(Strin
         return Err(WErr::field_bound("request field is out of bounds"));
     };
     Ok((py_str(&row[0]), py_str(&row[1])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(raw: &str) -> PyValue {
+        crate::policy_write::parse_body(raw.as_bytes()).unwrap()
+    }
+
+    fn offer_error(raw: &str) -> WErr {
+        parse_offer(&parse(raw)).unwrap_err()
+    }
+
+    const BASE: &str = r#"{"allowed_nodes":["node-a"],"per_node_concurrency":1,"attempt_budget":{"cap":2,"source_ref":"budget-ref"},"authorization_ref":"auth-ref","exclusions":[]}"#;
+
+    fn with(field: &str, value: &str) -> String {
+        let mut offer = parse(BASE);
+        offer.set(field, parse(value));
+        offer.to_json()
+    }
+
+    fn with_budget(cap: &str, source_ref: &str) -> String {
+        let mut offer = parse(BASE);
+        offer.set(
+            "attempt_budget",
+            parse(&format!(r#"{{"cap":{cap},"source_ref":{source_ref}}}"#)),
+        );
+        offer.to_json()
+    }
+
+    fn assert_error(error: WErr, code: &str, message: &str) {
+        assert_eq!(error.code, code, "{error:?}");
+        assert_eq!(error.message, message, "{error:?}");
+    }
+
+    #[test]
+    fn ownership_node_and_reference_match_python_text_rules() {
+        let error = offer_error(&with("allowed_nodes", r#"["/etc/passwd"]"#));
+        assert_error(
+            error,
+            "private-data",
+            "ownership metadata must not contain absolute paths",
+        );
+        let error = offer_error(&with("allowed_nodes", r#"["C:\\foo"]"#));
+        assert_error(
+            error,
+            "private-data",
+            "ownership metadata must not contain absolute paths",
+        );
+        let error = offer_error(&with("allowed_nodes", r#"["\\\\server\\share"]"#));
+        assert_error(
+            error,
+            "private-data",
+            "ownership metadata must not contain absolute paths",
+        );
+        let error = offer_error(&with("allowed_nodes", r#"["/home/alice"]"#)); // <!-- content-guard: allow home-path -->
+        assert_error(
+            error,
+            "private-data",
+            "node must not contain a private home path",
+        );
+        let error = offer_error(&with("allowed_nodes", r#"["   "]"#));
+        assert_error(error, "field-bound", "ownership text must not be blank");
+        let error = offer_error(&with("allowed_nodes", "[\"\\u2028\"]"));
+        assert_error(error, "field-bound", "ownership text must be a single line");
+        let error = offer_error(&with("allowed_nodes", r#"["bad node"]"#));
+        assert_error(error, "field-bound", "ownership node is invalid");
+
+        for value in [r#""/etc/passwd""#, r#""C:\\foo""#, r#""\\\\server\\share""#] {
+            let error = offer_error(&with("authorization_ref", value));
+            assert_error(
+                error,
+                "private-data",
+                "ownership metadata must not contain absolute paths",
+            );
+            let error = offer_error(&with_budget("2", value));
+            assert_error(
+                error,
+                "private-data",
+                "ownership metadata must not contain absolute paths",
+            );
+        }
+        let error = offer_error(&with("authorization_ref", r#""   ""#));
+        assert_error(error, "field-bound", "ownership text must not be blank");
+        let error = offer_error(&with_budget("2", r#""   ""#));
+        assert_error(error, "field-bound", "ownership text must not be blank");
+        let error = offer_error(&with_budget("2", "\"\\u2029\""));
+        assert_error(error, "field-bound", "ownership text must be a single line");
+
+        // The text checks pass first; the evidence-reference regex still
+        // rejects a slash in a relative-looking reference.
+        let with_slash = parse(BASE);
+        assert!(parse_offer(&with_slash).is_ok());
+        let error = offer_error(&with("authorization_ref", r#""owner/repo""#));
+        assert_error(error, "field-bound", "ownership reference is invalid");
+    }
+
+    #[test]
+    fn parse_offer_validation_order_matches_python() {
+        // per_node_concurrency is validated after exclusions.
+        let mut offer = parse(
+            r#"{"allowed_nodes":["node-a"],"per_node_concurrency":0,"attempt_budget":{"cap":2,"source_ref":"budget-ref"},"authorization_ref":"auth-ref","exclusions":"bad"}"#,
+        );
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership array is out of bounds",
+        );
+        offer.set("exclusions", parse(r#"["x/y","X/Y"]"#));
+        offer.set("per_node_concurrency", parse("33"));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "campaign exclusions must be distinct repository identities",
+        );
+        offer.set("exclusions", parse(r#"[]"#));
+        offer.set("attempt_budget", parse(r#""bad""#));
+        offer.set("per_node_concurrency", parse("0"));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership field must be an object",
+        );
+        offer.set("exclusions", parse(r#""bad""#));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership field must be an object",
+        );
+
+        // Budget object shape precedes exclusions; cap precedes source_ref.
+        let mut offer = parse(BASE);
+        offer.set(
+            "attempt_budget",
+            parse(r#"{"cap":0,"source_ref":"/etc/passwd"}"#),
+        );
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership integer is out of bounds",
+        );
+        offer.set("exclusions", parse(r#""bad""#));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership array is out of bounds",
+        );
+
+        // Per-node concurrency precedes cap; source_ref precedes auth ref.
+        let mut offer = parse(BASE);
+        offer.set(
+            "attempt_budget",
+            parse(r#"{"cap":0,"source_ref":"/etc/passwd"}"#),
+        );
+        offer.set("authorization_ref", parse(r#""   ""#));
+        offer.set("per_node_concurrency", parse("0"));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership integer is out of bounds",
+        );
+        offer.set("per_node_concurrency", parse("1"));
+        offer.set(
+            "attempt_budget",
+            parse(r#"{"cap":2,"source_ref":"/etc/passwd"}"#),
+        );
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "private-data",
+            "ownership metadata must not contain absolute paths",
+        );
+
+        // Authorization ref precedes lease_seconds.
+        offer.set(
+            "attempt_budget",
+            parse(r#"{"cap":2,"source_ref":"budget-ref"}"#),
+        );
+        offer.set("lease_seconds", parse("0"));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership text must not be blank",
+        );
+        offer.set("authorization_ref", parse(r#""auth-ref""#));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership integer is out of bounds",
+        );
+
+        // Invalid node wins over a malformed budget.
+        let mut offer = parse(BASE);
+        offer.set("allowed_nodes", parse(r#"["bad node"]"#));
+        offer.set("attempt_budget", parse(r#""bad""#));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "field-bound",
+            "ownership node is invalid",
+        );
+        offer.set("allowed_nodes", parse(r#"["/etc/passwd"]"#));
+        assert_error(
+            parse_offer(&offer).unwrap_err(),
+            "private-data",
+            "ownership metadata must not contain absolute paths",
+        );
+    }
+
+    #[test]
+    fn big_integers_stay_integers_in_offer_bounds() {
+        let error = offer_error(&with("per_node_concurrency", "100000000000000000000"));
+        assert_error(error, "field-bound", "ownership integer is out of bounds");
+        let error = offer_error(&with("lease_seconds", "-100000000000000000000"));
+        assert_error(error, "field-bound", "ownership integer is out of bounds");
+        let error = offer_error(&with("per_node_concurrency", "-0"));
+        assert_error(error, "field-bound", "ownership integer is out of bounds");
+    }
 }

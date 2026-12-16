@@ -17,8 +17,10 @@ mod ownership;
 mod query;
 mod stamp;
 mod store;
+pub mod write;
 
 pub use query::{Cursor, Query};
+pub use write::{Caller as WorkloreCaller, MutationRoute};
 
 /// Outcome of one native Worklore read attempt.
 #[derive(Debug)]
@@ -144,6 +146,7 @@ pub fn py_str(value: &PyValue) -> String {
         PyValue::Bool(false) => "False".into(),
         PyValue::Int(v) => v.to_string(),
         PyValue::UInt(v) => v.to_string(),
+        PyValue::BigInt(v) => v.clone(),
         PyValue::Float(v) => crate::wire::py_float(*v),
         PyValue::Str(s) => s.clone(),
         PyValue::Array(_) | PyValue::Object(_) => {
@@ -161,6 +164,7 @@ fn write_repr(value: &PyValue, out: &mut String) {
         PyValue::Bool(false) => out.push_str("False"),
         PyValue::Int(v) => out.push_str(&v.to_string()),
         PyValue::UInt(v) => out.push_str(&v.to_string()),
+        PyValue::BigInt(v) => out.push_str(v),
         PyValue::Float(v) => out.push_str(&crate::wire::py_float(*v)),
         PyValue::Str(s) => {
             out.push('\'');
@@ -206,6 +210,7 @@ pub fn py_int(value: &PyValue) -> Option<i64> {
     match value {
         PyValue::Int(v) => Some(*v),
         PyValue::UInt(v) => i64::try_from(*v).ok(),
+        PyValue::BigInt(v) => v.parse().ok(),
         PyValue::Bool(v) => Some(i64::from(*v)),
         PyValue::Float(v) if v.is_finite() => Some(*v as i64),
         PyValue::Str(s) => s.trim().parse::<i64>().ok(),
@@ -280,6 +285,7 @@ fn write_compact(value: &PyValue, out: &mut String, sort_keys: bool, ensure_asci
         PyValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         PyValue::Int(v) => out.push_str(&v.to_string()),
         PyValue::UInt(v) => out.push_str(&v.to_string()),
+        PyValue::BigInt(v) => out.push_str(v),
         PyValue::Float(v) => out.push_str(&crate::wire::py_float(*v)),
         PyValue::Str(s) => out.push_str(&json_string(s, ensure_ascii)),
         PyValue::Array(items) => {
@@ -366,24 +372,79 @@ pub fn enabled_with(env: impl Fn(&str) -> Option<String>, config_path: Option<&P
             return false;
         }
     }
+    worklore_section(&env, config_path)
+        .and_then(|section| section.get("enabled").and_then(|v| v.as_bool()))
+        == Some(true)
+}
+
+fn worklore_section(
+    env: &impl Fn(&str) -> Option<String>,
+    config_path: Option<&Path>,
+) -> Option<toml::Table> {
     let path = config_path
         .map(PathBuf::from)
-        .or_else(|| fleet_config_path_with(&env));
-    let Some(path) = path else {
-        return false;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(payload) = text.parse::<toml::Table>() else {
-        return false;
-    };
-    payload
-        .get("fleet")
-        .and_then(|v| v.get("worklore"))
-        .and_then(|v| v.get("enabled"))
-        .and_then(|v| v.as_bool())
-        == Some(true)
+        .or_else(|| fleet_config_path_with(env))?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let payload = text.parse::<toml::Table>().ok()?;
+    match payload.get("fleet")?.get("worklore")? {
+        toml::Value::Table(section) => Some(section.clone()),
+        _ => None,
+    }
+}
+
+pub const OPERATOR_NODES_ENV: &str = "BRIGADE_WORKLORE_OPERATOR_NODES";
+const OPERATOR_NODES_MAX: usize = 32;
+
+/// Python `worklore_http.operator_nodes()`: env override, else
+/// `[fleet.worklore] operator_nodes` from `fleet.toml`.
+pub fn operator_nodes() -> Vec<String> {
+    operator_nodes_with(|name| std::env::var(name).ok(), None)
+}
+
+pub fn operator_nodes_with(
+    env: impl Fn(&str) -> Option<String>,
+    config_path: Option<&Path>,
+) -> Vec<String> {
+    if let Some(raw) = env(OPERATOR_NODES_ENV) {
+        if py_trim(&raw).is_empty() {
+            return Vec::new();
+        }
+        return normalize_operator_nodes(raw.split(',').map(|part| py_trim(part).to_string()));
+    }
+    let raw: Vec<toml::Value> = worklore_section(&env, config_path)
+        .and_then(|section| section.get("operator_nodes").cloned())
+        .and_then(|value| match value {
+            toml::Value::Array(items) => Some(items),
+            _ => None,
+        })
+        .unwrap_or_default();
+    normalize_operator_nodes(raw.into_iter().filter_map(|value| match value {
+        toml::Value::String(text) => Some(text),
+        _ => None,
+    }))
+}
+
+fn normalize_operator_nodes(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut nodes = Vec::new();
+    for value in raw {
+        let node_id = py_trim(&value).to_string();
+        let valid = node_id != "unknown"
+            && node_id != "admin"
+            && !node_id.is_empty()
+            && node_id.len() <= 128
+            && node_id.bytes().enumerate().all(|(index, byte)| {
+                byte.is_ascii_alphanumeric() || (index > 0 && matches!(byte, b'.' | b'_' | b'-'))
+            });
+        if !valid || !seen.insert(node_id.clone()) {
+            continue;
+        }
+        nodes.push(node_id);
+        if nodes.len() >= OPERATOR_NODES_MAX {
+            break;
+        }
+    }
+    nodes
 }
 
 fn fleet_config_path_with(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -707,6 +768,39 @@ mod tests {
             ),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn operator_nodes_env_wins_and_normalizes_like_python() {
+        let dir = std::env::temp_dir().join(format!("worklore-ops-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("fleet.toml");
+        std::fs::write(
+            &config,
+            "[fleet.worklore]\noperator_nodes = [\"node-b\", \" admin \", \"bad node\", \"unknown\", \"node-a\", \"node-b\"]\n",
+        )
+        .unwrap();
+        let none = |_name: &str| None;
+        assert_eq!(
+            operator_nodes_with(none, Some(&config)),
+            vec!["node-b".to_string(), "node-a".to_string()]
+        );
+        let env = |name: &str| {
+            (name == OPERATOR_NODES_ENV).then(|| " node-c ,, admin,node-d ".to_string())
+        };
+        assert_eq!(
+            operator_nodes_with(env, Some(&config)),
+            vec!["node-c".to_string(), "node-d".to_string()]
+        );
+        let empty = |name: &str| (name == OPERATOR_NODES_ENV).then(String::new);
+        assert!(operator_nodes_with(empty, Some(&config)).is_empty());
+        let many = (0..40)
+            .map(|index| format!("node-{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let capped = move |name: &str| (name == OPERATOR_NODES_ENV).then(|| many.clone());
+        assert_eq!(operator_nodes_with(capped, Some(&config)).len(), 32);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

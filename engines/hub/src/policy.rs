@@ -25,6 +25,9 @@ pub enum PyValue {
     Bool(bool),
     Int(i64),
     UInt(u64),
+    /// Arbitrary-precision JSON integer outside i64/u64, kept as canonical
+    /// base-10 digits so Python's integer semantics survive parsing.
+    BigInt(String),
     Float(f64),
     Str(String),
     Array(Vec<PyValue>),
@@ -71,6 +74,7 @@ impl PyValue {
         match self {
             PyValue::Int(v) => Some(*v),
             PyValue::UInt(v) => i64::try_from(*v).ok(),
+            PyValue::BigInt(v) => v.parse().ok(),
             PyValue::Float(v) if v.is_finite() => Some(*v as i64),
             PyValue::Bool(v) => Some(i64::from(*v)),
             PyValue::Str(s) => s.trim().parse().ok(),
@@ -81,6 +85,7 @@ impl PyValue {
         match self {
             PyValue::Int(v) => Some(*v as f64),
             PyValue::UInt(v) => Some(*v as f64),
+            PyValue::BigInt(v) => v.parse().ok(),
             PyValue::Float(v) => Some(*v),
             PyValue::Bool(v) => Some(if *v { 1.0 } else { 0.0 }),
             _ => None,
@@ -93,6 +98,7 @@ impl PyValue {
             PyValue::Bool(b) => *b,
             PyValue::Int(v) => *v != 0,
             PyValue::UInt(v) => *v != 0,
+            PyValue::BigInt(v) => !v.bytes().all(|b| b == b'0' || b == b'-'),
             PyValue::Float(v) => *v != 0.0,
             PyValue::Str(s) => !s.is_empty(),
             PyValue::Array(a) => !a.is_empty(),
@@ -122,6 +128,7 @@ impl PyValue {
             PyValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             PyValue::Int(v) => out.push_str(&v.to_string()),
             PyValue::UInt(v) => out.push_str(&v.to_string()),
+            PyValue::BigInt(v) => out.push_str(v),
             PyValue::Float(v) => out.push_str(&py_float(*v)),
             PyValue::Str(s) => out.push_str(&quote(s)),
             PyValue::Array(items) => {
@@ -420,6 +427,7 @@ fn python_str(v: &PyValue) -> String {
         PyValue::Bool(b) => if *b { "True" } else { "False" }.into(),
         PyValue::Int(i) => i.to_string(),
         PyValue::UInt(i) => i.to_string(),
+        PyValue::BigInt(i) => i.clone(),
         PyValue::Float(f) => py_float(*f),
         other => other.to_json(),
     }

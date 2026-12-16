@@ -1182,7 +1182,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         }
     }
     if let Some((route, caller)) = work {
-        if let Some(response) = route.handle(&parts, caller).await {
+        if let Some(response) = route.handle(&parts, caller, &body).await {
             return response;
         }
     }
@@ -1818,7 +1818,8 @@ async fn start_and_serve(
         || native("claims")
         || native("messages")
         || native("heartbeat")
-        || native("policy");
+        || native("policy")
+        || native("work");
     let memory_store = match &state.memory {
         Some(memory_route::MemoryRoute::Store(store)) => Some(store.clone()),
         _ => None,
@@ -1920,6 +1921,7 @@ async fn start_and_serve(
             lookups: lookups.clone(),
             admin: registration::digest(&admin),
             clock: native_clock.clone(),
+            writer: writer.clone(),
         });
     }
     if native("claims") {

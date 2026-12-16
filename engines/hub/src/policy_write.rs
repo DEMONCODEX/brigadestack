@@ -225,31 +225,188 @@ fn check_container_limits(raw: &PyValue) -> BodyResult<()> {
     Ok(())
 }
 
-/// Parse one POST `/policy` body with Python's structural bounds and errors.
+/// Parse one POST body with Python's structural bounds and errors while
+/// preserving integer-vs-float lexemes. JSON integer tokens outside i64/u64
+/// (and `-0`) keep Python's `int` semantics as [`PyValue::BigInt`] or `Int(0)`,
+/// so downstream validators see an integer rather than a lossy float.
 pub fn parse_body(raw: &[u8]) -> BodyResult<PyValue> {
     if raw.is_empty() {
         return body_plain("missing body");
     }
     scan_json(raw)?;
-    let value: PyValue = match serde_json::from_slice(raw) {
-        Ok(value) => value,
-        Err(error) => {
-            let text = error.to_string();
-            if has_nonfinite_literal(raw)
-                || text.contains("number out of range")
-                || text.contains("surrogate")
-            {
-                return Err(BodyFailure::Proxy);
-            }
-            return body_plain("body is not valid JSON");
+    // Validate with serde_json first so error classification for non-finite
+    // literals, out-of-range floats and lone surrogates stays unchanged.
+    if let Err(error) = serde_json::from_slice::<serde_json::Value>(raw) {
+        let text = error.to_string();
+        if has_nonfinite_literal(raw)
+            || text.contains("number out of range")
+            || text.contains("surrogate")
+        {
+            return Err(BodyFailure::Proxy);
         }
-    };
+        return body_plain("body is not valid JSON");
+    }
+    let value =
+        parse_py_json(raw).map_err(|_| BodyFailure::Plain(400, "body is not valid JSON".into()))?;
     if matches!(value, PyValue::Null) {
         return body_plain("body must be a JSON object or array");
     }
     let value = normalize_value(value);
     check_container_limits(&value)?;
     Ok(value)
+}
+
+struct PyJsonParser<'a> {
+    raw: &'a [u8],
+    pos: usize,
+}
+
+impl PyJsonParser<'_> {
+    fn skip_ws(&mut self) {
+        while matches!(self.raw.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<PyValue, ()> {
+        self.skip_ws();
+        match *self.raw.get(self.pos).ok_or(())? {
+            b'n' => {
+                self.pos += 4;
+                Ok(PyValue::Null)
+            }
+            b't' => {
+                self.pos += 4;
+                Ok(PyValue::Bool(true))
+            }
+            b'f' => {
+                self.pos += 5;
+                Ok(PyValue::Bool(false))
+            }
+            b'"' => self.parse_string().map(PyValue::Str),
+            b'[' => self.parse_array(),
+            b'{' => self.parse_object(),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(()),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        let start = self.pos;
+        self.pos += 1;
+        loop {
+            match *self.raw.get(self.pos).ok_or(())? {
+                b'\\' => self.pos += 2,
+                b'"' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        serde_json::from_slice::<String>(&self.raw[start..self.pos]).map_err(|_| ())
+    }
+
+    fn parse_number(&mut self) -> Result<PyValue, ()> {
+        let start = self.pos;
+        while let Some(&byte) = self.raw.get(self.pos) {
+            if byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let token = std::str::from_utf8(&self.raw[start..self.pos]).map_err(|_| ())?;
+        if !token.contains(['.', 'e', 'E']) {
+            let negative = token.starts_with('-');
+            let digits = if negative { &token[1..] } else { token };
+            if digits.bytes().all(|b| b == b'0') {
+                // Python json.loads('-0') is int 0; no canonical zero is BigInt.
+                return Ok(PyValue::Int(0));
+            }
+            if negative {
+                if let Ok(value) = token.parse::<i64>() {
+                    return Ok(PyValue::Int(value));
+                }
+                return Ok(PyValue::BigInt(token.to_string()));
+            }
+            if let Ok(value) = token.parse::<u64>() {
+                if let Ok(value) = i64::try_from(value) {
+                    return Ok(PyValue::Int(value));
+                }
+                return Ok(PyValue::UInt(value));
+            }
+            return Ok(PyValue::BigInt(token.to_string()));
+        }
+        let value = serde_json::from_slice::<f64>(token.as_bytes()).map_err(|_| ())?;
+        Ok(PyValue::Float(value))
+    }
+
+    fn parse_array(&mut self) -> Result<PyValue, ()> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.raw.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(PyValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.raw.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(PyValue::Array(items));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<PyValue, ()> {
+        self.pos += 1;
+        let mut fields = Vec::new();
+        self.skip_ws();
+        if self.raw.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(PyValue::Object(fields));
+        }
+        loop {
+            self.skip_ws();
+            if self.raw.get(self.pos) != Some(&b'"') {
+                return Err(());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.raw.get(self.pos) != Some(&b':') {
+                return Err(());
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            fields.push((key, value));
+            self.skip_ws();
+            match self.raw.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(PyValue::Object(fields));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+}
+
+fn parse_py_json(raw: &[u8]) -> Result<PyValue, ()> {
+    let mut parser = PyJsonParser { raw, pos: 0 };
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos == raw.len() {
+        Ok(value)
+    } else {
+        Err(())
+    }
 }
 
 // --- Errors and field parsing ----------------------------------------------
@@ -346,12 +503,13 @@ fn plain_error(status: u16, message: &str) -> policy::Outcome {
 }
 
 fn is_int(raw: &PyValue) -> bool {
-    matches!(raw, PyValue::Int(_) | PyValue::UInt(_))
+    matches!(raw, PyValue::Int(_) | PyValue::UInt(_) | PyValue::BigInt(_))
 }
 fn int_value(raw: &PyValue) -> Option<i128> {
     match raw {
         PyValue::Int(v) => Some(i128::from(*v)),
         PyValue::UInt(v) => Some(i128::from(*v)),
+        PyValue::BigInt(v) => v.parse().ok(),
         _ => None,
     }
 }
@@ -359,6 +517,7 @@ fn int_string(raw: &PyValue) -> String {
     match raw {
         PyValue::Int(v) => v.to_string(),
         PyValue::UInt(v) => v.to_string(),
+        PyValue::BigInt(v) => v.clone(),
         _ => "0".into(),
     }
 }
@@ -423,7 +582,13 @@ fn int_field(
             "policy field '{field}' must be an integer"
         )));
     }
-    Ok(Some((int_value(raw).expect("int"), raw.clone())))
+    let value = int_value(raw).unwrap_or_else(|| {
+        // A BigInt outside i128 still compares unequal to any stored revision;
+        // the exact decimal lexeme is preserved in `raw` for messages.
+        let negative = matches!(raw, PyValue::BigInt(text) if text.starts_with('-'));
+        if negative { i128::MIN } else { i128::MAX }
+    });
+    Ok(Some((value, raw.clone())))
 }
 
 /// `fleet_hub_policy._bounded` for the already-stripped actor/reason fields.
@@ -1407,7 +1572,7 @@ impl PolicyWriteCommand {
         let target_revision = i64::try_from(target.0).map_err(|_| {
             WErr::Api(invalid(format!(
                 "fleet policy revision {} does not exist",
-                target.0
+                int_string(&target.1)
             )))
         })?;
         let restored_row = fetch_revision_tx(tx, target_revision)?;
@@ -1905,5 +2070,31 @@ mod tests {
         assert_eq!(payload["error"]["code"], VERIFIER_UNREADABLE);
         let _ = std::fs::remove_file(sidecar);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn parse_body_preserves_integer_lexemes_and_python_number_kinds() {
+        let body = crate::policy_write::parse_body(
+            br#"{"neg_zero":-0,"big":100000000000000000000,"neg_big":-100000000000000000000,"u64":18446744073709551615,"float":-0.0,"exp":1e20}"#,
+        )
+        .unwrap();
+        assert_eq!(body.get("neg_zero"), Some(&PyValue::Int(0)));
+        assert_eq!(
+            body.get("big"),
+            Some(&PyValue::BigInt("100000000000000000000".into()))
+        );
+        assert_eq!(
+            body.get("neg_big"),
+            Some(&PyValue::BigInt("-100000000000000000000".into()))
+        );
+        assert_eq!(body.get("u64"), Some(&PyValue::UInt(18446744073709551615)));
+        assert!(
+            matches!(body.get("float"), Some(PyValue::Float(v)) if *v == 0.0 && v.is_sign_negative())
+        );
+        assert!(matches!(body.get("exp"), Some(PyValue::Float(v)) if *v == 1e20));
+        assert_eq!(
+            body.to_json(),
+            r#"{"neg_zero": 0, "big": 100000000000000000000, "neg_big": -100000000000000000000, "u64": 18446744073709551615, "float": -0.0, "exp": 1e+20}"#
+        );
     }
 }

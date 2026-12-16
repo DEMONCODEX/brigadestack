@@ -82,6 +82,8 @@
     "/work/*": [
       "/work/campaigns",
       "/work/campaigns/fixture",
+      "/work/edges",
+      "/work/edges/fixture",
       "/work/events",
       "/work/imports",
       "/work/items",

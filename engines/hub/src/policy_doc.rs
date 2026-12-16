@@ -116,6 +116,7 @@ fn write_canonical(value: &PyValue, out: &mut String) {
         PyValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         PyValue::Int(v) => out.push_str(&v.to_string()),
         PyValue::UInt(v) => out.push_str(&v.to_string()),
+        PyValue::BigInt(v) => out.push_str(v),
         PyValue::Float(v) => out.push_str(&py_float(*v)),
         PyValue::Str(s) => out.push_str(&quote(s)),
         PyValue::Array(items) => {
@@ -156,6 +157,13 @@ pub fn py_eq(a: &PyValue, b: &PyValue) -> bool {
         (PyValue::UInt(x), PyValue::UInt(y)) => x == y,
         (PyValue::Int(x), PyValue::UInt(y)) => *x >= 0 && (*x as u128) == u128::from(*y),
         (PyValue::UInt(x), PyValue::Int(y)) => *y >= 0 && u128::from(*x) == (*y as u128),
+        (PyValue::BigInt(x), PyValue::BigInt(y)) => x == y,
+        (PyValue::BigInt(x), PyValue::Int(y)) => *x == y.to_string(),
+        (PyValue::Int(x), PyValue::BigInt(y)) => x.to_string() == *y,
+        (PyValue::BigInt(x), PyValue::UInt(y)) => *x == y.to_string(),
+        (PyValue::UInt(x), PyValue::BigInt(y)) => x.to_string() == *y,
+        (PyValue::BigInt(x), PyValue::Float(y)) => x.parse::<f64>().is_ok_and(|v| v == *y),
+        (PyValue::Float(x), PyValue::BigInt(y)) => y.parse::<f64>().is_ok_and(|v| *x == v),
         (PyValue::Float(x), PyValue::Float(y)) => x == y,
         (PyValue::Int(x), PyValue::Float(y)) => (*x as f64) == *y,
         (PyValue::Float(x), PyValue::Int(y)) => *x == (*y as f64),
@@ -198,12 +206,13 @@ fn truthy(raw: &PyValue) -> bool {
     raw.truthy()
 }
 fn is_int(raw: &PyValue) -> bool {
-    matches!(raw, PyValue::Int(_) | PyValue::UInt(_))
+    matches!(raw, PyValue::Int(_) | PyValue::UInt(_) | PyValue::BigInt(_))
 }
 fn int_value(raw: &PyValue) -> Option<i128> {
     match raw {
         PyValue::Int(v) => Some(i128::from(*v)),
         PyValue::UInt(v) => Some(i128::from(*v)),
+        PyValue::BigInt(v) => v.parse().ok(),
         _ => None,
     }
 }
@@ -350,7 +359,11 @@ fn int_bound(
     if !is_int(raw) {
         return doc_err(format!("fleet policy {where_} must be an integer"));
     }
-    let value = int_value(raw).expect("int");
+    let Some(value) = int_value(raw) else {
+        return doc_err(format!(
+            "fleet policy {where_} must be an integer in {low}..{high}"
+        ));
+    };
     if !(i128::from(low)..=i128::from(high)).contains(&value) {
         return doc_err(format!(
             "fleet policy {where_} must be an integer in {low}..{high}"
@@ -1691,6 +1704,7 @@ pub fn parse_routing(raw: Option<&PyValue>) -> Result<PyValue, DocError> {
         None | Some(PyValue::Null) => 0.0,
         Some(PyValue::Int(v)) => *v as f64,
         Some(PyValue::UInt(v)) => *v as f64,
+        Some(PyValue::BigInt(v)) => v.parse::<f64>().unwrap_or(f64::INFINITY),
         Some(PyValue::Float(v)) => *v,
         Some(_) => {
             return doc_err("routing.agent_session_weight must be a finite non-negative number");

@@ -194,10 +194,10 @@ batches read the writer's atomics when the process starts a writer and passes
 the writer finished, except aborted batches, a counter. Lock wait runs from taking a
 command off the queue to holding the hub write lock, the arbiter turn included, and
 is recorded when the wait fails too. With `registration`, `heartbeat`,
-`claims`, `messages` and `policy` all proxied, the front starts
+`claims`, `messages`, `policy` and `work` all proxied, the front starts
 no writer, because the Python upstream commits every write, so these six stay
 `NaN` with a help line that says so. A native `registration`, `heartbeat`,
-`claims`, `messages` or `policy` family starts that writer, and the six read it. Reader
+`claims`, `messages`, `policy` or `work` family starts that writer, and the six read it. Reader
 queue depth sums the jobs waiting in the handler and memory reader pools, as it
 did before the credential pool split; it does not include credential lookups.
 The reader counters, `brigade_hub_reader_jobs_total`,
@@ -277,11 +277,11 @@ Python's optional `fleet_model_inventory_*` tables exist (the reader cannot
 create them). `GET /policy/status` still reports the empty/unknown queue shape
 when `work_items` is empty, including pending autotick rows and route denials.
 
-### Native Worklore reads (opt-in)
+### Native Worklore reads and phase-1 mutations (opt-in)
 
-The opt-in `work` family serves Worklore reads with
+The opt-in `work` family serves Worklore reads and phase-1 mutations with
 `--route-mode work=native`. The default stays `proxy`; naming `work=proxy` is
-the rollback override, and `work=shadow` is refused. The native routes are
+the rollback override, and `work=shadow` is refused. The native read routes are
 `GET /work/items`, `GET /work/events`, `GET /work/campaigns`,
 `GET /work/campaigns/:key`, `GET /work/queue/burn`, `GET /work/queue/ready`,
 `GET /work/items/:id` and `GET /work/items/:id/events`. Responses preserve
@@ -292,6 +292,29 @@ buckets, readiness graph and campaign/ownership authority checks, and caller
 node scoping for `burn` and `ready`. `GET /work/items/:id` also returns its
 campaign backlink, recent events and paged links.
 
+The native phase-1 mutation routes are `POST /work/items`,
+`PATCH /work/items/:id`, `POST /work/items/:id/transitions`, `POST /work/edges`
+(single edge and `{"edges": [...]}` batch), `DELETE /work/edges/:id`, and
+`POST /work/campaigns`. They run as replayable commands on the same shared hub
+writer as the other native families, so schema, transaction, timeout and audit
+behavior match those routes. Responses and stored rows match Python for the
+ported contract: `If-Match` CAS and required-header rules, `Idempotency-Key`
+item creation (same actor and key returns the stored item, changed payload is
+`import-conflict`), `created`/`updated`/`transitioned` events with the next
+global event sequence, acceptance and claimability checks (open blockers,
+parent/child rules and dependency cycles), atomically validated edge batches,
+campaign creation/re-creation with spec fingerprint, immutable offer,
+closed-campaign, member override-conflict and ownership-summary rules, and
+Python's number-lexeme semantics (integer literals such as `-0` and values
+beyond 64 bits stay integers; Python accepts JSON values outside serde_json's
+number or string model on the upstream via `Proxy`). The 256 KiB Worklore
+body bound, DELETE empty-body rule, Content-Length/Transfer-Encoding framing,
+Python JSON structural bounds, ownership `_text` checks and validation order,
+and Python error payloads apply before any write. A SQLite failure during a
+native write returns the shared writer's `503 {"error": "hub busy", ...}`
+envelope rather than Python's `500 internal-error`; the stored rows still roll
+back atomically.
+
 The feature gate matches `worklore_http.enabled()` and runs before auth:
 `BRIGADE_WORKLORE_ENABLED` when recognized (`1`/`true`/`yes`/`on` or
 `0`/`false`/`no`/`off`), otherwise `[fleet.worklore] enabled = true` in
@@ -299,31 +322,38 @@ The feature gate matches `worklore_http.enabled()` and runs before auth:
 answers `404 {"error": "not found"}` for every `/work` request. A missing or
 unknown bearer gets the generic `401 {"error": "unauthorized"}`, a revoked
 node `401 {"error": "unauthorized: node token revoked"}`, and a node token
-whose id is the reserved `admin` actor `403 forbidden`. Query parsing,
-allowed-key validation, bounded limits and cursors, and error payloads match
-Python, including Python 3.12 `datetime.fromisoformat` timestamp acceptance
-for burn/campaign eligibility, credential-shaped value detection, and
-Unicode-decimal limit/cursor parsing. The parity harness
-(`engines/hub/tests/worklore_native.py`) runs in `hub-python`. The feature gate
-and operator-node checks for mutations stay Python's.
+whose id is the reserved `admin` actor `403 forbidden`. Mutations require the
+admin token or a node named by `BRIGADE_WORKLORE_OPERATOR_NODES` or
+`[fleet.worklore] operator_nodes` in `fleet.toml` (the env override wins even
+when empty, entries are trimmed, deduplicated, and capped at 32, invalid ids
+and `admin`/`unknown` are ignored); a plain node gets `403 forbidden`
+`operator token required`. Operator configuration is resolved once per
+request, and the writer command rechecks the bearer under its transaction.
+Query parsing, allowed-key validation, bounded limits and cursors, and error
+payloads match Python, including Python 3.12 `datetime.fromisoformat`
+timestamp acceptance for burn/campaign eligibility, credential-shaped value
+detection, and Unicode-decimal limit/cursor parsing. The parity harness
+(`engines/hub/tests/worklore_native.py`) runs in `hub-python`.
 
 Reads run on the handler pool in one query-only snapshot; bearer digests use
 the lookup pool. A lookup timeout returns 503 `credential-lookup` and a reader
 timeout returns 503 `reader-timeout`. Native reads never write or create
 schema. `work_edges` is treated as absent when the optional table is missing,
-matching Python's lazy Worklore edge schema.
+matching Python's lazy Worklore edge schema, and a native edge write creates it
+on first insert.
 
-Every Worklore mutation (`POST`/`PATCH`/`DELETE /work/*`, including
-`/work/imports` and edge writes), all unported GET item subroutes
-(`merge-completion`, `required-checks`, `prepared-handoff`, `ownership`), and
-unknown `/work` paths stay on the Python upstream; malformed or unported GET
-subroutes return `Proxy` before any write. `POST /work/imports` keeps Python's
-connection-close refusal behavior. A `token` query parameter is refused by
-the front's existing rule before routing. A disabled gate answers 404 as in
-Python. With the managed upstream down, a native `work` family keeps serving
-the ported reads while proxied routes answer 502 and the front restarts the
-upstream like the other native families. The front's writer is still started
-only by `registration`, `heartbeat`, `claims`, `messages` or `policy`.
+Unported mutations stay on the Python upstream and return `Proxy` before body
+parsing or any write: `POST /work/imports`, item attempts, completions, links,
+link deletion, execution and ownership actions, item `merge-completion` and
+`required-checks` writes, and unknown mutation tails or methods. All unported
+GET item subroutes (`merge-completion`, `required-checks`, `prepared-handoff`,
+`ownership`) and unknown `/work` paths also stay on Python. `POST /work/imports`
+keeps Python's 5 MiB ceiling and connection-close refusal behavior for a plain
+node. A `token` query parameter is refused by the front's existing rule before
+routing. A disabled gate answers 404 as in Python. With the managed upstream
+down, a native `work` family keeps serving the ported routes while proxied
+routes answer 502 and the front restarts the upstream like the other native
+families.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
