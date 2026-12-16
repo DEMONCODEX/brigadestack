@@ -372,10 +372,7 @@ fn parse_coverage_timestamp(v: Option<&PyValue>) -> Option<i64> {
     if raw.is_empty() {
         return None;
     }
-    let has_tz = raw.ends_with('Z') || raw.ends_with('z') || {
-        let bytes = raw.as_bytes();
-        bytes.iter().rev().skip(1).position(|_| false).is_some() || has_numeric_offset(raw)
-    };
+    let has_tz = raw.ends_with('Z') || raw.ends_with('z') || has_numeric_offset(raw);
     if !has_tz {
         return None;
     }
@@ -2431,14 +2428,16 @@ fn inventory_providers(
                     coverages[i].harness == binding.0 && coverages[i].account_id == binding.1
                 })
                 .collect();
-            if matching.len() == 1 {
-                Some(matching[0])
-            } else if matching.len() > 1 {
-                result.push((provider, quota_unavailable("ambiguous-provider-coverage")));
-                continue;
-            } else {
-                result.push((provider, quota_unavailable("coverage-not-found")));
-                continue;
+            match matching.len() {
+                1 => Some(matching[0]),
+                0 => {
+                    result.push((provider, quota_unavailable("coverage-not-found")));
+                    continue;
+                }
+                _ => {
+                    result.push((provider, quota_unavailable("ambiguous-provider-coverage")));
+                    continue;
+                }
             }
         } else if indices.len() == 1 {
             Some(indices[0])
