@@ -20,9 +20,12 @@ observe their own tests):
   ``sys.settrace`` for the duration of the test protocol. Threads started by
   the test are traced too. Subprocesses are not traced.
 
-Only repo-relative paths are ever emitted: the Rust reader rejects absolute
-or escaping paths for the whole batch, so anything outside the root (or the
-events file itself, or bytecode caches) is dropped here instead.
+Only repo-relative POSIX paths are ever emitted: the Rust reader rejects
+absolute, Windows-shaped, backslash-bearing, or escaping paths for the whole
+batch, so anything outside the root or not genuinely under it (or the events
+file itself, or bytecode caches) is dropped here instead. Relative ``os.open``
+audit events are ignored because POSIX ``dir_fd`` opens present only a single
+component of an arbitrary directory, not a cwd-relative path.
 
 Do not combine this plugin with ``pytest-cov`` in the same run: the tracer
 is for shadow observation runs, and an already-installed trace function
@@ -84,15 +87,36 @@ def _resolved_root(root_text: str) -> str:
     return str(Path(root_text).resolve())
 
 
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+
+
+def _is_safe_relative_path(rel: str) -> bool:
+    """True only for a normalized repo-relative POSIX path.
+
+    Rejects absolute/POSIX-rooted strings, backslashes, NUL, empty, dot, or
+    dot-dot segments, and Windows drive-prefixed shapes. This is checked on
+    the resolved result and again before recording or emitting a path, so a
+    single host-shaped value can never make the Rust protocol reader reject
+    the whole batch.
+    """
+    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
+        return False
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return not _DRIVE_PREFIX.match(parts[0])
+
+
 @lru_cache(maxsize=4096)
 def _relative_cached(candidate_text: str, root_text: str) -> str | None:
     try:
         candidate = Path(candidate_text)
         if not candidate.is_absolute():
             candidate = Path.cwd() / candidate
-        return candidate.resolve().relative_to(Path(root_text)).as_posix()
+        rel = candidate.resolve().relative_to(Path(root_text)).as_posix()
     except (OSError, RuntimeError, ValueError):
         return None
+    return rel if _is_safe_relative_path(rel) else None
 
 
 def _repo_relative(path: object, root: Path) -> str | None:
@@ -100,15 +124,27 @@ def _repo_relative(path: object, root: Path) -> str | None:
 
     Absolute and escaping paths return None on purpose: the Rust protocol
     reader rejects them for the whole batch, which would silently disable
-    dynamic edges for every nodeid in the file.
+    dynamic edges for every nodeid in the file. Relative inputs must exist
+    at the path resolved against the current working directory; a relative
+    string that names nothing there (for example a bare component from a
+    ``dir_fd`` traversal or a Windows-shaped name on POSIX) is not a repo
+    path and is dropped instead of being joined onto the checkout root.
     """
     if not isinstance(path, (str, os.PathLike)):
         return None
-    text = os.fspath(path)
+    try:
+        text = os.fspath(path)
+    except TypeError:
+        return None
+    if not isinstance(text, str) or not text or "\x00" in text:
+        return None
     if not os.path.isabs(text):
         # Resolve the cwd here, outside the cache, so a later chdir in the
         # same process cannot inherit a stale cached mapping.
-        text = os.path.join(os.getcwd(), text)
+        joined = os.path.join(os.getcwd(), text)
+        if not os.path.lexists(joined):
+            return None
+        text = joined
     return _relative_cached(text, _resolved_root(str(root)))
 
 
@@ -262,7 +298,12 @@ class _Capture:
         self._harness_rel = {rel for rel in (_repo_relative(str(p), root) for p in _harness_files()) if rel is not None}
 
     def _acceptable(self, rel: str | None) -> TypeGuard[str]:
-        return rel is not None and rel not in self._harness_rel and not _is_excluded_rel(rel)
+        return (
+            rel is not None
+            and _is_safe_relative_path(rel)
+            and rel not in self._harness_rel
+            and not _is_excluded_rel(rel)
+        )
 
     def note_open(self, raw_path: object) -> None:
         rel = _repo_relative(raw_path, self.root)
@@ -279,8 +320,8 @@ class _Capture:
             self.covered.setdefault(rel, set()).add(lineno)
 
     def payload(self) -> tuple[list[str], list[list[Any]]]:
-        covered = covered_payload(self.covered)
-        touched = sorted(self.touched | {row[0] for row in covered})
+        covered = covered_payload({path: lines for path, lines in self.covered.items() if _is_safe_relative_path(path)})
+        touched = sorted(path for path in (self.touched | {row[0] for row in covered}) if _is_safe_relative_path(path))
         return touched, covered
 
 
@@ -295,8 +336,22 @@ _ACTIVE_CAPTURES: set[_Capture] = set()
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     if event != "open" or not args:
         return
+    raw_path = args[0]
+    mode = args[1] if len(args) > 1 else None
+    # Built-in/io.open audit events pass a mode string and their relative
+    # paths are cwd-relative. os.open passes mode=None, and its relative path
+    # may be a single component interpreted against an arbitrary dir_fd (for
+    # example a no-follow parent walk); the audit event carries no dir_fd, so
+    # such a component cannot be resolved safely against the repo root.
+    if mode is None and isinstance(raw_path, (str, os.PathLike)):
+        try:
+            text = os.fspath(raw_path)
+        except TypeError:
+            text = None
+        if isinstance(text, str) and text and not os.path.isabs(text):
+            return
     for capture in tuple(_ACTIVE_CAPTURES):
-        capture.note_open(args[0])
+        capture.note_open(raw_path)
 
 
 def _ensure_audit_hook() -> None:
