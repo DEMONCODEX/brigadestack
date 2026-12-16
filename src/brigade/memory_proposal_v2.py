@@ -135,7 +135,7 @@ def _refuse_live_blockers(target: Path, sources: list[dict[str, Any]]) -> None:
         rows = [
             {**row, "evidence_id": _evidence_id(row["evidence_id"])}
             for key in (source.get("id"), *source.get("aliases", []))
-            for row in ledger.by_identity.get(key, [])
+            for row in ledger.by_identity.get(key, [])  # type: ignore[arg-type]  # id/aliases are untyped JSON values
         ]
         card = Card(
             source["path"], source["text"], source["metadata"], card_identity(source["metadata"], source["path"]), rows
@@ -175,7 +175,7 @@ def _consolidated_at(target: Path, source: dict[str, Any], refs: list[str]) -> s
     rows = [
         {**row, "evidence_id": _evidence_id(row["evidence_id"])}
         for key in (source.get("id"), *source.get("aliases", []))
-        for row in ledger.by_identity.get(key, [])
+        for row in ledger.by_identity.get(key, [])  # type: ignore[arg-type]  # id/aliases are untyped JSON values
     ]
     card = Card(
         source["path"], source["text"], source["metadata"], card_identity(source["metadata"], source["path"]), rows
