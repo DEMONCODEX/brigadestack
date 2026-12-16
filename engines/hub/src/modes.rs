@@ -32,6 +32,7 @@ impl Modes {
                     | "claims"
                     | "messages"
                     | "memory"
+                    | "policy"
             );
             // Only health has a shadow comparator and housekeeping audit so far.
             let shadow = family == "health";
@@ -44,6 +45,7 @@ impl Modes {
                     | "claims"
                     | "messages"
                     | "memory"
+                    | "policy"
                     | "cold"
                     | "browser"
             ) {
@@ -96,6 +98,7 @@ pub fn family(method: &str, path: &str, action: &str) -> &'static str {
         (_, "/events" | "/status" | "/sessions") => "heartbeat",
         (_, "/claims" | "/owners") => "claims",
         ("POST", "/messages") if !action.starts_with("events_") => "messages",
+        ("GET", "/policy" | "/policy/status" | "/policy/inventory") => "policy",
         (_, "/memory") => "memory",
         _ if path == "/"
             || [
@@ -429,6 +432,20 @@ mod tests {
         assert!(Modes::parse(&["claims=shadow".into()]).is_err());
     }
     #[test]
+    fn policy_is_opt_in_native_and_proxy_by_default() {
+        assert_eq!(Modes::default().get("policy"), Mode::Proxy);
+        let native = Modes::parse(&["policy=native".into()]).unwrap();
+        assert_eq!(native.get("policy"), Mode::Native);
+        let proxy = Modes::parse(&["policy=proxy".into()]).unwrap();
+        assert_eq!(proxy.get("policy"), Mode::Proxy);
+        assert!(Modes::parse(&["policy=shadow".into()]).is_err());
+        for path in ["/policy", "/policy/status", "/policy/inventory"] {
+            assert_eq!(family("GET", path, ""), "policy", "{path}");
+        }
+        assert_eq!(family("POST", "/policy", ""), "cold");
+        assert_eq!(family("GET", "/policyx", ""), "cold");
+    }
+    #[test]
     fn proven_families_default_native_and_the_rest_proxy() {
         for family in [
             "health",
@@ -440,7 +457,7 @@ mod tests {
         ] {
             assert_eq!(Modes::default().get(family), Mode::Native, "{family}");
         }
-        for family in ["cold", "browser"] {
+        for family in ["cold", "browser", "policy"] {
             assert_eq!(Modes::default().get(family), Mode::Proxy, "{family}");
         }
         // Memory has no default of its own: `get()` falls back to proxy, and
