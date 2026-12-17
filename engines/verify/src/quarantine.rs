@@ -848,9 +848,14 @@ impl QuarantineStore {
                     },
                 };
                 let prev_state = rec.state;
-                rec.last_outcome = obs.outcome;
-                rec.last_seen_at_unix = rec.last_seen_at_unix.max(req.observed_at_unix);
-                rec.last_run_id = run_id.clone();
+                let predates_last_change =
+                    !is_new && req.observed_at_unix < rec.last_change_at_unix;
+                rec.first_seen_at_unix = rec.first_seen_at_unix.min(req.observed_at_unix);
+                if is_new || req.observed_at_unix >= rec.last_seen_at_unix {
+                    rec.last_outcome = obs.outcome;
+                    rec.last_seen_at_unix = req.observed_at_unix;
+                    rec.last_run_id = run_id.clone();
+                }
 
                 let mut history_events: Vec<(
                     &'static str,
@@ -870,82 +875,92 @@ impl QuarantineStore {
                 match obs.outcome {
                     ObservationOutcome::CleanPass => {
                         rec.pass_count += 1;
-                        rec.clean_pass_streak += 1;
-                        if rec.state == QuarantineState::Quarantined
-                            && rec.clean_pass_streak >= req.policy.clean_streak_to_release
-                        {
-                            rec.state = QuarantineState::Released;
-                            rec.released_at_unix = Some(req.observed_at_unix);
-                            rec.last_change_at_unix = req.observed_at_unix;
-                            rec.intermittent_since_release = 0;
-                            rec.reason = format!("clean_streak_reached:{}", rec.clean_pass_streak);
-                            auto_released.push(rec.nodeid.clone());
-                            history_events.push((
-                                "released_clean_streak",
-                                Some(prev_state),
-                                QuarantineState::Released,
-                                rec.reason.clone(),
-                            ));
+                        if !predates_last_change {
+                            rec.clean_pass_streak += 1;
+                            if rec.state == QuarantineState::Quarantined
+                                && rec.clean_pass_streak >= req.policy.clean_streak_to_release
+                            {
+                                rec.state = QuarantineState::Released;
+                                rec.released_at_unix = Some(req.observed_at_unix);
+                                rec.last_change_at_unix = req.observed_at_unix;
+                                rec.intermittent_since_release = 0;
+                                rec.reason =
+                                    format!("clean_streak_reached:{}", rec.clean_pass_streak);
+                                auto_released.push(rec.nodeid.clone());
+                                history_events.push((
+                                    "released_clean_streak",
+                                    Some(prev_state),
+                                    QuarantineState::Released,
+                                    rec.reason.clone(),
+                                ));
+                            }
                         }
                     }
                     ObservationOutcome::Intermittent => {
                         rec.intermittent_count += 1;
-                        rec.intermittent_since_release += 1;
-                        rec.clean_pass_streak = 0;
-                        if rec.state == QuarantineState::Quarantined {
-                            rec.quarantined_failure_count += 1;
-                            non_blocking_quarantined_failures.push(rec.nodeid.clone());
-                            history_events.push((
-                                "quarantined_failure",
-                                Some(QuarantineState::Quarantined),
-                                QuarantineState::Quarantined,
-                                format!("non-blocking intermittent failure: {}", obs.detail),
-                            ));
-                        } else if rec.intermittent_since_release
-                            >= req.policy.intermittent_threshold
-                        {
-                            let event_type = if prev_state == QuarantineState::Released {
-                                "re_quarantined"
+                        if !predates_last_change {
+                            rec.intermittent_since_release += 1;
+                            rec.clean_pass_streak = 0;
+                            if rec.state == QuarantineState::Quarantined {
+                                rec.quarantined_failure_count += 1;
+                                non_blocking_quarantined_failures.push(rec.nodeid.clone());
+                                history_events.push((
+                                    "quarantined_failure",
+                                    Some(QuarantineState::Quarantined),
+                                    QuarantineState::Quarantined,
+                                    format!("non-blocking intermittent failure: {}", obs.detail),
+                                ));
+                            } else if rec.intermittent_since_release
+                                >= req.policy.intermittent_threshold
+                            {
+                                let event_type = if prev_state == QuarantineState::Released {
+                                    "re_quarantined"
+                                } else {
+                                    "quarantined"
+                                };
+                                rec.state = QuarantineState::Quarantined;
+                                rec.quarantined_at_unix = Some(req.observed_at_unix);
+                                rec.last_change_at_unix = req.observed_at_unix;
+                                rec.reason = format!(
+                                    "intermittent_threshold_reached:{}/{} ({})",
+                                    rec.intermittent_since_release,
+                                    req.policy.intermittent_threshold,
+                                    obs.detail
+                                );
+                                newly_quarantined.push(rec.nodeid.clone());
+                                history_events.push((
+                                    event_type,
+                                    Some(prev_state),
+                                    QuarantineState::Quarantined,
+                                    rec.reason.clone(),
+                                ));
                             } else {
-                                "quarantined"
-                            };
-                            rec.state = QuarantineState::Quarantined;
-                            rec.quarantined_at_unix = Some(req.observed_at_unix);
-                            rec.last_change_at_unix = req.observed_at_unix;
-                            rec.reason = format!(
-                                "intermittent_threshold_reached:{}/{} ({})",
-                                rec.intermittent_since_release,
-                                req.policy.intermittent_threshold,
-                                obs.detail
-                            );
-                            newly_quarantined.push(rec.nodeid.clone());
-                            history_events.push((
-                                event_type,
-                                Some(prev_state),
-                                QuarantineState::Quarantined,
-                                rec.reason.clone(),
-                            ));
-                        } else {
-                            rec.reason = format!(
-                                "intermittent_candidate:{}/{} ({})",
-                                rec.intermittent_since_release,
-                                req.policy.intermittent_threshold,
-                                obs.detail
-                            );
+                                rec.reason = format!(
+                                    "intermittent_candidate:{}/{} ({})",
+                                    rec.intermittent_since_release,
+                                    req.policy.intermittent_threshold,
+                                    obs.detail
+                                );
+                            }
                         }
                     }
                     ObservationOutcome::Fail | ObservationOutcome::Error => {
                         rec.fail_count += 1;
-                        rec.clean_pass_streak = 0;
-                        if rec.state == QuarantineState::Quarantined {
-                            rec.quarantined_failure_count += 1;
-                            non_blocking_quarantined_failures.push(rec.nodeid.clone());
-                            history_events.push((
-                                "quarantined_failure",
-                                Some(QuarantineState::Quarantined),
-                                QuarantineState::Quarantined,
-                                format!("non-blocking failure while quarantined: {}", obs.detail),
-                            ));
+                        if !predates_last_change {
+                            rec.clean_pass_streak = 0;
+                            if rec.state == QuarantineState::Quarantined {
+                                rec.quarantined_failure_count += 1;
+                                non_blocking_quarantined_failures.push(rec.nodeid.clone());
+                                history_events.push((
+                                    "quarantined_failure",
+                                    Some(QuarantineState::Quarantined),
+                                    QuarantineState::Quarantined,
+                                    format!(
+                                        "non-blocking failure while quarantined: {}",
+                                        obs.detail
+                                    ),
+                                ));
+                            }
                         }
                     }
                     ObservationOutcome::Skip => {
@@ -1895,11 +1910,28 @@ mod tests {
                 .is_err()
         );
 
-        // Re-flakes later -> re-quarantined, lifetime intermittent_count == 2.
+        // An out-of-order pre-release flake (observed before release at 2_000)
+        // must NOT undo the release, though lifetime intermittent_count still increments.
+        let u_old = ingest(&store, flake, Some("r_old"), 1_500, &policy).unwrap();
+        assert!(u_old.newly_quarantined.is_empty());
+        assert_eq!(
+            store
+                .status(2_100, &policy)
+                .unwrap()
+                .totals
+                .quarantined_count,
+            0
+        );
+        assert_eq!(
+            store.status(2_100, &policy).unwrap().totals.released_count,
+            1
+        );
+
+        // Re-flakes after release -> re-quarantined, lifetime intermittent_count == 3.
         let u2 = ingest(&store, flake, Some("r2"), 3_000, &policy).unwrap();
         assert_eq!(u2.newly_quarantined, vec!["tests/t.py::test_rel"]);
         let st = store.status(3_000, &policy).unwrap();
-        assert_eq!(st.quarantined_nodeids[0].intermittent_count, 2);
+        assert_eq!(st.quarantined_nodeids[0].intermittent_count, 3);
 
         // Read-only open works and refuses foreign schema version.
         let ro = QuarantineStore::open_read_only(&db_path).unwrap();
