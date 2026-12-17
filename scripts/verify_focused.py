@@ -296,6 +296,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"verify-focused: {exc}", file=sys.stderr)
         return 2
+    if dag_options["static_only"] and arguments:
+        print("verify-focused: --dag-static-only does not accept pytest arguments", file=sys.stderr)
+        return 2
     if not arguments and not dag_options["static_only"]:
         print(USAGE, file=sys.stderr)
         return 2
@@ -305,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         wave_status = run_static_wave(static_checks())
     if wave_status:
         return wave_status
-    if dag_options["static_only"] and not arguments:
+    if dag_options["static_only"]:
         return 0
     tool_dir = Path(os.environ.get("PY", ".venv/bin"))
     command = [str(tool_dir / "pytest"), "-q", *arguments]

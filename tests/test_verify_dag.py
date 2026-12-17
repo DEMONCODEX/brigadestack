@@ -479,3 +479,15 @@ printf '%s\\n' "$line" >> "$VERIFY_LOG"
     assert report2["cache_hits"] == 8
     assert report2["cache_misses"] == 0
     assert "[cached]" in completed2.stdout
+
+    # --dag-static-only rejects trailing pytest args/separators and never runs pytest
+    completed3 = subprocess.run(
+        [str(ROOT / "scripts/verify-focused"), "--dag-static-only", "--"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ.copy(),
+    )
+    assert completed3.returncode == 2
+    assert "does not accept pytest arguments" in completed3.stderr
