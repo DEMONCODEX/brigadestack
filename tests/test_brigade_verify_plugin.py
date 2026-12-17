@@ -409,6 +409,42 @@ def test_ci_shard_forwards_verify_events_path_and_retry_env(monkeypatch, tmp_pat
     assert ci_pytest_shard.VERIFY_EVENTS_ENV not in plain_env
 
 
+def test_ci_shard_verify_no_trace_emits_outcome_only_events(tmp_path):
+    _probe(tmp_path)
+    events = tmp_path / "verify-outcomes.jsonl"
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("COV_CORE_", "COVERAGE_"))}
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "ci_pytest_shard.py"),
+            "--verify-events-out",
+            str(events),
+            "--verify-no-trace",
+            "--shard-index",
+            "0",
+            "--shard-count",
+            "1",
+            "--",
+            "-q",
+            str(tmp_path / "test_probe.py"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    rows = _lines(events)
+    metas = [row for row in rows if row["event"] == "meta"]
+    assert metas and all(row["trace"] is False for row in metas)
+    assert all("covered" not in row for row in rows)
+    terminals = {row["nodeid"]: row for row in rows if row["event"] in ("pass", "fail", "error", "skip")}
+    assert terminals["test_probe.py::test_f"]["event"] == "pass"
+    assert terminals["test_probe.py::test_fail"]["event"] == "fail"
+    assert terminals["test_probe.py::test_skip"]["event"] == "skip"
+
+
 def test_ci_shard_verify_events_end_to_end_with_retry_lineage(tmp_path):
     _probe(tmp_path)
     events = tmp_path / "verify-events.jsonl"
@@ -580,6 +616,12 @@ def test_retry_env_carries_verify_root(monkeypatch, tmp_path):
     root = tmp_path / "root"
     env = ci_pytest_shard._retry_env(tmp_path, verify_events_out=events, verify_root=root)
     assert env[ci_pytest_shard.VERIFY_ROOT_ENV] == str(root)
+    assert ci_pytest_shard.VERIFY_NO_TRACE_ENV not in env
+    no_trace_env = ci_pytest_shard._retry_env(
+        tmp_path, verify_events_out=events, verify_root=root, verify_no_trace=True
+    )
+    assert no_trace_env[ci_pytest_shard.VERIFY_NO_TRACE_ENV] == "1"
     monkeypatch.setenv(ci_pytest_shard.VERIFY_ROOT_ENV, str(root))
     plain = ci_pytest_shard._retry_env(tmp_path)
     assert ci_pytest_shard.VERIFY_ROOT_ENV not in plain
+    assert ci_pytest_shard.VERIFY_NO_TRACE_ENV not in plain

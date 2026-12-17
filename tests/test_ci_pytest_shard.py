@@ -37,6 +37,37 @@ def test_shard_plugin_rejects_invalid_coordinates(index, count):
         ci_pytest_shard.ShardPlugin(index=index, count=count)
 
 
+def test_main_forwards_verify_no_trace_to_shard_args(monkeypatch, tmp_path):
+    recorded = {}
+
+    def fake_main(args):
+        recorded["args"] = args
+        return 0
+
+    monkeypatch.setattr(ci_pytest_shard.pytest, "main", fake_main)
+    events = tmp_path / "outcomes.jsonl"
+    result = ci_pytest_shard.main(
+        [
+            "--shard-index",
+            "1",
+            "--shard-count",
+            "4",
+            "--verify-events-out",
+            str(events),
+            "--verify-no-trace",
+            "--",
+            "-q",
+        ]
+    )
+    assert result == 0
+    assert f"--ci-verify-events-out={events.resolve()}" in recorded["args"]
+    assert "--ci-verify-no-trace" in recorded["args"]
+
+    recorded.clear()
+    ci_pytest_shard.main(["--shard-index", "1", "--shard-count", "4", "--verify-events-out", str(events), "--", "-q"])
+    assert "--ci-verify-no-trace" not in recorded["args"]
+
+
 def test_main_loads_selector_as_plugin_and_forwards_pytest_arguments(monkeypatch, tmp_path):
     recorded = {}
 

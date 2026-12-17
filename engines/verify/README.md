@@ -129,14 +129,21 @@ crate exists to produce.
 
 - **Nightly shadow measurement**
   (`.github/workflows/verify-shadow-nightly.yml`, scheduled and manual
-  dispatch only, never on PRs): six shards run the full suite with
-  `ci_pytest_shard.py --verify-events-out` (no coverage flags; the
-  plugin tracer must not fight pytest-cov) and upload per-shard event
-  artifacts. A report job builds `brigade-verify`, merges the events,
-  and runs `edges`, `summarize`, `plan --dynamic`, `shadow`, and
-  `evaluate` for the `HEAD^1..HEAD` change against ground-truth
-  failures from the same evidence. CLI exit codes (escape, fail
-  verdict, indeterminate) are recorded as data; nothing in this
+  dispatch only, never on PRs): each of six shards runs the full suite
+  twice with `ci_pytest_shard.py --verify-events-out` (no coverage flags;
+  the plugin tracer must not fight pytest-cov). The first pass uses
+  `--verify-no-trace` to collect clean RFC 3.3 outcomes and failures
+  without `sys.settrace` overhead, so wall-clock budget assertions are not
+  disturbed; its `verify-outcomes-*` artifacts feed `summarize`,
+  `evaluate`, and the report's ground truth. The second pass keeps default
+  line tracing to collect real per-nodeid `touched`/`covered` dynamic
+  edges in `verify-edges-*`; those artifacts feed only
+  `brigade-verify edges` and never ground truth or evaluate verdicts. A
+  report job builds `brigade-verify`, merges the two artifact sets,
+  validates both six-shard sets, and runs `edges`, `summarize`,
+  `plan --dynamic`, `shadow`, and `evaluate` for the `HEAD^1..HEAD`
+  change against the clean ground-truth failures. CLI exit codes (escape,
+  fail verdict, indeterminate) are recorded as data; nothing in this
   workflow blocks or gates anything.
 - **`summarize` subcommand**: prints final per-nodeid outcomes
   (terminal/passed/failed/error/skipped/conflicted/recovered lists)
@@ -159,11 +166,13 @@ crate exists to produce.
   is `pass` exactly when ground-truth failures are empty;
   `indeterminate` verdicts count separately, never as agreement.
   Incomplete evidence is recorded as `status: incomplete`: that
-  includes a shard event file holding no usable event (a crashed shard
-  leaves an empty file, which a file count alone would pass), a
-  recorded infra-step failure in `codes.txt` (the `evaluate`/`shadow`
-  outcome codes are measurement data, not failures), and a legacy
-  selector error plan. The helper never fails the workflow, in either
+  includes a shard event file holding no usable event in either the
+  outcome shard directory or the traced-edge shard directory (a crashed
+  shard leaves an empty file, which a file count alone would pass), a
+  missing edge shard directory entry, a recorded infra-step failure in
+  `codes.txt` (the `evaluate`/`shadow` outcome codes are measurement data,
+  not failures), and a legacy selector error plan. The helper never fails
+  the workflow, in either
   mode, including on its own write failures. The uploaded `verify-shadow-report`
   artifact (30-day retention) is the measurement record: each complete
   nightly run is one day toward the 7-day verdict-agreement gate and

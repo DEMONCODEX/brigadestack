@@ -610,9 +610,15 @@ adds the RFC-shaped sibling: `scripts/ci_pytest_shard.py --verify-events-out <pa
 registers `scripts/brigade_verify_plugin.py`, which emits per-nodeid `touched`
 (files opened) and `covered` (executed line ranges) dynamic edges for
 `brigade-verify edges`/`plan --dynamic`/`evaluate` in shadow. Phase 1D wires the
-scheduled-only `verify-shadow-nightly` workflow: six shards observe the full
-suite with the plugin, then `brigade-verify edges`/`summarize`/`plan --dynamic`/
-`shadow`/`evaluate` are measured against that evidence and joined by
+scheduled-only `verify-shadow-nightly` workflow: six shards first run an
+untraced `--verify-no-trace` full-suite outcome pass (`verify-outcomes-*`) for
+clean ground-truth outcomes and failures, then a traced edge-collection pass
+(`verify-edges-*`) whose real per-nodeid `touched`/`covered` edges feed only
+`brigade-verify edges`. `summarize`, `evaluate`, `shadow`, and the report's
+ground truth consume the untraced outcome artifacts, so `sys.settrace`
+wall-clock overhead cannot manufacture failures or pollute the Phase 2
+escape-rate gate; the report job validates both six-shard artifact sets and
+joins `edges`/`summarize`/`plan --dynamic`/`shadow`/`evaluate` via
 `scripts/ci_verify_shadow_report.py` into a shadow report artifact. Phase 2C
 adds deterministic canary sampling (`--canary-bps`, default 100 bps = 1% of
 unselected known nodeids, `--canary-bps 0` to disable, optional
