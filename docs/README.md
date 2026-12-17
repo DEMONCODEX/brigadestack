@@ -47,6 +47,7 @@ The Brigade memory MCP server offers a small set of six tools. Setup does not wi
 - [Brigade v2: Rust Fleet Hub, hub memory, reflect and push connectivity](phase-v2-hub-architecture.md)
 - [Brigade Work Import JSONL Schema](import-schema.md)
 - [BrigadeStack Overview](overview.md)
+- [Budgeted diff-targeted mutation probe](verify-mutation-probe.md)
 - [CI board](fleet-ci-board.md)
 - [CI evidence for HEAD](verify-ci.md)
 - [Claude Action run, job and artifact evidence](claude-actions-evidence.md)
