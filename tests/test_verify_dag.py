@@ -352,6 +352,37 @@ def test_dag_cache_skips_failures_and_handles_corrupt_entries(tmp_path: Path) ->
     assert r2.cache_hits == 0 and r2.cache_misses == 1
 
 
+def test_dag_cache_skips_write_when_input_changes_during_execution(tmp_path: Path) -> None:
+    target = tmp_path / "mutated.py"
+    target.write_text("BROKEN = True\n", encoding="utf-8")
+    cache_dir = tmp_path / "cache"
+    Node = verify_dag.CheckNode
+    # Command mutates its own watched input file during execution and exits 0.
+    mutating = [
+        Node(
+            node_id="mutate_node",
+            label="mutate",
+            command=(
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(target)!r}).write_text('BROKEN = False\\n')",
+            ),
+            input_paths=("mutated.py",),
+        )
+    ]
+    r1 = verify_dag.run_dag(
+        mutating,
+        repo_root=tmp_path,
+        cache_dir=cache_dir,
+        use_cache=True,
+        replay_output=False,
+        install_signal_handlers=False,
+    )
+    assert r1.status == "pass"
+    # Pre-run key must NOT be cached because the input changed mid-run.
+    assert not list(cache_dir.glob("*.json")) if cache_dir.exists() else True
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX fake tool stubs")
 def test_verify_focused_opt_in_dag_flag_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tool_dir = tmp_path / "bin"

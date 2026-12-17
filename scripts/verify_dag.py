@@ -757,7 +757,12 @@ def run_dag(
             code = _exit_code(returncode)
             status = "pass" if code == 0 else "fail"
             if status == "pass" and use_cache and node.cacheable and cache_key is not None:
-                write_cache_entry(resolved_cache_dir, node.node_id, cache_key, output)
+                # Re-verify the input closure after execution so an edit made
+                # between pre-run hashing and completion cannot poison the cache
+                # under the pre-edit key.
+                post_key = compute_node_cache_key(node, repo_root, FileHashMemo(repo_root), resolved_env_fp)
+                if post_key == cache_key:
+                    write_cache_entry(resolved_cache_dir, node.node_id, cache_key, output)
             res = NodeResult(
                 node_id=node.node_id,
                 label=node.label,
