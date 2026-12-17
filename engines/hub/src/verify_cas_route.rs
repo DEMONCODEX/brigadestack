@@ -19,8 +19,8 @@ use serde::Deserialize;
 
 use crate::verify_cas::{CallerRole, HubCasError, HubCasStore};
 
-/// Maximum accepted request body size for `/verify-cas` (16 MiB).
-pub const VERIFY_CAS_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Maximum accepted request body size for `/verify-cas` (8 MiB, matching Hub BODY_LIMIT).
+pub const VERIFY_CAS_BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct VerifyCasRoute {

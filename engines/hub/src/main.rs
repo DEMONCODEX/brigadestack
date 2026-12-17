@@ -1226,6 +1226,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         None => None,
     };
     mark(Stage::Handler);
+    let headers_only = headers_only && verify_cas.is_none();
     let mut budget = if headers_only {
         vec![]
     } else {
@@ -1269,7 +1270,15 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         return route.handle(&credential, &body).await;
     }
     if let Some((route, role)) = verify_cas {
-        return route.handle(role, &body);
+        let route = route.clone();
+        let body_vec = body.to_vec();
+        return match tokio::task::spawn_blocking(move || route.handle(role, &body_vec)).await {
+            Ok(resp) => resp,
+            Err(_) => json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "verify-cas worker task failed" }),
+            ),
+        };
     }
     if let Some(native) = native {
         // serde_json rejects NaN, Infinity, 1e400 and lone surrogate escapes that
