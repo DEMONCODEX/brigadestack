@@ -1131,133 +1131,152 @@ def run_mutation_probe(
             return "budget_exhausted_runner_time"
         return None
 
-    with tempfile.TemporaryDirectory(prefix="brigade-mutation-probe-") as tmp_dir:
-        snapshot_dir = Path(tmp_dir) / "snapshot"
-        _copy_repo_snapshot(repo_root, snapshot_dir)
-        original_cache: dict[str, bytes] = {}
-
-        for cand in raw_candidates:
-            if not isinstance(cand, dict):
-                results.append(
-                    make_result(
-                        {},
-                        "error",
-                        "malformed_candidate: entry is not a JSON object",
-                        None,
-                        0.0,
-                    )
-                )
-                continue
-
-            if budget_exhausted:
-                results.append(
-                    make_result(
-                        cand,
-                        "unscored",
-                        exhaustion_reason or "budget_exhausted",
-                        None,
-                        0.0,
-                    )
-                )
-                continue
-
-            pre_reason = check_pre_budget()
-            if pre_reason is not None:
-                budget_exhausted = True
-                exhaustion_reason = pre_reason
-                results.append(make_result(cand, "unscored", pre_reason, None, 0.0))
-                continue
-
-            cand_path = cand.get("path")
-            if not isinstance(cand_path, str):
-                results.append(make_result(cand, "error", "malformed_candidate: missing path", None, 0.0))
-                continue
-
-            target_file = resolve_contained_path(snapshot_dir, cand_path)
-            if not target_file.exists() or not target_file.is_file():
-                results.append(make_result(cand, "error", "malformed_candidate: target file missing", None, 0.0))
-                continue
-
-            if cand_path not in original_cache:
-                original_cache[cand_path] = target_file.read_bytes()
-
-            expected_digest = expected_digests.get(cand_path)
-            if expected_digest is not None:
-                actual_digest = hashlib.sha256(original_cache[cand_path]).hexdigest()
-                if actual_digest != expected_digest:
+    initial_exhaustion = check_pre_budget()
+    if not raw_candidates or initial_exhaustion is not None:
+        if initial_exhaustion is not None:
+            budget_exhausted = True
+            exhaustion_reason = initial_exhaustion
+            for cand in raw_candidates:
+                if not isinstance(cand, dict):
                     results.append(
                         make_result(
-                            cand,
+                            {},
                             "error",
-                            "stale_manifest: source file changed since plan",
+                            "malformed_candidate: entry is not a JSON object",
+                            None,
+                            0.0,
+                        )
+                    )
+                else:
+                    results.append(make_result(cand, "unscored", initial_exhaustion, None, 0.0))
+    else:
+        with tempfile.TemporaryDirectory(prefix="brigade-mutation-probe-") as tmp_dir:
+            snapshot_dir = Path(tmp_dir) / "snapshot"
+            _copy_repo_snapshot(repo_root, snapshot_dir)
+            original_cache: dict[str, bytes] = {}
+
+            for cand in raw_candidates:
+                if not isinstance(cand, dict):
+                    results.append(
+                        make_result(
+                            {},
+                            "error",
+                            "malformed_candidate: entry is not a JSON object",
                             None,
                             0.0,
                         )
                     )
                     continue
 
-            try:
-                original_source = original_cache[cand_path].decode("utf-8")
-            except UnicodeDecodeError as exc:
-                results.append(make_result(cand, "error", f"decode_error: {exc}", None, 0.0))
-                continue
-
-            mutated_source, apply_error = _apply_candidate_to_source(original_source, cand)
-            if apply_error is not None or mutated_source is None:
-                results.append(make_result(cand, "error", apply_error or "apply_failed", None, 0.0))
-                continue
-
-            effective_timeout = cfg.per_candidate_timeout_seconds
-            timeout_due_to_budget: str | None = None
-            if cfg.max_wall_seconds is not None:
-                remaining_wall = cfg.max_wall_seconds - (clock() - run_started)
-                if remaining_wall <= 0:
-                    budget_exhausted = True
-                    exhaustion_reason = "budget_exhausted_wall_clock"
-                    results.append(make_result(cand, "unscored", exhaustion_reason, None, 0.0))
+                if budget_exhausted:
+                    results.append(
+                        make_result(
+                            cand,
+                            "unscored",
+                            exhaustion_reason or "budget_exhausted",
+                            None,
+                            0.0,
+                        )
+                    )
                     continue
-                if remaining_wall < effective_timeout:
-                    effective_timeout = remaining_wall
-                    timeout_due_to_budget = "budget_exhausted_wall_clock"
-            if cfg.max_runner_seconds is not None:
-                remaining_runner = cfg.max_runner_seconds - runner_seconds_used
-                if remaining_runner <= 0:
+
+                pre_reason = check_pre_budget()
+                if pre_reason is not None:
                     budget_exhausted = True
-                    exhaustion_reason = "budget_exhausted_runner_time"
-                    results.append(make_result(cand, "unscored", exhaustion_reason, None, 0.0))
+                    exhaustion_reason = pre_reason
+                    results.append(make_result(cand, "unscored", pre_reason, None, 0.0))
                     continue
-                if remaining_runner < effective_timeout:
-                    effective_timeout = remaining_runner
-                    timeout_due_to_budget = "budget_exhausted_runner_time"
 
-            candidates_attempted += 1
-            try:
-                target_file.write_bytes(mutated_source.encode("utf-8"))
-                exit_code, duration_s, timed_out, spawn_error = _run_test_subprocess(
-                    test_argv,
-                    snapshot_dir,
-                    effective_timeout,
-                    clock,
-                )
-            finally:
-                target_file.write_bytes(original_cache[cand_path])
+                cand_path = cand.get("path")
+                if not isinstance(cand_path, str):
+                    results.append(make_result(cand, "error", "malformed_candidate: missing path", None, 0.0))
+                    continue
 
-            runner_seconds_used += duration_s
+                target_file = resolve_contained_path(snapshot_dir, cand_path)
+                if not target_file.exists() or not target_file.is_file():
+                    results.append(make_result(cand, "error", "malformed_candidate: target file missing", None, 0.0))
+                    continue
 
-            if spawn_error is not None:
-                results.append(make_result(cand, "error", spawn_error, None, duration_s))
-            elif timed_out:
-                if timeout_due_to_budget is not None:
-                    budget_exhausted = True
-                    exhaustion_reason = timeout_due_to_budget
-                    results.append(make_result(cand, "unscored", timeout_due_to_budget, None, duration_s))
+                if cand_path not in original_cache:
+                    original_cache[cand_path] = target_file.read_bytes()
+
+                expected_digest = expected_digests.get(cand_path)
+                if expected_digest is not None:
+                    actual_digest = hashlib.sha256(original_cache[cand_path]).hexdigest()
+                    if actual_digest != expected_digest:
+                        results.append(
+                            make_result(
+                                cand,
+                                "error",
+                                "stale_manifest: source file changed since plan",
+                                None,
+                                0.0,
+                            )
+                        )
+                        continue
+
+                try:
+                    original_source = original_cache[cand_path].decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    results.append(make_result(cand, "error", f"decode_error: {exc}", None, 0.0))
+                    continue
+
+                mutated_source, apply_error = _apply_candidate_to_source(original_source, cand)
+                if apply_error is not None or mutated_source is None:
+                    results.append(make_result(cand, "error", apply_error or "apply_failed", None, 0.0))
+                    continue
+
+                effective_timeout = cfg.per_candidate_timeout_seconds
+                timeout_due_to_budget: str | None = None
+                if cfg.max_wall_seconds is not None:
+                    remaining_wall = cfg.max_wall_seconds - (clock() - run_started)
+                    if remaining_wall <= 0:
+                        budget_exhausted = True
+                        exhaustion_reason = "budget_exhausted_wall_clock"
+                        results.append(make_result(cand, "unscored", exhaustion_reason, None, 0.0))
+                        continue
+                    if remaining_wall < effective_timeout:
+                        effective_timeout = remaining_wall
+                        timeout_due_to_budget = "budget_exhausted_wall_clock"
+                if cfg.max_runner_seconds is not None:
+                    remaining_runner = cfg.max_runner_seconds - runner_seconds_used
+                    if remaining_runner <= 0:
+                        budget_exhausted = True
+                        exhaustion_reason = "budget_exhausted_runner_time"
+                        results.append(make_result(cand, "unscored", exhaustion_reason, None, 0.0))
+                        continue
+                    if remaining_runner < effective_timeout:
+                        effective_timeout = remaining_runner
+                        timeout_due_to_budget = "budget_exhausted_runner_time"
+
+                candidates_attempted += 1
+                try:
+                    target_file.write_bytes(mutated_source.encode("utf-8"))
+                    exit_code, duration_s, timed_out, spawn_error = _run_test_subprocess(
+                        test_argv,
+                        snapshot_dir,
+                        effective_timeout,
+                        clock,
+                    )
+                finally:
+                    target_file.write_bytes(original_cache[cand_path])
+
+                runner_seconds_used += duration_s
+
+                if spawn_error is not None:
+                    results.append(make_result(cand, "error", spawn_error, None, duration_s))
+                elif timed_out:
+                    if timeout_due_to_budget is not None:
+                        budget_exhausted = True
+                        exhaustion_reason = timeout_due_to_budget
+                        results.append(make_result(cand, "unscored", timeout_due_to_budget, None, duration_s))
+                    else:
+                        results.append(make_result(cand, "error", "candidate_timeout", None, duration_s))
+                elif exit_code is None:
+                    results.append(make_result(cand, "error", "missing_exit_code", None, duration_s))
                 else:
-                    results.append(make_result(cand, "error", "candidate_timeout", None, duration_s))
-            elif exit_code is None:
-                results.append(make_result(cand, "error", "missing_exit_code", None, duration_s))
-            else:
-                outcome, reason = _classify_exit_code(exit_code, pytest_mode)
-                results.append(make_result(cand, outcome, reason, exit_code, duration_s))
+                    outcome, reason = _classify_exit_code(exit_code, pytest_mode)
+                    results.append(make_result(cand, outcome, reason, exit_code, duration_s))
 
     wall_seconds_used = max(0.0, clock() - run_started)
     counts = {

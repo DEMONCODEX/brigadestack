@@ -409,6 +409,23 @@ class TestRunnerIsolationAndBudgets:
         assert report_runner["counts"]["unscored"] == plan["candidate_count"]
         assert all(r["reason"] == "budget_exhausted_runner_time" for r in report_runner["results"])
 
+    def test_zero_budget_skips_snapshot_copy(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo, diff_text = _make_toy_repo(tmp_path)
+        plan = probe.build_mutation_plan(repo, diff_text)
+
+        def fail_copy(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("_copy_repo_snapshot should not be called when budget is already exhausted")
+
+        monkeypatch.setattr(probe, "_copy_repo_snapshot", fail_copy)
+        report = probe.run_mutation_probe(
+            repo,
+            plan,
+            [sys.executable, "-c", "pass"],
+            budget=probe.BudgetConfig(max_candidates=5, max_wall_seconds=0.0),
+        )
+        assert report["budget_exhausted"] is True
+        assert report["counts"]["unscored"] == plan["candidate_count"]
+
     def test_timeout_cleanup_and_source_tree_untouched(self, tmp_path: Path) -> None:
         repo, diff_text = _make_toy_repo(tmp_path)
         plan = probe.build_mutation_plan(repo, diff_text)
