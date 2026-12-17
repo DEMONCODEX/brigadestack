@@ -1,8 +1,6 @@
 # Hub schema variants
 
-Python owns all pre-v51 migrations, direct `init_db` callers, and the fallback
-first-use `ensure_schema` DDL for standalone Python, direct library callers,
-and non-managed upstreams. Rust owns fresh v51 creation, current-v51
+Rust owns fresh v51 creation, pre-v51 historical migrations, current-v51
 validation, same-version v51 additive repairs mirrored from Python's
 `_missing_additive_columns`, `fleet_hub_events.ensure_schema`, and
 `fleet_hub_claims.validate_schema`, the reviewed lazy-family DDL catalog in
@@ -10,11 +8,14 @@ validation, same-version v51 additive repairs mirrored from Python's
 authorized Python handler through the internal schema-required handshake: the
 front ensures the family in the audited shared writer, refreshes maintenance
 readiness, and retries the buffered request with the internal ensured-family
-header so Python verifies the objects read-only and skips local DDL.
-`repair-v51.json` is generated from Python's schema
-modules by `lockstep.py --capture-repair`, and `lazy-v51.json` is generated
-from Python's `ensure_schema` functions by `lockstep.py --capture-lazy`
-(`--generate` rewrites all three contracts). Rust accepts a
+header so Python verifies the objects read-only and skips local DDL. Python
+retains `init_db` and on-demand `ensure_schema` for standalone `--engine python`
+rollback, legacy backup restore fallback, direct library callers, and
+non-managed upstreams.
+`migrate-v51.json` is generated from Python's schema modules by
+`lockstep.py --capture-migrate`, `repair-v51.json` by
+`lockstep.py --capture-repair`, and `lazy-v51.json` by
+`lockstep.py --capture-lazy` (`--generate` rewrites all four contracts). Rust accepts a
 complete recorded table variant, including column order, normalized DDL,
 nullability, defaults, checks, keys, foreign keys, and indexes. It never
 combines per-column alternatives. `required.json` contains the accepted

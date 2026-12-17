@@ -1,10 +1,12 @@
 pub mod audit;
 pub mod lazy;
+pub(crate) mod migrate;
 pub mod ownership;
 pub mod proxy;
 pub(crate) mod repair;
-// Python owns pre-v51 DDL during rollback. This module validates structure and
-// Rust owns fresh, additive repair, and lazy-family creation on native paths.
+// Rust owns fresh v51 creation, pre-v51 historical migration, same-version v51
+// additive repair, and lazy-family creation on managed native paths; Python
+// keeps init_db for standalone --engine python rollback and direct callers.
 use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};

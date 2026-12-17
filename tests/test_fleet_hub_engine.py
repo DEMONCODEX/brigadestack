@@ -562,25 +562,20 @@ def test_prepare_schema_delegates_fresh_and_current_to_rust_without_python_init_
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
 
 
-def test_prepare_schema_uses_python_fallback_only_for_legacy(tmp_path, monkeypatch):
+def test_prepare_schema_delegates_legacy_to_rust_without_python_init_db(tmp_path, monkeypatch):
     legacy = _legacy_database(tmp_path / "legacy.db")
-    calls = []
-    real_init_db = fleet_hub.init_db
 
-    def tracking_init_db(*args, **kwargs):
-        calls.append(args)
-        return real_init_db(*args, **kwargs)
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("Python init_db must not run for legacy databases on --engine rust")
 
-    monkeypatch.setattr(fleet_hub, "init_db", tracking_init_db)
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
     message = fleet_hub_engine.prepare_schema(legacy)
     assert message == (
-        f"brigade fleet hub engine: schema legacy v45: Python fleet_hub.init_db fallback migrated it to "
-        f"v{fleet_hub.SCHEMA_VERSION}"
+        f"brigade fleet hub engine: schema legacy v45: delegated to brigade-hub (Rust migrates "
+        f"v45 to canonical v{fleet_hub.SCHEMA_VERSION}; Python init_db skipped)"
     )
-    assert len(calls) == 1
     with sqlite3.connect(legacy) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 45
 
 
 @linux_only
@@ -613,7 +608,7 @@ def test_fresh_schema_is_delegated_then_runs_the_hub_with_this_interpreter(tmp_p
 
 
 @linux_only
-def test_legacy_schema_falls_back_to_python_migration_then_runs_the_hub(tmp_path, capsys):
+def test_legacy_schema_is_delegated_to_rust_without_python_migration(tmp_path, monkeypatch, capsys):
     _legacy_database(tmp_path / "hub.db")
     seen = tmp_path / "seen"
     hub, digest = _fake_hub(
@@ -625,10 +620,18 @@ def test_legacy_schema_falls_back_to_python_migration_then_runs_the_hub(tmp_path
         "journal = db.execute('PRAGMA journal_mode').fetchone()[0]\n"
         f"Path({str(seen)!r}).write_text(f'{{version}} {{journal}}')\n",
     )
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("Python init_db must not run for a legacy database on --engine rust")
+
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
     assert _run(tmp_path, hub, digest) == 0
-    assert seen.read_text() == "51 wal"
+    assert seen.read_text() == "45 delete"
     captured = capsys.readouterr()
-    assert "schema legacy v45: Python fleet_hub.init_db fallback migrated it to v51" in captured.out
+    assert (
+        "schema legacy v45: delegated to brigade-hub (Rust migrates v45 to canonical v51; Python init_db skipped)"
+        in captured.out
+    )
 
 
 @linux_only

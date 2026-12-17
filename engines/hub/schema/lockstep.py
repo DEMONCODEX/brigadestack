@@ -35,6 +35,7 @@ FRESH_HEADER = (
 FRESH_SEED_SQL = Path(__file__).with_name("fresh-v51-seed.sql")
 REPAIR_CONTRACT = Path(__file__).with_name("repair-v51.json")
 LAZY_CONTRACT = Path(__file__).with_name("lazy-v51.json")
+MIGRATE_CONTRACT = Path(__file__).with_name("migrate-v51.json")
 LAZY_FAMILIES = {
     "work_edges": "brigade.worklore_edges",
     "fleet_mcp_reports": "brigade.fleet_mcp_inventory",
@@ -970,6 +971,177 @@ def check_lazy_contract(required: dict) -> None:
                         )
 
 
+_CREATE_DDL = re.compile(r"\s*CREATE\b", re.IGNORECASE)
+
+
+def _capture_create_statements(ensure_fn) -> list[str]:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        ensure_fn(conn)
+        return [statement.strip() for statement in statements if _CREATE_DDL.match(statement)]
+
+
+def migrate_contract() -> dict:
+    """Canonical pre-v51 migration DDL and constants captured from Python."""
+    from brigade import (
+        fleet_admin_stats,
+        fleet_ci_schema,
+        fleet_hub_actions,
+        fleet_hub_audit,
+        fleet_hub_claims,
+        fleet_hub_enrollment,
+        fleet_hub_findings,
+        fleet_hub_grokbot,
+        fleet_hub_messages,
+        fleet_hub_model_roster,
+        fleet_hub_policy,
+        fleet_hub_preference,
+        fleet_hub_routing,
+        fleet_hub_schema_repair,
+        fleet_hub_sessions,
+        fleet_model_roster,
+        fleet_policy,
+        fleet_policy_delegation,
+        worklore_campaigns,
+        worklore_store,
+    )
+
+    message_creates = _capture_create_statements(
+        lambda conn: fleet_hub_messages.ensure_schema(conn, prune_messages=False)
+    )
+    assert len(message_creates) == 13, len(message_creates)
+    admin_stats_creates = _capture_create_statements(
+        lambda conn: fleet_admin_stats.ensure_schema(conn, prune=False)
+    )
+    assert len(admin_stats_creates) == 3, len(admin_stats_creates)
+    actions_creates = _capture_create_statements(fleet_hub_actions.ensure_schema)
+    assert len(actions_creates) == 8, len(actions_creates)
+    empty_policy = fleet_policy.parse_document(fleet_policy.empty_document())
+
+    return {
+        "user_version": fleet_hub.SCHEMA_VERSION,
+        "events_schema": fleet_hub._SCHEMA.strip(),
+        "events_additive_columns": [
+            ["exit_status", "INTEGER"],
+            ["capability_fingerprint", "TEXT"],
+            ["repo_identity", "TEXT"],
+            ["context", "TEXT"],
+        ],
+        "claims_schema": fleet_hub._CLAIMS_SCHEMA.strip(),
+        "claims_additive_columns": [
+            ["harness", "TEXT"],
+            ["role", "TEXT"],
+            ["job", "TEXT"],
+            ["session", "TEXT"],
+            ["lock_token", "TEXT"],
+            ["lock_acquired_at", "TEXT"],
+            ["lock_run_dir", "TEXT"],
+        ],
+        "claim_fences_schema": fleet_hub_claims._FENCE_SCHEMA.strip(),
+        "claim_retired_schema": fleet_hub_claims._RETIRED_SCHEMA.strip(),
+        "claim_retired_indexes": [s.strip() for s in fleet_hub_claims._RETIRED_INDEXES],
+        "max_claim_targets": fleet_hub_claims.MAX_CLAIM_TARGETS,
+        "core_tables_and_indexes": [
+            "CREATE INDEX IF NOT EXISTS events_run_seq ON events (node_id, run_id, sequence)",
+            "CREATE INDEX IF NOT EXISTS events_received_at ON events (received_at)",
+            "CREATE INDEX IF NOT EXISTS events_grokbot_run_seq "
+            "ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+            fleet_hub._NODES_SCHEMA.strip(),
+            fleet_hub_schema_repair.MASTER_ROSTER_DDL.strip(),
+            fleet_hub._CLOUD_LEASES_SCHEMA.strip(),
+            fleet_hub._CLOUD_PROVIDER_STATE_SCHEMA.strip(),
+            fleet_hub._CLOUD_GLOBAL_STATE_SCHEMA.strip(),
+            fleet_hub._MODEL_LEASES_SCHEMA.strip(),
+        ],
+        "cloud_provider_aliases": sorted(
+            [alias, canonical] for alias, canonical in fleet_hub.CLOUD_PROVIDER_ALIASES.items()
+        ),
+        "model_policy_schema": fleet_hub._MODEL_POLICY_SCHEMA.strip(),
+        "core_lease_indexes": [
+            "CREATE INDEX IF NOT EXISTS cloud_leases_active ON cloud_leases (provider, expires_at)",
+            "CREATE INDEX IF NOT EXISTS model_leases_active ON model_leases (seat, expires_at)",
+        ],
+        "grokbot_schema": fleet_hub_grokbot.GROKBOT_SCHEMA.strip(),
+        "grokbot_job_additive_columns": [
+            [col, kind] for col, kind in fleet_hub_grokbot._JOB_ADDITIVE_COLUMNS.items()
+        ],
+        "grokbot_operation_additive_columns": [
+            [col, kind] for col, kind in fleet_hub_grokbot._OPERATION_ADDITIVE_COLUMNS.items()
+        ],
+        "run_preference_schema": fleet_hub_preference._RUN_PREFERENCE_SCHEMA.strip(),
+        "run_preference_additive_columns": ["research", "security", "scout"],
+        "sessions_schema": fleet_hub_sessions.SCHEMA.strip(),
+        "sessions_additive_columns": ["cloud_context_json", "provider_link_json", "rex_metadata_json"],
+        "additive_indexes": [ddl.strip() for _, ddl in fleet_hub._ADDITIVE_INDEXES],
+        "model_roster": {
+            "roster_columns": [[col.split()[0], col] for col in fleet_hub_model_roster._ROSTER_COLUMNS],
+            "schemas": [
+                fleet_hub_model_roster._META_SCHEMA.strip(),
+                fleet_hub_model_roster._DEFAULTS_SCHEMA.strip(),
+                fleet_hub_model_roster._RETIRED_SCHEMA.strip(),
+                fleet_hub_model_roster._AUDIT_SCHEMA.strip(),
+                fleet_hub_model_roster._LAUNCH_PROOF_SCHEMA.strip(),
+            ],
+            "lease_linkage_columns": [
+                [col.split()[0], col] for col in fleet_hub_model_roster._LEASE_LINKAGE_COLUMNS
+            ],
+            "permanent_retired_families": [
+                [provider, family] for provider, family in fleet_model_roster.PERMANENT_RETIRED_FAMILIES
+            ],
+            "permanent_retired_reason": fleet_model_roster.PERMANENT_REASON,
+            "consumers": sorted(fleet_model_roster.CONSUMERS),
+        },
+        "worklore": {
+            "reconcile_version": worklore_store.WORKLORE_RECONCILE_VERSION,
+            "schema_statements": [s.strip() for s in worklore_store._SCHEMA_STATEMENTS],
+            "index_statements": [s.strip() for s in worklore_store._INDEX_STATEMENTS],
+            "import_link_types": sorted(worklore_store.IMPORT_LINK_TYPES),
+            "adapter_import_key_retention": worklore_store.ADAPTER_IMPORT_KEY_RETENTION,
+            "owner_import_key_retention": worklore_store.OWNER_IMPORT_KEY_RETENTION,
+            "adapter_sync_event_retention": worklore_store.ADAPTER_SYNC_EVENT_RETENTION,
+            "adapter_sync_event_types": sorted(worklore_store.ADAPTER_SYNC_EVENT_TYPES),
+        },
+        "worklore_campaigns_statements": [s.strip() for s in worklore_campaigns._SCHEMA_STATEMENTS],
+        "policy": {
+            "statements": _capture_create_statements(fleet_hub_policy.ensure_schema),
+            "revision_columns": fleet_hub_policy._REVISION_COLUMNS,
+            "policy_schema": fleet_policy.POLICY_SCHEMA,
+            "empty_document_json": fleet_policy.canonical_json(empty_policy),
+            "empty_document_digest": fleet_policy.document_digest(empty_policy),
+        },
+        "routing_statements": _capture_create_statements(fleet_hub_routing.ensure_schema),
+        "telemetry_additive_columns": [["memory_pressure", "REAL"], ["swap_pressure", "REAL"]],
+        "delegation_statements": _capture_create_statements(fleet_policy_delegation.ensure_schema),
+        "enrollment_statements": _capture_create_statements(fleet_hub_enrollment.ensure_schema),
+        "messages": {
+            "table_schema": message_creates[0],
+            "principal_schema": message_creates[1],
+            "sends_schema": message_creates[2],
+            "indexes": message_creates[3:12],
+            "grants_schema": message_creates[12],
+            "sender_daily_window_seconds": int(fleet_hub_messages.SENDER_DAILY_WINDOW.total_seconds()),
+        },
+        "audit_statements": _capture_create_statements(fleet_hub_audit.ensure_schema),
+        "admin_stats": {
+            "snapshots_statements": admin_stats_creates[:2],
+            "weeks_schema": admin_stats_creates[2],
+        },
+        "actions": {
+            "pre_column_statements": actions_creates[:6],
+            "post_column_statements": actions_creates[6:],
+        },
+        "ci_statements": _capture_create_statements(fleet_ci_schema.ensure_schema),
+        "findings_statements": _capture_create_statements(fleet_hub_findings.ensure_schema),
+    }
+
+
+def capture_migrate() -> None:
+    MIGRATE_CONTRACT.write_text(
+        json.dumps(migrate_contract(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
 def capture_fresh() -> None:
     with tempfile.TemporaryDirectory() as directory:
         conn = fleet_hub.init_db(Path(directory) / "fresh.db")
@@ -985,6 +1157,9 @@ def fixtures(directory: Path) -> None:
     assert required["user_version"] == fleet_hub.SCHEMA_VERSION, "Python schema bump needs Rust review"
     assert json.loads(REPAIR_CONTRACT.read_text(encoding="utf-8")) == repair_contract(), (
         "repair-v51.json drifted from Python additive repairs; run lockstep.py --generate"
+    )
+    assert json.loads(MIGRATE_CONTRACT.read_text(encoding="utf-8")) == migrate_contract(), (
+        "migrate-v51.json drifted from Python pre-v51 migrations; run lockstep.py --generate"
     )
     for name, conn in databases(directory):
         actual = snapshot(conn)
@@ -1062,11 +1237,14 @@ if __name__ == "__main__":
         capture_fresh()
         capture_repair()
         capture_lazy()
+        capture_migrate()
     elif sys.argv[1:] == ["--capture-fresh"]:
         capture_fresh()
     elif sys.argv[1:] == ["--capture-repair"]:
         capture_repair()
     elif sys.argv[1:] == ["--capture-lazy"]:
         capture_lazy()
+    elif sys.argv[1:] == ["--capture-migrate"]:
+        capture_migrate()
     else:
         fixtures(Path(sys.argv[1]))

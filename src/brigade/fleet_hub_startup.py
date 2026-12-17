@@ -56,30 +56,39 @@ def _is_loopback_address(address: str) -> bool:
 def _open_schema_ready(db_path: Path, storage_policy: fleet_hub_sealed.StoragePolicy | None) -> sqlite3.Connection:
     """Open the database, skipping init_db only when Rust already ensured it.
 
-    The handoff is verified read-only before trusting it: current v51 in WAL
-    mode, no missing additive repairs, and valid claim fences. Anything else
-    falls back to ``hub.init_db`` so a legacy migration or repair still runs.
+    Standalone Python (``--engine python``) calls ``hub.init_db`` directly.
+    When managed by ``brigade-hub`` (``BRIGADE_HUB_SCHEMA_OWNER=rust`` with the
+    matching loopback handoff key), Rust has already created, migrated, or
+    repaired the database to canonical v51 WAL before spawning Python. The
+    handoff is verified read-only (current v51, WAL journal mode, valid claim
+    fences, and no missing additive repairs); a failed verification refuses to
+    start instead of silently falling back to Python ``init_db``.
     """
     from . import fleet_hub as hub, fleet_hub_claims
 
     if not _rust_owns_schema():
         return hub.init_db(db_path, storage_policy=storage_policy, prune_messages=False)
-    try:
-        conn = hub.open_db(db_path, busy_timeout_ms=hub._INIT_BUSY_TIMEOUT_MS)
-    except hub.FleetHubUnsupportedSchema:
-        raise
-    except (sqlite3.Error, OSError, hub.FleetHubError):
-        return hub.init_db(db_path, storage_policy=storage_policy, prune_messages=False)
+    conn = hub.open_db(db_path, busy_timeout_ms=hub._INIT_BUSY_TIMEOUT_MS)
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version != hub.SCHEMA_VERSION:
-            raise ValueError("schema handoff is not current v51")
+            raise hub.FleetHubError(
+                f"Rust schema handoff failed verification: expected schema v{hub.SCHEMA_VERSION}, got v{version}"
+            )
+        journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        if journal_mode != "wal":
+            raise hub.FleetHubError(
+                f"Rust schema handoff failed verification: expected WAL journal_mode, got {journal_mode}"
+            )
         fleet_hub_claims.validate_schema(conn)
         if hub._missing_additive_columns(conn):
-            raise ValueError("schema handoff still needs additive repairs")
-    except Exception:
+            raise hub.FleetHubError("Rust schema handoff failed verification: schema still needs additive repairs")
+    except hub.FleetHubError:
         conn.close()
-        return hub.init_db(db_path, storage_policy=storage_policy, prune_messages=False)
+        raise
+    except (sqlite3.Error, ValueError) as exc:
+        conn.close()
+        raise hub.FleetHubError(f"Rust schema handoff failed verification: {exc}") from exc
     return conn
 
 
