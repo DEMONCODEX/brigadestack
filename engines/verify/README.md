@@ -851,6 +851,28 @@ absolute by normalization and will not match repo-relative edges.
 - A per-nodeid static-edge exporter in `engines/code-graph` would remove
   the file-part mapping approximation used for its `affected` report.
 
+## Phase 1 latency exit-gate tooling (opt-in DAG + benchmark)
+
+- **Opt-in cached static-check DAG** (`scripts/verify_dag.py`, wired into
+  `scripts/verify_focused.py` behind `--dag` or `BRIGADE_VERIFY_DAG=1`):
+  executes the static checks (`ruff check`, `ruff format --check`, `mypy`,
+  snapshot checks, module size ratchet) as a validated DAG with dependency
+  ordering, bounded concurrency (`--dag-jobs`), per-node timeouts
+  (`--dag-timeout`), process-group cancellation, deterministic output replay,
+  optional JSON reporting (`--dag-report PATH`), and SHA-256 input-closure
+  caching under `.brigade/verify-dag-cache` (never trusting mtime alone;
+  disable with `--dag-no-cache` or `BRIGADE_VERIFY_DAG_NO_CACHE=1`). Default
+  `./scripts/verify-focused` behavior without the flag/env is unchanged.
+- **Reproducible latency benchmark** (`scripts/verify_latency_bench.py`):
+  measures warm `brigade-verify serve` snapshot refresh + `plan` on a
+  one-file edit (p50/p95 against the 100 ms Phase 1 target) and
+  `verify-focused` static-check serial vs cold DAG vs cached DAG timings
+  (against the < 6 s cold / < 2 s cached targets). Defaults to isolated
+  temporary fixtures (`--mode fixture`) and non-failing measurement mode
+  (exit 0); pass `--mode repo` to measure this checkout, `--json-out PATH`
+  for a machine-readable report, and `--fail-on-target-miss` to exit 1 on a
+  missed threshold.
+
 ## Build and test
 
 ```text

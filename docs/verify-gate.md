@@ -82,6 +82,14 @@ This repository opts in to plan coverage. Other repositories can set
 Both `needs_arguments` and `needs_passed_tests` must also be true. The flag
 defaults to false.
 
+For local development, `./scripts/verify-focused` preserves its default static
+wave unless you opt in to the cached parallel DAG runner with `--dag` or
+`BRIGADE_VERIFY_DAG=1` (`scripts/verify_dag.py`, content-hashed input-closure
+cache under `.brigade/verify-dag-cache`, opt-out via `--dag-no-cache`).
+Setting `BRIGADE_VERIFY_DAG=1` keeps the `argv_prefix` unchanged. Latency
+benchmarks for the #3569 Phase 1 targets run via
+`scripts/verify_latency_bench.py`.
+
 A fresh, completed run on a stable tree computes the plan once, when it
 writes the receipt. The planner and its settings come from the resolved
 base. The planner sees the verified tree, including tracked edits and
