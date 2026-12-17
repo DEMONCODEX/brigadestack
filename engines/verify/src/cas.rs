@@ -840,15 +840,39 @@ impl CasStore {
         Ok(out)
     }
 
-    /// Store one verified, custody-stamped entry (used by verified bundle
-    /// import). Enforces full entry integrity, hermetic proof, presence of
-    /// a custody stamp, and refuses volatile nodeids.
-    pub(crate) fn put_verified_entry(&self, entry: &CasEntry) -> Result<()> {
-        validate_entry_integrity(entry)?;
-        if entry.custody.is_none() {
-            bail!("refusing to import unsigned CAS entry without a custody stamp");
+    /// Store a batch of verified, custody-stamped entries atomically in a single
+    /// transaction. Fails closed and rolls back every write if any entry fails
+    /// integrity, custody, or volatility checks.
+    pub(crate) fn put_verified_entries_atomic(&self, entries: &[&CasEntry]) -> Result<()> {
+        for entry in entries {
+            validate_entry_integrity(entry)?;
+            if entry.custody.is_none() {
+                bail!("refusing to import unsigned CAS entry without a custody stamp");
+            }
         }
-        self.replace_entry(entry)
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            for entry in entries {
+                if self.is_volatile(&entry.key.nodeid)? {
+                    bail!(
+                        "refusing to import CAS entry for volatile nodeid {:?}",
+                        entry.key.nodeid
+                    );
+                }
+                self.store_entry(entry)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     fn replace_entry(&self, entry: &CasEntry) -> Result<()> {
@@ -1165,6 +1189,79 @@ impl CasStore {
             self.conn.execute(
                 "DELETE FROM cas_entries WHERE key_hex = ?1 OR closure_hash = ?2 OR nodeid = ?3",
                 params![escape_key_hex, closure_hash, nodeid],
+            )?;
+            Ok(purged)
+        })();
+        match result {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Atomically purge the escaped entry, all sibling entries sharing its
+    /// `closure_hash`, and any other entries for `nodeid`, AND mark `nodeid`
+    /// volatile in the same SQLite transaction.
+    pub fn purge_escape_siblings_and_mark_volatile(
+        &self,
+        escape_key_hex: &str,
+        closure_hash: &str,
+        nodeid: &str,
+        reason: &str,
+        marked_at_unix: i64,
+    ) -> Result<Vec<PurgedEntry>> {
+        validate_nodeid(nodeid)?;
+        if reason.trim().is_empty() {
+            bail!("volatile reason must not be empty");
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Vec<PurgedEntry>> {
+            let mut stmt = self.conn.prepare(
+                "SELECT key_hex, nodeid, closure_hash FROM cas_entries
+                 WHERE key_hex = ?1 OR closure_hash = ?2 OR nodeid = ?3
+                 ORDER BY key_hex ASC",
+            )?;
+            let rows = stmt.query_map(params![escape_key_hex, closure_hash, nodeid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut purged = Vec::new();
+            for row in rows {
+                let (k, n, c) = row?;
+                let purge_reason = if k == escape_key_hex {
+                    "escape_entry"
+                } else if c == closure_hash {
+                    "closure_sibling"
+                } else {
+                    "same_nodeid"
+                };
+                purged.push(PurgedEntry {
+                    key_hex: k,
+                    nodeid: n,
+                    closure_hash: c,
+                    reason: purge_reason.to_string(),
+                });
+            }
+            drop(stmt);
+            self.conn.execute(
+                "DELETE FROM cas_entries WHERE key_hex = ?1 OR closure_hash = ?2 OR nodeid = ?3",
+                params![escape_key_hex, closure_hash, nodeid],
+            )?;
+            self.conn.execute(
+                "INSERT INTO cas_volatile_nodeids (nodeid, reason, marked_at_unix)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(nodeid) DO UPDATE SET
+                     reason = excluded.reason,
+                     marked_at_unix = excluded.marked_at_unix",
+                params![nodeid, reason, marked_at_unix],
             )?;
             Ok(purged)
         })();

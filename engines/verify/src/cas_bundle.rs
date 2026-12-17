@@ -500,19 +500,13 @@ pub fn import_cas_bundle_with_keyring(
 }
 
 fn import_verified_entries(store: &CasStore, bundle: &SignedCasBundle) -> Result<CasImportReport> {
-    for signed in &bundle.entries {
-        if store.is_volatile(&signed.entry.key.nodeid)? {
-            bail!(
-                "refusing to import CAS entry for volatile nodeid {:?}",
-                signed.entry.key.nodeid
-            );
-        }
-    }
-    let mut imported_keys = Vec::with_capacity(bundle.entries.len());
-    for signed in &bundle.entries {
-        store.put_verified_entry(&signed.entry)?;
-        imported_keys.push(signed.entry.key.key_hex.clone());
-    }
+    let entries: Vec<&CasEntry> = bundle.entries.iter().map(|s| &s.entry).collect();
+    store.put_verified_entries_atomic(&entries)?;
+    let mut imported_keys: Vec<String> = bundle
+        .entries
+        .iter()
+        .map(|s| s.entry.key.key_hex.clone())
+        .collect();
     imported_keys.sort();
     Ok(CasImportReport {
         entries_verified: bundle.entries.len(),

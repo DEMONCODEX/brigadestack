@@ -243,8 +243,13 @@ pub fn run_escape_audit(
                     ),
                 });
                 if let Some(cas) = store {
-                    let purged =
-                        cas.purge_escape_siblings(&hit.key_hex, &hit.closure_hash, &hit.nodeid)?;
+                    let purged = cas.purge_escape_siblings_and_mark_volatile(
+                        &hit.key_hex,
+                        &hit.closure_hash,
+                        &hit.nodeid,
+                        &format!("cache escape on key {}", hit.key_hex),
+                        audited_at_unix,
+                    )?;
                     for entry in purged {
                         if !purged_by_key.contains_key(&entry.key_hex) {
                             audit_events.push(AuditEvent {
@@ -257,11 +262,6 @@ pub fn run_escape_audit(
                             purged_by_key.insert(entry.key_hex.clone(), entry);
                         }
                     }
-                    cas.mark_volatile(
-                        &hit.nodeid,
-                        &format!("cache escape on key {}", hit.key_hex),
-                        audited_at_unix,
-                    )?;
                 }
                 if volatile_set.insert(hit.nodeid.clone()) {
                     audit_events.push(AuditEvent {
