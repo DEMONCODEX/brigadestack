@@ -7,6 +7,8 @@ import sqlite3
 from . import fleet_ci_schema, fleet_hub_events, fleet_hub_messages
 
 
+SEALED_ACKED_INDEX = "fleet_messages_sealed_acked"
+SEALED_ACKED_INDEX_DDL = "CREATE INDEX IF NOT EXISTS fleet_messages_sealed_acked ON fleet_messages (acked_at,id) WHERE content_state='sealed'"
 MASTER_ROSTER_DDL = """
 CREATE TABLE IF NOT EXISTS fleet_master_roster_revisions (
     revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991),
@@ -58,10 +60,8 @@ def missing_additive_schema(
         for name, ddl in indexes
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)).fetchone() is None
     )
-    if ("index", "fleet_messages_sealed_acked") not in existing:
-        missing.append(
-            "CREATE INDEX IF NOT EXISTS fleet_messages_sealed_acked ON fleet_messages (acked_at,id) WHERE content_state='sealed'"
-        )
+    if ("index", SEALED_ACKED_INDEX) not in existing:
+        missing.append(SEALED_ACKED_INDEX_DDL)
     from . import fleet_hub_questions
 
     missing.extend(fleet_hub_questions.missing_schema(conn))

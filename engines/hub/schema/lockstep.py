@@ -1,14 +1,16 @@
 """Compare Python's fresh and migrated schema with the reviewed Rust contract.
 
-Also owns the canonical fresh v51 DDL (`fresh-v51.sql`) and default rows
+Also owns the canonical fresh v51 DDL (`fresh-v51.sql`), default rows
 (`fresh-v51-seed.sql`) that Rust applies when brigade-hub creates a new
-database. Regenerate them after a reviewed schema change with
-`python3 engines/hub/schema/lockstep.py --capture-fresh`.
+database, and the same-version additive repair contract (`repair-v51.json`)
+that Rust mirrors for current v51 files. Regenerate them after a reviewed
+schema change with `python3 engines/hub/schema/lockstep.py --generate`.
 """
 
 import ast
 from contextlib import closing
 import importlib
+import itertools
 import json
 import re
 import sqlite3
@@ -29,6 +31,7 @@ FRESH_HEADER = (
     "--   python3 engines/hub/schema/lockstep.py --capture-fresh\n\n"
 )
 FRESH_SEED_SQL = Path(__file__).with_name("fresh-v51-seed.sql")
+REPAIR_CONTRACT = Path(__file__).with_name("repair-v51.json")
 FRESH_SEED_HEADER = (
     "-- Canonical default rows Python fresh init_db seeds (user_version 51).\n"
     "-- Do not edit by hand; regenerate with:\n"
@@ -121,6 +124,30 @@ def checks(sql: str) -> list[str]:
     return sorted(result)
 
 
+def table_snapshot(conn: sqlite3.Connection, name: str, sql: str) -> dict:
+    columns = sorted([list(row)[1:] for row in conn.execute(f'PRAGMA table_xinfo("{name}")')])
+    indexes = {}
+    for row in conn.execute(f'PRAGMA index_list("{name}")'):
+        index = row[1]
+        ddl = conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (index,)).fetchone()
+        indexes[index] = {
+            "unique": row[2],
+            "origin": row[3],
+            "partial": row[4],
+            "columns": [[r[0], *r[2:]] for r in conn.execute(f'PRAGMA index_xinfo("{index}")')],
+            "sql": normalize((ddl[0] if ddl else None) or ""),
+        }
+    return {
+        "columns": columns,
+        "indexes": indexes,
+        "foreign_keys": [list(r) for r in conn.execute(f'PRAGMA foreign_key_list("{name}")')],
+        "checks": checks(sql),
+        "autoincrement": "AUTOINCREMENT" in sql.upper(),
+        "column_order": [r[1] for r in conn.execute(f'PRAGMA table_xinfo("{name}")')],
+        "sql": normalize(sql),
+    }
+
+
 def snapshot(conn: sqlite3.Connection) -> dict:
     objects = conn.execute(
         "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -132,27 +159,7 @@ def snapshot(conn: sqlite3.Connection) -> dict:
             triggers[name] = normalize(sql)
         if kind != "table":
             continue
-        columns = sorted([list(row)[1:] for row in conn.execute(f'PRAGMA table_xinfo("{name}")')])
-        indexes = {}
-        for row in conn.execute(f'PRAGMA index_list("{name}")'):
-            index = row[1]
-            ddl = conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (index,)).fetchone()
-            indexes[index] = {
-                "unique": row[2],
-                "origin": row[3],
-                "partial": row[4],
-                "columns": [[r[0], *r[2:]] for r in conn.execute(f'PRAGMA index_xinfo("{index}")')],
-                "sql": normalize((ddl[0] if ddl else None) or ""),
-            }
-        tables[name] = {
-            "columns": columns,
-            "indexes": indexes,
-            "foreign_keys": [list(r) for r in conn.execute(f'PRAGMA foreign_key_list("{name}")')],
-            "checks": checks(sql),
-            "autoincrement": "AUTOINCREMENT" in sql.upper(),
-            "column_order": [r[1] for r in conn.execute(f'PRAGMA table_xinfo("{name}")')],
-            "sql": normalize(sql),
-        }
+        tables[name] = table_snapshot(conn, name, sql)
     return {
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
         "tables": tables,
@@ -466,6 +473,63 @@ def databases(directory: Path):
         conn.close()
 
 
+def repair_variants(directory: Path):
+    """Same-version v51 repair outputs for every subset of additive columns.
+
+    Each combination is applied to a copy of a fresh v51 database without
+    changing ``user_version``, then repaired by Python's ``init_db``. The
+    resulting table layouts (column order/DDL) are recorded in required.json so
+    Rust's schema gate accepts every layout its own additive repair can
+    produce.
+    """
+    from brigade import fleet_hub_paging, fleet_hub_questions
+
+    groups: dict[str, list[str]] = {}
+    for table, column, _ddl in fleet_hub._ADDITIVE_COLUMNS:
+        groups.setdefault(table, []).append(column)
+    for name, _kind in fleet_hub_questions.ADDITIVE_COLUMNS:
+        groups.setdefault("fleet_questions", []).append(name)
+    groups.setdefault("fleet_read_snapshots", []).append(fleet_hub_paging._LAST_ACCESS_COLUMN)
+    cleanup = {
+        "fleet_messages": ["DROP INDEX IF EXISTS fleet_messages_sealed_acked"],
+        "interactive_sessions": ["DROP INDEX IF EXISTS interactive_sessions_active_observer"],
+        "fleet_message_principals": [
+            f"DROP TRIGGER IF EXISTS fleet_read_visibility_{table}_{event}"
+            for table in ("nodes", "fleet_message_principals", "fleet_message_send_grants")
+            for event in ("insert", "delete", "update")
+        ],
+        "fleet_questions": ["DROP TRIGGER IF EXISTS fleet_questions_reply"],
+        "fleet_events": ["DROP INDEX IF EXISTS fleet_events_producer"],
+    }
+    base = directory / "repair-base.db"
+    with closing(fleet_hub.init_db(base)):
+        pass
+    try:
+        for table, columns in sorted(groups.items()):
+            for size in range(1, len(columns) + 1):
+                for subset in itertools.combinations(columns, size):
+                    with closing(sqlite3.connect(base)) as source, closing(sqlite3.connect(":memory:")) as conn:
+                        source.backup(conn)
+                        for sql in cleanup.get(table, ()):
+                            conn.execute(sql)
+                        for column in subset:
+                            conn.execute(f'ALTER TABLE "{table}" DROP COLUMN "{column}"')
+                        conn.commit()
+                        # In-memory same-version repair: same statements as init_db,
+                        # without a per-combination file fsync.
+                        fleet_hub._init_schema(conn, Path("repair-work.db"))
+                        name = f"repair-{table}-{'-'.join(subset)}"
+                        sql = conn.execute(
+                            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)
+                        ).fetchone()[0]
+                        yield name, table, table_snapshot(conn, table, sql)
+    finally:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(f"{base}{suffix}")
+            if path.exists():
+                path.unlink()
+
+
 def generate(directory: Path) -> dict:
     snapshots = {name: snapshot(conn) for name, conn in databases(directory)}
     fresh = snapshots["fresh"]
@@ -498,6 +562,10 @@ def generate(directory: Path) -> dict:
             values = variants.setdefault(name, [])
             if table not in values:
                 values.append(table)
+    for source, table_name, table in repair_variants(directory):
+        values = variants.setdefault(table_name, [])
+        if table not in values:
+            values.append(table)
     required["variants"] = variants
     return required
 
@@ -598,6 +666,113 @@ def data_snapshot(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
     return snapshot_data
 
 
+def repair_contract() -> dict:
+    """The same-version v51 additive repair statements Rust applies, from Python."""
+    from brigade import (
+        fleet_ci_schema,
+        fleet_hub_claims,
+        fleet_hub_events,
+        fleet_hub_identity,
+        fleet_hub_message_keys,
+        fleet_hub_messages,
+        fleet_hub_paging,
+        fleet_hub_questions,
+        fleet_hub_schema_repair,
+        fleet_hub_status_projection,
+    )
+
+    def objects(items: list[tuple[str, str, str]]) -> list[dict]:
+        return [{"kind": kind, "name": name, "ddl": ddl} for kind, name, ddl in items]
+
+    schema_objects = objects(
+        [
+            *fleet_hub_events.SCHEMA_OBJECTS,
+            *fleet_ci_schema.LOCAL_GATE_SCHEMA_OBJECTS,
+            ("table", "fleet_master_roster_revisions", fleet_hub_schema_repair.MASTER_ROSTER_DDL),
+        ]
+    )
+    questions_objects = [
+        {"name": name, "ddl": ddl} for name, ddl in fleet_hub_questions._OBJECTS
+    ]
+    questions_columns = [
+        {
+            "name": name,
+            "ddl": f"ALTER TABLE fleet_questions ADD COLUMN {name} {kind}",
+        }
+        for name, kind in fleet_hub_questions.ADDITIVE_COLUMNS
+    ]
+    return {
+        "user_version": fleet_hub.SCHEMA_VERSION,
+        "additive_columns": [
+            {"table": table, "column": column, "ddl": ddl}
+            for table, column, ddl in fleet_hub._ADDITIVE_COLUMNS
+        ],
+        "additive_indexes": [
+            {"name": name, "ddl": ddl} for name, ddl in fleet_hub._ADDITIVE_INDEXES
+        ],
+        "reply_backfills": [
+            {"column": column, "sql": sql}
+            for column, sql in fleet_hub_messages.REPLY_BACKFILLS
+        ],
+        "sealed_acked_index": {
+            "name": fleet_hub_schema_repair.SEALED_ACKED_INDEX,
+            "ddl": fleet_hub_schema_repair.SEALED_ACKED_INDEX_DDL,
+        },
+        "schema_objects": schema_objects,
+        "status_projection": {
+            "legacy_active_index": fleet_hub_status_projection._LEGACY_ACTIVE_INDEX,
+            "table": fleet_hub_status_projection.TABLE,
+            "objects": objects(fleet_hub_status_projection._SCHEMA_OBJECTS),
+            "backfill": [
+                f"DELETE FROM {fleet_hub_status_projection.TABLE}",
+                fleet_hub_status_projection.BACKFILL_SQL,
+            ],
+        },
+        "questions": {
+            "objects": questions_objects,
+            "additive_columns": questions_columns,
+            "legacy_filter": fleet_hub_questions.LEGACY_FILTER,
+            "legacy_update": fleet_hub_questions.LEGACY_UPDATE,
+            "trigger_name": "fleet_questions_reply",
+            "trigger_ddl": fleet_hub_questions._TRIGGER,
+        },
+        "paging": {
+            "objects": objects(list(fleet_hub_paging._SCHEMA)),
+            "visibility_prefix": "fleet_read_visibility_",
+            "visible_update": f"UPDATE fleet_read_snapshot_rows SET visible={fleet_hub_paging._VISIBLE_SQL}",
+            "last_access_column": fleet_hub_paging._LAST_ACCESS_COLUMN,
+            "last_access_alter": fleet_hub_paging._LAST_ACCESS_ALTER,
+            "last_access_backfill": fleet_hub_paging._LAST_ACCESS_BACKFILL,
+        },
+        "message_keys": {"objects": objects(list(fleet_hub_message_keys.SCHEMA))},
+        "identity": {"objects": objects(list(fleet_hub_identity.SCHEMA))},
+        "events": {
+            "schema": list(fleet_hub_events._SCHEMA),
+            "producer_column": "producer",
+            "producer_column_ddl": fleet_hub_events.PRODUCER_COLUMN_DDL,
+            "generation_column": "generation",
+            "generation_column_ddl": fleet_hub_events.GENERATION_COLUMN_DDL,
+            "producer_index_ddl": fleet_hub_events.PRODUCER_INDEX_DDL,
+            "message_created": fleet_hub_events.MESSAGE_CREATED,
+        },
+        "claims": {
+            "max_claim_targets": fleet_hub_claims.MAX_CLAIM_TARGETS,
+            "max_retired_holders": fleet_hub_claims.MAX_RETIRED_HOLDERS,
+            "max_generation": fleet_hub_claims.MAX_GENERATION,
+            "fence_schema": fleet_hub_claims._FENCE_SCHEMA,
+            "retired_schema": fleet_hub_claims._RETIRED_SCHEMA,
+            "retired_legacy_schema": fleet_hub_claims._RETIRED_V33_SCHEMA,
+            "retired_indexes": list(fleet_hub_claims._RETIRED_INDEXES),
+        },
+    }
+
+
+def capture_repair() -> None:
+    REPAIR_CONTRACT.write_text(
+        json.dumps(repair_contract(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
 def capture_fresh() -> None:
     with tempfile.TemporaryDirectory() as directory:
         conn = fleet_hub.init_db(Path(directory) / "fresh.db")
@@ -611,6 +786,9 @@ def capture_fresh() -> None:
 def fixtures(directory: Path) -> None:
     required = json.loads(REQUIRED.read_text(encoding="utf-8"))
     assert required["user_version"] == fleet_hub.SCHEMA_VERSION, "Python schema bump needs Rust review"
+    assert json.loads(REPAIR_CONTRACT.read_text(encoding="utf-8")) == repair_contract(), (
+        "repair-v51.json drifted from Python additive repairs; run lockstep.py --generate"
+    )
     for name, conn in databases(directory):
         actual = snapshot(conn)
         assert compatible(actual, required), f"schema drift: {name}.db"
@@ -622,6 +800,10 @@ def fixtures(directory: Path) -> None:
         if name == "lazy":
             for kind, objects in required["optional"].items():
                 assert set(objects) <= set(actual[kind]), f"unexercised optional {kind}"
+    for name, table_name, table in repair_variants(directory):
+        assert any(matches_table(table, variant) for variant in required["variants"][table_name]), (
+            f"repair variant drift: {name}.db"
+        )
     # The checked-in fresh DDL Rust embeds must be byte-for-byte Python's
     # fresh schema and must produce a database snapshot identical to it.
     checked_in = FRESH_SQL.read_text(encoding="utf-8")
@@ -680,7 +862,10 @@ if __name__ == "__main__":
                 json.dumps(generate(Path(directory)), indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
         capture_fresh()
+        capture_repair()
     elif sys.argv[1:] == ["--capture-fresh"]:
         capture_fresh()
+    elif sys.argv[1:] == ["--capture-repair"]:
+        capture_repair()
     else:
         fixtures(Path(sys.argv[1]))

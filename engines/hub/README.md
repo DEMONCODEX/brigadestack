@@ -2,8 +2,9 @@
 
 A Rust HTTP front for the Python Fleet Hub. Operators run it through
 `brigade fleet serve --engine rust` (S10), which prepares the database schema
-(Rust creates or validates fresh/current v51 files; legacy pre-v51 files use
-Python's `init_db` migration fallback), checks the binary against its recorded
+(Rust creates, validates, or applies same-version additive repairs to
+fresh/current v51 files; legacy pre-v51 files use Python's `init_db` migration
+fallback), checks the binary against its recorded
 checksum and supervises it. Install it with
 `brigade setup --component brigade-hub` (Linux only). Cutover and rollback:
 [docs/runbooks/fleet-hub-rust-engine.md](../../docs/runbooks/fleet-hub-rust-engine.md).
@@ -39,7 +40,11 @@ which suppresses Python's checkpoint thread. Rust maintenance is the sole
 checkpoint owner in this mode. Without Rust maintenance, a keyed upstream
 keeps its Python checkpoint thread. Standalone Python keeps automatic
 checkpoints. External `--upstream` mode starts no Rust maintenance, so its
-operator must retain the upstream's checkpoint owner.
+operator must retain the upstream's checkpoint owner. Managed Rust also sets
+`BRIGADE_HUB_SCHEMA_OWNER=rust` alongside the per-start loopback key. The
+Python startup helper verifies current v51, complete additive repairs, and
+valid claim fences read-only before skipping `hub.init_db`; any failed check
+falls back to `hub.init_db` so legacy migration and repairs still run.
 
 Rust resolves the database path through the matching Python runtime before
 starting either storage or the managed child, using `Path.home()` for the
@@ -469,7 +474,7 @@ native families.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
-natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases; Python's `init_db` remains the migration fallback for pre-v51 files and owns same-version additive repairs and optional/lazy families until the follow-up schema cutover.
+natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases and same-version v51 additive repairs; Python's `init_db` remains the migration fallback for pre-v51 files and the managed upstream skips it only after a read-only handoff check. Optional/lazy families (listed in the Rust engine runbook) stay Python-owned on demand until the follow-up schema cutover.
 
 S7 claims handlers run natively by default (`--route-mode claims=proxy` rolls back).
 This serves `GET /claims` and every `POST /claims` action natively, with

@@ -143,6 +143,17 @@ def test_new_lazy_table_requires_optional_contract(tmp_path: Path, monkeypatch: 
         runpy.run_path(str(LOCKSTEP))["fixtures"](tmp_path)
 
 
+def test_same_version_repair_variants_are_in_the_reviewed_contract(tmp_path: Path) -> None:
+    import json
+
+    lockstep = runpy.run_path(str(LOCKSTEP))
+    required = json.loads(lockstep["REQUIRED"].read_text(encoding="utf-8"))
+    variants = list(lockstep["repair_variants"](tmp_path))
+    assert variants, "same-version repair variants must be generated"
+    for name, table_name, table in variants:
+        assert any(lockstep["matches_table"](table, variant) for variant in required["variants"][table_name]), name
+
+
 def test_generation_covers_legacy_builders_and_rejects_hybrids(tmp_path: Path) -> None:
     lockstep = runpy.run_path(str(LOCKSTEP))
     required = lockstep["generate"](tmp_path)

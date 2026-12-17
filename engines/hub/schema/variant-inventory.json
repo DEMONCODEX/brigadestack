@@ -202,7 +202,8 @@
         "schema-30",
         "schema-31",
         "v0.27.0",
-        "events-context"
+        "events-context",
+        "repair-events-context"
       ]
     },
     {
@@ -1582,7 +1583,8 @@
         }
       },
       "sources": [
-        "test_fleet_events_schema_upgrade"
+        "test_fleet_events_schema_upgrade",
+        "repair-fleet_events-producer"
       ]
     }
   ],
@@ -2256,6 +2258,51 @@
       "sources": [
         "telemetry-before-pressure"
       ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "node_id",
+            "machine",
+            "observed_at",
+            "ttl_seconds",
+            "status",
+            "load",
+            "running",
+            "active_claims",
+            "usable_seats",
+            "credential_state",
+            "observed_id",
+            "updated_at",
+            "memory_pressure",
+            "swap_pressure"
+          ],
+          "upgraded": [
+            "node_id",
+            "machine",
+            "observed_at",
+            "ttl_seconds",
+            "status",
+            "load",
+            "running",
+            "active_claims",
+            "usable_seats",
+            "credential_state",
+            "observed_id",
+            "updated_at",
+            "swap_pressure",
+            "memory_pressure"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_machine_telemetry (node_id TEXT NOT NULL PRIMARY KEY, machine TEXT, observed_at TEXT NOT NULL, ttl_seconds INTEGER NOT NULL, status TEXT NOT NULL, load REAL, running TEXT NOT NULL, active_claims TEXT NOT NULL, usable_seats TEXT NOT NULL, credential_state TEXT NOT NULL, observed_id TEXT NOT NULL, updated_at TEXT NOT NULL, memory_pressure REAL, swap_pressure REAL)",
+          "upgraded": "CREATE TABLE fleet_machine_telemetry (node_id TEXT NOT NULL PRIMARY KEY, machine TEXT, observed_at TEXT NOT NULL, ttl_seconds INTEGER NOT NULL, status TEXT NOT NULL, load REAL, running TEXT NOT NULL, active_claims TEXT NOT NULL, usable_seats TEXT NOT NULL, credential_state TEXT NOT NULL, observed_id TEXT NOT NULL, updated_at TEXT NOT NULL, swap_pressure REAL, memory_pressure REAL)"
+        }
+      },
+      "sources": [
+        "repair-fleet_machine_telemetry-memory_pressure"
+      ]
     }
   ],
   "fleet_master_roster_revisions": [
@@ -2402,7 +2449,8 @@
         }
       },
       "sources": [
-        "schema-46"
+        "schema-46",
+        "repair-fleet_message_principals-role-person"
       ]
     },
     {
@@ -2442,6 +2490,84 @@
       },
       "sources": [
         "principal-enrollment"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "principal_id",
+            "name",
+            "label",
+            "token_hash",
+            "created_at",
+            "revoked_at",
+            "enrollment_id",
+            "role",
+            "person",
+            "authorization_enrollment_epoch",
+            "grant_epoch"
+          ],
+          "upgraded": [
+            "principal_id",
+            "name",
+            "label",
+            "token_hash",
+            "created_at",
+            "revoked_at",
+            "enrollment_id",
+            "person",
+            "authorization_enrollment_epoch",
+            "grant_epoch",
+            "role"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_message_principals (principal_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT, enrollment_id TEXT, role TEXT NOT NULL DEFAULT 'agent', person TEXT, authorization_enrollment_epoch TEXT, grant_epoch TEXT)",
+          "upgraded": "CREATE TABLE fleet_message_principals (principal_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT, enrollment_id TEXT, person TEXT, authorization_enrollment_epoch TEXT, grant_epoch TEXT, role TEXT NOT NULL DEFAULT 'agent')"
+        }
+      },
+      "sources": [
+        "repair-fleet_message_principals-role"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "principal_id",
+            "name",
+            "label",
+            "token_hash",
+            "created_at",
+            "revoked_at",
+            "enrollment_id",
+            "role",
+            "person",
+            "authorization_enrollment_epoch",
+            "grant_epoch"
+          ],
+          "upgraded": [
+            "principal_id",
+            "name",
+            "label",
+            "token_hash",
+            "created_at",
+            "revoked_at",
+            "enrollment_id",
+            "role",
+            "authorization_enrollment_epoch",
+            "grant_epoch",
+            "person"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_message_principals (principal_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT, enrollment_id TEXT, role TEXT NOT NULL DEFAULT 'agent', person TEXT, authorization_enrollment_epoch TEXT, grant_epoch TEXT)",
+          "upgraded": "CREATE TABLE fleet_message_principals (principal_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, revoked_at TEXT, enrollment_id TEXT, role TEXT NOT NULL DEFAULT 'agent', authorization_enrollment_epoch TEXT, grant_epoch TEXT, person TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_message_principals-person"
       ]
     }
   ],
@@ -2524,7 +2650,9 @@
         "v0.28.0",
         "v0.29.0",
         "v0.30.0",
-        "test_fleet_message_grants"
+        "test_fleet_message_grants",
+        "repair-fleet_messages-is_reply",
+        "repair-fleet_messages-sealed_reply_to-is_reply"
       ]
     },
     {
@@ -3021,6 +3149,874 @@
       },
       "sources": [
         "messages-sealed"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to",
+            "envelope"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER, envelope TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-envelope",
+        "repair-fleet_messages-sealed_reply_to-envelope"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "sealed_reply_to",
+            "envelope_bytes"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, sealed_reply_to INTEGER, envelope_bytes INTEGER)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-envelope_bytes",
+        "repair-fleet_messages-sealed_reply_to-envelope_bytes"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "envelope_bytes",
+            "sealed_reply_to",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-content_state",
+        "repair-fleet_messages-sealed_reply_to-content_state"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to",
+            "is_reply",
+            "envelope"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER, is_reply INTEGER NOT NULL DEFAULT 0, envelope TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-is_reply-envelope",
+        "repair-fleet_messages-sealed_reply_to-is_reply-envelope"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "sealed_reply_to",
+            "is_reply",
+            "envelope_bytes"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, sealed_reply_to INTEGER, is_reply INTEGER NOT NULL DEFAULT 0, envelope_bytes INTEGER)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-is_reply-envelope_bytes",
+        "repair-fleet_messages-sealed_reply_to-is_reply-envelope_bytes"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "envelope_bytes",
+            "sealed_reply_to",
+            "is_reply",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER, is_reply INTEGER NOT NULL DEFAULT 0, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-is_reply-content_state",
+        "repair-fleet_messages-sealed_reply_to-is_reply-content_state"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "content_state",
+            "sealed_reply_to",
+            "envelope",
+            "envelope_bytes"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, content_state TEXT, sealed_reply_to INTEGER, envelope TEXT, envelope_bytes INTEGER)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-envelope-envelope_bytes",
+        "repair-fleet_messages-sealed_reply_to-envelope-envelope_bytes"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope_bytes",
+            "sealed_reply_to",
+            "envelope",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER, envelope TEXT, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-envelope-content_state",
+        "repair-fleet_messages-sealed_reply_to-envelope-content_state"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "sealed_reply_to",
+            "envelope_bytes",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, sealed_reply_to INTEGER, envelope_bytes INTEGER, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-envelope_bytes-content_state",
+        "repair-fleet_messages-sealed_reply_to-envelope_bytes-content_state"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "content_state",
+            "sealed_reply_to",
+            "is_reply",
+            "envelope",
+            "envelope_bytes"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, content_state TEXT, sealed_reply_to INTEGER, is_reply INTEGER NOT NULL DEFAULT 0, envelope TEXT, envelope_bytes INTEGER)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-is_reply-envelope-envelope_bytes",
+        "repair-fleet_messages-sealed_reply_to-is_reply-envelope-envelope_bytes"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope_bytes",
+            "sealed_reply_to",
+            "is_reply",
+            "envelope",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER, is_reply INTEGER NOT NULL DEFAULT 0, envelope TEXT, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-is_reply-envelope-content_state",
+        "repair-fleet_messages-sealed_reply_to-is_reply-envelope-content_state"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "sealed_reply_to",
+            "is_reply",
+            "envelope_bytes",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, sealed_reply_to INTEGER, is_reply INTEGER NOT NULL DEFAULT 0, envelope_bytes INTEGER, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-is_reply-envelope_bytes-content_state",
+        "repair-fleet_messages-sealed_reply_to-is_reply-envelope_bytes-content_state"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "sealed_reply_to",
+            "envelope",
+            "envelope_bytes",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, sealed_reply_to INTEGER, envelope TEXT, envelope_bytes INTEGER, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-envelope-envelope_bytes-content_state",
+        "repair-fleet_messages-sealed_reply_to-envelope-envelope_bytes-content_state"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "is_reply",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "envelope",
+            "content_state",
+            "envelope_bytes",
+            "sealed_reply_to"
+          ],
+          "upgraded": [
+            "id",
+            "sender",
+            "recipient",
+            "subject",
+            "body",
+            "reference",
+            "priority",
+            "client_id",
+            "payload_hash",
+            "reply_to",
+            "created_at",
+            "received_at",
+            "acked_at",
+            "acked_by",
+            "sender_label",
+            "thread",
+            "kind",
+            "sealed_reply_to",
+            "is_reply",
+            "envelope",
+            "envelope_bytes",
+            "content_state"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), is_reply INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, envelope TEXT, content_state TEXT, envelope_bytes INTEGER, sealed_reply_to INTEGER)",
+          "upgraded": "CREATE TABLE fleet_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, reference TEXT, priority TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, reply_to INTEGER REFERENCES fleet_messages(id), created_at TEXT NOT NULL, received_at TEXT NOT NULL, acked_at TEXT, acked_by TEXT, sender_label TEXT, thread TEXT, kind TEXT, sealed_reply_to INTEGER, is_reply INTEGER NOT NULL DEFAULT 0, envelope TEXT, envelope_bytes INTEGER, content_state TEXT)"
+        }
+      },
+      "sources": [
+        "repair-fleet_messages-is_reply-envelope-envelope_bytes-content_state",
+        "repair-fleet_messages-sealed_reply_to-is_reply-envelope-envelope_bytes-content_state"
       ]
     }
   ],
@@ -4235,7 +5231,357 @@
         }
       },
       "sources": [
-        "questions-late"
+        "questions-late",
+        "repair-fleet_questions-late_answer_message_id-late_answered_at-operator_reply_after_desktop_message_id",
+        "repair-fleet_questions-late_answer_message_id-late_answered_at-operator_reply_after_desktop_message_id-operator_reply_after_desktop_at"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "late_answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at"
+          ],
+          "upgraded": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at",
+            "late_answer_message_id"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, late_answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, UNIQUE(caller,generation,request_id))",
+          "upgraded": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, late_answer_message_id INTEGER, UNIQUE(caller,generation,request_id))"
+        }
+      },
+      "sources": [
+        "repair-fleet_questions-late_answer_message_id",
+        "repair-fleet_questions-late_answer_message_id-operator_reply_after_desktop_at"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "late_answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at"
+          ],
+          "upgraded": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at",
+            "late_answered_at"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, late_answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, UNIQUE(caller,generation,request_id))",
+          "upgraded": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, late_answered_at TEXT, UNIQUE(caller,generation,request_id))"
+        }
+      },
+      "sources": [
+        "repair-fleet_questions-late_answered_at",
+        "repair-fleet_questions-late_answered_at-operator_reply_after_desktop_at"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "late_answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at"
+          ],
+          "upgraded": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "late_answered_at",
+            "operator_reply_after_desktop_at",
+            "operator_reply_after_desktop_message_id"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, late_answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, UNIQUE(caller,generation,request_id))",
+          "upgraded": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, late_answered_at TEXT, operator_reply_after_desktop_at TEXT, operator_reply_after_desktop_message_id INTEGER, UNIQUE(caller,generation,request_id))"
+        }
+      },
+      "sources": [
+        "repair-fleet_questions-operator_reply_after_desktop_message_id",
+        "repair-fleet_questions-operator_reply_after_desktop_message_id-operator_reply_after_desktop_at"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "late_answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at"
+          ],
+          "upgraded": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at",
+            "late_answered_at",
+            "late_answer_message_id"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, late_answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, UNIQUE(caller,generation,request_id))",
+          "upgraded": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, late_answered_at TEXT, late_answer_message_id INTEGER, UNIQUE(caller,generation,request_id))"
+        }
+      },
+      "sources": [
+        "repair-fleet_questions-late_answer_message_id-late_answered_at",
+        "repair-fleet_questions-late_answer_message_id-late_answered_at-operator_reply_after_desktop_at"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "late_answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at"
+          ],
+          "upgraded": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answered_at",
+            "operator_reply_after_desktop_at",
+            "operator_reply_after_desktop_message_id",
+            "late_answer_message_id"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, late_answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, UNIQUE(caller,generation,request_id))",
+          "upgraded": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answered_at TEXT, operator_reply_after_desktop_at TEXT, operator_reply_after_desktop_message_id INTEGER, late_answer_message_id INTEGER, UNIQUE(caller,generation,request_id))"
+        }
+      },
+      "sources": [
+        "repair-fleet_questions-late_answer_message_id-operator_reply_after_desktop_message_id",
+        "repair-fleet_questions-late_answer_message_id-operator_reply_after_desktop_message_id-operator_reply_after_desktop_at"
+      ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "late_answered_at",
+            "operator_reply_after_desktop_message_id",
+            "operator_reply_after_desktop_at"
+          ],
+          "upgraded": [
+            "question_id",
+            "caller",
+            "generation",
+            "request_id",
+            "payload_hash",
+            "operator",
+            "question",
+            "message_id",
+            "created_at",
+            "deadline",
+            "status",
+            "answer",
+            "answer_id",
+            "source",
+            "answered_by",
+            "answered_at",
+            "late_answer_message_id",
+            "operator_reply_after_desktop_at",
+            "operator_reply_after_desktop_message_id",
+            "late_answered_at"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, late_answered_at TEXT, operator_reply_after_desktop_message_id INTEGER, operator_reply_after_desktop_at TEXT, UNIQUE(caller,generation,request_id))",
+          "upgraded": "CREATE TABLE fleet_questions (question_id TEXT PRIMARY KEY, caller TEXT NOT NULL, generation TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, operator TEXT NOT NULL, question TEXT NOT NULL, message_id INTEGER NOT NULL, created_at TEXT NOT NULL, deadline TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', answer TEXT, answer_id INTEGER, source TEXT, answered_by TEXT, answered_at TEXT, late_answer_message_id INTEGER, operator_reply_after_desktop_at TEXT, operator_reply_after_desktop_message_id INTEGER, late_answered_at TEXT, UNIQUE(caller,generation,request_id))"
+        }
+      },
+      "sources": [
+        "repair-fleet_questions-late_answered_at-operator_reply_after_desktop_message_id",
+        "repair-fleet_questions-late_answered_at-operator_reply_after_desktop_message_id-operator_reply_after_desktop_at"
       ]
     }
   ],
@@ -4366,7 +5712,8 @@
         }
       },
       "sources": [
-        "paging-access"
+        "paging-access",
+        "repair-fleet_read_snapshots-last_access"
       ]
     }
   ],
@@ -5690,6 +7037,61 @@
       "sources": [
         "sessions-cloud"
       ]
+    },
+    {
+      "differences": {
+        "column_order": {
+          "fresh": [
+            "node_id",
+            "harness",
+            "session_id",
+            "repo_identity",
+            "identity_scope",
+            "repo_label",
+            "checkout_path",
+            "branch",
+            "dirty_paths_json",
+            "dirty_truncated",
+            "state",
+            "started_at",
+            "heartbeat_at",
+            "ended_at",
+            "ttl_seconds",
+            "expires_at",
+            "cloud_context_json",
+            "provider_link_json",
+            "rex_metadata_json"
+          ],
+          "upgraded": [
+            "node_id",
+            "harness",
+            "session_id",
+            "repo_identity",
+            "identity_scope",
+            "repo_label",
+            "checkout_path",
+            "branch",
+            "dirty_paths_json",
+            "dirty_truncated",
+            "state",
+            "started_at",
+            "heartbeat_at",
+            "ended_at",
+            "ttl_seconds",
+            "expires_at",
+            "cloud_context_json",
+            "rex_metadata_json",
+            "provider_link_json"
+          ]
+        },
+        "sql": {
+          "fresh": "CREATE TABLE interactive_sessions (node_id TEXT NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, repo_identity TEXT NOT NULL, identity_scope TEXT NOT NULL, repo_label TEXT NOT NULL, checkout_path TEXT NOT NULL, branch TEXT, dirty_paths_json TEXT NOT NULL, dirty_truncated INTEGER NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, ended_at TEXT, ttl_seconds INTEGER NOT NULL, expires_at REAL NOT NULL, cloud_context_json TEXT, provider_link_json TEXT, rex_metadata_json TEXT, PRIMARY KEY (node_id, harness, session_id, repo_identity))",
+          "upgraded": "CREATE TABLE interactive_sessions (node_id TEXT NOT NULL, harness TEXT NOT NULL, session_id TEXT NOT NULL, repo_identity TEXT NOT NULL, identity_scope TEXT NOT NULL, repo_label TEXT NOT NULL, checkout_path TEXT NOT NULL, branch TEXT, dirty_paths_json TEXT NOT NULL, dirty_truncated INTEGER NOT NULL, state TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, ended_at TEXT, ttl_seconds INTEGER NOT NULL, expires_at REAL NOT NULL, cloud_context_json TEXT, rex_metadata_json TEXT, provider_link_json TEXT, PRIMARY KEY (node_id, harness, session_id, repo_identity))"
+        }
+      },
+      "sources": [
+        "repair-interactive_sessions-provider_link_json"
+      ]
     }
   ],
   "model_policy": [
@@ -5744,7 +7146,8 @@
         "schema-31",
         "v0.27.0",
         "test_fleet_deck_badges",
-        "model-native"
+        "model-native",
+        "repair-model_policy-t3_model"
       ]
     },
     {

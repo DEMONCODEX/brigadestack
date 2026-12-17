@@ -10,9 +10,11 @@ upstream and keeps every flag `fleet serve` already has. This module:
 
 1. classifies the database schema without schema or row writes. Fresh and
    current-v51 databases are delegated to `brigade-hub`, whose Rust schema owner
-   creates or validates them; a newer or invalid `user_version` stops startup
-   before anything binds. Only legacy pre-v51 databases use the Python
-   `init_db` migration fallback;
+   creates, validates, or applies same-version additive repairs; a newer or
+   invalid `user_version` stops startup before anything binds. Only legacy
+   pre-v51 databases use the Python `init_db` migration fallback. The managed
+   Python upstream verifies the Rust schema handoff read-only and skips its
+   own `init_db` call;
 2. finds the `brigade-hub` binary that `brigade setup --component brigade-hub`
    installed (or one named with `--hub-binary` and `--hub-sha256`) and checks
    its SHA-256 against the recorded checksum before running it;
@@ -387,7 +389,7 @@ def prepare_schema(db_path: Path) -> str:
     if state == "current":
         return (
             f"{ENGINE_LOG} schema current v{version}: delegated to brigade-hub (Rust validates "
-            "schema and ensures WAL; Python init_db skipped)"
+            "schema, applies additive repairs, and ensures WAL; Python init_db skipped)"
         )
     conn = fleet_hub.init_db(db_path)
     conn.close()

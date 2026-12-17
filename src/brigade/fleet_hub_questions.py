@@ -79,6 +79,14 @@ _OBJECTS = (
     ("fleet_questions_created_at", _RETENTION_INDEX),
     ("fleet_questions_reply", _TRIGGER),
 )
+ADDITIVE_COLUMNS = (
+    ("late_answer_message_id", "INTEGER"),
+    ("late_answered_at", "TEXT"),
+    ("operator_reply_after_desktop_message_id", "INTEGER"),
+    ("operator_reply_after_desktop_at", "TEXT"),
+)
+LEGACY_FILTER = "kind='question' AND id IN (SELECT message_id FROM fleet_questions)"
+LEGACY_UPDATE = f"UPDATE fleet_messages SET kind='operator_question' WHERE {LEGACY_FILTER}"
 
 
 def _normalized_trigger(sql: str) -> str:
@@ -93,18 +101,12 @@ def missing_schema(conn: sqlite3.Connection) -> list[str]:
     repairs = [ddl for name, ddl in _OBJECTS if name not in names]
     if "fleet_questions" in names:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(fleet_questions)")}
-        for name, kind in (
-            ("late_answer_message_id", "INTEGER"),
-            ("late_answered_at", "TEXT"),
-            ("operator_reply_after_desktop_message_id", "INTEGER"),
-            ("operator_reply_after_desktop_at", "TEXT"),
-        ):
+        for name, kind in ADDITIVE_COLUMNS:
             if name not in columns:
                 repairs.insert(0, f"ALTER TABLE fleet_questions ADD COLUMN {name} {kind}")
         # Migrate only hub-created questions. Peer questions keep their live delivery.
-        legacy = "kind='question' AND id IN (SELECT message_id FROM fleet_questions)"
-        if conn.execute(f"SELECT 1 FROM fleet_messages WHERE {legacy} LIMIT 1").fetchone() is not None:
-            repairs.append(f"UPDATE fleet_messages SET kind='operator_question' WHERE {legacy}")
+        if conn.execute(f"SELECT 1 FROM fleet_messages WHERE {LEGACY_FILTER} LIMIT 1").fetchone() is not None:
+            repairs.append(LEGACY_UPDATE)
     trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name='fleet_questions_reply'").fetchone()
     if trigger is not None and _normalized_trigger(trigger[0]) != _normalized_trigger(_TRIGGER):
         repairs.extend(("DROP TRIGGER fleet_questions_reply", _TRIGGER))

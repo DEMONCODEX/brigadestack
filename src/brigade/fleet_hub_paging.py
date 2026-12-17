@@ -155,6 +155,11 @@ class SnapshotWriteRequired(Exception):
     """Restart a paged read under write admission before storing its snapshot."""
 
 
+_LAST_ACCESS_COLUMN = "last_access"
+_LAST_ACCESS_ALTER = "ALTER TABLE fleet_read_snapshots ADD COLUMN last_access REAL NOT NULL DEFAULT 0"
+_LAST_ACCESS_BACKFILL = f"UPDATE fleet_read_snapshots SET last_access=expires_at-{SNAPSHOT_TTL_SECONDS}"
+
+
 def missing_schema(conn: sqlite3.Connection) -> list[str]:
     missing = [
         ddl
@@ -171,13 +176,8 @@ def missing_schema(conn: sqlite3.Connection) -> list[str]:
     if repaired:
         missing.append(f"UPDATE fleet_read_snapshot_rows SET visible={_VISIBLE_SQL}")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(fleet_read_snapshots)")}
-    if columns and "last_access" not in columns:
-        missing.extend(
-            [
-                "ALTER TABLE fleet_read_snapshots ADD COLUMN last_access REAL NOT NULL DEFAULT 0",
-                f"UPDATE fleet_read_snapshots SET last_access=expires_at-{SNAPSHOT_TTL_SECONDS}",
-            ]
-        )
+    if columns and _LAST_ACCESS_COLUMN not in columns:
+        missing.extend([_LAST_ACCESS_ALTER, _LAST_ACCESS_BACKFILL])
     return missing
 
 
