@@ -41,8 +41,7 @@ use crate::custody::{
 };
 use crate::hermetic::{
     ControlFileRecord, ControlSource, CustodyClass, HermeticManifest, MANIFEST_SCHEMA,
-    ManifestFile, ManifestLink, SkippedEntry, is_within, seal_readonly, unseal_writable,
-    validate_repo_path,
+    ManifestFile, ManifestLink, SkippedEntry, is_within, unseal_writable, validate_repo_path,
 };
 use crate::receipt_index::{Receipt, ReceiptIndex};
 use crate::sha256::sha256_hex;
@@ -1114,23 +1113,100 @@ fn verify_source_snapshot(source_dir: &Path) -> Result<(HermeticManifest, Vec<u8
     Ok((manifest, raw_manifest))
 }
 
+fn create_owner_dir_all(path: &Path) -> Result<()> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = path.to_path_buf();
+    while !cur.exists() {
+        missing.push(cur.clone());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+    for dir in missing.into_iter().rev() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn write_snapshot_file(root: &Path, rel: &str, bytes: &[u8], executable: bool) -> Result<()> {
     let dest = root.join(rel);
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        create_owner_dir_all(parent)?;
     }
-    std::fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = if executable { 0o700 } else { 0o600 };
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&dest)
+            .with_context(|| format!("writing {}", dest.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("writing {}", dest.display()))?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("chmod {}", dest.display()))?;
     }
     #[cfg(not(unix))]
     {
         let _ = executable;
+        std::fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+fn seal_owner_readonly(root: &Path) -> Result<()> {
+    let meta =
+        std::fs::symlink_metadata(root).with_context(|| format!("stating {}", root.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for child in std::fs::read_dir(root)
+            .with_context(|| format!("reading {}", root.display()))?
+            .flatten()
+        {
+            seal_owner_readonly(&child.path())?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o500))
+                .with_context(|| format!("sealing {}", root.display()))?;
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = meta.permissions().mode() & 0o111 != 0;
+            let mode = if executable { 0o500 } else { 0o400 };
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("sealing {}", root.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = meta.permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(root, perms)
+                .with_context(|| format!("sealing {}", root.display()))?;
+        }
     }
     Ok(())
 }
@@ -1213,10 +1289,11 @@ fn inject_inner(
     set_manifest: &HeldOutSetManifest,
     blobs: &BTreeMap<String, Vec<u8>>,
 ) -> Result<HeldOutReviewManifest> {
+    ensure_restricted_dir(&opts.review_out)?;
     let review_tree = opts.review_out.join("tree");
     let review_control = opts.review_out.join("control");
-    std::fs::create_dir_all(&review_tree)?;
-    std::fs::create_dir_all(&review_control)?;
+    ensure_restricted_dir(&review_tree)?;
+    ensure_restricted_dir(&review_control)?;
 
     // 1. Copy verified subject tree files & internal symlinks verbatim.
     let src_tree = opts.source_snapshot_dir.join("tree");
@@ -1280,7 +1357,12 @@ fn inject_inner(
     injected_files.sort_by(|a, b| a.held_out_path.cmp(&b.held_out_path));
 
     // 4. Write source manifest verbatim plus deterministic review manifest.
-    std::fs::write(opts.review_out.join("manifest.json"), raw_source_manifest)?;
+    write_snapshot_file(
+        &opts.review_out,
+        "manifest.json",
+        raw_source_manifest,
+        false,
+    )?;
 
     let provenance = HeldOutSetProvenance {
         set_id: set_manifest.set_id.clone(),
@@ -1312,13 +1394,20 @@ fn inject_inner(
     };
     let review_body = serde_json::to_string_pretty(&review_manifest)?;
     let review_manifest_path = opts.review_out.join(REVIEW_MANIFEST_FILE);
-    std::fs::write(&review_manifest_path, review_body)?;
+    write_snapshot_file(
+        &opts.review_out,
+        REVIEW_MANIFEST_FILE,
+        review_body.as_bytes(),
+        false,
+    )?;
 
-    // 5. Seal tree, control, and both manifests read-only.
-    seal_readonly(&review_tree)?;
-    seal_readonly(&review_control)?;
-    seal_readonly(&opts.review_out.join("manifest.json"))?;
-    seal_readonly(&review_manifest_path)?;
+    // 5. Seal tree, control, and both manifests owner-only read-only so
+    // private held-out checks and paths are never readable by other local
+    // accounts (even when review_out is placed under /tmp).
+    seal_owner_readonly(&review_tree)?;
+    seal_owner_readonly(&review_control)?;
+    seal_owner_readonly(&opts.review_out.join("manifest.json"))?;
+    seal_owner_readonly(&review_manifest_path)?;
 
     Ok(review_manifest)
 }
@@ -2215,6 +2304,24 @@ mod tests {
                 .join("control/held-out/tests/test_secret_case.py")
                 .is_file()
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [
+                review1.clone(),
+                review1.join("control/held-out"),
+                review1.join("control/held-out/tests/test_secret_case.py"),
+                review1.join(REVIEW_MANIFEST_FILE),
+            ] {
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode & 0o077,
+                    0,
+                    "review snapshot entry {} must not grant group/other access (got {mode:o})",
+                    p.display()
+                );
+            }
+        }
         // Source snapshot untouched and has no held-out files.
         assert_eq!(
             std::fs::read(snap.join("manifest.json")).unwrap(),
