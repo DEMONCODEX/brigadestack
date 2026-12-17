@@ -320,6 +320,66 @@ fn lazy_ensure_refuses_newer_schema_and_leaves_legacy_untouched() {
 }
 
 #[test]
+fn shared_writer_ensure_command_creates_validates_and_refuses_corrupt_family() {
+    use brigade_hub::writer;
+    use std::sync::Arc;
+
+    let dir = temp_dir("writer-command");
+    let path = dir.join("hub.db");
+    fresh(&path);
+    let writer = writer::Writer::start(
+        writer::Config::new(path.clone()),
+        Arc::new(writer::Arbiter::default()),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ensure = || {
+        let writer = writer.clone();
+        runtime.block_on(async {
+            let budget = writer::Budget {
+                events: 0,
+                bytes: 64 * 1024,
+                durable: true,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            };
+            let rx = writer
+                .submit(
+                    lazy::EnsureCommand {
+                        family: "fleet_mcp_reports",
+                    },
+                    budget,
+                )
+                .await
+                .unwrap();
+            rx.await.unwrap()
+        })
+    };
+    assert!(ensure().is_ok());
+    assert!(object_exists(&path, "table", "fleet_mcp_reports"));
+    assert!(ensure().is_ok(), "repeated ensure must be idempotent");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE fleet_mcp_reports; CREATE TABLE fleet_mcp_reports (bad TEXT)",
+        )
+        .unwrap();
+    }
+    let before = {
+        let conn = Connection::open(&path).unwrap();
+        schema::snapshot(&conn).unwrap()
+    };
+    let error = ensure().unwrap_err();
+    assert_eq!(error.status, 503);
+    assert_eq!(error.reason, "schema-changed");
+    let after = {
+        let conn = Connection::open(&path).unwrap();
+        schema::snapshot(&conn).unwrap()
+    };
+    assert_eq!(before, after, "failed ensure left partial schema");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn lazy_ensure_audit_records_writes_locks_and_route() {
     let dir = temp_dir("audit");
     let _ = std::fs::remove_dir_all(&dir);

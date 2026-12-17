@@ -40,6 +40,15 @@ _SCHEMA_STATEMENTS = (
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the optional edge table in the caller's write transaction."""
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(
+        conn,
+        "work_edges",
+        tables=("work_edges",),
+        indexes=("work_edges_target",),
+    ):
+        return
     for statement in _SCHEMA_STATEMENTS:
         conn.execute(statement)
 

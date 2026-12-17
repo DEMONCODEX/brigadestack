@@ -52,6 +52,15 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     A table created before node memory reporting (#2710) lacks ``memory_used``; it is added in place
     here, on the first report, so the pre-memory shape stays a reviewed variant in required.json.
     """
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(
+        conn,
+        "fleet_t3_observations",
+        tables=("fleet_t3_observations",),
+        columns=(("fleet_t3_observations", "memory_used"),),
+    ):
+        return
     conn.execute(_SCHEMA)
     if "memory_used" not in {row[1] for row in conn.execute("PRAGMA table_info(fleet_t3_observations)")}:
         conn.execute("ALTER TABLE fleet_t3_observations ADD COLUMN memory_used REAL")

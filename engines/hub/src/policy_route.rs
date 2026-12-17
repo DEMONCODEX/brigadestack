@@ -70,29 +70,6 @@ fn outcome_response(outcome: Outcome) -> Option<Response<Body>> {
     }
 }
 
-struct EnsureLazyFamily {
-    family: &'static str,
-}
-
-impl writer::Command for EnsureLazyFamily {
-    fn apply(&self, tx: &dyn writer::WriteTx) -> Result<serde_json::Value, writer::ApplyError> {
-        if brigade_hub::schema::newer_than_supported(tx)? {
-            return Err(writer::ApplyError::Rejected(writer::Failure {
-                status: 503,
-                reason: "schema-changed",
-            }));
-        }
-        match brigade_hub::schema::lazy::ensure(tx, self.family) {
-            Ok(_) => Ok(serde_json::json!({"ok": true})),
-            Err(brigade_hub::schema::lazy::EnsureError::Sqlite(error)) => Err(error.into()),
-            Err(_) => Err(writer::ApplyError::Rejected(writer::Failure {
-                status: 503,
-                reason: "schema-changed",
-            })),
-        }
-    }
-}
-
 fn writer_failure(error: writer::Failure) -> Response<Body> {
     Reply::new(
         error.status,
@@ -174,7 +151,7 @@ impl Policy {
                 };
                 let outcome = match writer
                     .submit(
-                        EnsureLazyFamily {
+                        brigade_hub::schema::lazy::EnsureCommand {
                             family: "fleet_model_inventory",
                         },
                         budget,

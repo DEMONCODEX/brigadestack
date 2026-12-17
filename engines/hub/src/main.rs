@@ -403,6 +403,111 @@ impl Drop for Slot {
     }
 }
 type HttpClient = Client<HttpConnector, Body>;
+
+/// Managed-mode lazy schema pre-ensure for proxied requests. It shares the
+/// process's hub writer when one already exists (any native family or memory),
+/// and lazily starts one only when an all-proxy front actually needs to create
+/// an optional family, so a pure proxy with no lazy traffic keeps its
+/// no-writer metrics.
+#[derive(Clone)]
+struct SchemaFront {
+    path: std::path::PathBuf,
+    arbiter: Arc<brigade_hub::writer::Arbiter>,
+    writer: Arc<std::sync::Mutex<Option<brigade_hub::writer::Writer>>>,
+    telemetry: Arc<brigade_hub::telemetry::Telemetry>,
+    maintenance: Option<Arc<brigade_hub::maintenance::Maintenance>>,
+}
+
+impl SchemaFront {
+    async fn writer(&self) -> Result<brigade_hub::writer::Writer, brigade_hub::writer::Failure> {
+        if let Some(writer) = self.writer.lock().unwrap().clone() {
+            return Ok(writer);
+        }
+        let path = self.path.clone();
+        let arbiter = self.arbiter.clone();
+        let slot = self.writer.clone();
+        let telemetry = self.telemetry.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = slot.lock().map_err(|_| brigade_hub::writer::Failure {
+                status: 503,
+                reason: "schema-changed",
+            })?;
+            if let Some(writer) = guard.as_ref() {
+                return Ok(writer.clone());
+            }
+            let writer =
+                brigade_hub::writer::Writer::start(brigade_hub::writer::Config::new(path), arbiter)
+                    .map_err(|_| brigade_hub::writer::Failure {
+                        status: 503,
+                        reason: "schema-changed",
+                    })?;
+            telemetry.attach_writer(writer.stats());
+            *guard = Some(writer.clone());
+            Ok(writer)
+        })
+        .await
+        .map_err(|_| brigade_hub::writer::Failure {
+            status: 503,
+            reason: "writer-stopped",
+        })?
+    }
+
+    async fn ensure(
+        &self,
+        family: &'static str,
+        stage: Option<&brigade_hub::telemetry::StageSlot>,
+    ) -> Result<(), brigade_hub::writer::Failure> {
+        let writer = self.writer().await?;
+        if let Some(slot) = stage {
+            slot.set(brigade_hub::telemetry::Stage::Writer);
+        }
+        let budget = brigade_hub::writer::Budget {
+            events: 0,
+            bytes: 64 * 1024,
+            durable: true,
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+        };
+        let result = match writer
+            .submit(brigade_hub::schema::lazy::EnsureCommand { family }, budget)
+            .await
+        {
+            Ok(rx) => rx.await.unwrap_or(Err(brigade_hub::writer::Failure {
+                status: 503,
+                reason: "writer-stopped",
+            })),
+            Err(error) => Err(error),
+        };
+        let outcome = result?;
+        let changed = outcome
+            .get("changed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if changed {
+            if let Some(maintenance) = &self.maintenance {
+                maintenance
+                    .refresh_schema()
+                    .await
+                    .map_err(|_| brigade_hub::writer::Failure {
+                        status: 503,
+                        reason: "schema-changed",
+                    })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn writer_failure(error: brigade_hub::writer::Failure) -> Response<Body> {
+    registration::Reply::new(
+        error.status,
+        &[
+            ("error", registration::quote("hub busy")),
+            ("reason", registration::quote(error.reason)),
+        ],
+    )
+    .response()
+}
+
 #[derive(Clone)]
 struct App {
     modes: brigade_hub::modes::Modes,
@@ -424,6 +529,9 @@ struct App {
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
     memory: Option<memory_route::MemoryRoute>,
+    /// Managed-front lazy-family pre-ensure for proxied requests. None for
+    /// standalone/external-upstream fronts, where Python still owns schema.
+    schema_front: Option<SchemaFront>,
     trust_identity: bool,
     trust_proto: bool,
     storage: Option<Arc<brigade_hub::maintenance::Maintenance>>,
@@ -452,6 +560,7 @@ impl App {
             heartbeat: None,
             messages: None,
             memory: None,
+            schema_front: None,
             trust_identity,
             trust_proto,
             storage: None,
@@ -1006,6 +1115,10 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     };
     let headers_only = credential.lane != admission::Lane::Credential && length > 256 * 1024;
     let (parts, body) = req.into_parts();
+    let stage_slot = parts
+        .extensions
+        .get::<brigade_hub::telemetry::StageSlot>()
+        .cloned();
     // Each native route authenticates its own token again on the lookup pool.
     // A request that stalls in one of those reads stalled in the lookup, not in
     // the handler it was about to reach.
@@ -1197,6 +1310,7 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         }
     }
     let bodyless = body.is_empty();
+    let request_body = body.clone();
     let outgoing = if headers_only {
         Body::from_stream(futures_util::stream::pending::<
             Result<axum::body::Bytes, std::io::Error>,
@@ -1223,6 +1337,8 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     strip_hop(req.headers_mut());
     req.headers_mut().remove("x-brigade-client-address");
     req.headers_mut().remove("x-brigade-upstream-key");
+    req.headers_mut()
+        .remove(brigade_hub::schema::proxy::ENSURED_HEADER);
     if !app.upstream_key.is_empty() {
         let peer = req
             .extensions()
@@ -1262,83 +1378,147 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     // processing fits this deadline. The body is already buffered, so the
     // deadline covers only Python's handling.
 
-    let retry = req.method() == "GET" && bodyless;
-    let retry_head = (
-        req.method().clone(),
-        req.uri().clone(),
-        req.headers().clone(),
-    );
+    let request_method = req.method().clone();
+    let request_uri = req.uri().clone();
+    let request_headers = req.headers().clone();
     let total_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     mark(Stage::Upstream);
-    let mut result = tokio::time::timeout(header_timeout, app.client.request(req)).await;
-    if retry && matches!(&result, Ok(Err(e)) if e.is_connect()) {
-        let mut request = Request::builder()
-            .method(retry_head.0)
-            .uri(retry_head.1)
-            .body(Body::empty())
-            .unwrap();
-        *request.headers_mut() = retry_head.2;
-        result = tokio::time::timeout(header_timeout, app.client.request(request)).await;
-    }
-    match result {
-        Ok(Ok(response)) => {
-            drop(budget);
-            let response = response::prepare(
-                response,
-                browser,
-                app.buffers.clone(),
-                app.buffer_fallbacks.clone(),
-                total_deadline,
-            )
-            .await;
-            let (mut parts, body) = response.into_parts();
-            if headers_only {
-                parts.headers.insert("connection", "close".parse().unwrap());
+    let mut request = req;
+    let mut retry_head = request_method == axum::http::Method::GET && bodyless;
+    let mut ensured: Vec<&'static str> = Vec::new();
+    let mut schema_retries = 0u8;
+    let response = loop {
+        let mut result = tokio::time::timeout(header_timeout, app.client.request(request)).await;
+        if retry_head && matches!(&result, Ok(Err(e)) if e.is_connect()) {
+            retry_head = false;
+            let mut head = Request::builder()
+                .method(request_method.clone())
+                .uri(request_uri.clone())
+                .body(Body::empty())
+                .unwrap();
+            *head.headers_mut() = request_headers.clone();
+            if !ensured.is_empty() {
+                if let Ok(value) = axum::http::HeaderValue::from_str(&ensured.join(",")) {
+                    head.headers_mut()
+                        .insert(brigade_hub::schema::proxy::ENSURED_HEADER, value);
+                }
             }
-            let body = body.into_data_stream();
-            // Once headers have been sent, a body failure terminates the stream.
-            // HTTP cannot replace an already sent status with a 504.
-            let stream = futures_util::stream::unfold(
-                (body, credential, inflight, false),
-                move |(mut stream, slot, inflight, done)| async move {
-                    if done {
-                        return None;
-                    }
-                    let deadline =
-                        total_deadline.min(tokio::time::Instant::now() + Duration::from_secs(30));
-                    match tokio::time::timeout_at(deadline, stream.next()).await {
-                        Ok(Some(item)) => Some((
-                            item.map_err(std::io::Error::other),
-                            (stream, slot, inflight, false),
-                        )),
-                        Ok(None) => None,
-                        Err(_) => Some((
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "upstream body timeout",
-                            )),
-                            (stream, slot, inflight, true),
-                        )),
-                    }
-                },
-            );
-            Response::from_parts(parts, Body::from_stream(stream))
+            result = tokio::time::timeout(header_timeout, app.client.request(head)).await;
         }
-        Err(_) => upstream_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "upstream-header-timeout",
-            browser,
-        ),
-        Ok(Err(e)) => upstream_error(
-            StatusCode::BAD_GATEWAY,
-            if e.is_connect() {
-                "upstream-down"
-            } else {
-                "upstream-outcome-unknown"
-            },
-            browser,
-        ),
+        match result {
+            Ok(Ok(mut response)) => {
+                let required = response
+                    .headers()
+                    .get(brigade_hub::schema::proxy::REQUIRED_HEADER)
+                    .cloned();
+                if let Some(value) = required {
+                    drop(response);
+                    let family = value
+                        .to_str()
+                        .ok()
+                        .and_then(brigade_hub::schema::proxy::parse_required_header);
+                    let Some(family) = family else {
+                        return upstream_error(StatusCode::BAD_GATEWAY, "schema-handoff", browser);
+                    };
+                    if headers_only
+                        || ensured.contains(&family)
+                        || schema_retries >= 4
+                        || app.schema_front.is_none()
+                    {
+                        return upstream_error(StatusCode::BAD_GATEWAY, "schema-handoff", browser);
+                    }
+                    let schema = app.schema_front.clone().unwrap();
+                    if let Err(error) = schema.ensure(family, stage_slot.as_ref()).await {
+                        return writer_failure(error);
+                    }
+                    ensured.push(family);
+                    schema_retries += 1;
+                    let body = if headers_only {
+                        Body::from_stream(futures_util::stream::pending::<
+                            Result<axum::body::Bytes, std::io::Error>,
+                        >())
+                    } else {
+                        Body::from(request_body.clone())
+                    };
+                    let mut next = Request::builder()
+                        .method(request_method.clone())
+                        .uri(request_uri.clone())
+                        .body(body)
+                        .unwrap();
+                    *next.headers_mut() = request_headers.clone();
+                    if let Ok(value) = axum::http::HeaderValue::from_str(&ensured.join(",")) {
+                        next.headers_mut()
+                            .insert(brigade_hub::schema::proxy::ENSURED_HEADER, value);
+                    }
+                    request = next;
+                    continue;
+                }
+                response
+                    .headers_mut()
+                    .remove(brigade_hub::schema::proxy::REQUIRED_HEADER);
+                break response;
+            }
+            Err(_) => {
+                return upstream_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream-header-timeout",
+                    browser,
+                );
+            }
+            Ok(Err(e)) => {
+                return upstream_error(
+                    StatusCode::BAD_GATEWAY,
+                    if e.is_connect() {
+                        "upstream-down"
+                    } else {
+                        "upstream-outcome-unknown"
+                    },
+                    browser,
+                );
+            }
+        }
+    };
+    drop(budget);
+    let response = response::prepare(
+        response,
+        browser,
+        app.buffers.clone(),
+        app.buffer_fallbacks.clone(),
+        total_deadline,
+    )
+    .await;
+    let (mut parts, body) = response.into_parts();
+    if headers_only {
+        parts.headers.insert("connection", "close".parse().unwrap());
     }
+    let body = body.into_data_stream();
+    // Once headers have been sent, a body failure terminates the stream.
+    // HTTP cannot replace an already sent status with a 504.
+    let stream = futures_util::stream::unfold(
+        (body, credential, inflight, false),
+        move |(mut stream, slot, inflight, done)| async move {
+            if done {
+                return None;
+            }
+            let deadline =
+                total_deadline.min(tokio::time::Instant::now() + Duration::from_secs(30));
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(item)) => Some((
+                    item.map_err(std::io::Error::other),
+                    (stream, slot, inflight, false),
+                )),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream body timeout",
+                    )),
+                    (stream, slot, inflight, true),
+                )),
+            }
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 fn upstream_error(status: StatusCode, reason: &str, browser: bool) -> Response<Body> {
     if browser {
@@ -1850,6 +2030,17 @@ async fn start_and_serve(
         start()
             .inspect_err(|_| eprintln!("WARN memory read_stats unavailable: no hub writer"))
             .ok()
+    } else {
+        None
+    };
+    state.schema_front = if config.upstream.is_none() {
+        Some(SchemaFront {
+            path: path.clone(),
+            arbiter: arbiter.clone(),
+            writer: Arc::new(Mutex::new(writer.clone())),
+            telemetry: state.telemetry.clone(),
+            maintenance: state.storage.clone(),
+        })
     } else {
         None
     };

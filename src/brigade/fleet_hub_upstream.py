@@ -23,6 +23,9 @@ def configure_connection(conn: sqlite3.Connection) -> None:
 
 def authorize(handler: object) -> bool:
     """Check the key before method dispatch, including unsupported methods."""
+    from . import fleet_hub_schema_handoff as handoff
+
+    handoff.set_request_ensured(())
     expected = key()
     if not expected:
         return True
@@ -31,6 +34,8 @@ def authorize(handler: object) -> bool:
     if len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode(), expected.encode()):
         handler.send_error(403, "upstream key required")  # type: ignore[attr-defined]
         return False
+    if handoff.rust_owns_schema():
+        handoff.set_request_ensured(handoff.parse_ensured_header(headers.get_all("X-Brigade-Schema-Ensured", [])))
     addresses = headers.get_all("X-Brigade-Client-Address", [])
     try:
         address = str(ipaddress.ip_address(addresses[0])) if len(addresses) == 1 else None

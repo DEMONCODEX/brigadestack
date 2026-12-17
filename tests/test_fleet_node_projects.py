@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -56,13 +57,23 @@ def _tables(conn) -> set[str]:
 
 
 def _snapshots(conn):
-    return conn.execute("SELECT node_id, environment_id FROM fleet_node_project_snapshots").fetchall()
+    try:
+        return conn.execute("SELECT node_id, environment_id FROM fleet_node_project_snapshots").fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return []
 
 
 def _stored(conn):
-    return conn.execute(
-        "SELECT node_id, environment_id, project_id, repo_key, bound FROM fleet_node_projects ORDER BY project_id"
-    ).fetchall()
+    try:
+        return conn.execute(
+            "SELECT node_id, environment_id, project_id, repo_key, bound FROM fleet_node_projects ORDER BY project_id"
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return []
 
 
 def test_observe_stores_normalized_rows_and_reads_them_back(conn):
