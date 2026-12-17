@@ -101,8 +101,7 @@ def default_cloud_config() -> CloudConfig:
             "codex": CloudProviderConfig(limit=2),
             "claude": CloudProviderConfig(limit=0, enabled=False),
             "devin": CloudProviderConfig(limit=2),
-            # Grok Bot is tracked but has no hosted-subscription admission cost.
-            "grok-bot": CloudProviderConfig(limit=64, hosted=False),
+            "grok-bot": CloudProviderConfig(limit=64, hosted=False),  # Tracked; no hosted-subscription admission cost.
         },
     )
 
