@@ -1907,6 +1907,10 @@ pub fn record_held_out_result(
         payload_json: serde_json::to_string(&fact)?,
     };
 
+    if opts.store_in_index && opts.index.get(&record_id)?.is_some() {
+        bail!("receipt id {record_id:?} already exists in receipt index; use a distinct record_id");
+    }
+
     // Sign first so any custody/key/revocation error refuses before writing
     // any withheld detail file to disk.
     let signed_receipt = sign_receipt(
