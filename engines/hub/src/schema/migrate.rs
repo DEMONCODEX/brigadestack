@@ -253,7 +253,7 @@ pub(crate) fn migrate_legacy(conn: &Connection, clock: Option<&str>) -> Result<(
 
     // 6. model_policy v8 PK recreation + schema + core lease indexes
     let mp_pk = table_pk_columns(conn, "model_policy")?;
-    if !mp_pk.is_empty() && !(mp_pk.len() == 1 && mp_pk.contains("seat")) {
+    if !mp_pk.is_empty() && (mp_pk.len() != 1 || !mp_pk.contains("seat")) {
         conn.execute_batch(
             "CREATE TABLE _model_policy_new (\
                 seat TEXT NOT NULL PRIMARY KEY,\
