@@ -1854,8 +1854,8 @@ pub fn record_held_out_result(
     let set_digest = validate_hex_sha256(&input.set_digest, "set_digest")?;
 
     // If the named set is sealed in this store, verify the recorded
-    // set_digest matches the sealed set so a mismatched digest cannot be
-    // attested against a known set.
+    // set_digest and set_owner match the sealed set so mismatched metadata
+    // cannot be attested against a known set.
     if set_dir(opts.store_dir, &set_id, &set_version).exists() {
         let (sealed, _) =
             load_held_out_set(opts.store_dir, opts.worktree_root, &set_id, &set_version)?;
@@ -1863,6 +1863,12 @@ pub fn record_held_out_result(
             bail!(
                 "recorded set_digest {set_digest} does not match sealed set {set_id}@{set_version} digest {}",
                 sealed.set_digest
+            );
+        }
+        if sealed.owner != set_owner {
+            bail!(
+                "recorded set_owner {set_owner:?} does not match sealed set {set_id}@{set_version} owner {:?}",
+                sealed.owner
             );
         }
     }
