@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod lazy;
 pub mod ownership;
+pub mod proxy;
 pub(crate) mod repair;
 // Python owns pre-v51 DDL during rollback. This module validates structure and
 // Rust owns fresh, additive repair, and lazy-family creation on native paths.
@@ -176,6 +177,39 @@ fn rows_tx<R: crate::writer::ReadTx + ?Sized>(tx: &R, sql: &str) -> rusqlite::Re
         .collect()
 }
 
+fn table_snapshot_rows<F>(rows: &mut F, name: &str, sql: &str) -> rusqlite::Result<Value>
+where
+    F: FnMut(&str) -> rusqlite::Result<Vec<Value>>,
+{
+    let mut columns: Vec<Value> = rows(&format!("PRAGMA table_xinfo({})", quoted(name)))?
+        .into_iter()
+        .map(|r| Value::Array(r.as_array().unwrap()[1..].to_vec()))
+        .collect();
+    columns.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    let mut indexes = serde_json::Map::new();
+    for index in rows(&format!("PRAGMA index_list({})", quoted(name)))? {
+        let n = index[1].as_str().unwrap();
+        let ddl: Option<String> = {
+            let stmt_rows = rows(&format!(
+                "SELECT sql FROM sqlite_schema WHERE name='{}'",
+                n.replace('\'', "''")
+            ))?;
+            stmt_rows
+                .first()
+                .and_then(|r| r.as_array())
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        indexes.insert(n.into(), json!({"unique":index[2], "origin":index[3], "partial":index[4],
+            "columns": rows(&format!("PRAGMA index_xinfo({})", quoted(n)))?.into_iter().map(|r| { let a=r.as_array().unwrap(); let mut v=vec![a[0].clone()]; v.extend_from_slice(&a[2..]); Value::Array(v) }).collect::<Vec<_>>(), "sql":normalize(&ddl.unwrap_or_default())}));
+    }
+    Ok(json!({"columns":columns, "indexes":indexes,
+        "foreign_keys":rows(&format!("PRAGMA foreign_key_list({})", quoted(name)))?,
+        "checks":checks(sql), "autoincrement":sql.to_uppercase().contains("AUTOINCREMENT"),
+        "sql":normalize(sql), "column_order":rows(&format!("PRAGMA table_xinfo({})", quoted(name)))?.into_iter().map(|r| r[1].clone()).collect::<Vec<_>>()}))
+}
+
 fn snapshot_rows<F>(mut rows: F) -> rusqlite::Result<Value>
 where
     F: FnMut(&str) -> rusqlite::Result<Vec<Value>>,
@@ -193,34 +227,7 @@ where
                 triggers.insert(name.into(), json!(normalize(sql)));
             }
             "table" => {
-                let mut columns: Vec<Value> =
-                    rows(&format!("PRAGMA table_xinfo({})", quoted(name)))?
-                        .into_iter()
-                        .map(|r| Value::Array(r.as_array().unwrap()[1..].to_vec()))
-                        .collect();
-                columns.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
-                let mut indexes = serde_json::Map::new();
-                for index in rows(&format!("PRAGMA index_list({})", quoted(name)))? {
-                    let n = index[1].as_str().unwrap();
-                    let ddl: Option<String> = {
-                        let stmt_rows = rows(&format!(
-                            "SELECT sql FROM sqlite_schema WHERE name='{}'",
-                            n.replace('\'', "''")
-                        ))?;
-                        stmt_rows
-                            .first()
-                            .and_then(|r| r.as_array())
-                            .and_then(|r| r.first())
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    };
-                    indexes.insert(n.into(), json!({"unique":index[2], "origin":index[3], "partial":index[4],
-                        "columns": rows(&format!("PRAGMA index_xinfo({})", quoted(n)))?.into_iter().map(|r| { let a=r.as_array().unwrap(); let mut v=vec![a[0].clone()]; v.extend_from_slice(&a[2..]); Value::Array(v) }).collect::<Vec<_>>(), "sql":normalize(&ddl.unwrap_or_default())}));
-                }
-                tables.insert(name.into(), json!({"columns":columns, "indexes":indexes,
-                    "foreign_keys":rows(&format!("PRAGMA foreign_key_list({})", quoted(name)))?,
-                    "checks":checks(sql), "autoincrement":sql.to_uppercase().contains("AUTOINCREMENT"),
-                    "sql":normalize(sql), "column_order":rows(&format!("PRAGMA table_xinfo({})", quoted(name)))?.into_iter().map(|r| r[1].clone()).collect::<Vec<_>>()}));
+                tables.insert(name.into(), table_snapshot_rows(&mut rows, name, sql)?);
             }
             _ => {}
         }
@@ -239,8 +246,46 @@ pub fn snapshot(c: &Connection) -> rusqlite::Result<Value> {
     snapshot_rows(|sql| rows(c, sql))
 }
 
-pub(crate) fn snapshot_tx<R: crate::writer::ReadTx + ?Sized>(tx: &R) -> rusqlite::Result<Value> {
-    snapshot_rows(|sql| rows_tx(tx, sql))
+/// Exact snapshots of just the named lazy-family tables and triggers. Used by
+/// the shared-writer EnsureCommand so a present family is still validated
+/// without snapshotting the entire hub schema on every request.
+pub(crate) fn family_snapshot_tx<R: crate::writer::ReadTx + ?Sized>(
+    tx: &R,
+    tables: &[String],
+    triggers: &[String],
+) -> rusqlite::Result<Value> {
+    let mut rows = |sql: &str| rows_tx(tx, sql);
+    let mut found_tables = serde_json::Map::new();
+    for name in tables {
+        let escaped = name.replace('\'', "''");
+        let object = rows(&format!(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='{escaped}'"
+        ))?;
+        if let Some(sql) = object
+            .first()
+            .and_then(|r| r.as_array())
+            .and_then(|r| r.first())
+            .and_then(Value::as_str)
+        {
+            found_tables.insert(name.clone(), table_snapshot_rows(&mut rows, name, sql)?);
+        }
+    }
+    let mut found_triggers = serde_json::Map::new();
+    for name in triggers {
+        let escaped = name.replace('\'', "''");
+        let object = rows(&format!(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='{escaped}'"
+        ))?;
+        if let Some(sql) = object
+            .first()
+            .and_then(|r| r.as_array())
+            .and_then(|r| r.first())
+            .and_then(Value::as_str)
+        {
+            found_triggers.insert(name.clone(), json!(normalize(sql)));
+        }
+    }
+    Ok(json!({"user_version": 0, "tables": found_tables, "triggers": found_triggers}))
 }
 pub fn check(c: &Connection) -> Result<(), String> {
     let _snapshot = if c.is_autocommit() {

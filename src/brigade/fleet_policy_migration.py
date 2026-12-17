@@ -69,6 +69,17 @@ _GUARD_TABLES = (
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the additive activation marker and write-guard triggers. No commit."""
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(
+        conn,
+        "fleet_policy_migration",
+        tables=("fleet_policy_migration",),
+        triggers=tuple(
+            f"fleet_policy_guard_{table}_{event.lower()}" for table, events in _GUARD_TABLES for event in events
+        ),
+    ):
+        return
     conn.execute(_TABLE_SCHEMA)
     for table, events in _GUARD_TABLES:
         for event in events:

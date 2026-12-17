@@ -243,6 +243,19 @@ _SCHEMA_STATEMENTS = (
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create additive tables and indexes without committing outer transactions."""
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(
+        conn,
+        "fleet_model_inventory",
+        tables=(
+            "fleet_model_inventory_observations",
+            "fleet_model_inventory_projections",
+            "fleet_model_inventory_aliases",
+        ),
+        indexes=("idx_fmi_obs_coverage",),
+    ):
+        return
     for statement in _SCHEMA_STATEMENTS:
         conn.execute(statement)
 

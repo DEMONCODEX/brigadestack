@@ -1,8 +1,10 @@
 """Managed-front lazy DDL must preserve readiness, node writes and restart."""
 
+import json
 import sys
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 import runpy
 import tempfile
 import time
@@ -10,13 +12,88 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "registry/skills/verify-brigade"))
 import hub_contract as hc  # noqa: E402 - repository-local import after path bootstrap
 
 BINARY = ROOT / "engines/hub/target/debug/brigade-hub"
 
 
-from brigade import fleet_hub
+from brigade import fleet_hub, fleet_policy
+
+
+LAZY_TABLES = (
+    "work_edges",
+    "fleet_mcp_reports",
+    "fleet_model_inventory_observations",
+    "fleet_model_inventory_projections",
+    "fleet_model_inventory_aliases",
+    "fleet_skill_reports",
+    "fleet_skill_review_drafts",
+    "fleet_skill_review_events",
+    "fleet_project_boards",
+    "fleet_node_projects",
+    "fleet_node_project_snapshots",
+    "fleet_t3_observations",
+    "fleet_policy_migration",
+)
+LAZY_TRIGGERS = tuple(
+    f"fleet_policy_guard_{table}_{event.lower()}"
+    for table, events in (
+        ("model_policy", ("INSERT", "UPDATE", "DELETE")),
+        ("model_consumer_defaults", ("INSERT", "UPDATE", "DELETE")),
+        ("model_roster_meta", ("INSERT", "UPDATE", "DELETE")),
+        ("run_preference", ("INSERT", "UPDATE", "DELETE")),
+    )
+    for event in events
+)
+FAMILY_OBJECTS = {
+    "work_edges": {("table", "work_edges"), ("index", "work_edges_target")},
+    "fleet_mcp_reports": {("table", "fleet_mcp_reports")},
+    "fleet_model_inventory": {
+        ("table", "fleet_model_inventory_observations"),
+        ("table", "fleet_model_inventory_projections"),
+        ("table", "fleet_model_inventory_aliases"),
+        ("index", "idx_fmi_obs_coverage"),
+    },
+    "fleet_skills_review": {
+        ("table", "fleet_skill_reports"),
+        ("table", "fleet_skill_review_drafts"),
+        ("table", "fleet_skill_review_events"),
+    },
+    "fleet_project_boards": {("table", "fleet_project_boards")},
+    "fleet_node_projects": {
+        ("table", "fleet_node_projects"),
+        ("table", "fleet_node_project_snapshots"),
+        ("index", "fleet_node_projects_repo"),
+    },
+    "fleet_t3_observations": {("table", "fleet_t3_observations")},
+    "fleet_policy_migration": {("table", "fleet_policy_migration"), *(("trigger", t) for t in LAZY_TRIGGERS)},
+}
+
+
+def schema_objects(db):
+    with closing(sqlite3.connect(db, timeout=10)) as conn:
+        return {
+            (str(kind), str(name))
+            for kind, name in conn.execute("SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
+        }
+
+
+def schema_cookie(db):
+    with closing(sqlite3.connect(db, timeout=10)) as conn:
+        return (conn.execute("PRAGMA schema_version").fetchone()[0], conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def insert_work_item(conn, work_id):
+    conn.execute(
+        "INSERT INTO work_items (work_id, title, description, kind, scope, status, priority, burn_eligible, "
+        "burn_rank, token_appetite, execution_mode, acceptance_json, blocker, review_after, spend_by, ready_at, "
+        "attempt_count, version, created_at, updated_at, archived_at) "
+        "VALUES (?, ?, 'desc', 'repo', NULL, 'captured', 'normal', 0, 1000, 'medium', 'agent', '[]', NULL, NULL, "
+        "NULL, NULL, 0, 1, ?, ?, NULL)",
+        (work_id, work_id, "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+    )
 
 
 class LazySchema(unittest.TestCase):
@@ -99,6 +176,299 @@ class LazySchema(unittest.TestCase):
                     self.assertEqual(hc.request(hub.url, "GET", "/ready").status, 200)
                 finally:
                     hc.stop_hub(hub)
+
+    def test_managed_front_owns_proxied_first_use_families(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            blog = work / "audit.jsonl"
+            hub = hc.launch_hub(
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=work,
+                startup_timeout=30,
+                env_overrides={
+                    "BRIGADE_WORKLORE_ENABLED": "1",
+                    "HUB_AUDIT_FILE": str(blog),
+                },
+            )
+            try:
+                db = work / "hub.db"
+                self.assertEqual(schema_objects(db) & FAMILY_OBJECTS["fleet_mcp_reports"], set())
+                for name in LAZY_TABLES:
+                    self.assertNotIn(("table", name), schema_objects(db), name)
+                for trigger in LAZY_TRIGGERS:
+                    self.assertNotIn(("trigger", trigger), schema_objects(db), trigger)
+                self.assertEqual(hc.request(hub.url, "GET", "/ready").status, 200)
+
+                added = hc.request(
+                    hub.url,
+                    "POST",
+                    "/nodes",
+                    token=hub.admin_token,
+                    body={"action": "add", "node_id": "schema-probe"},
+                )
+                self.assertEqual(added.status, 200, added.body)
+                node_token = added.json["token"]
+                doc = fleet_policy.empty_document()
+                doc["machines"] = {"worker-a": {"os": "linux", "node_id": "schema-probe", "concurrency": 1}}
+                saved = hc.request(
+                    hub.url,
+                    "POST",
+                    "/policy",
+                    token=hub.admin_token,
+                    body={
+                        "action": "save",
+                        "expected_version": 1,
+                        "reason": "schema probe fixture",
+                        "document": doc,
+                    },
+                )
+                self.assertEqual(saved.status, 200, saved.body)
+                self.assertTrue(schema_objects(db).isdisjoint(FAMILY_OBJECTS["fleet_mcp_reports"]))
+
+                def first_use(family, request):
+                    objects = schema_objects(db)
+                    self.assertTrue(objects.isdisjoint(FAMILY_OBJECTS[family]), f"{family} existed before first use")
+                    response = request()
+                    self.assertIn(response.status, (200, 201), response.body)
+                    self.assertLessEqual(FAMILY_OBJECTS[family], schema_objects(db), family)
+                    cookie = schema_cookie(db)
+                    repeat = request()
+                    self.assertIn(repeat.status, (200, 201), repeat.body)
+                    self.assertEqual(
+                        schema_cookie(db), cookie, f"{family} repeated ensure changed schema"
+                    )
+
+                # 1. MCP report (POST /mcp/report) and the audit trail of the Rust writer.
+                log_before = blog.read_text(encoding="utf-8").splitlines() if blog.exists() else []
+                mcp_body = {
+                    "schema_version": 1,
+                    "brigade_version": "0.0.0",
+                    "observed_at": "2026-01-01T00:00:00+00:00",
+                    "catalog_present": False,
+                    "servers": [],
+                    "harnesses": [],
+                }
+                first_use(
+                    "fleet_mcp_reports",
+                    lambda: hc.request(hub.url, "POST", "/mcp/report", token=node_token, body=mcp_body),
+                )
+                log_after = blog.read_text(encoding="utf-8").splitlines() if blog.exists() else []
+                new_records = [json.loads(line) for line in log_after[len(log_before) :]]
+                self.assertTrue(
+                    any(record["kind"] == "begin" for record in new_records),
+                    f"lazy ensure left no audited write lock: {new_records}",
+                )
+                self.assertTrue(
+                    any(record["kind"] == "write" for record in new_records),
+                    f"lazy ensure left no audited write: {new_records}",
+                )
+
+                # 2. Skills review page.
+                first_use(
+                    "fleet_skills_review",
+                    lambda: hc.request(hub.url, "GET", "/deck/skills", token=hub.admin_token),
+                )
+
+                # 3. Project board snapshot intake.
+                from tests.fixtures import fleet_project_board as board_fixture
+
+                first_use(
+                    "fleet_project_boards",
+                    lambda: hc.request(
+                        hub.url,
+                        "POST",
+                        "/projects/board",
+                        token=node_token,
+                        body=board_fixture.snapshot(),
+                    ),
+                )
+
+                # 4. Model inventory through the policy page (policy stays proxied).
+                first_use(
+                    "fleet_model_inventory",
+                    lambda: hc.request(hub.url, "GET", "/deck/policy", token=hub.admin_token),
+                )
+
+                # 5. Node projects and T3 observations through /policy node actions.
+                observed_at = datetime.now(timezone.utc).isoformat()
+                first_use(
+                    "fleet_node_projects",
+                    lambda: hc.request(
+                        hub.url,
+                        "POST",
+                        "/policy",
+                        token=node_token,
+                        body={
+                            "action": "projects-observe",
+                            "node_id": "schema-probe",
+                            "environment_id": "env-1",
+                            "ttl_seconds": 60,
+                            "observed_at": observed_at,
+                            "projects": [
+                                {
+                                    "project_id": "mcp:probe",
+                                    "repo_key": "github.com/escoffier-labs/brigade",
+                                }
+                            ],
+                        },
+                    ),
+                )
+                first_use(
+                    "fleet_t3_observations",
+                    lambda: hc.request(
+                        hub.url,
+                        "POST",
+                        "/policy",
+                        token=node_token,
+                        body={"action": "t3-observe", "node_id": "schema-probe", "ok": True},
+                    ),
+                )
+
+                # 6. Worklore edges with work=proxy.
+                with closing(sqlite3.connect(db, timeout=10)) as conn:
+                    insert_work_item(conn, "work-a")
+                    insert_work_item(conn, "work-b")
+                    conn.commit()
+                first_use(
+                    "work_edges",
+                    lambda: hc.request(
+                        hub.url,
+                        "POST",
+                        "/work/edges",
+                        token=hub.admin_token,
+                        body={"source": "work-a", "target": "work-b", "type": "blocks"},
+                    ),
+                )
+
+                # The migration family has no proxied HTTP route and stays absent
+                # until its caller uses it: nothing pre-created every family.
+                self.assertNotIn(("table", "fleet_policy_migration"), schema_objects(db))
+                for trigger in LAZY_TRIGGERS:
+                    self.assertNotIn(("trigger", trigger), schema_objects(db))
+                with closing(sqlite3.connect(db)) as conn:
+                    self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 51)
+            finally:
+                hc.stop_hub(hub)
+
+    def test_malformed_family_and_newer_schema_refuse_without_partial_schema(self):
+        # Malformed existing optional family: the front refuses before proxying.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            hub = hc.launch_hub(
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=work,
+                startup_timeout=30,
+            )
+            try:
+                db = work / "hub.db"
+                with closing(sqlite3.connect(db, timeout=10)) as conn:
+                    conn.execute("CREATE TABLE fleet_mcp_reports (node_id TEXT)")
+                    conn.commit()
+                before = schema_objects(db)
+                response = hc.request(hub.url, "GET", "/deck/mcp", token=hub.admin_token)
+                self.assertEqual(response.status, 503, response.body)
+                self.assertEqual(response.json, {"error": "hub busy", "reason": "schema-changed"})
+                self.assertEqual(schema_objects(db), before)
+            finally:
+                hc.stop_hub(hub)
+
+        # Newer schema version: refused, file untouched.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            hub = hc.launch_hub(
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=work,
+                startup_timeout=30,
+            )
+            try:
+                db = work / "hub.db"
+                with closing(sqlite3.connect(db, timeout=10)) as conn:
+                    conn.execute("PRAGMA user_version=52")
+                    conn.commit()
+                before = schema_objects(db)
+                response = hc.request(hub.url, "GET", "/deck/mcp", token=hub.admin_token)
+                self.assertEqual(response.status, 503, response.body)
+                self.assertEqual(response.json, {"error": "hub busy", "reason": "schema-changed"})
+                self.assertEqual(schema_objects(db), before)
+            finally:
+                hc.stop_hub(hub)
+
+    def test_standalone_python_rollback_keeps_lazy_ddl_and_rust_families(self):
+        # A Rust-created lazy family remains valid after rollback to --engine python.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            hub = hc.launch_hub(
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=work,
+                startup_timeout=30,
+            )
+            try:
+                db = work / "hub.db"
+                added = hc.request(
+                    hub.url,
+                    "POST",
+                    "/nodes",
+                    token=hub.admin_token,
+                    body={"action": "add", "node_id": "schema-probe"},
+                )
+                token = added.json["token"]
+                report = hc.request(
+                    hub.url,
+                    "POST",
+                    "/mcp/report",
+                    token=token,
+                    body={
+                        "schema_version": 1,
+                        "brigade_version": "0.0.0",
+                        "observed_at": "2026-01-01T00:00:00+00:00",
+                        "catalog_present": False,
+                        "servers": [],
+                        "harnesses": [],
+                    },
+                )
+                self.assertEqual(report.status, 200, report.body)
+            finally:
+                hc.stop_hub(hub)
+            before = schema_cookie(work / "hub.db")
+            objects_before = schema_objects(work / "hub.db")
+            python = hc.launch_hub(hc.DEFAULT_HUB_CMD, brigade=[sys.executable, "-m", "brigade"], state_dir=work, startup_timeout=30)
+            try:
+                self.assertEqual(hc.request(python.url, "GET", "/deck/mcp", token=python.admin_token).status, 200)
+                # Standalone Python still creates a fresh lazy family on first use.
+                self.assertEqual(hc.request(python.url, "GET", "/deck/skills", token=python.admin_token).status, 200)
+                self.assertTrue(FAMILY_OBJECTS["fleet_skills_review"] <= schema_objects(work / "hub.db"))
+                added = hc.request(
+                    python.url,
+                    "POST",
+                    "/nodes",
+                    token=python.admin_token,
+                    body={"action": "add", "node_id": "python-probe"},
+                )
+                self.assertEqual(added.status, 200, added.body)
+                report = hc.request(
+                    python.url,
+                    "POST",
+                    "/mcp/report",
+                    token=added.json["token"],
+                    body={
+                        "schema_version": 1,
+                        "brigade_version": "0.0.0",
+                        "observed_at": "2026-01-01T00:00:00+00:00",
+                        "catalog_present": False,
+                        "servers": [],
+                        "harnesses": [],
+                    },
+                )
+                self.assertEqual(report.status, 200, report.body)
+                self.assertTrue(FAMILY_OBJECTS["fleet_model_inventory"].isdisjoint(schema_objects(work / "hub.db")))
+                self.assertNotEqual(schema_objects(work / "hub.db"), objects_before)
+            finally:
+                hc.stop_hub(python)
 
     def drive(self, work):
         template = f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}"

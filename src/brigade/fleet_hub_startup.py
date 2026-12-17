@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import fleet_command_deck, fleet_hub_events, fleet_hub_sealed
+from .fleet_hub_schema_handoff import rust_owns_schema as _rust_owns_schema
 
 
 def _load_token(args: argparse.Namespace) -> str:
@@ -50,24 +51,6 @@ def _is_loopback_address(address: str) -> bool:
     if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
         return parsed.ipv4_mapped.is_loopback
     return False
-
-
-_SCHEMA_OWNER_ENV = "BRIGADE_HUB_SCHEMA_OWNER"
-
-
-def _rust_owns_schema() -> bool:
-    """True only for the managed child of a Rust schema-owning front.
-
-    Rust sets the schema owner alongside the per-start managed loopback key,
-    so a stale or ambient environment variable cannot make standalone Python
-    (the rollback path) skip its own schema initialization.
-    """
-    managed = os.environ.get("BRIGADE_HUB_MANAGED_LOOPBACK", "")
-    return (
-        os.environ.get(_SCHEMA_OWNER_ENV) == "rust"
-        and bool(managed)
-        and managed == os.environ.get("BRIGADE_HUB_UPSTREAM_KEY", "")
-    )
 
 
 def _open_schema_ready(db_path: Path, storage_policy: fleet_hub_sealed.StoragePolicy | None) -> sqlite3.Connection:

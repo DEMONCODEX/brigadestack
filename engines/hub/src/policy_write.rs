@@ -259,6 +259,7 @@ pub fn parse_body(raw: &[u8]) -> BodyResult<PyValue> {
 struct PyJsonParser<'a> {
     raw: &'a [u8],
     pos: usize,
+    lenient: bool,
 }
 
 impl PyJsonParser<'_> {
@@ -270,6 +271,19 @@ impl PyJsonParser<'_> {
 
     fn parse_value(&mut self) -> Result<PyValue, ()> {
         self.skip_ws();
+        let rest = self.raw.get(self.pos..).ok_or(())?;
+        if self.lenient {
+            for (token, value) in [
+                (b"NaN".as_slice(), f64::NAN),
+                (b"Infinity".as_slice(), f64::INFINITY),
+                (b"-Infinity".as_slice(), f64::NEG_INFINITY),
+            ] {
+                if rest.starts_with(token) {
+                    self.pos += token.len();
+                    return Ok(PyValue::Float(value));
+                }
+            }
+        }
         match *self.raw.get(self.pos).ok_or(())? {
             b'n' => {
                 self.pos += 4;
@@ -304,7 +318,12 @@ impl PyJsonParser<'_> {
                 _ => self.pos += 1,
             }
         }
-        serde_json::from_slice::<String>(&self.raw[start..self.pos]).map_err(|_| ())
+        let raw = &self.raw[start..self.pos];
+        if self.lenient {
+            decode_lenient_string(raw)
+        } else {
+            serde_json::from_slice::<String>(raw).map_err(|_| ())
+        }
     }
 
     fn parse_number(&mut self) -> Result<PyValue, ()> {
@@ -338,7 +357,11 @@ impl PyJsonParser<'_> {
             }
             return Ok(PyValue::BigInt(token.to_string()));
         }
-        let value = serde_json::from_slice::<f64>(token.as_bytes()).map_err(|_| ())?;
+        let value = match serde_json::from_slice::<f64>(token.as_bytes()) {
+            Ok(value) => value,
+            Err(_) if self.lenient => token.parse::<f64>().map_err(|_| ())?,
+            Err(_) => return Err(()),
+        };
         Ok(PyValue::Float(value))
     }
 
@@ -399,7 +422,15 @@ impl PyJsonParser<'_> {
 }
 
 fn parse_py_json(raw: &[u8]) -> Result<PyValue, ()> {
-    let mut parser = PyJsonParser { raw, pos: 0 };
+    parse_py_json_mode(raw, false)
+}
+
+fn parse_py_json_mode(raw: &[u8], lenient: bool) -> Result<PyValue, ()> {
+    let mut parser = PyJsonParser {
+        raw,
+        pos: 0,
+        lenient,
+    };
     let value = parser.parse_value()?;
     parser.skip_ws();
     if parser.pos == raw.len() {
@@ -407,6 +438,111 @@ fn parse_py_json(raw: &[u8]) -> Result<PyValue, ()> {
     } else {
         Err(())
     }
+}
+
+fn decode_lenient_string(raw: &[u8]) -> Result<String, ()> {
+    if raw.len() < 2 || raw.first() != Some(&b'"') || raw.last() != Some(&b'"') {
+        return Err(());
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < inner.len() {
+        let byte = inner[i];
+        if byte < 0x20 {
+            return Err(());
+        }
+        if byte != b'\\' {
+            let start = i;
+            i += 1;
+            while i < inner.len() && inner[i] != b'\\' {
+                if inner[i] < 0x20 {
+                    return Err(());
+                }
+                i += 1;
+            }
+            out.push_str(std::str::from_utf8(&inner[start..i]).map_err(|_| ())?);
+            continue;
+        }
+        i += 1;
+        let escaped = *inner.get(i).ok_or(())?;
+        i += 1;
+        match escaped {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000c}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let hex = inner.get(i..i + 4).ok_or(())?;
+                let code = u16::from_str_radix(std::str::from_utf8(hex).map_err(|_| ())?, 16)
+                    .map_err(|_| ())?;
+                i += 4;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    let mut folded = false;
+                    if inner.get(i..i + 2) == Some(b"\\u") {
+                        let low_hex = inner.get(i + 2..i + 6).ok_or(())?;
+                        let low =
+                            u16::from_str_radix(std::str::from_utf8(low_hex).map_err(|_| ())?, 16)
+                                .map_err(|_| ())?;
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            let scalar =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            out.push(char::from_u32(scalar).ok_or(())?);
+                            i += 6;
+                            folded = true;
+                        }
+                    }
+                    if !folded {
+                        out.push('\u{FFFD}');
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    out.push('\u{FFFD}');
+                } else {
+                    out.push(char::from_u32(code as u32).ok_or(())?);
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(out)
+}
+
+/// The validated action string of a POST `/policy` request when Python's
+/// `json.loads` would accept the body, including non-finite literals and lone
+/// surrogate escapes that serde_json rejects but Python retains. Returns the
+/// trimmed action only; malformed or non-object bodies yield `None`.
+pub fn policy_action(raw: &[u8]) -> Option<String> {
+    let value = match parse_body(raw) {
+        Ok(value) => value,
+        Err(_) => {
+            if raw.is_empty() {
+                return None;
+            }
+            scan_json(raw).ok()?;
+            let value = normalize_value(parse_py_json_mode(raw, true).ok()?);
+            check_container_limits(&value).ok()?;
+            value
+        }
+    };
+    let PyValue::Object(fields) = value else {
+        return None;
+    };
+    let action = fields
+        .iter()
+        .find(|(key, _)| key == "action")
+        .and_then(|(_, value)| value.as_str())?;
+    let trimmed = py_trim(action);
+    if trimmed.is_empty()
+        || policy_doc::char_len(action) > policy_doc::MAX_TEXT
+        || policy_doc::c0_or_del(action)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Parse stored JSON preserving Python integer-vs-float lexemes (large

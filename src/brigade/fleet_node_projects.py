@@ -64,6 +64,15 @@ CREATE TABLE IF NOT EXISTS fleet_node_project_snapshots (
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Optional tables, created on first report. Not part of the hub startup schema."""
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(
+        conn,
+        "fleet_node_projects",
+        tables=("fleet_node_projects", "fleet_node_project_snapshots"),
+        indexes=("fleet_node_projects_repo",),
+    ):
+        return
     conn.execute(_SCHEMA)
     conn.execute(_SNAPSHOT_SCHEMA)
     conn.execute("CREATE INDEX IF NOT EXISTS fleet_node_projects_repo ON fleet_node_projects (repo_key)")

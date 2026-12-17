@@ -403,6 +403,92 @@ impl Drop for Slot {
     }
 }
 type HttpClient = Client<HttpConnector, Body>;
+
+/// Managed-mode lazy schema pre-ensure for proxied requests. It shares the
+/// process's hub writer when one already exists (any native family or memory),
+/// and lazily starts one only when an all-proxy front actually needs to create
+/// an optional family, so a pure proxy with no lazy traffic keeps its
+/// no-writer metrics.
+#[derive(Clone)]
+struct SchemaFront {
+    path: std::path::PathBuf,
+    arbiter: Arc<brigade_hub::writer::Arbiter>,
+    writer: Arc<std::sync::Mutex<Option<brigade_hub::writer::Writer>>>,
+    telemetry: Arc<brigade_hub::telemetry::Telemetry>,
+}
+
+impl SchemaFront {
+    async fn writer(&self) -> Result<brigade_hub::writer::Writer, brigade_hub::writer::Failure> {
+        if let Some(writer) = self.writer.lock().unwrap().clone() {
+            return Ok(writer);
+        }
+        let path = self.path.clone();
+        let arbiter = self.arbiter.clone();
+        let slot = self.writer.clone();
+        let telemetry = self.telemetry.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = slot.lock().map_err(|_| brigade_hub::writer::Failure {
+                status: 503,
+                reason: "schema-changed",
+            })?;
+            if let Some(writer) = guard.as_ref() {
+                return Ok(writer.clone());
+            }
+            let writer =
+                brigade_hub::writer::Writer::start(brigade_hub::writer::Config::new(path), arbiter)
+                    .map_err(|_| brigade_hub::writer::Failure {
+                        status: 503,
+                        reason: "schema-changed",
+                    })?;
+            telemetry.attach_writer(writer.stats());
+            *guard = Some(writer.clone());
+            Ok(writer)
+        })
+        .await
+        .map_err(|_| brigade_hub::writer::Failure {
+            status: 503,
+            reason: "writer-stopped",
+        })?
+    }
+
+    async fn ensure(
+        &self,
+        family: &'static str,
+        parts: &axum::http::request::Parts,
+    ) -> Result<(), brigade_hub::writer::Failure> {
+        let writer = self.writer().await?;
+        brigade_hub::telemetry::mark(parts, brigade_hub::telemetry::Stage::Writer);
+        let budget = brigade_hub::writer::Budget {
+            events: 0,
+            bytes: 64 * 1024,
+            durable: true,
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+        };
+        let result = match writer
+            .submit(brigade_hub::schema::lazy::EnsureCommand { family }, budget)
+            .await
+        {
+            Ok(rx) => rx.await.unwrap_or(Err(brigade_hub::writer::Failure {
+                status: 503,
+                reason: "writer-stopped",
+            })),
+            Err(error) => Err(error),
+        };
+        result.map(|_| ())
+    }
+}
+
+fn writer_failure(error: brigade_hub::writer::Failure) -> Response<Body> {
+    registration::Reply::new(
+        error.status,
+        &[
+            ("error", registration::quote("hub busy")),
+            ("reason", registration::quote(error.reason)),
+        ],
+    )
+    .response()
+}
+
 #[derive(Clone)]
 struct App {
     modes: brigade_hub::modes::Modes,
@@ -424,6 +510,9 @@ struct App {
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
     memory: Option<memory_route::MemoryRoute>,
+    /// Managed-front lazy-family pre-ensure for proxied requests. None for
+    /// standalone/external-upstream fronts, where Python still owns schema.
+    schema_front: Option<SchemaFront>,
     trust_identity: bool,
     trust_proto: bool,
     storage: Option<Arc<brigade_hub::maintenance::Maintenance>>,
@@ -452,6 +541,7 @@ impl App {
             heartbeat: None,
             messages: None,
             memory: None,
+            schema_front: None,
             trust_identity,
             trust_proto,
             storage: None,
@@ -1196,6 +1286,22 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             ));
         }
     }
+    let mut schema_ensured: Vec<&'static str> = Vec::new();
+    if let Some(schema) = app.schema_front.clone() {
+        if !app.upstream.read().unwrap().is_empty() {
+            let families = brigade_hub::schema::proxy::required_families(
+                parts.method.as_str(),
+                parts.uri.path(),
+                &body,
+            );
+            for family in families {
+                if let Err(error) = schema.ensure(family, &parts).await {
+                    return writer_failure(error);
+                }
+                schema_ensured.push(family);
+            }
+        }
+    }
     let bodyless = body.is_empty();
     let outgoing = if headers_only {
         Body::from_stream(futures_util::stream::pending::<
@@ -1223,6 +1329,14 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     strip_hop(req.headers_mut());
     req.headers_mut().remove("x-brigade-client-address");
     req.headers_mut().remove("x-brigade-upstream-key");
+    req.headers_mut()
+        .remove(brigade_hub::schema::proxy::ENSURED_HEADER);
+    if !schema_ensured.is_empty() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&schema_ensured.join(",")) {
+            req.headers_mut()
+                .insert(brigade_hub::schema::proxy::ENSURED_HEADER, value);
+        }
+    }
     if !app.upstream_key.is_empty() {
         let peer = req
             .extensions()
@@ -1850,6 +1964,16 @@ async fn start_and_serve(
         start()
             .inspect_err(|_| eprintln!("WARN memory read_stats unavailable: no hub writer"))
             .ok()
+    } else {
+        None
+    };
+    state.schema_front = if config.upstream.is_none() {
+        Some(SchemaFront {
+            path: path.clone(),
+            arbiter: arbiter.clone(),
+            writer: Arc::new(Mutex::new(writer.clone())),
+            telemetry: state.telemetry.clone(),
+        })
     } else {
         None
     };

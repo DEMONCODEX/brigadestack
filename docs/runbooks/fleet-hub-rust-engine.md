@@ -23,11 +23,14 @@ before anything binds. When Rust has ensured the schema, the managed Python
 upstream verifies the handoff read-only and skips its own `init_db` call; it
 still falls back to `init_db` for a legacy file, missing additive repair, or
 claim-fence refusal. Rust also validates the exact optional/lazy table and
-trigger shapes in `required.json` and creates `work_edges` on the first native
+trigger shapes in `required.json`, creates `work_edges` on the first native
 Worklore edge write and the model inventory family on the first native
-`GET /policy/inventory`. Other lazy families are still created on demand by
-Python route handlers while those routes stay proxied, and Python remains the
-route and authorization authority for proxied routes.
+`GET /policy/inventory`, and pre-ensures every remaining lazy family on its
+matched proxied first-use route or action through the audited shared writer
+before forwarding the request. Python remains the route and authorization
+authority for proxied routes; under the managed handoff its matching
+`ensure_schema` verifies the Rust-ensured objects read-only and skips local
+DDL for that marked request.
 
 `--engine auto` is the default: it runs the Rust hub on Linux when a verified
 `brigade-hub` is installed (or `BRIGADE_HUB_BINARY` names one with its
@@ -52,10 +55,11 @@ broken Rust hub must stop startup instead.
 
 1. prepares the database schema before anything binds: `brigade-hub` creates,
    validates, or applies same-version v51 additive repairs itself, and lazily
-   creates its native optional families from the reviewed catalog, while a
-   pre-v51 database is migrated through Python's `fleet_hub.init_db` before the
-   Rust front starts. A file with a newer `user_version` is refused. The
-   managed Python upstream then verifies the schema read-only and skips
+   creates optional families from the reviewed catalog on first use (native
+   routes directly, and proxied routes from the front before forwarding),
+   while a pre-v51 database is migrated through Python's `fleet_hub.init_db`
+   before the Rust front starts. A file with a newer `user_version` is refused.
+   The managed Python upstream then verifies the schema read-only and skips
    `init_db`; standalone `--engine python` and direct `init_db` callers keep
    using Python's schema owner.
 2. checks the `brigade-hub` binary's SHA-256 against the checksum recorded
@@ -115,12 +119,23 @@ paths, Rust ensures:
   pool itself stays query-only; without a writer that route keeps its proxy
   fallback.
 
-Both native paths recheck that the database is still the supported schema
-version before DDL, validate the resulting optional shape against
-`required.json` before commit, run inside the audited writer transaction (or a
-standalone bootstrap transaction with WAL and secure storage), and roll back
-on failure. Fresh v51 still leaves these families absent, and `required.json`
-accepts only absence or the exact reviewed structure.
+The managed front reuses the same audited shared-writer command for proxied
+first-use routes, so every path rechecks that the database is still the
+supported schema version before DDL, validates the family against
+`required.json` (including an already-present family) before commit, runs
+inside the audited writer transaction (or a standalone bootstrap transaction
+with WAL and secure storage), and rolls back on failure. The matched proxied
+paths are the MCP report/deck routes (`fleet_mcp_reports`); skills report/deck
+routes (`fleet_skill_reports`, `fleet_skill_review_drafts`,
+`fleet_skill_review_events`); `POST /projects/board` (`fleet_project_boards`);
+`POST /policy` actions `projects-observe` and `t3-observe`
+(`fleet_node_projects`, `fleet_node_project_snapshots`, and
+`fleet_t3_observations`); `POST /work/edges` while `work=proxy`
+(`work_edges`); and `GET /policy/inventory`, `POST /policy` action
+`inventory-ingest`, `GET/POST /deck/policy`, `GET /deck/repos`, and
+`POST /deck/pr-rules` when `policy` is proxied or non-native (the model
+inventory family). Fresh v51 still leaves these families absent until first
+use, and `required.json` accepts only absence or the exact reviewed structure.
 
 Managed Rust sets `BRIGADE_HUB_SCHEMA_OWNER=rust` on its Python child only
 together with the per-start managed loopback key. The Python startup helper
@@ -136,23 +151,28 @@ rollback schema owner. Optional families that Rust created remain valid under
 rollback: Python's `init_db` and `ensure_schema` see their exact reviewed
 structures and leave them in place.
 
-Still Python-owned until follow-up route cutovers:
+For a matched proxied request, `brigade-hub` ensures the lazy family before
+forwarding and stamps the keyed loopback request with the internal
+`X-Brigade-Schema-Ensured` header (client-supplied values are stripped). The
+Python managed handshake trusts that mark only with the matching per-start
+key, verifies the family's tables/indexes/triggers (and the
+`fleet_t3_observations.memory_used` column) are present read-only, and skips
+the local `ensure_schema` DDL; a marked family with missing objects raises
+instead of silently skipping. Unmatched, unclassified, or direct callers carry
+no mark and keep Python's existing `ensure_schema` DDL. `fleet_policy_migration`
+(and its twelve `fleet_policy_guard_*` triggers) is in the reviewed catalog
+and the Python handshake, but its activation has no HTTP route in this
+revision, so direct library callers remain the only first-use path and keep
+Python DDL.
+
+Still Python-owned:
 
 - Pre-v51 historical migrations (`fleet_hub.init_db` fallback in
   `fleet_hub_engine.prepare_schema` and the managed upstream fallback).
 - Direct `hub.init_db` callers in Python tools, tests, and backup staging.
-- Python's on-demand `ensure_schema` for optional families whose first-use
-  routes are still proxied: `fleet_mcp_reports`; `fleet_skill_reports`,
-  `fleet_skill_review_drafts`, and `fleet_skill_review_events`;
-  `fleet_project_boards`; `fleet_node_projects` and
-  `fleet_node_project_snapshots`; `fleet_t3_observations`;
-  `fleet_policy_migration` and the twelve `fleet_policy_guard_*` triggers;
-  `work_edges` when `work=proxy`; and the model inventory family when
-  `policy=proxy`, through Python's `inventory-ingest` action, or on any
-  non-native path. Rust validates all of these structures whenever present, and
-  its lazy catalog can ensure any family when a native path takes over; the
-  remaining follow-up is wiring those proxied route handlers to Rust-owned DDL
-  without breaking standalone Python rollback.
+- Direct library `ensure_schema` calls outside the keyed managed front
+  request path (including tests and standalone `--engine python` rollback),
+  and `fleet_policy_migration` activation.
 
 ## Settings
 

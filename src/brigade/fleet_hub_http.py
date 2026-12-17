@@ -324,8 +324,10 @@ def make_handler(
         timeout = 30
 
         def parse_request(self) -> bool:
+            from . import fleet_hub_schema_handoff as handoff
             from .fleet_hub_upstream import authorize
 
+            handoff.set_request_ensured(())
             return super().parse_request() and authorize(self)
 
         def log_message(self, fmt: str, *log_args: Any) -> None:  # quiet by default

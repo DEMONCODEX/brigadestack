@@ -1,16 +1,19 @@
 //! Rust-owned lazy/optional v51 schema families.
 //!
-//! Fresh v51 databases intentionally leave these families absent. Python creates
-//! each one on first feature use from its own `ensure_schema`, and
-//! `schema/lazy-v51.json` is the reviewed catalog captured from those functions
-//! by `lockstep.py`. Native paths that can create a family at its first-use
-//! boundary call [`ensure`] inside the shared writer transaction, so the same
-//! audit trail, WAL mode and rollback rules apply as for startup schema work.
-//! Read-only routes still proxy when they cannot create; [`ensure_path`] is the
-//! standalone bootstrap helper for callers and tests that need an explicit
-//! BEGIN IMMEDIATE, version recheck and WAL/secure-storage setup.
+//! Fresh v51 databases intentionally leave these families absent.
+//! `schema/lazy-v51.json` is the reviewed catalog captured from Python's
+//! first-use `ensure_schema` functions by `lockstep.py`. Native paths and the
+//! managed front's matched proxied routes create a family at its first-use
+//! boundary through [`EnsureCommand`] inside the shared writer transaction, so
+//! the same audit trail, WAL mode and rollback rules apply as for startup
+//! schema work; the front marks the request for Python's managed handshake so
+//! its matching `ensure_schema` verifies the objects and skips local DDL.
+//! Standalone Python and unclassified callers keep their own DDL;
+//! [`ensure_path`] is the standalone bootstrap helper for callers and tests
+//! that need an explicit BEGIN IMMEDIATE, version recheck and WAL/secure
+//! storage setup.
 use super::ownership;
-use crate::writer::{ReadTx, WriteTx};
+use crate::writer::{self, ReadTx, WriteTx};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -275,6 +278,7 @@ pub fn ensure(tx: &dyn WriteTx, family: &str) -> Result<LazyEnsured, EnsureError
         .all(|object| existing.contains(&(object.kind.clone(), object.name.clone())));
     let missing_before = missing_columns(tx, spec)?;
     if objects_complete && missing_before.is_empty() {
+        validate_family_tx(tx, family, spec)?;
         return Ok(LazyEnsured::Present);
     }
     for statement in &spec.statements {
@@ -288,9 +292,47 @@ pub fn ensure(tx: &dyn WriteTx, family: &str) -> Result<LazyEnsured, EnsureError
     } else {
         LazyEnsured::Created
     };
-    let actual = super::snapshot_tx(tx)?;
-    validate_snapshot(&actual, family, spec)?;
+    validate_family_tx(tx, family, spec)?;
     Ok(outcome)
+}
+
+fn validate_family_tx(tx: &dyn WriteTx, family: &str, spec: &Family) -> Result<(), EnsureError> {
+    let tables: Vec<String> = spec
+        .objects
+        .iter()
+        .filter(|object| object.kind == "table")
+        .map(|object| object.name.clone())
+        .collect();
+    let triggers: Vec<String> = spec
+        .objects
+        .iter()
+        .filter(|object| object.kind == "trigger")
+        .map(|object| object.name.clone())
+        .collect();
+    let actual = super::family_snapshot_tx(tx, &tables, &triggers)?;
+    validate_snapshot(&actual, family, spec)
+}
+
+/// Shared-writer command that creates or validates one lazy family.
+///
+/// Native routes and the managed front's proxied-route pre-ensure use this
+/// same command so both run inside the audited hub writer transaction with
+/// rollback on any validation failure.
+pub struct EnsureCommand {
+    pub family: &'static str,
+}
+
+impl writer::Command for EnsureCommand {
+    fn apply(&self, tx: &dyn writer::WriteTx) -> Result<serde_json::Value, writer::ApplyError> {
+        match ensure(tx, self.family) {
+            Ok(_) => Ok(serde_json::json!({"ok": true})),
+            Err(EnsureError::Sqlite(error)) => Err(error.into()),
+            Err(_) => Err(writer::ApplyError::Rejected(writer::Failure {
+                status: 503,
+                reason: "schema-changed",
+            })),
+        }
+    }
 }
 
 /// Read-only validation of one present lazy family against `required.json`.
