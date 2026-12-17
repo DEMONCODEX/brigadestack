@@ -1033,6 +1033,75 @@ pub fn compute_review_snapshot_digest(
     sha256_hex(canonical.as_bytes())
 }
 
+fn symlink_target_inside(link_dir: &str, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') || target.contains('\\') {
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !link_dir.is_empty() {
+        parts.extend(link_dir.split('/'));
+    }
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    true
+}
+
+fn validate_manifest_link(link: &ManifestLink, tree_dir: &Path) -> Result<String> {
+    let rel = validate_repo_path(&link.path)?;
+    let expected_sha = sha256_hex(link.target.as_bytes());
+    if link.target_sha256 != expected_sha {
+        bail!(
+            "source snapshot symlink {:?} target_sha256 mismatch: manifest {} != {expected_sha}",
+            link.path,
+            link.target_sha256
+        );
+    }
+    let link_dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if !symlink_target_inside(link_dir, &link.target) {
+        bail!(
+            "source snapshot symlink {:?} target {:?} escapes tree root",
+            link.path,
+            link.target
+        );
+    }
+    #[cfg(unix)]
+    {
+        let on_disk = tree_dir.join(&rel);
+        let meta = std::fs::symlink_metadata(&on_disk)
+            .with_context(|| format!("stating source snapshot symlink {}", on_disk.display()))?;
+        if !meta.file_type().is_symlink() {
+            bail!(
+                "source snapshot entry {:?} is not a symlink on disk",
+                link.path
+            );
+        }
+        let actual_target = std::fs::read_link(&on_disk)
+            .with_context(|| format!("reading source snapshot symlink {}", on_disk.display()))?;
+        if actual_target.to_string_lossy() != link.target {
+            bail!(
+                "source snapshot symlink {:?} target on disk {:?} != manifest {:?}",
+                link.path,
+                actual_target,
+                link.target
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tree_dir;
+    }
+    Ok(rel)
+}
+
 fn verify_source_snapshot(source_dir: &Path) -> Result<(HermeticManifest, Vec<u8>)> {
     if !source_dir.is_dir() {
         bail!(
@@ -1089,6 +1158,9 @@ fn verify_source_snapshot(source_dir: &Path) -> Result<(HermeticManifest, Vec<u8
                 f.path
             );
         }
+    }
+    for link in &manifest.links {
+        validate_manifest_link(link, &tree_dir)?;
     }
     for c in &manifest.control_files {
         let rel = validate_repo_path(&c.path)?;
@@ -1302,13 +1374,31 @@ fn inject_inner(
         write_snapshot_file(&review_tree, &f.path, &bytes, f.mode == "100755")?;
     }
     #[cfg(unix)]
-    for link in &source_manifest.links {
-        let dest = review_tree.join(&link.path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+    {
+        for link in &source_manifest.links {
+            let rel = validate_repo_path(&link.path)?;
+            let dest = review_tree.join(&rel);
+            if let Some(parent) = dest.parent() {
+                create_owner_dir_all(parent)?;
+            }
+            std::os::unix::fs::symlink(&link.target, &dest)
+                .with_context(|| format!("copying snapshot symlink {}", dest.display()))?;
         }
-        std::os::unix::fs::symlink(&link.target, &dest)
-            .with_context(|| format!("copying snapshot symlink {}", dest.display()))?;
+        if !source_manifest.links.is_empty() {
+            let canon_tree = std::fs::canonicalize(&review_tree)
+                .with_context(|| format!("canonicalizing {}", review_tree.display()))?;
+            for link in &source_manifest.links {
+                let dest = review_tree.join(&link.path);
+                if let Ok(resolved) = std::fs::canonicalize(&dest) {
+                    if !is_within(&canon_tree, &resolved) {
+                        bail!(
+                            "review snapshot symlink {:?} resolves outside tree root",
+                            link.path
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // 2. Copy base-pinned control files verbatim.
