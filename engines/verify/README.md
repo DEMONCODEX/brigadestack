@@ -647,6 +647,42 @@ crate exists to produce.
   driving the real CLI on Windows and Linux (file and stdin input, exit
   codes, waivers, threshold override, and refusal without output).
 
+## What Phase 3C adds
+
+- **Flake quarantine SLO core (`src/quarantine.rs`, RFC 3.3 / 3.6 item 3)**:
+  opt-in, shadow-only tracking of intermittent nodeids derived from parsed
+  RFC 3.3 retry lineage (and legacy `recovered_on_retry` telemetry). A
+  non-conflicted nodeid is classified as `intermittent` when its final outcome
+  is `pass` with an earlier `fail`/`error` retry or `recovered_on_retry: true`,
+  or when its retry lineage contains both a `pass` and a `fail`/`error` across
+  different retries (`skip` followed by `pass` is a clean pass; same-retry
+  conflicts are recorded as `conflicted`).
+- **Additive schema-versioned SQLite store (`.brigade/verify/quarantine.db`
+  by default)**: WAL-mode store (`QUARANTINE_SCHEMA_VERSION = 1`) with
+  `quarantine_meta`, `quarantine_ingests`, `quarantine_nodeids`, and
+  append-only `quarantine_history` tables that can also coexist additively in
+  an existing receipt or CAS SQLite database. Multi-stream ingests are
+  transactional and idempotent by `run_id` (or stream-order-independent content
+  SHA-256 when `--run-id` is omitted); conflicting content for an existing
+  `run_id` is refused and rolled back. History is never deleted.
+- **Lifecycle, clean streak, and SLO reporting**: intermittent failures
+  transition a nodeid from `observed` to `quarantined` once
+  `intermittent_threshold` (default `1`) is reached. A quarantined nodeid still
+  runs; its failures are recorded for SLO/reporting and marked `non_blocking`
+  while its pass results do not restore gate eligibility until
+  `clean_streak_to_release` consecutive clean passes (default `50`) or an
+  explicit `release` command. Any failure or intermittent run resets the clean
+  streak to `0`. Quarantines older than `stale_after_days` (default `30`,
+  strictly `> 30 * 86400` s) are flagged stale with `action: "fix_or_delete"`.
+  `status` reports totals, distinct nodeids, quarantined share in basis points
+  and percent (`null` when suite size is zero), budget compliance (default
+  `200` bps = `2%`), and sorted stale/quarantined lists.
+- **Opt-in CLI (`brigade-verify quarantine`)**: `update`, `status`, `release`,
+  and `list`. `status` and `list` open read-only and do not create an absent
+  store; `update` validates policy and parses all event streams before opening
+  the store. Existing commands, the daemon, Python gates, selectors, and
+  workflows are unchanged.
+
 ## CLI
 
 ```text
@@ -757,6 +793,14 @@ git diff --unified=0 <base> <head> | brigade-verify changed-lines --diff - \
   --base <base-sha> --head <head-sha>
   # shadow signal only; exit 0 pass, 6 below_threshold,
   # 7 no_changed_lines/all_waived, 1 invalid input
+
+brigade-verify quarantine --db .brigade/verify/quarantine.db update \
+  --events shard0.jsonl --events shard1.jsonl --run-id run-123
+brigade-verify quarantine --db .brigade/verify/quarantine.db status
+brigade-verify quarantine --db .brigade/verify/quarantine.db list --state quarantined --stale-only
+brigade-verify quarantine --db .brigade/verify/quarantine.db release \
+  --nodeid tests/test_foo.py::test_bar --reason "fixed race" --actor maintainer
+  # shadow/opt-in only; status/list open read-only and do not create an absent DB
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
