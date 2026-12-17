@@ -1,5 +1,6 @@
-//! Brigade Verify Engine, Phase 1A-1E, Phase 2A hermetic substrate, and
-//! Phase 2C TIA canary guardrails.
+//! Brigade Verify Engine, Phase 1A-1E, Phase 2A hermetic substrate,
+//! Phase 2B Verifier Principal custody, Phase 2C TIA canary guardrails,
+//! and Phase 3A local CAS core.
 //!
 //! Shadow-mode only: this crate computes an incremental test plan from the
 //! union of dynamic coverage edges, static code-graph edges, explicit path
@@ -11,6 +12,7 @@
 //! exit gates pass. See `README.md` and
 //! `docs/proposals/verify-engine-architecture.md` section 6, Phase 1/2.
 
+pub mod cas;
 pub mod custody;
 pub mod evaluate;
 pub mod hermetic;
@@ -22,6 +24,12 @@ pub mod sha256;
 pub mod shadow;
 pub mod snapshot;
 
+pub use cas::{
+    CAS_ENGINE_VERSION, CAS_PLUGIN_PROTOCOL_VERSION, CAS_SCHEMA_VERSION, CasCustodyStamp, CasEntry,
+    CasKey, CasKeyInput, CasOutcome, CasPutRequest, CasResult, CasStats, CasStore, ClosureFile,
+    ControlProof, HermeticProof, LogDigest, cas_key, compute_closure, test_file_for_nodeid,
+    validate_custody_stamp, validate_entry_custody,
+};
 pub use custody::{
     CustodyLedger, KeyMaterial, PrincipalSideAttestation, SignedReceipt, VerificationStatus,
     default_custody_dir, enroll_principal, load_ledger, load_signing_key, publish_policy,

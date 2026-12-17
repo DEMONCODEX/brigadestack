@@ -106,6 +106,45 @@ enum Command {
     /// tampered, revoked-signer, and cross-store-mismatch receipts;
     /// superseded-generation receipts verify but are flagged stale.
     VerifyReceipt(VerifyReceiptArgs),
+    /// Inspect and write the local per-nodeid content-addressed cache
+    /// (Phase 3A, shadow/opt-in only; never serves a hit to a gate).
+    Cas(CasArgs),
+}
+
+#[derive(Debug, Args)]
+struct CasArgs {
+    /// Dedicated local CAS SQLite store path (created only by `put`).
+    #[arg(long, default_value = ".brigade/verify/cas.db")]
+    db: PathBuf,
+    #[command(subcommand)]
+    action: CasAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum CasAction {
+    /// Store one per-nodeid result from a JSON CasPutRequest file
+    /// (key_input, result, hermetic manifest, optional custody stamp).
+    /// Non-hermetic requests are refused and write nothing. With
+    /// --custody-db the custody stamp is required and validated against
+    /// that Phase 2B receipt index (read-only).
+    Put {
+        #[arg(long)]
+        request_file: PathBuf,
+        #[arg(long)]
+        custody_db: Option<PathBuf>,
+    },
+    /// Fetch one entry by key hex as JSON (null if absent).
+    Get {
+        #[arg(long)]
+        key_hex: String,
+    },
+    /// Compute the key for a CasKeyInput JSON file and fetch the entry.
+    Lookup {
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Print aggregate CAS store statistics as JSON.
+    Stats,
 }
 
 #[derive(Debug, Args)]
@@ -973,6 +1012,66 @@ fn main() -> Result<()> {
                 }))?
             );
         }
+        Command::Cas(args) => match &args.action {
+            CasAction::Put {
+                request_file,
+                custody_db,
+            } => {
+                let text = std::fs::read_to_string(request_file)
+                    .with_context(|| format!("reading {}", request_file.display()))?;
+                let request: brigade_verify_engine::CasPutRequest = serde_json::from_str(&text)
+                    .with_context(|| {
+                        format!("parsing CAS put request {}", request_file.display())
+                    })?;
+                let store = brigade_verify_engine::CasStore::open(&args.db)?;
+                let entry = match custody_db {
+                    Some(db) => {
+                        let index = ReceiptIndex::open_read_only(db)?;
+                        store.put_with_custody(&request, &index)?
+                    }
+                    None => store.put(&request)?,
+                };
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            CasAction::Get { key_hex } => {
+                let entry = if args.db.exists() {
+                    let store = brigade_verify_engine::CasStore::open_read_only(&args.db)?;
+                    store.get(key_hex)?
+                } else {
+                    None
+                };
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            CasAction::Lookup { input_file } => {
+                let text = std::fs::read_to_string(input_file)
+                    .with_context(|| format!("reading {}", input_file.display()))?;
+                let input: brigade_verify_engine::CasKeyInput = serde_json::from_str(&text)
+                    .with_context(|| format!("parsing CAS key input {}", input_file.display()))?;
+                let entry = if args.db.exists() {
+                    let store = brigade_verify_engine::CasStore::open_read_only(&args.db)?;
+                    store.lookup(&input)?
+                } else {
+                    None
+                };
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            CasAction::Stats => {
+                let stats = if args.db.exists() {
+                    let store = brigade_verify_engine::CasStore::open_read_only(&args.db)?;
+                    store.stats()?
+                } else {
+                    brigade_verify_engine::CasStats {
+                        schema_version: brigade_verify_engine::CAS_SCHEMA_VERSION,
+                        entries: 0,
+                        distinct_nodeids: 0,
+                        distinct_env_fingerprints: 0,
+                        with_custody_stamp: 0,
+                        total_events_bytes: 0,
+                    }
+                };
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            }
+        },
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {
                 (Some(json), None) => json.clone(),
