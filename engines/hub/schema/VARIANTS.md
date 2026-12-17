@@ -1,10 +1,15 @@
 # Hub schema variants
 
-Python owns all migrations. Rust accepts a complete recorded table variant,
-including column order, normalized DDL, nullability, defaults, checks, keys,
-foreign keys, and indexes. It never combines per-column alternatives.
-`required.json` contains the accepted structures. `variant-inventory.json`
-records every differing field with its fresh and upgraded values and sources.
+Python owns all migrations. Rust owns fresh v51 creation, current-v51
+validation, and the same-version v51 additive repairs mirrored from Python's
+`_missing_additive_columns`, `fleet_hub_events.ensure_schema`, and
+`fleet_hub_claims.validate_schema`. `repair-v51.json` is generated from
+Python's schema modules by `lockstep.py --capture-repair`. Rust accepts a
+complete recorded table variant, including column order, normalized DDL,
+nullability, defaults, checks, keys, foreign keys, and indexes. It never
+combines per-column alternatives. `required.json` contains the accepted
+structures. `variant-inventory.json` records every differing field with its
+fresh and upgraded values and sources.
 DDL normalization is one pass. Quoted text (`'..'`, `".."` and backticks,
 with doubled-quote escapes, and `[..]`) and comments (`--` through its newline,
 `/* .. */`) are copied unchanged, so a CHECK, default or trigger body that
@@ -81,11 +86,17 @@ before they allocate a generation.
 Lazy families remain optional only by absence: work_edges, fleet_mcp_reports,
 fleet_model_inventory_{observations,projections,aliases},
 fleet_skill_{reports,review_drafts,review_events}, fleet_project_boards,
+fleet_node_projects, fleet_node_project_snapshots, fleet_t3_observations,
 fleet_policy_migration and the twelve fleet_policy_guard triggers.
 Their indexes and complete structures remain mandatory when present.
 CI-node cache and fleet-export DDL belong to separate databases.
 
+`required.json` variants include the output of every subset of registered
+additive columns repaired on a same-version v51 database (`repair_variants`),
+so Rust's repair path accepts every layout Python's `_missing_additive_columns`
+can produce.
+
 Regenerate through `brigade work verify run`: run `capture_upgrades.py` from
 the repository root for history captures (`--chains` for chain fixtures), `lockstep.py --generate` for the
-contract, and `inventory.py` for exact differences. Lockstep tests consume
+contract (including `repair-v51.json`), and `inventory.py` for exact differences. Lockstep tests consume
 recorded fixtures and compare against the reviewed contract, without updating it.

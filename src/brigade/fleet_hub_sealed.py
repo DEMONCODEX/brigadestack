@@ -231,6 +231,17 @@ def admit(conn: sqlite3.Connection, sender: str, size: int, policy: StoragePolic
 PURGE_BATCH_SIZE = 32
 
 
+def has_purge_work(conn: sqlite3.Connection) -> bool:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    return (
+        conn.execute(
+            "SELECT 1 FROM fleet_messages WHERE content_state='sealed' AND acked_at<=? LIMIT 1",
+            (cutoff,),
+        ).fetchone()
+        is not None
+    )
+
+
 def purge_content(conn: sqlite3.Connection) -> int:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     rows = conn.execute(

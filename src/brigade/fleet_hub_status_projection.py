@@ -114,11 +114,14 @@ def ready(conn: sqlite3.Connection) -> bool:
     return bool(conn.execute(_READY_SQL).fetchone()[0] == len(_SCHEMA_OBJECTS))
 
 
+_LEGACY_ACTIVE_INDEX = "fleet_latest_status_active"
+
+
 def missing_schema(existing: dict[tuple[str, str], str | None]) -> list[str]:
     absent = []
     repair = []
-    if ("index", "fleet_latest_status_active") in existing:
-        repair.append("DROP INDEX IF EXISTS fleet_latest_status_active")
+    if ("index", _LEGACY_ACTIVE_INDEX) in existing:
+        repair.append(f"DROP INDEX IF EXISTS {_LEGACY_ACTIVE_INDEX}")
     for kind, name, ddl in _SCHEMA_OBJECTS:
         key = (kind, name)
         if key not in existing:

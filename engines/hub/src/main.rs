@@ -1448,6 +1448,7 @@ fn spawn_managed(upstream_args: Vec<String>, key: &str) -> Result<Child, String>
         .env("BRIGADE_HUB_MANAGED_LOOPBACK", key)
         .env("BRIGADE_HUB_UPSTREAM_KEY", key)
         .env("BRIGADE_HUB_CHECKPOINT_OWNER", "rust")
+        .env("BRIGADE_HUB_SCHEMA_OWNER", "rust")
         // Outside the terminal's foreground group a read would stop it.
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1612,6 +1613,10 @@ async fn start_and_serve(
             "schema ready: Rust validated current v{supported} schema in {}",
             path.display()
         ),
+        Ensured::Repaired => eprintln!(
+            "schema repaired: Rust applied same-version v{supported} additive repairs in {}",
+            path.display()
+        ),
         Ensured::Legacy(version) => eprintln!(
             "schema fallback: database {} has legacy schema version {version}; Python migrations will run",
             path.display()
@@ -1630,6 +1635,10 @@ async fn start_and_serve(
             ),
             Ensured::Created => eprintln!(
                 "schema ready: Rust created fresh v{supported} schema in {} after upstream startup",
+                path.display()
+            ),
+            Ensured::Repaired => eprintln!(
+                "schema repaired: Rust applied same-version v{supported} additive repairs in {} (from legacy {version})",
                 path.display()
             ),
             Ensured::Legacy(still) => {

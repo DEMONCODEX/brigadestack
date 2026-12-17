@@ -98,6 +98,66 @@ fn native_audit_records_fresh_schema_bootstrap_writes_and_route() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn native_audit_records_same_version_repair_writes_and_route() {
+    let dir = std::env::temp_dir().join(format!("hub-audit-repair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("configured.db");
+    let route = dir.join("routed.db");
+    let log = dir.join("audit.jsonl");
+    assert_eq!(
+        brigade_hub::schema::ownership::ensure(&db, None).unwrap(),
+        brigade_hub::schema::ownership::Ensured::Created
+    );
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TABLE ci_local_gates")
+        .unwrap();
+    std::fs::copy(&db, &route).unwrap();
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "repair_audit_child"])
+            .env("HUB_AUDIT_FILE", &log)
+            .env("HUB_AUDIT_DB", &db)
+            .env("HUB_AUDIT_DB_ROUTE", &route)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(records.iter().any(|r| r["kind"] == "ready"));
+    assert!(records.iter().filter(|r| r["kind"] == "write").count() >= 3);
+    assert!(records.iter().any(|r| r["kind"] == "begin"));
+    let count = |path: &std::path::Path| -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='ci_local_gates'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(&route), 1, "routed database was not repaired");
+    assert_eq!(
+        count(&db),
+        0,
+        "configured path was touched under audit route"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+#[ignore = "subprocess entry for native_audit_records_same_version_repair_writes_and_route"]
+fn repair_audit_child() {
+    let db = std::env::var_os("HUB_AUDIT_DB").unwrap();
+    let outcome = brigade_hub::schema::ownership::ensure(std::path::Path::new(&db), None).unwrap();
+    assert_eq!(outcome, brigade_hub::schema::ownership::Ensured::Repaired);
+}
+#[test]
 #[ignore = "subprocess entry for native_audit_records_fresh_schema_bootstrap_writes_and_route"]
 fn bootstrap_audit_child() {
     let db = std::env::var_os("HUB_AUDIT_DB").unwrap();

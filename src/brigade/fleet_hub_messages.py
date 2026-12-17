@@ -29,16 +29,21 @@ ADDITIVE_COLUMNS = (
 )
 
 
+REPLY_BACKFILLS = (
+    (
+        "sealed_reply_to",
+        "UPDATE fleet_messages SET sealed_reply_to=reply_to WHERE envelope IS NOT NULL AND reply_to IS NOT NULL",
+    ),
+    (
+        "is_reply",
+        "UPDATE fleet_messages SET is_reply=1 WHERE reply_to IS NOT NULL OR sealed_reply_to IS NOT NULL",
+    ),
+)
+
+
 def missing_reply_backfills(conn: sqlite3.Connection) -> list[str]:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(fleet_messages)")}
-    missing = []
-    if "sealed_reply_to" not in columns:
-        missing.append(
-            "UPDATE fleet_messages SET sealed_reply_to=reply_to WHERE envelope IS NOT NULL AND reply_to IS NOT NULL"
-        )
-    if "is_reply" not in columns:
-        missing.append("UPDATE fleet_messages SET is_reply=1 WHERE reply_to IS NOT NULL OR sealed_reply_to IS NOT NULL")
-    return missing
+    return [sql for column, sql in REPLY_BACKFILLS if column not in columns]
 
 
 SUBJECT_LIMIT = 200
@@ -307,6 +312,26 @@ def _sqlite_integer(value: Any, *, allow_zero: bool = False) -> TypeGuard[int]:
         and not isinstance(value, bool)
         and (value >= 0 if allow_zero else value >= 1)
         and value <= MAX_SQLITE_INTEGER
+    )
+
+
+def has_prune_work(conn: sqlite3.Connection, *, storage_policy: StoragePolicy | None = None) -> bool:
+    from .fleet_hub_sealed import has_purge_work
+
+    if has_purge_work(conn):
+        return True
+    cutoff = _expiry_cutoff(storage_policy)
+    if conn.execute(
+        "SELECT 1 FROM fleet_messages WHERE reply_to IN (SELECT id FROM fleet_messages WHERE created_at < ?) LIMIT 1",
+        (cutoff,),
+    ).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM fleet_messages WHERE created_at < ? LIMIT 1", (cutoff,)).fetchone():
+        return True
+    sent_cutoff = (datetime.now(timezone.utc) - SENDER_DAILY_WINDOW).isoformat()
+    return (
+        conn.execute("SELECT 1 FROM fleet_message_sends WHERE received_at < ? LIMIT 1", (sent_cutoff,)).fetchone()
+        is not None
     )
 
 

@@ -12,14 +12,18 @@ Both engines serve the same `fleet-hub.db`. The Python hub runs on as the
 Rust hub's managed loopback upstream for proxied routes, so a rollback is a
 restart with `--engine python`, on the same file.
 
-Rust owns schema readiness for fresh and current-v51 databases: `brigade-hub`
-creates the canonical v51 schema and default rows (in WAL mode, with
-`user_version=51`), or validates an existing v51 file. Pre-v51 databases still
-fall back to Python's `fleet_hub.init_db` for historical migrations before
-Rust re-validates them; a newer `user_version` is refused before anything
-binds. Same-version additive repairs and optional/lazy schema families remain
-Python-owned until the follow-up schema cutover, and Python remains the route
-and authorization authority for proxied routes.
+Rust owns schema readiness for fresh, current-v51, and same-version additive
+repairs: `brigade-hub` creates the canonical v51 schema and default rows (in
+WAL mode, with `user_version=51`), validates an existing v51 file, or repairs
+missing additive columns, indexes, triggers, tables, and backfills in one
+audited write transaction. Pre-v51 databases still fall back to Python's
+`fleet_hub.init_db` for historical migrations before Rust re-validates them; a
+newer `user_version` is refused before anything binds. When Rust has ensured
+the schema, the managed Python upstream verifies the handoff read-only and
+skips its own `init_db` call; it still falls back to `init_db` for a legacy
+file, missing additive repair, or claim-fence refusal. Optional/lazy schema
+families remain Python-owned on demand until the follow-up schema cutover, and
+Python remains the route and authorization authority for proxied routes.
 
 `--engine auto` is the default: it runs the Rust hub on Linux when a verified
 `brigade-hub` is installed (or `BRIGADE_HUB_BINARY` names one with its
@@ -42,10 +46,13 @@ broken Rust hub must stop startup instead.
 
 `brigade fleet serve --engine rust` keeps every flag `fleet serve` has. It:
 
-1. prepares the database schema before anything binds: `brigade-hub` creates
-   or validates fresh/current-v51 schemas itself, while a pre-v51 database is
-   migrated through Python's `fleet_hub.init_db` before the Rust front starts.
-   A file with a newer `user_version` is refused.
+1. prepares the database schema before anything binds: `brigade-hub` creates,
+   validates, or applies same-version v51 additive repairs itself, while a
+   pre-v51 database is migrated through Python's `fleet_hub.init_db` before the
+   Rust front starts. A file with a newer `user_version` is refused. The
+   managed Python upstream then verifies the schema read-only and skips
+   `init_db`; standalone `--engine python` and direct `init_db` callers keep
+   using Python's schema owner.
 2. checks the `brigade-hub` binary's SHA-256 against the checksum recorded
    when it was installed, and refuses to start on a mismatch.
 3. runs `brigade-hub`, which binds the port and starts
@@ -72,6 +79,46 @@ the default modes at least one family is native, so a dead managed upstream
 is restarted by default. Only with `registration`, `heartbeat`, `claims`
 and `messages` all named `proxy` does `brigade-hub` exit instead, as
 before S10, and the service manager restarts both.
+
+## Schema ownership and remaining Python DDL
+
+Rust owns fresh v51 creation, current-v51 validation, and the same-version
+v51 additive repair path mirrored from Python's
+`fleet_hub._missing_additive_columns`, `fleet_hub_events.ensure_schema`, and
+`fleet_hub_claims.validate_schema`. The repair DDL comes from
+`engines/hub/schema/repair-v51.json`, generated from Python's schema modules
+by `engines/hub/schema/lockstep.py --capture-repair`; `required.json` records
+every repaired table layout. Rust runs repairs under `BEGIN IMMEDIATE`, with
+`HUB_AUDIT_FILE` tracing every write and `HUB_AUDIT_DB_ROUTE` redirecting the
+whole bootstrap connection, and rolls back on any validation failure.
+
+Managed Rust sets `BRIGADE_HUB_SCHEMA_OWNER=rust` on its Python child only
+together with the per-start managed loopback key. The Python startup helper
+checks that handoff read-only: current `user_version=51`, complete additive
+repairs, and valid claim fences. Only then does it skip `hub.init_db` and open
+the existing database without DDL. If any check fails (legacy pre-v51,
+missing additive columns or indexes, claim-fence refusal, or a missing/other
+schema), it falls back to `hub.init_db` before serving. Startup retention
+skips the write transaction when there is no expired or duplicate data to
+remove; expired rows still trigger the same transaction and purge batches as
+before. `--engine python` never sets the handoff and keeps Python as the
+rollback schema owner.
+
+Still Python-owned until the follow-up schema cutover:
+
+- Pre-v51 historical migrations (`fleet_hub.init_db` fallback in
+  `fleet_hub_engine.prepare_schema` and the managed upstream fallback).
+- Lazy/optional schema families created on demand by Python route handlers:
+  `work_edges`; `fleet_mcp_reports`; `fleet_model_inventory_observations`,
+  `fleet_model_inventory_projections`, and `fleet_model_inventory_aliases`;
+  `fleet_skill_reports`, `fleet_skill_review_drafts`, and
+  `fleet_skill_review_events`; `fleet_project_boards`; `fleet_node_projects`
+  and `fleet_node_project_snapshots`; `fleet_t3_observations`;
+  `fleet_policy_migration`; and the twelve `fleet_policy_guard_*` triggers.
+  Fresh v51 leaves these absent; each is created by its Python
+  `ensure_schema` when the feature is first used, and `required.json` accepts
+  only absence or the exact reviewed structure.
+- Direct `hub.init_db` callers in Python tools, tests, and backup staging.
 
 ## Settings
 

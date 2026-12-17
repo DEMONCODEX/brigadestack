@@ -52,6 +52,71 @@ def _is_loopback_address(address: str) -> bool:
     return False
 
 
+_SCHEMA_OWNER_ENV = "BRIGADE_HUB_SCHEMA_OWNER"
+
+
+def _rust_owns_schema() -> bool:
+    """True only for the managed child of a Rust schema-owning front.
+
+    Rust sets the schema owner alongside the per-start managed loopback key,
+    so a stale or ambient environment variable cannot make standalone Python
+    (the rollback path) skip its own schema initialization.
+    """
+    managed = os.environ.get("BRIGADE_HUB_MANAGED_LOOPBACK", "")
+    return (
+        os.environ.get(_SCHEMA_OWNER_ENV) == "rust"
+        and bool(managed)
+        and managed == os.environ.get("BRIGADE_HUB_UPSTREAM_KEY", "")
+    )
+
+
+def _open_schema_ready(db_path: Path, storage_policy: fleet_hub_sealed.StoragePolicy | None) -> sqlite3.Connection:
+    """Open the database, skipping init_db only when Rust already ensured it.
+
+    The handoff is verified read-only before trusting it: current v51 in WAL
+    mode, no missing additive repairs, and valid claim fences. Anything else
+    falls back to ``hub.init_db`` so a legacy migration or repair still runs.
+    """
+    from . import fleet_hub as hub, fleet_hub_claims
+
+    if not _rust_owns_schema():
+        return hub.init_db(db_path, storage_policy=storage_policy, prune_messages=False)
+    try:
+        conn = hub.open_db(db_path, busy_timeout_ms=hub._INIT_BUSY_TIMEOUT_MS)
+    except hub.FleetHubUnsupportedSchema:
+        raise
+    except (sqlite3.Error, OSError, hub.FleetHubError):
+        return hub.init_db(db_path, storage_policy=storage_policy, prune_messages=False)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != hub.SCHEMA_VERSION:
+            raise ValueError("schema handoff is not current v51")
+        fleet_hub_claims.validate_schema(conn)
+        if hub._missing_additive_columns(conn):
+            raise ValueError("schema handoff still needs additive repairs")
+    except Exception:
+        conn.close()
+        return hub.init_db(db_path, storage_policy=storage_policy, prune_messages=False)
+    return conn
+
+
+def _has_startup_retention_work(conn: sqlite3.Connection, policy: fleet_hub_sealed.StoragePolicy) -> bool:
+    from . import fleet_admin_stats, fleet_hub_messages
+
+    now = fleet_admin_stats.datetime.now(timezone.utc)
+    if fleet_admin_stats.has_prune_work(conn, now):
+        return True
+    if fleet_hub_messages.has_prune_work(conn, storage_policy=policy):
+        return True
+    return (
+        conn.execute(
+            "SELECT 1 FROM fleet_questions WHERE created_at<? LIMIT 1",
+            (fleet_hub_messages._expiry_cutoff(policy),),
+        ).fetchone()
+        is not None
+    )
+
+
 def make_server(
     host: str,
     port: int,
@@ -67,13 +132,14 @@ def make_server(
 ) -> ThreadingHTTPServer:
     """Build (but do not serve) the hub HTTPServer; used by tests.
 
-    The database is created/migrated exactly once here, before the socket
-    exists, so no request can ever arrive first (#1161). Request handlers then
-    use non-migrating connections (``open_db``), keeping token lookup live per
-    request. Raises ``hub.FleetHubError``/``sqlite3.Error`` on an unusable or
-    too-new database. ``deck_config_path`` is loaded exactly once, before the
-    socket is bound; an invalid file raises ``DeckConfigError`` without
-    creating anything.
+    The database is created/migrated exactly once here (or, for the managed
+    child of a Rust hub, verified read-only after Rust already ensured it),
+    before the socket exists, so no request can ever arrive first (#1161).
+    Request handlers then use non-migrating connections (``open_db``), keeping
+    token lookup live per request. Raises ``hub.FleetHubError``/``sqlite3.Error``
+    on an unusable or too-new database. ``deck_config_path`` is loaded exactly
+    once, before the socket is bound; an invalid file raises ``DeckConfigError``
+    without creating anything.
     """
     from . import fleet_hub as hub
 
@@ -101,34 +167,40 @@ def make_server(
         policy = dataclasses.replace(policy, require_sealed=True)
     # Upgrade schema without applying an unvalidated runtime retention policy.
     # Direct-library hub.init_db callers retain their historical pruning default.
-    conn = hub.init_db(Path(db_path), storage_policy=policy, prune_messages=False)
+    conn = _open_schema_ready(Path(db_path), policy)
     from . import fleet_admin_stats, fleet_hub_identity, fleet_hub_messages
 
     try:
-        first_batch = True
-        while True:
-            # Identity replacement and destructive retention share one writer
-            # transaction. Revalidate after each commit between purge batches.
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    fleet_hub_identity.validate_storage_policy(fleet_hub_identity.identity(conn), policy)
-                except (ValueError, TypeError, AttributeError, RecursionError) as exc:
-                    raise hub.FleetHubError(f"invalid startup identity storage policy: {exc}") from exc
-                if first_batch:
-                    fleet_admin_stats._prune(conn, fleet_admin_stats.datetime.now(timezone.utc))
-                    fleet_hub_messages._prune_expired(conn, storage_policy=policy)
-                    conn.execute(
-                        "DELETE FROM fleet_questions WHERE created_at<?",
-                        (fleet_hub_messages._expiry_cutoff(policy),),
-                    )
-                    # _prune_expired already purged one bounded content batch.
-                    purged = fleet_hub_sealed.PURGE_BATCH_SIZE
-                else:
-                    purged = fleet_hub_sealed.purge_content(conn)
-            first_batch = False
-            if purged < fleet_hub_sealed.PURGE_BATCH_SIZE:
-                break
+        if _has_startup_retention_work(conn, policy):
+            first_batch = True
+            while True:
+                # Identity replacement and destructive retention share one writer
+                # transaction. Revalidate after each commit between purge batches.
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        fleet_hub_identity.validate_storage_policy(fleet_hub_identity.identity(conn), policy)
+                    except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+                        raise hub.FleetHubError(f"invalid startup identity storage policy: {exc}") from exc
+                    if first_batch:
+                        fleet_admin_stats._prune(conn, fleet_admin_stats.datetime.now(timezone.utc))
+                        fleet_hub_messages._prune_expired(conn, storage_policy=policy)
+                        conn.execute(
+                            "DELETE FROM fleet_questions WHERE created_at<?",
+                            (fleet_hub_messages._expiry_cutoff(policy),),
+                        )
+                        # _prune_expired already purged one bounded content batch.
+                        purged = fleet_hub_sealed.PURGE_BATCH_SIZE
+                    else:
+                        purged = fleet_hub_sealed.purge_content(conn)
+                first_batch = False
+                if purged < fleet_hub_sealed.PURGE_BATCH_SIZE:
+                    break
+        else:
+            try:
+                fleet_hub_identity.validate_storage_policy(fleet_hub_identity.identity(conn), policy)
+            except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+                raise hub.FleetHubError(f"invalid startup identity storage policy: {exc}") from exc
     finally:
         conn.close()
 

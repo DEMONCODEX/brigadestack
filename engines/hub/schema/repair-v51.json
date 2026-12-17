@@ -1,0 +1,445 @@
+{
+  "additive_columns": [
+    {
+      "column": "memory_pressure",
+      "ddl": "ALTER TABLE fleet_machine_telemetry ADD COLUMN memory_pressure REAL",
+      "table": "fleet_machine_telemetry"
+    },
+    {
+      "column": "swap_pressure",
+      "ddl": "ALTER TABLE fleet_machine_telemetry ADD COLUMN swap_pressure REAL",
+      "table": "fleet_machine_telemetry"
+    },
+    {
+      "column": "provider_link_json",
+      "ddl": "ALTER TABLE interactive_sessions ADD COLUMN provider_link_json TEXT",
+      "table": "interactive_sessions"
+    },
+    {
+      "column": "rex_metadata_json",
+      "ddl": "ALTER TABLE interactive_sessions ADD COLUMN rex_metadata_json TEXT",
+      "table": "interactive_sessions"
+    },
+    {
+      "column": "role",
+      "ddl": "ALTER TABLE fleet_message_principals ADD COLUMN role TEXT NOT NULL DEFAULT 'agent'",
+      "table": "fleet_message_principals"
+    },
+    {
+      "column": "person",
+      "ddl": "ALTER TABLE fleet_message_principals ADD COLUMN person TEXT",
+      "table": "fleet_message_principals"
+    },
+    {
+      "column": "sealed_reply_to",
+      "ddl": "ALTER TABLE fleet_messages ADD COLUMN sealed_reply_to INTEGER",
+      "table": "fleet_messages"
+    },
+    {
+      "column": "is_reply",
+      "ddl": "ALTER TABLE fleet_messages ADD COLUMN is_reply INTEGER NOT NULL DEFAULT 0",
+      "table": "fleet_messages"
+    },
+    {
+      "column": "envelope",
+      "ddl": "ALTER TABLE fleet_messages ADD COLUMN envelope TEXT",
+      "table": "fleet_messages"
+    },
+    {
+      "column": "envelope_bytes",
+      "ddl": "ALTER TABLE fleet_messages ADD COLUMN envelope_bytes INTEGER",
+      "table": "fleet_messages"
+    },
+    {
+      "column": "content_state",
+      "ddl": "ALTER TABLE fleet_messages ADD COLUMN content_state TEXT",
+      "table": "fleet_messages"
+    },
+    {
+      "column": "context",
+      "ddl": "ALTER TABLE events ADD COLUMN context TEXT",
+      "table": "events"
+    },
+    {
+      "column": "t3_model",
+      "ddl": "ALTER TABLE model_policy ADD COLUMN t3_model TEXT NOT NULL DEFAULT ''",
+      "table": "model_policy"
+    },
+    {
+      "column": "producer",
+      "ddl": "ALTER TABLE fleet_events ADD COLUMN producer TEXT NOT NULL DEFAULT ''",
+      "table": "fleet_events"
+    },
+    {
+      "column": "generation",
+      "ddl": "ALTER TABLE fleet_event_subscriptions ADD COLUMN generation TEXT NOT NULL DEFAULT ''",
+      "table": "fleet_event_subscriptions"
+    }
+  ],
+  "additive_indexes": [
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS claims_owner_expiry ON claims (owner_node, expires_at)",
+      "name": "claims_owner_expiry"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS events_node_received ON events (node_id, received_at)",
+      "name": "events_node_received"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS interactive_sessions_active_expiry ON interactive_sessions (expires_at) WHERE state = 'active'",
+      "name": "interactive_sessions_active_expiry"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS interactive_sessions_active_provider ON interactive_sessions (node_id, harness, session_id, checkout_path, expires_at) WHERE state = 'active'",
+      "name": "interactive_sessions_active_provider"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS interactive_sessions_active_observer ON interactive_sessions (node_id, harness, CAST(json_extract(provider_link_json, '$.harness') AS TEXT), CAST(json_extract(provider_link_json, '$.session_id') AS TEXT), checkout_path, expires_at) WHERE state = 'active' AND provider_link_json IS NOT NULL",
+      "name": "interactive_sessions_active_observer"
+    }
+  ],
+  "claims": {
+    "fence_schema": "\nCREATE TABLE claim_fences (\n    target TEXT NOT NULL PRIMARY KEY,\n    generation INTEGER NOT NULL\n        CHECK (typeof(generation) = 'integer' AND generation >= 1 AND generation <= 9223372036854775807)\n)\n",
+    "max_claim_targets": 100000,
+    "max_generation": 9223372036854775807,
+    "max_retired_holders": 1000000,
+    "retired_indexes": [
+      "CREATE INDEX claim_retired_holders_age ON claim_retired_holders (retired_at)",
+      "CREATE INDEX claim_retired_holders_node_age ON claim_retired_holders (owner_node, retired_at)"
+    ],
+    "retired_legacy_schema": "\nCREATE TABLE claim_retired_holders (\n    target TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    holder_token TEXT NOT NULL,\n    generation INTEGER NOT NULL\n        CHECK (typeof(generation) = 'integer' AND generation >= 1 AND generation <= 9223372036854775807),\n    PRIMARY KEY (target, owner_node, holder_token)\n)\n",
+    "retired_schema": "\nCREATE TABLE claim_retired_holders (\n    target TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    holder_token TEXT NOT NULL,\n    generation INTEGER NOT NULL\n        CHECK (typeof(generation) = 'integer' AND generation >= 1 AND generation <= 9223372036854775807),\n    retired_at REAL NOT NULL CHECK (typeof(retired_at) IN ('integer', 'real') AND retired_at >= 0 AND retired_at <= 1.7976931348623157e308),\n    PRIMARY KEY (target, owner_node, holder_token)\n)\n"
+  },
+  "events": {
+    "generation_column": "generation",
+    "generation_column_ddl": "ALTER TABLE fleet_event_subscriptions ADD COLUMN generation TEXT NOT NULL DEFAULT ''",
+    "message_created": "message.created",
+    "producer_column": "producer",
+    "producer_column_ddl": "ALTER TABLE fleet_events ADD COLUMN producer TEXT NOT NULL DEFAULT ''",
+    "producer_index_ddl": "CREATE INDEX IF NOT EXISTS fleet_events_producer ON fleet_events (name, producer, created_at)",
+    "schema": [
+      "CREATE TABLE IF NOT EXISTS fleet_event_subscriptions (\n        id TEXT NOT NULL PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL,\n        filter_value TEXT, url TEXT NOT NULL, secret TEXT NOT NULL, previous_secret TEXT, rotate_until REAL,\n        created_at REAL NOT NULL, expires_at REAL, cursor_seq INTEGER NOT NULL DEFAULT 0,\n        failures INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL DEFAULT '')",
+      "CREATE INDEX IF NOT EXISTS fleet_event_subscriptions_principal ON fleet_event_subscriptions (principal_id)",
+      "CREATE INDEX IF NOT EXISTS fleet_event_subscriptions_name ON fleet_event_subscriptions (name)",
+      "CREATE TABLE IF NOT EXISTS fleet_events (\n        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,\n        subject TEXT NOT NULL, producer TEXT NOT NULL, data TEXT NOT NULL, created_at REAL NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS fleet_events_subject ON fleet_events (name, subject, created_at)",
+      "CREATE TABLE IF NOT EXISTS fleet_event_deliveries (\n        seq INTEGER NOT NULL, subscription_id TEXT NOT NULL, state TEXT NOT NULL,\n        attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL, attempted_at REAL,\n        PRIMARY KEY (seq, subscription_id))",
+      "CREATE INDEX IF NOT EXISTS fleet_event_deliveries_due ON fleet_event_deliveries (state, next_attempt)",
+      "CREATE TABLE IF NOT EXISTS fleet_event_attempts (\n        subscription_id TEXT NOT NULL, attempted_at REAL NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS fleet_event_attempts_recent ON fleet_event_attempts (subscription_id, attempted_at)",
+      "CREATE TABLE IF NOT EXISTS fleet_event_verifications (\n        principal_id TEXT NOT NULL, attempted_at REAL NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS fleet_event_verifications_recent ON fleet_event_verifications (attempted_at, principal_id)"
+    ]
+  },
+  "identity": {
+    "objects": [
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS hub_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "kind": "table",
+        "name": "hub_meta"
+      },
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS fleet_mesh_statements (kind TEXT PRIMARY KEY, seq INTEGER NOT NULL, statement TEXT NOT NULL, uploaded_at TEXT NOT NULL)",
+        "kind": "table",
+        "name": "fleet_mesh_statements"
+      }
+    ]
+  },
+  "message_keys": {
+    "objects": [
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS fleet_message_keys (principal_id TEXT NOT NULL, kid TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, retired_at TEXT, revoked_at TEXT, compromised_from TEXT)",
+        "kind": "table",
+        "name": "fleet_message_keys"
+      },
+      {
+        "ddl": "CREATE UNIQUE INDEX IF NOT EXISTS fleet_message_keys_active ON fleet_message_keys(principal_id) WHERE state='active'",
+        "kind": "index",
+        "name": "fleet_message_keys_active"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_message_keys_principal ON fleet_message_keys(principal_id)",
+        "kind": "index",
+        "name": "fleet_message_keys_principal"
+      }
+    ]
+  },
+  "paging": {
+    "last_access_alter": "ALTER TABLE fleet_read_snapshots ADD COLUMN last_access REAL NOT NULL DEFAULT 0",
+    "last_access_backfill": "UPDATE fleet_read_snapshots SET last_access=expires_at-600",
+    "last_access_column": "last_access",
+    "objects": [
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS fleet_read_snapshots (snapshot_id TEXT PRIMARY KEY, caller TEXT NOT NULL, query_hash TEXT NOT NULL, expires_at REAL NOT NULL, payload TEXT NOT NULL, payload_bytes INTEGER NOT NULL, last_access REAL NOT NULL)",
+        "kind": "table",
+        "name": "fleet_read_snapshots"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_read_snapshots_expiry ON fleet_read_snapshots(expires_at)",
+        "kind": "index",
+        "name": "fleet_read_snapshots_expiry"
+      },
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS fleet_read_snapshot_groups (snapshot_id TEXT NOT NULL, kind TEXT NOT NULL, row_count INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(snapshot_id,kind)) WITHOUT ROWID",
+        "kind": "table",
+        "name": "fleet_read_snapshot_groups"
+      },
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS fleet_read_snapshot_rows (snapshot_id TEXT NOT NULL, kind TEXT NOT NULL, ordinal INTEGER NOT NULL, caller TEXT NOT NULL, recipient TEXT NOT NULL, payload TEXT NOT NULL, wire_bytes INTEGER NOT NULL, visible INTEGER NOT NULL, PRIMARY KEY(snapshot_id,kind,ordinal)) WITHOUT ROWID",
+        "kind": "table",
+        "name": "fleet_read_snapshot_rows"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_read_snapshot_visible ON fleet_read_snapshot_rows(snapshot_id,kind,visible,ordinal)",
+        "kind": "index",
+        "name": "fleet_read_snapshot_visible"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_read_snapshot_recipient ON fleet_read_snapshot_rows(recipient)",
+        "kind": "index",
+        "name": "fleet_read_snapshot_recipient"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_read_snapshot_caller ON fleet_read_snapshot_rows(caller)",
+        "kind": "index",
+        "name": "fleet_read_snapshot_caller"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_snapshot_delete AFTER DELETE ON fleet_read_snapshots BEGIN DELETE FROM fleet_read_snapshot_rows WHERE snapshot_id=OLD.snapshot_id; DELETE FROM fleet_read_snapshot_groups WHERE snapshot_id=OLD.snapshot_id; END",
+        "kind": "trigger",
+        "name": "fleet_read_snapshot_delete"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_snapshot_total AFTER UPDATE OF visible ON fleet_read_snapshot_rows WHEN OLD.visible != NEW.visible BEGIN UPDATE fleet_read_snapshot_groups SET total=total+NEW.visible-OLD.visible WHERE snapshot_id=NEW.snapshot_id AND kind=NEW.kind; END",
+        "kind": "trigger",
+        "name": "fleet_read_snapshot_total"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_nodes_insert AFTER INSERT ON nodes BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (recipient=NEW.node_id OR caller=NEW.node_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_nodes_insert"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_nodes_delete AFTER DELETE ON nodes BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (recipient=OLD.node_id OR caller=OLD.node_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_nodes_delete"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_nodes_update AFTER UPDATE OF revoked_at ON nodes BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (recipient=OLD.node_id OR recipient=NEW.node_id OR caller=OLD.node_id OR caller=NEW.node_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_nodes_update"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_fleet_message_principals_insert AFTER INSERT ON fleet_message_principals BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (recipient=NEW.principal_id OR caller=NEW.principal_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_fleet_message_principals_insert"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_fleet_message_principals_delete AFTER DELETE ON fleet_message_principals BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (recipient=OLD.principal_id OR caller=OLD.principal_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_fleet_message_principals_delete"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_fleet_message_principals_update AFTER UPDATE OF revoked_at,role ON fleet_message_principals BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (recipient=OLD.principal_id OR recipient=NEW.principal_id OR caller=OLD.principal_id OR caller=NEW.principal_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_fleet_message_principals_update"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_fleet_message_send_grants_insert AFTER INSERT ON fleet_message_send_grants BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (caller=NEW.principal_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_fleet_message_send_grants_insert"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_fleet_message_send_grants_delete AFTER DELETE ON fleet_message_send_grants BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (caller=OLD.principal_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_fleet_message_send_grants_delete"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_read_visibility_fleet_message_send_grants_update AFTER UPDATE OF pattern,principal_id ON fleet_message_send_grants BEGIN UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n) WHERE (caller=OLD.principal_id OR caller=NEW.principal_id) AND 1; END",
+        "kind": "trigger",
+        "name": "fleet_read_visibility_fleet_message_send_grants_update"
+      }
+    ],
+    "visibility_prefix": "fleet_read_visibility_",
+    "visible_update": "UPDATE fleet_read_snapshot_rows SET visible=(\n    (\n        (caller NOT GLOB 'agent:*' AND EXISTS (SELECT 1 FROM nodes c\n            WHERE c.node_id=caller AND c.revoked_at IS NULL)) OR\n        (recipient != caller AND EXISTS (SELECT 1 FROM fleet_message_principals c\n            WHERE c.principal_id=caller AND c.revoked_at IS NULL\n            AND (c.role='agent' OR (c.role='teammate' AND kind IN ('nodes','principals'))))\n            AND EXISTS (SELECT 1 FROM fleet_message_send_grants g WHERE g.principal_id=caller\n                AND g.pattern IN (recipient, '*', CASE WHEN recipient GLOB 'agent:*' THEN 'agent:*' ELSE 'node:*' END)))\n    ) AND (\n        kind='claims' OR\n        (kind='principals' AND EXISTS (SELECT 1 FROM fleet_message_principals p\n            WHERE p.principal_id=recipient AND p.revoked_at IS NULL AND p.role IN ('agent','teammate'))) OR\n        (kind IN ('nodes','sessions') AND EXISTS (SELECT 1 FROM nodes n\n            WHERE n.node_id=recipient AND n.revoked_at IS NULL))\n    )\n)"
+  },
+  "questions": {
+    "additive_columns": [
+      {
+        "ddl": "ALTER TABLE fleet_questions ADD COLUMN late_answer_message_id INTEGER",
+        "name": "late_answer_message_id"
+      },
+      {
+        "ddl": "ALTER TABLE fleet_questions ADD COLUMN late_answered_at TEXT",
+        "name": "late_answered_at"
+      },
+      {
+        "ddl": "ALTER TABLE fleet_questions ADD COLUMN operator_reply_after_desktop_message_id INTEGER",
+        "name": "operator_reply_after_desktop_message_id"
+      },
+      {
+        "ddl": "ALTER TABLE fleet_questions ADD COLUMN operator_reply_after_desktop_at TEXT",
+        "name": "operator_reply_after_desktop_at"
+      }
+    ],
+    "legacy_filter": "kind='question' AND id IN (SELECT message_id FROM fleet_questions)",
+    "legacy_update": "UPDATE fleet_messages SET kind='operator_question' WHERE kind='question' AND id IN (SELECT message_id FROM fleet_questions)",
+    "objects": [
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS fleet_questions (\n    question_id TEXT PRIMARY KEY,\n    caller TEXT NOT NULL,\n    generation TEXT NOT NULL,\n    request_id TEXT NOT NULL,\n    payload_hash TEXT NOT NULL,\n    operator TEXT NOT NULL,\n    question TEXT NOT NULL,\n    message_id INTEGER NOT NULL,\n    created_at TEXT NOT NULL,\n    deadline TEXT NOT NULL,\n    status TEXT NOT NULL DEFAULT 'pending',\n    answer TEXT,\n    answer_id INTEGER,\n    source TEXT,\n    answered_by TEXT,\n    answered_at TEXT,\n    late_answer_message_id INTEGER,\n    late_answered_at TEXT,\n    operator_reply_after_desktop_message_id INTEGER,\n    operator_reply_after_desktop_at TEXT,\n    UNIQUE(caller,generation,request_id)\n)",
+        "name": "fleet_questions"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_questions_deadline ON fleet_questions(status,deadline)",
+        "name": "fleet_questions_deadline"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_questions_created_at ON fleet_questions(created_at)",
+        "name": "fleet_questions_created_at"
+      },
+      {
+        "ddl": "CREATE TRIGGER IF NOT EXISTS fleet_questions_reply AFTER INSERT ON fleet_messages\nBEGIN\n    UPDATE fleet_questions SET status='answered', answer=NEW.body, answer_id=NEW.id,\n        source='operator_reply', answered_by=NEW.sender, answered_at=NEW.received_at\n    WHERE status='pending' AND message_id=NEW.reply_to AND operator=NEW.sender\n        AND caller=NEW.recipient AND NEW.received_at<=deadline\n        AND (EXISTS (SELECT 1 FROM nodes WHERE node_id=caller AND token_sha256=generation AND revoked_at IS NULL)\n             OR EXISTS (SELECT 1 FROM fleet_message_principals\n                WHERE principal_id=caller AND token_hash=generation AND revoked_at IS NULL));\n    UPDATE fleet_questions SET status='timeout', late_answer_message_id=NEW.id,\n        late_answered_at=NEW.received_at\n    WHERE status IN ('pending','timeout') AND message_id=NEW.reply_to AND operator=NEW.sender\n        AND caller=NEW.recipient AND NEW.received_at>deadline AND late_answer_message_id IS NULL\n        AND (EXISTS (SELECT 1 FROM nodes WHERE node_id=caller AND token_sha256=generation AND revoked_at IS NULL)\n             OR EXISTS (SELECT 1 FROM fleet_message_principals\n                WHERE principal_id=caller AND token_hash=generation AND revoked_at IS NULL));\n    UPDATE fleet_questions SET operator_reply_after_desktop_message_id=NEW.id,\n        operator_reply_after_desktop_at=NEW.received_at\n    WHERE status='answered' AND source='caller_reported_desktop'\n        AND message_id=NEW.reply_to AND operator=NEW.sender AND caller=NEW.recipient\n        AND operator_reply_after_desktop_message_id IS NULL\n        AND (EXISTS (SELECT 1 FROM nodes WHERE node_id=caller AND token_sha256=generation AND revoked_at IS NULL)\n             OR EXISTS (SELECT 1 FROM fleet_message_principals\n                WHERE principal_id=caller AND token_hash=generation AND revoked_at IS NULL));\nEND",
+        "name": "fleet_questions_reply"
+      }
+    ],
+    "trigger_ddl": "CREATE TRIGGER IF NOT EXISTS fleet_questions_reply AFTER INSERT ON fleet_messages\nBEGIN\n    UPDATE fleet_questions SET status='answered', answer=NEW.body, answer_id=NEW.id,\n        source='operator_reply', answered_by=NEW.sender, answered_at=NEW.received_at\n    WHERE status='pending' AND message_id=NEW.reply_to AND operator=NEW.sender\n        AND caller=NEW.recipient AND NEW.received_at<=deadline\n        AND (EXISTS (SELECT 1 FROM nodes WHERE node_id=caller AND token_sha256=generation AND revoked_at IS NULL)\n             OR EXISTS (SELECT 1 FROM fleet_message_principals\n                WHERE principal_id=caller AND token_hash=generation AND revoked_at IS NULL));\n    UPDATE fleet_questions SET status='timeout', late_answer_message_id=NEW.id,\n        late_answered_at=NEW.received_at\n    WHERE status IN ('pending','timeout') AND message_id=NEW.reply_to AND operator=NEW.sender\n        AND caller=NEW.recipient AND NEW.received_at>deadline AND late_answer_message_id IS NULL\n        AND (EXISTS (SELECT 1 FROM nodes WHERE node_id=caller AND token_sha256=generation AND revoked_at IS NULL)\n             OR EXISTS (SELECT 1 FROM fleet_message_principals\n                WHERE principal_id=caller AND token_hash=generation AND revoked_at IS NULL));\n    UPDATE fleet_questions SET operator_reply_after_desktop_message_id=NEW.id,\n        operator_reply_after_desktop_at=NEW.received_at\n    WHERE status='answered' AND source='caller_reported_desktop'\n        AND message_id=NEW.reply_to AND operator=NEW.sender AND caller=NEW.recipient\n        AND operator_reply_after_desktop_message_id IS NULL\n        AND (EXISTS (SELECT 1 FROM nodes WHERE node_id=caller AND token_sha256=generation AND revoked_at IS NULL)\n             OR EXISTS (SELECT 1 FROM fleet_message_principals\n                WHERE principal_id=caller AND token_hash=generation AND revoked_at IS NULL));\nEND",
+    "trigger_name": "fleet_questions_reply"
+  },
+  "reply_backfills": [
+    {
+      "column": "sealed_reply_to",
+      "sql": "UPDATE fleet_messages SET sealed_reply_to=reply_to WHERE envelope IS NOT NULL AND reply_to IS NOT NULL"
+    },
+    {
+      "column": "is_reply",
+      "sql": "UPDATE fleet_messages SET is_reply=1 WHERE reply_to IS NOT NULL OR sealed_reply_to IS NOT NULL"
+    }
+  ],
+  "schema_objects": [
+    {
+      "ddl": "CREATE TABLE IF NOT EXISTS fleet_event_subscriptions (\n        id TEXT NOT NULL PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL, arguments TEXT NOT NULL,\n        filter_value TEXT, url TEXT NOT NULL, secret TEXT NOT NULL, previous_secret TEXT, rotate_until REAL,\n        created_at REAL NOT NULL, expires_at REAL, cursor_seq INTEGER NOT NULL DEFAULT 0,\n        failures INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL DEFAULT '')",
+      "kind": "table",
+      "name": "fleet_event_subscriptions"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS fleet_event_subscriptions_principal ON fleet_event_subscriptions (principal_id)",
+      "kind": "index",
+      "name": "fleet_event_subscriptions_principal"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS fleet_event_subscriptions_name ON fleet_event_subscriptions (name)",
+      "kind": "index",
+      "name": "fleet_event_subscriptions_name"
+    },
+    {
+      "ddl": "CREATE TABLE IF NOT EXISTS fleet_events (\n        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,\n        subject TEXT NOT NULL, producer TEXT NOT NULL, data TEXT NOT NULL, created_at REAL NOT NULL)",
+      "kind": "table",
+      "name": "fleet_events"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS fleet_events_subject ON fleet_events (name, subject, created_at)",
+      "kind": "index",
+      "name": "fleet_events_subject"
+    },
+    {
+      "ddl": "CREATE TABLE IF NOT EXISTS fleet_event_deliveries (\n        seq INTEGER NOT NULL, subscription_id TEXT NOT NULL, state TEXT NOT NULL,\n        attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL, attempted_at REAL,\n        PRIMARY KEY (seq, subscription_id))",
+      "kind": "table",
+      "name": "fleet_event_deliveries"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS fleet_event_deliveries_due ON fleet_event_deliveries (state, next_attempt)",
+      "kind": "index",
+      "name": "fleet_event_deliveries_due"
+    },
+    {
+      "ddl": "CREATE TABLE IF NOT EXISTS fleet_event_attempts (\n        subscription_id TEXT NOT NULL, attempted_at REAL NOT NULL)",
+      "kind": "table",
+      "name": "fleet_event_attempts"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS fleet_event_attempts_recent ON fleet_event_attempts (subscription_id, attempted_at)",
+      "kind": "index",
+      "name": "fleet_event_attempts_recent"
+    },
+    {
+      "ddl": "CREATE TABLE IF NOT EXISTS fleet_event_verifications (\n        principal_id TEXT NOT NULL, attempted_at REAL NOT NULL)",
+      "kind": "table",
+      "name": "fleet_event_verifications"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS fleet_event_verifications_recent ON fleet_event_verifications (attempted_at, principal_id)",
+      "kind": "index",
+      "name": "fleet_event_verifications_recent"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS fleet_events_producer ON fleet_events (name, producer, created_at)",
+      "kind": "index",
+      "name": "fleet_events_producer"
+    },
+    {
+      "ddl": "CREATE TABLE IF NOT EXISTS ci_local_gates (repo TEXT NOT NULL, node_id TEXT NOT NULL, run_id TEXT NOT NULL, head_sha TEXT NOT NULL, receipt_digest TEXT NOT NULL, command_digest TEXT NOT NULL, result TEXT NOT NULL, scoreable INTEGER NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY(repo, node_id, run_id))",
+      "kind": "table",
+      "name": "ci_local_gates"
+    },
+    {
+      "ddl": "CREATE INDEX IF NOT EXISTS ci_local_gates_recent ON ci_local_gates(repo, observed_at DESC)",
+      "kind": "index",
+      "name": "ci_local_gates_recent"
+    },
+    {
+      "ddl": "\nCREATE TABLE IF NOT EXISTS fleet_master_roster_revisions (\n    revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991),\n    document TEXT NOT NULL,\n    digest TEXT NOT NULL,\n    published_by TEXT NOT NULL,\n    published_at TEXT NOT NULL\n);\n",
+      "kind": "table",
+      "name": "fleet_master_roster_revisions"
+    }
+  ],
+  "sealed_acked_index": {
+    "ddl": "CREATE INDEX IF NOT EXISTS fleet_messages_sealed_acked ON fleet_messages (acked_at,id) WHERE content_state='sealed'",
+    "name": "fleet_messages_sealed_acked"
+  },
+  "status_projection": {
+    "backfill": [
+      "DELETE FROM fleet_latest_status",
+      "INSERT INTO fleet_latest_status (scope_key, node_id, run_id, sequence, digest, received_at) SELECT scope_key, node_id, run_id, sequence, digest, received_at FROM (SELECT CASE WHEN harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || node_id END AS scope_key, e.*, ROW_NUMBER() OVER (PARTITION BY CASE WHEN harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || node_id END, run_id ORDER BY sequence DESC, received_at DESC, digest DESC) AS rn FROM events e) WHERE rn = 1"
+    ],
+    "legacy_active_index": "fleet_latest_status_active",
+    "objects": [
+      {
+        "ddl": "CREATE TABLE IF NOT EXISTS fleet_latest_status (\n    scope_key TEXT NOT NULL,\n    node_id TEXT NOT NULL,\n    run_id TEXT NOT NULL,\n    sequence INTEGER NOT NULL,\n    digest TEXT NOT NULL,\n    received_at TEXT,\n    PRIMARY KEY (scope_key, run_id)\n)",
+        "kind": "table",
+        "name": "fleet_latest_status"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_latest_status_page ON fleet_latest_status (node_id, run_id, CASE WHEN scope_key = 'grokbot' THEN 'grokbot' ELSE 'node' END, digest)",
+        "kind": "index",
+        "name": "fleet_latest_status_page"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS fleet_latest_status_received ON fleet_latest_status (received_at DESC)",
+        "kind": "index",
+        "name": "fleet_latest_status_received"
+      },
+      {
+        "ddl": "CREATE INDEX IF NOT EXISTS events_status_winner ON events (CASE WHEN harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || node_id END, run_id, sequence DESC, received_at DESC, digest DESC)",
+        "kind": "index",
+        "name": "events_status_winner"
+      },
+      {
+        "ddl": "CREATE TRIGGER fleet_latest_status_insert AFTER INSERT ON events WHEN NOT EXISTS (SELECT 1 FROM fleet_latest_status WHERE scope_key = (CASE WHEN NEW.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || NEW.node_id END) AND run_id = NEW.run_id AND (fleet_latest_status.sequence, fleet_latest_status.received_at IS NOT NULL, coalesce(fleet_latest_status.received_at, ''), fleet_latest_status.digest) >= (NEW.sequence, NEW.received_at IS NOT NULL, coalesce(NEW.received_at, ''), NEW.digest)) BEGIN UPDATE fleet_latest_status SET sequence = NEW.sequence, digest = NEW.digest WHERE scope_key = (CASE WHEN NEW.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || NEW.node_id END) AND run_id = NEW.run_id AND node_id = NEW.node_id AND received_at IS NEW.received_at; INSERT INTO fleet_latest_status (scope_key, node_id, run_id, sequence, digest, received_at) SELECT CASE WHEN NEW.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || NEW.node_id END, NEW.node_id, NEW.run_id, NEW.sequence, NEW.digest, NEW.received_at WHERE changes() = 0 ON CONFLICT(scope_key, run_id) DO UPDATE SET node_id=excluded.node_id, sequence=excluded.sequence, digest=excluded.digest, received_at=excluded.received_at; END",
+        "kind": "trigger",
+        "name": "fleet_latest_status_insert"
+      },
+      {
+        "ddl": "CREATE TRIGGER fleet_latest_status_update AFTER UPDATE OF node_id, run_id, sequence, digest, received_at, harness ON events BEGIN DELETE FROM fleet_latest_status WHERE scope_key = (CASE WHEN OLD.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || OLD.node_id END) AND (node_id, run_id, sequence, digest) = (OLD.node_id, OLD.run_id, OLD.sequence, OLD.digest); INSERT INTO fleet_latest_status (scope_key, node_id, run_id, sequence, digest, received_at) SELECT (CASE WHEN OLD.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || OLD.node_id END), node_id, run_id, sequence, digest, received_at FROM events WHERE changes() > 0 AND (CASE WHEN harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || node_id END) = (CASE WHEN OLD.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || OLD.node_id END) AND run_id = OLD.run_id ORDER BY sequence DESC, received_at DESC, digest DESC LIMIT 1;INSERT INTO fleet_latest_status (scope_key, node_id, run_id, sequence, digest, received_at) VALUES (CASE WHEN NEW.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || NEW.node_id END, NEW.node_id, NEW.run_id, NEW.sequence, NEW.digest, NEW.received_at) ON CONFLICT(scope_key, run_id) DO UPDATE SET node_id=excluded.node_id, sequence=excluded.sequence, digest=excluded.digest, received_at=excluded.received_at WHERE (excluded.sequence, excluded.received_at IS NOT NULL, coalesce(excluded.received_at, ''), excluded.digest) > (fleet_latest_status.sequence, fleet_latest_status.received_at IS NOT NULL, coalesce(fleet_latest_status.received_at, ''), fleet_latest_status.digest); END",
+        "kind": "trigger",
+        "name": "fleet_latest_status_update"
+      },
+      {
+        "ddl": "CREATE TRIGGER fleet_latest_status_delete AFTER DELETE ON events BEGIN DELETE FROM fleet_latest_status WHERE scope_key = (CASE WHEN OLD.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || OLD.node_id END) AND (node_id, run_id, sequence, digest) = (OLD.node_id, OLD.run_id, OLD.sequence, OLD.digest); INSERT INTO fleet_latest_status (scope_key, node_id, run_id, sequence, digest, received_at) SELECT (CASE WHEN OLD.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || OLD.node_id END), node_id, run_id, sequence, digest, received_at FROM events WHERE changes() > 0 AND (CASE WHEN harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || node_id END) = (CASE WHEN OLD.harness = 'grokbot' THEN 'grokbot' ELSE 'node:' || OLD.node_id END) AND run_id = OLD.run_id ORDER BY sequence DESC, received_at DESC, digest DESC LIMIT 1; END",
+        "kind": "trigger",
+        "name": "fleet_latest_status_delete"
+      }
+    ],
+    "table": "fleet_latest_status"
+  },
+  "user_version": 51
+}

@@ -16,7 +16,34 @@ import hub_contract as hc  # noqa: E402 - repository-local import after path boo
 BINARY = ROOT / "engines/hub/target/debug/brigade-hub"
 
 
+from brigade import fleet_hub
+
+
 class LazySchema(unittest.TestCase):
+    def test_same_version_additive_repair_before_serving(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            db = work / "hub.db"
+            with closing(fleet_hub.init_db(db)):
+                pass
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("ALTER TABLE events DROP COLUMN context")
+                conn.execute("DROP INDEX events_node_received")
+                conn.execute("DROP TABLE fleet_master_roster_revisions")
+                conn.commit()
+            self.drive(work)
+            with closing(sqlite3.connect(db)) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (51,))
+                self.assertIn("context", [row[1] for row in conn.execute("PRAGMA table_info(events)")])
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM sqlite_schema WHERE "
+                        "(type='index' AND name='events_node_received') OR "
+                        "(type='table' AND name='fleet_master_roster_revisions')"
+                    ).fetchone(),
+                    (2,),
+                )
+
     def test_migrated_legacy_messages(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
