@@ -367,14 +367,17 @@ def benchmark_verify_focused_dag(
                 raise RuntimeError(f"serial baseline failed with exit {report.exit_code}")
             serial_ms.append(report.duration_s * 1000.0)
 
-        # 2. Cold parallel DAG (no cache)
+        # 2. Cold parallel DAG (fresh empty cache dir per sample, so input
+        # hashing and cache writes are included just like a real cold run)
         cold_ms: list[float] = []
-        for _ in range(samples):
+        warm_cache_dir = cache_dir
+        for sample_idx in range(samples):
+            cold_cache_dir = tmp_path / f"dag-cache-cold-{sample_idx}"
             report = verify_dag.run_dag(
                 nodes,
                 repo_root=root,
-                cache_dir=cache_dir,
-                use_cache=False,
+                cache_dir=cold_cache_dir,
+                use_cache=True,
                 max_workers=len(nodes),
                 replay_output=False,
                 install_signal_handlers=False,
@@ -382,20 +385,9 @@ def benchmark_verify_focused_dag(
             if report.exit_code != 0:
                 raise RuntimeError(f"cold DAG failed with exit {report.exit_code}")
             cold_ms.append(report.duration_s * 1000.0)
+            warm_cache_dir = cold_cache_dir
 
-        # 3. Populate cache once, then measure warm cached DAG runs
-        populate = verify_dag.run_dag(
-            nodes,
-            repo_root=root,
-            cache_dir=cache_dir,
-            use_cache=True,
-            max_workers=len(nodes),
-            replay_output=False,
-            install_signal_handlers=False,
-        )
-        if populate.exit_code != 0:
-            raise RuntimeError(f"DAG cache populate failed with exit {populate.exit_code}")
-
+        # 3. Warm cached DAG runs reusing the populated cache from the last cold run
         cached_ms: list[float] = []
         cached_hits = 0
         cached_misses = 0
@@ -403,7 +395,7 @@ def benchmark_verify_focused_dag(
             report = verify_dag.run_dag(
                 nodes,
                 repo_root=root,
-                cache_dir=cache_dir,
+                cache_dir=warm_cache_dir,
                 use_cache=True,
                 max_workers=len(nodes),
                 replay_output=False,
