@@ -15,8 +15,11 @@ mod campaigns;
 mod graph;
 mod liveness;
 mod ownership;
+mod ownership_write;
 mod prepared_handoff;
 mod query;
+mod report;
+mod scope;
 mod stamp;
 mod store;
 mod verification;
@@ -39,6 +42,8 @@ pub enum Outcome {
 pub struct WErr {
     pub code: &'static str,
     pub message: String,
+    /// Extra payload fields appended after `error`/`code` (scope refusals).
+    pub details: Vec<(String, PyValue)>,
 }
 
 impl WErr {
@@ -46,7 +51,12 @@ impl WErr {
         Self {
             code,
             message: message.into(),
+            details: Vec::new(),
         }
+    }
+    pub fn with_details(mut self, details: Vec<(String, PyValue)>) -> Self {
+        self.details = details;
+        self
     }
     pub fn field_bound(message: &str) -> Self {
         Self::new("field-bound", message)
@@ -62,13 +72,14 @@ impl WErr {
     }
     pub fn outcome(self) -> Outcome {
         match crate::worklore::status_for(self.code) {
-            Some(status) => Outcome::Json(
-                status,
-                PyValue::obj(vec![
-                    ("error", PyValue::s(&self.message)),
-                    ("code", PyValue::s(self.code)),
-                ]),
-            ),
+            Some(status) => {
+                let mut fields = vec![
+                    ("error".to_string(), PyValue::s(&self.message)),
+                    ("code".to_string(), PyValue::s(self.code)),
+                ];
+                fields.extend(self.details.iter().cloned());
+                Outcome::Json(status, PyValue::Object(fields))
+            }
             None => Outcome::Json(
                 400,
                 PyValue::obj(vec![

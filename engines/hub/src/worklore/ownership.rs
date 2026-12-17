@@ -412,7 +412,7 @@ pub fn assert_event_capacity(c: &Connection, work_id: &str, action: &str) -> WRe
     Ok(())
 }
 
-fn review_after_future(value: &PyValue, now: &str) -> bool {
+pub(super) fn review_after_future(value: &PyValue, now: &str) -> bool {
     match value {
         PyValue::Null => false,
         PyValue::Str(text) if text.is_empty() => false,

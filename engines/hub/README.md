@@ -280,7 +280,8 @@ when `work_items` is empty, including pending autotick rows and route denials.
 ### Native Worklore reads and mutations (opt-in)
 
 The opt-in `work` family serves Worklore reads, phase-1/phase-2 lifecycle
-mutations and phase-4 verification mutations with `--route-mode work=native`.
+mutations, phase-4 verification mutations and phase-5 ownership actions with
+`--route-mode work=native`.
 The default stays `proxy`; naming `work=proxy` is the rollback override, and
 `work=shadow` is refused. The native read routes are
 `GET /work/items`, `GET /work/events`, `GET /work/campaigns`,
@@ -420,15 +421,32 @@ schema. `work_edges` is treated as absent when the optional table is missing,
 matching Python's lazy Worklore edge schema, and a native edge write creates it
 on first insert.
 
+The native phase-5 ownership action route is `POST /work/items/:id/ownership`
+for all nine Python actions (`offer`, `withdraw`, `accept`, `take`,
+`checkpoint`, `report`, `handoff`, `release`, `recover`). It validates the
+256 KiB body bound, query rejection (`unknown ownership query field`),
+`If-Match` CAS, required idempotency key and canonical nonce header with
+Python's order and private-data rules; canonicalizes each action body
+(including the bounded ownership report envelope and the private-data,
+single-line and absolute-path checks); authorizes admin/operator, enrolled
+holder, generation, offer target, holder hash and fresh-acceptance nonce
+rules in the shared hub writer transaction; and records deterministic
+`own-<digest>` events with Python's idempotency replay, immutable history,
+campaign take authority, per-node concurrency/lease and report history
+rules. Checkpoint path admission scans the latest ownership restrictions in
+the same transaction, matching Python's repository/path-conflict bound,
+8-conflict/7 KiB output ceiling, truncated flag, credential-reflection
+refusal and `path-scope-*` payloads. All ownership writes use the shared hub
+writer, arbiter and audit rows, and their snapshots, event detail JSON order
+and error bytes match Python.
+
 Unported mutations stay on the Python upstream and return `Proxy` before body
-parsing or any write: `POST /work/imports`, item ownership actions
-(`POST /work/items/:id/ownership`), and unknown mutation tails or methods.
-Unknown `/work` and item subpaths also stay on Python.
-`POST /work/imports` keeps Python's 5 MiB ceiling and
-connection-close refusal behavior for a plain node. Ownership action writes
-(path-scope admission, campaign take authority and report/event CAS) and batch
-imports remain follow-up increments; all Worklore GET reads and the
-verification writes above are native. A `token` query parameter is refused by the front's existing rule before
+parsing or any write: `POST /work/imports` and unknown mutation tails or
+methods. Unknown `/work` and item subpaths also stay on Python.
+`POST /work/imports` keeps Python's 5 MiB ceiling and connection-close
+refusal behavior for a plain node; batch observation/import-key/attachment
+semantics remain the final phase-5 follow-up, so the route is still proxied
+with no partial native handling. A `token` query parameter is refused by the front's existing rule before
 routing. A disabled gate answers 404 as in Python. With the managed upstream
 down, a native `work` family keeps serving the ported routes while proxied
 routes answer 502 and the front restarts the upstream like the other native
