@@ -55,6 +55,16 @@ def test_daemon_benchmark_skips_cleanly_when_binary_missing() -> None:
     assert "not found" in result["reason"]
 
 
+def test_find_verify_binary_resolves_relative_current_dir_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_bin = tmp_path / "brigade-verify"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    resolved = bench.find_verify_binary(Path("./brigade-verify"))
+    assert resolved == fake_bin.resolve()
+    assert resolved.is_absolute()
+
+
 def test_fixture_dag_benchmark_produces_valid_report() -> None:
     result = bench.benchmark_verify_focused_dag(mode="fixture", samples=2, fixture_files=20)
     assert result["status"] == "ok"

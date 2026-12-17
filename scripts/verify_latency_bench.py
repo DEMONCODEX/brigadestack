@@ -96,12 +96,12 @@ def summarize_samples(samples_ms: list[float], target_ms: float | None = None) -
 
 def find_verify_binary(explicit: Path | None = None) -> Path | None:
     if explicit is not None:
-        return explicit if explicit.is_file() else None
+        return explicit.resolve() if explicit.is_file() else None
     env_bin = os.environ.get("BRIGADE_VERIFY_BIN")
     if env_bin:
         candidate = Path(env_bin)
         if candidate.is_file():
-            return candidate
+            return candidate.resolve()
     exe_name = "brigade-verify.exe" if os.name == "nt" else "brigade-verify"
     for rel in (
         Path("engines/verify/target/release") / exe_name,
@@ -109,9 +109,9 @@ def find_verify_binary(explicit: Path | None = None) -> Path | None:
     ):
         candidate = REPO_ROOT / rel
         if candidate.is_file():
-            return candidate
+            return candidate.resolve()
     located = shutil.which("brigade-verify")
-    return Path(located) if located else None
+    return Path(located).resolve() if located else None
 
 
 def _create_fixture_repo(root: Path, file_count: int) -> Path:
@@ -182,6 +182,7 @@ def benchmark_daemon(
             "target_ms": target_ms,
             "passed": None,
         }
+    verify_bin = verify_bin.resolve()
 
     with tempfile.TemporaryDirectory(prefix="brigade-verify-bench-daemon-") as tmp:
         tmp_path = Path(tmp)
