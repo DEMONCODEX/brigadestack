@@ -1315,7 +1315,9 @@ fn main() -> Result<()> {
                 let index = ReceiptIndex::open_read_only(custody_db)?;
                 let cdir = match custody_dir {
                     Some(d) => Some(d.clone()),
-                    None => brigade_verify_engine::default_custody_dir().ok(),
+                    None => brigade_verify_engine::default_custody_dir()
+                        .ok()
+                        .filter(|d| d.join("ledger.json").exists()),
                 };
                 brigade_verify_engine::verify_signed_cas_bundle(
                     &index,
@@ -1346,7 +1348,9 @@ fn main() -> Result<()> {
                 let index = ReceiptIndex::open_read_only(custody_db)?;
                 let cdir = match custody_dir {
                     Some(d) => Some(d.clone()),
-                    None => brigade_verify_engine::default_custody_dir().ok(),
+                    None => brigade_verify_engine::default_custody_dir()
+                        .ok()
+                        .filter(|d| d.join("ledger.json").exists()),
                 };
                 brigade_verify_engine::verify_signed_cas_bundle(
                     &index,
