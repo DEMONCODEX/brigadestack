@@ -1254,21 +1254,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         if parsed.verify_outcomes_only:
             shard_args.append("--ci-verify-outcomes-only")
     # The flag alone is not enough: only pull requests and the merge queue retry.
-    if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
-        return run_with_retry(
-            pytest_args,
-            shard_args,
-            parsed.retry_report.resolve(),
-            f"{parsed.shard_index + 1}/{parsed.shard_count}",
-            nodeid_events_out=nodeid_events_out,
-            shard_index=parsed.shard_index,
-            shard_count=parsed.shard_count,
-            shard_plan=resolved_plan_path,
-            verify_events_out=verify_events_out,
-            verify_no_trace=parsed.verify_no_trace,
-            verify_outcomes_only=parsed.verify_outcomes_only,
-        )
-    return int(pytest.main([*shard_args, *pytest_args]))
+    # Strip SHARD_PLAN_ENV while pytest runs so nested test subprocesses that
+    # invoke this launcher (e.g. single-shard probes in a tmp_path) do not
+    # inherit the outer runner's plan; pytest/xdist workers receive the
+    # resolved path via --ci-shard-plan and retry children via _retry_env.
+    had_plan_env = SHARD_PLAN_ENV in os.environ
+    saved_plan_env = os.environ.pop(SHARD_PLAN_ENV, None)
+    try:
+        if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
+            return run_with_retry(
+                pytest_args,
+                shard_args,
+                parsed.retry_report.resolve(),
+                f"{parsed.shard_index + 1}/{parsed.shard_count}",
+                nodeid_events_out=nodeid_events_out,
+                shard_index=parsed.shard_index,
+                shard_count=parsed.shard_count,
+                shard_plan=resolved_plan_path,
+                verify_events_out=verify_events_out,
+                verify_no_trace=parsed.verify_no_trace,
+                verify_outcomes_only=parsed.verify_outcomes_only,
+            )
+        return int(pytest.main([*shard_args, *pytest_args]))
+    finally:
+        if had_plan_env and saved_plan_env is not None:
+            os.environ[SHARD_PLAN_ENV] = saved_plan_env
 
 
 if __name__ == "__main__":

@@ -247,7 +247,11 @@ def _run_retry(tmp_path, *pytest_args, workers=None, env=None, launcher=(), bare
         command,
         cwd=tmp_path,
         env=dict(
-            {key: value for key, value in os.environ.items() if key != "GITHUB_EVENT_NAME"},
+            {
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"GITHUB_EVENT_NAME", ci_pytest_shard.SHARD_PLAN_ENV}
+            },
             RETRY_PROBE_DIR=str(tmp_path / "runs"),
             GITHUB_STEP_SUMMARY=str(summary),
             **({} if event is None else {"GITHUB_EVENT_NAME": event}),
@@ -1770,3 +1774,53 @@ def test_retry_env_clears_stale_shard_plan_when_no_plan_is_active(monkeypatch, t
     assert ci_pytest_shard.SHARD_PLAN_ENV not in env_without_plan
     env_with_plan = ci_pytest_shard._retry_env(tmp_path, shard_plan=tmp_path / "active.json")
     assert env_with_plan[ci_pytest_shard.SHARD_PLAN_ENV] == str(tmp_path / "active.json")
+
+
+def test_outer_shard_plan_env_does_not_leak_to_nested_launcher(tmp_path):
+    outer_dir = tmp_path / "outer"
+    inner_dir = tmp_path / "inner"
+    outer_dir.mkdir()
+    inner_dir.mkdir()
+    (outer_dir / "pytest.ini").write_text("[pytest]\naddopts =\n")
+    (inner_dir / "pytest.ini").write_text("[pytest]\naddopts =\n")
+    (inner_dir / "test_inner.py").write_text("def test_ok():\n    assert True\n")
+    _write_plan(outer_dir / "plan.json", {"test_outer.py::test_nested": 0}, shard_count=2)
+    (outer_dir / "test_outer.py").write_text(
+        "import os, subprocess, sys\n"
+        f"LAUNCHER = {str(ROOT / 'scripts/ci_pytest_shard.py')!r}\n"
+        f"INNER = {str(inner_dir)!r}\n"
+        "def test_nested():\n"
+        "    assert 'BRIGADE_CI_SHARD_PLAN' not in os.environ\n"
+        "    res = subprocess.run(\n"
+        "        [sys.executable, LAUNCHER, '--shard-index', '0', '--shard-count', '1', '--',\n"
+        "         '-q', '-p', 'no:cacheprovider', '--rootdir', INNER, '-c', f'{INNER}/pytest.ini', f'{INNER}/test_inner.py'],\n"
+        "        cwd=INNER, capture_output=True, text=True, timeout=60,\n"
+        "    )\n"
+        "    assert res.returncode == 0, res.stdout + res.stderr\n"
+    )
+    env = dict(os.environ, BRIGADE_CI_SHARD_PLAN="plan.json")
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/ci_pytest_shard.py"),
+            "--shard-index",
+            "0",
+            "--shard-count",
+            "2",
+            "--",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--rootdir",
+            str(outer_dir),
+            "-c",
+            str(outer_dir / "pytest.ini"),
+            str(outer_dir / "test_outer.py"),
+        ],
+        cwd=outer_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
