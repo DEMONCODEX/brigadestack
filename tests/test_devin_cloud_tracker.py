@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 
 from brigade import cli, cloud_tracker, cursor_cloud, devin_cloud, fleet_client
+from brigade.cli import run_cloud
 
 NOW = datetime(2026, 8, 12, 20, 0, 0, tzinfo=timezone.utc)
 _SID = "devin-0123456789abcdef0123456789abcdef"
@@ -268,6 +270,12 @@ def _launch_argv(tmp_path: Path, *extra: str, provider: str = "devin-cloud") -> 
 
 
 class TestCli:
+    @pytest.fixture(autouse=True)
+    def _portable_prompt_reader(self, monkeypatch):
+        # The real reader fails closed without O_NOFOLLOW (Windows); it is covered in test_cloud_tracker.py.
+        if not getattr(os, "O_NOFOLLOW", 0):
+            monkeypatch.setattr(run_cloud, "_read_prompt_file", lambda path: path.read_text(encoding="utf-8"))
+
     def test_launch_devin_passes_options_and_omits_prompt_and_holder(self, tmp_path: Path, capsys, monkeypatch):
         _configure(monkeypatch)
         captured: dict[str, Any] = {}
