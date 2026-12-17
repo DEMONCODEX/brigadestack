@@ -864,6 +864,9 @@ class TestCliEndToEnd:
         assert report["counts"]["killed"] == 1
         assert report["counts"]["error"] == 0
         assert report["results"][0]["exit_code"] in (2, 4)
+        # Empty collection (exit 5) and internal error (exit 3) stay runner errors even after a passing baseline.
+        assert probe._classify_exit_code(5, True, baseline_passed=True) == ("error", "pytest_runner_error_exit_5")
+        assert probe._classify_exit_code(3, True, baseline_passed=True) == ("error", "pytest_runner_error_exit_3")
 
     def test_cli_returns_exit_2_on_path_escape(self, tmp_path: Path) -> None:
         repo = tmp_path / "repo"
