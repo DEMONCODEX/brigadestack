@@ -448,7 +448,20 @@ def default_static_dag_nodes(
     resolved_tools = tool_dir if tool_dir is not None else Path(os.environ.get("PY", ".venv/bin"))
     ruff_cache = repo_root / ".ruff_cache" / "verify-focused"
     python = str(resolved_tools / "python")
-    py_tree_inputs = ("pyproject.toml", "**/*.py", "**/*.pyi")
+    py_tree_inputs = (
+        "pyproject.toml",
+        "**/pyproject.toml",
+        "ruff.toml",
+        ".ruff.toml",
+        "**/ruff.toml",
+        "**/.ruff.toml",
+        ".gitignore",
+        "**/.gitignore",
+        ".ignore",
+        "**/.ignore",
+        "**/*.py",
+        "**/*.pyi",
+    )
     brigade_pkg_inputs = ("pyproject.toml", "src/brigade")
     return [
         CheckNode(
