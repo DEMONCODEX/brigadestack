@@ -2348,7 +2348,6 @@ def test_handoff_sources_example_lists_supported_writer_harnesses():
     assert ".cursor/memory-handoffs" in data["sources"][0]["inboxes"]
     assert ".grok/memory-handoffs" in data["sources"][0]["inboxes"]
     assert ".hermes/memory-handoffs" in data["sources"][0]["inboxes"]
-    assert ".devin/memory-handoffs" in data["sources"][0]["inboxes"]
 
 
 def test_openclaw_ingest_receipt_contract_updates_handoff_status(tmp_path, capsys):

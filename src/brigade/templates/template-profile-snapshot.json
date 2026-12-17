@@ -555,10 +555,10 @@
   "renders": {
     "repo-claude": [
       {
-        "byte_size": 1159,
+        "byte_size": 1125,
         "dst": ".brigade/handoff-sources.example.json",
         "rendered": false,
-        "sha256": "59a47ae6d5d4ef1b27be56442bc18038981b342fc840c4ba4ddf0ea7071fd1a5"
+        "sha256": "562302a86ac8c273166f087c54b4440485e754cfc9e56c4d3ecdffbb7acce7ea"
       },
       {
         "byte_size": 872,
@@ -599,10 +599,10 @@
     ],
     "repo-claude-full": [
       {
-        "byte_size": 1159,
+        "byte_size": 1125,
         "dst": ".brigade/handoff-sources.example.json",
         "rendered": false,
-        "sha256": "59a47ae6d5d4ef1b27be56442bc18038981b342fc840c4ba4ddf0ea7071fd1a5"
+        "sha256": "562302a86ac8c273166f087c54b4440485e754cfc9e56c4d3ecdffbb7acce7ea"
       },
       {
         "byte_size": 872,
@@ -673,10 +673,10 @@
         "sha256": "c1a09e08d33bc9be66cfa07adfce8c823c87d316f789cadd8dcc266c652ce87e"
       },
       {
-        "byte_size": 1159,
+        "byte_size": 1125,
         "dst": ".brigade/handoff-sources.example.json",
         "rendered": false,
-        "sha256": "59a47ae6d5d4ef1b27be56442bc18038981b342fc840c4ba4ddf0ea7071fd1a5"
+        "sha256": "562302a86ac8c273166f087c54b4440485e754cfc9e56c4d3ecdffbb7acce7ea"
       },
       {
         "byte_size": 511,

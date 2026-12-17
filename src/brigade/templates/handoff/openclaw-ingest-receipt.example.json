@@ -19,8 +19,7 @@
     ".kimi/memory-handoffs",
     ".adal/memory-handoffs",
     ".openhands/memory-handoffs",
-    ".hermes/memory-handoffs",
-    ".devin/memory-handoffs"
+    ".hermes/memory-handoffs"
   ],
   "processed_handoff_paths": [
     ".hermes/memory-handoffs/20260603-210000-hermes-note.md"
