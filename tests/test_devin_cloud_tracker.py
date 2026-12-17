@@ -409,6 +409,19 @@ class TestCli:
         payload = json.loads(capsys.readouterr().out)
         assert rc == 0 and payload["task_count"] == 1 and payload["apply"] is False
 
+    def test_canary_with_empty_registry_probes_credentials(self, tmp_path: Path, capsys, monkeypatch):
+        _configure(monkeypatch)
+        calls: list[dict[str, Any]] = []
+
+        def fake_observe(ids, **kwargs):
+            calls.append(kwargs)
+            return cloud_tracker.ProviderObservation(True, False, "auth-failure", {}, complete=False)
+
+        monkeypatch.setattr(devin_cloud, "observe", fake_observe)
+        rc = cli.main(["run", "cloud", "canary", "--target", str(tmp_path), "--provider", "devin-cloud", "--json"])
+        assert rc == 1 and json.loads(capsys.readouterr().out)["ok"] is False
+        assert calls and calls[0].get("check_credentials") is True
+
 
 def test_same_branch_pr_in_other_repo_does_not_land_bound_session(tmp_path: Path):
     cloud_tracker.register(

@@ -34,8 +34,8 @@ brigade run cloud sync --json
 ```
 
 - `doctor` calls `GET /v3/self` and checks that the key belongs to
-  `DEVIN_ORG_ID`; it does not read session inventory. `canary` reads
-  registered sessions only. Neither creates a session.
+  `DEVIN_ORG_ID`; it does not read session inventory. `canary` probes
+  the key the same way and reads registered sessions. Neither creates a session.
 - `launch` reads the private prompt file (owner-only, bounded, UTF-8), admits a
   fleet cloud lease, then calls `POST /v3/organizations/{org_id}/sessions` with
   `prompt`, `repos`, optional `title`, `tags` and `max_acu_limit`. The prompt

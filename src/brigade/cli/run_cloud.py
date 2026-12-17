@@ -908,6 +908,9 @@ def _dispatch_cloud_ops(args, target: Path) -> int:
 
         # Doctor only probes the key with GET /v3/self; it never reads inventory or creates a session.
         observation = devin_cloud.observe((), check_credentials=True)
+    elif args.provider == "devin-cloud":
+        # Canary reads registered sessions and still probes the key, so an empty registry cannot pass.
+        observation = cloud_tracker.observe_provider(args.provider, target, check_credentials=True)
     else:
         observation = cloud_tracker.observe_provider(args.provider, target)
     provider_result: dict[str, Any] = {
