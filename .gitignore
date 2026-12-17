@@ -95,6 +95,8 @@ Thumbs.db
 !/scripts/verify_lock.py
 !/scripts/verify_parallel.py
 !/scripts/verify_focused.py
+!/scripts/verify_dag.py
+!/scripts/verify_latency_bench.py
 !/scripts/check_size_ratchet_baseline.py
 !/scripts/benchmark_issue266_work_status_memory.py
 !/scripts/managed_snapshot.py
