@@ -29,6 +29,7 @@ KNOWN_HARNESSES = (
     "crush",
     "openclaw",
     "hermes",
+    "devin",
 )
 # Writer harness id -> repo-relative handoff inbox dir. Single source of truth;
 # install, ingest, doctor, the fleet sweep, and the handoff doctor consume this.
@@ -51,6 +52,7 @@ WRITER_INBOXES = {
     "amp": ".amp/memory-handoffs",
     "crush": ".crush/memory-handoffs",
     "hermes": ".hermes/memory-handoffs",
+    "devin": ".devin/memory-handoffs",
 }
 KNOWN_INCLUDES = ("publisher", "repo-extras")
 

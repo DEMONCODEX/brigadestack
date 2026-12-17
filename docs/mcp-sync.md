@@ -1,7 +1,7 @@
 # MCP server config sync (`brigade mcp`)
 
 Every agent tool reads its MCP servers from a different file in a different shape. Keeping
-the same servers wired across Claude Code, Cursor, Codex, VS Code, OpenCode, Antigravity, and other harnesses
+the same servers wired across Claude Code, Cursor, Codex, VS Code, OpenCode, Devin CLI, Antigravity, and other harnesses
 means hand-editing multiple configs. `brigade mcp` keeps one canonical catalog and merges it into
 each tool's native config.
 
@@ -64,6 +64,8 @@ receipts.
 | Cursor user | `~/.cursor/mcp.json` | JSON `mcpServers`. **User-scoped** (`--harness cursor --user-scope`) |
 | Codex user | `~/.codex/config.toml` | TOML `[mcp_servers.<name>]`. **User-scoped** (`--harness codex-user --user-scope`) |
 | OpenCode user | `~/.config/opencode/opencode.json` | JSON `mcp`. **User-scoped** (`--harness opencode-user --user-scope`) |
+| Devin CLI | `.devin/mcp_config.json` | JSON `mcpServers`; stdio `{command,args,env}`, remote `{url,transport,headers}` with `transport` `http`/`sse`; `${env:VAR}` refs. Unmodeled per-server keys are preserved. Project-local `.devin/mcp_config.local.json` stays user-managed |
+| Devin user | `~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on Windows) | JSON `mcpServers`, same shape as project. **User-scoped** (`--harness devin-user --user-scope`) |
 | Kimi user | `~/.kimi-code/mcp.json` (legacy root; `~/.kimi` when the capability probe selects it) | JSON `mcpServers`. **User-scoped** (`--harness kimi-user --user-scope`) |
 | Grok user | `~/.grok/config.toml` | TOML `[mcp_servers.<name>]`. **User-scoped** (`--harness grok-user --user-scope`) |
 | OpenClaw | `~/.openclaw/openclaw.json` | JSON `mcp.servers`. **User-scoped** (`--user-scope`) |
@@ -233,8 +235,8 @@ The pre-write report survives transaction refusal, rollback, and unfinished
 recovery output. `doctor` assesses the default project targets, ignores foreign
 ownership conflicts, and creates no native files. Malformed active native
 configs fail diagnosis while other targets are still assessed. Ordinary JSON
-adapters continue accepting blank or whitespace-only configs. Cursor and Kimi
-user adapters retain their strict blank-file refusals and actionable diagnostics.
+adapters continue accepting blank or whitespace-only configs. Cursor, Kimi
+user, and Devin adapters retain their strict blank-file refusals and actionable diagnostics.
 Malformed nonblank JSON now refuses the entire transaction. VS Code input entries
 must have string IDs. Malformed IDs report `native_config_malformed` before the
 input collector runs, including when the canonical catalog is empty. All selected
@@ -306,6 +308,7 @@ Brigade would write is reconciled back to owned, so re-syncing does not spurious
 Brigade writes references, never values:
 
 - `passthrough` / `expand` tools (Claude, Cursor, Codex, OpenCode, Antigravity): `"VAR": "${VAR}"`.
+- Devin CLI: `"VAR": "${env:VAR}"` (import also recognizes legacy `"${VAR}"` references).
 - VS Code: a top-level `inputs[]` entry (`promptString`, `password: true`) plus `"${input:VAR}"`.
 
 On `import`, a literal-looking secret (a value matching a known secret field name) is demoted to a

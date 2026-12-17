@@ -97,6 +97,7 @@ def register(sub: argparse._SubParsersAction) -> None:
             "amp",
             "crush",
             "hermes",
+            "devin",
         ),
         default=None,
         help="Writer harness inbox to export into.",

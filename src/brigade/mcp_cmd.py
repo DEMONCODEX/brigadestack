@@ -181,6 +181,8 @@ def _server_targets_harness(server: CanonicalServer, harness: str) -> bool:
         return "kimi" in server.targets or "kimi-user" in server.targets
     if harness == "opencode-user":
         return "opencode" in server.targets or "opencode-user" in server.targets
+    if harness == "devin-user":
+        return "devin" in server.targets or "devin-user" in server.targets
     return harness in server.targets
 
 

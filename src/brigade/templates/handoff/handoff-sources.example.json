@@ -35,7 +35,8 @@
         ".adal/memory-handoffs",
         ".openhands/memory-handoffs",
         ".grok/memory-handoffs",
-        ".hermes/memory-handoffs"
+        ".hermes/memory-handoffs",
+        ".devin/memory-handoffs"
       ]
     }
   ]

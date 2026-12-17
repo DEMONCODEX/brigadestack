@@ -128,6 +128,7 @@ def test_skills_import_lint_search_and_install_all(tmp_path, capsys):
         "crush",
         "openclaw",
         "hermes",
+        "devin",
         "mcp",
     ]
     codex_skill = tmp_path / ".codex" / "skills" / "security-review" / "SKILL.md"
@@ -143,6 +144,7 @@ def test_skills_import_lint_search_and_install_all(tmp_path, capsys):
     assert (tmp_path / ".cursor" / "skills" / "security-review" / "SKILL.md").is_file()
     assert not (tmp_path / ".antigravity" / "skills" / "security-review" / "SKILL.md").exists()
     assert (tmp_path / ".openclaw" / "skills" / "security-review" / "SKILL.md").is_file()
+    assert (tmp_path / ".devin" / "skills" / "security-review" / "SKILL.md").is_file()
     # hermes installs into the user's Hermes store (where Hermes actually reads), not repo-local
     assert (Path(os.environ["HERMES_HOME"]) / "skills" / "brigade-imports" / "security-review" / "SKILL.md").is_file()
     assert not (tmp_path / ".hermes" / "skills" / "security-review").exists()

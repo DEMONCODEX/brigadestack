@@ -150,7 +150,8 @@ def test_cursor_install_creates_inbox_and_gitignore(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "harness", ["aider", "goose", "continue", "copilot", "qwen", "kimi", "adal", "openhands", "grok", "amp", "crush"]
+    "harness",
+    ["aider", "goose", "continue", "copilot", "qwen", "kimi", "adal", "openhands", "grok", "amp", "crush", "devin"],
 )
 def test_expanded_cli_harness_install_creates_inbox_and_gitignore(tmp_path, harness):
     from brigade.install import install_selection, build_gitignore_block

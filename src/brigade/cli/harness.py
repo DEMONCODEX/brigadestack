@@ -32,7 +32,7 @@ def _common_slice1(parser: argparse.ArgumentParser) -> None:
         "--target",
         choices=USER_SCOPE_TARGETS,
         required=True,
-        help="Harness to configure (claude, codex, openclaw, kimi, grok, cursor, opencode, or all).",
+        help="Harness to configure (claude, codex, openclaw, kimi, grok, cursor, opencode, devin, or all).",
     )
     parser.add_argument("--scope", choices=["user"], required=True, help="Configuration scope.")
     parser.add_argument(

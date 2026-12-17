@@ -327,6 +327,7 @@ def build_gitignore_block(selection: Selection) -> str:
             ".crush/skills/",
             ".hermes/commands/",
             ".hermes/superpowers/",
+            ".devin/skills/",
             ".openclaw/commands/",
             ".openclaw/superpowers/",
             ".mcp/",
