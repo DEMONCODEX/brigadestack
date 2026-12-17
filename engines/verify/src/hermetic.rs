@@ -260,7 +260,7 @@ pub struct SnapshotSource {
     pub generation: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HermeticManifest {
     pub schema: String,
     /// Always `shadow` in Phase 2A: nothing here gates a merge.

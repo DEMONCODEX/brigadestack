@@ -1,15 +1,15 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1E, Phase 2A, Phase 2B, and Phase 2C of epic #3569: a shadow-mode
+Phase 1A-1E, Phase 2A, Phase 2B, Phase 2C, and Phase 3A of epic #3569: a shadow-mode
 incremental test planner, SQLite receipt index, structured per-nodeid JSONL
 protocol ingestion, shared shadow verdict core in Rust, the Python pytest plugin
 that emits the protocol with dynamic `touched`/`covered` edges, the
 `brigade-verify serve` daemon holding a stat-cached snapshot, the hermetic
 snapshot substrate (read-only snapshot materialization, base-pinned control
 directory, scrubbed environment), Verifier Principal custody with Ed25519
-receipt signing and generation-bound policy publication, and deterministic TIA
-canary guardrails with shadow cutover-readiness metrics, alongside
-`engines/hub/` and
+receipt signing and generation-bound policy publication, deterministic TIA
+canary guardrails with shadow cutover-readiness metrics, and the Phase 3A
+local per-nodeid content-addressed cache core, alongside `engines/hub/` and
 `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
 the threat model in section 4, and the Phase 1/2 gates in section 6).
@@ -21,7 +21,9 @@ evaluates evidence against a plan in shadow. Phase 2A adds hermetic
 snapshot materialization and a scrubbed-environment builder, still
 without executing checks. Phase 2C adds deterministic canary sampling and
 canary-aware escape and selection-rate accounting, still shadow/opt-in
-only. It does not run tests and
+only. Phase 3A adds a local per-nodeid CAS store and pure key computation,
+still shadow/opt-in only and never serving a cache hit to a gate. It does
+not run tests and
 does not replace any legacy selector. The Python gate keeps deciding until
 the RFC Phase 1/2 exit gates pass on measured data. Retiring the five
 legacy selectors is later work, gated on the escape-rate measurements this
@@ -459,6 +461,89 @@ crate exists to produce.
   selection fields in `tests/test_ci_verify_shadow_report.py`. No gate,
   selector, workflow, custody, or signing behavior changes in this slice.
 
+## What Phase 3A adds
+
+- **Pure per-nodeid CAS key (`src/cas.rs`)**: `cas_key(input)` computes the
+  RFC 3.5 tuple over `(nodeid, closure_hash, env_fingerprint,
+  engine_version, plugin_version)`. The closure hash is SHA-256 over the
+  sorted `(path, content_hash)` pairs of the observed dynamic closure
+  (`touched` plus covered paths) plus the nodeid's own test file, derived
+  from the `path::test` prefix and included automatically. Changing a
+  touched file or the test invalidates the key; changing an unrelated file
+  in `file_hashes` does not. `env_fingerprint` is the Phase 2A
+  `ScrubbedEnv::digest` (`CasKeyInput::with_current_versions` wires the
+  current engine and plugin identifiers), and engine and plugin versions
+  are explicit identifiers in the key, not an opaque blob. Paths are
+  validated repo-relative and normalized; deterministic key output is
+  exposed as `CasKey` including the sorted closure set.
+- **Local indexed SQLite CAS store (`CasStore`, dedicated
+  `.brigade/verify/cas.db` by default)**: WAL-mode store with its own
+  `cas_meta`/`cas_entries` schema version (`CAS_SCHEMA_VERSION = 1`), busy
+  timeout, and indexed `nodeid` plus primary `key_hex`. Supports `put`,
+  `put_with_custody`, `get`, `lookup` (compute key from input, then get),
+  `stats`, and read-only `open_read_only`; foreign schema versions are
+  refused. Each row stores the result payload (`events_jsonl`, outcome,
+  log digests), the sorted closure files, the hermetic proof, and optional
+  custody metadata. The store is additive when pointed at a file that
+  already carries receipt tables and opens cleanly alongside
+  `ReceiptIndex`; re-putting a key replaces the row.
+- **Hermetic-only writes**: `put` recomputes the key and derives a
+  `HermeticProof` from the supplied Phase 2A `HermeticManifest`, refusing
+  unless `tree_kind == snapshot`, custody is base-pinned (`MergeBase`
+  source, `BasePinned` class, not downgraded), at least one control file
+  came from the base with a digest and none from a fallback source, and
+  the scrubbed env fingerprint recomputes from the manifest's own `env`,
+  `path_pins`, and `interpreter_pin` fields and matches the key's
+  environment. Every closure file must also appear in `manifest.files`
+  with the same content digest, so a valid manifest from one snapshot
+  cannot be paired with hashes from another. A non-hermetic request,
+  closure/manifest hash mismatch, malformed result JSONL, nodeid mismatch
+  inside the event stream, outcome that disagrees with the folded event
+  stream, invalid log digest, or env mismatch returns an error and writes
+  no row; the CLI validates before opening the store so a refused put
+  creates no store file. The RFC 3.5 key tuple intentionally does not
+  include control-file or snapshot digests; those live in the proof and
+  should be revisited before any hit-serving cutover.
+- **Custody metadata hooks (RFC 3.5)**: entries optionally carry a
+  `CasCustodyStamp` with `principal_id`, `key_id`, `generation`, and
+  `policy_digest` (the signing key id and policy generation, so a later
+  Hub-side verifier can validate without trusting the submitting host).
+  `put_with_custody` requires the stamp and validates it against the
+  Phase 2B receipt index: active principal listed in the published active
+  set, matching key id, current published generation, and matching policy
+  digest; a missing stamp, revoked or unlisted principal, wrong key id,
+  stale or future generation, or policy mismatch refuses the write and
+  stores nothing. Plain `put` refuses a request that carries a stamp (no
+  unvalidated custody claim is stored), and an unsigned request can never
+  replace an existing custody-stamped entry. `validate_entry_custody`
+  re-checks a stored entry (including its hermetic proof, env match,
+  recomputed key, and event/outcome fold) and refuses unsigned or tampered
+  metadata. Local shadow puts without a stamp remain allowed and make no
+  custody claim; the stamp is metadata validated against the index, not a
+  cryptographic signature, so signed Hub-side CAS entries and gate serving
+  remain later Phase 3 work.
+- **Read integrity**: every stored row carries a deterministic SHA-256
+  entry digest, and `get`/`lookup` recompute the key and closure hash from
+  stored fields, revalidate the hermetic proof, env match, and event
+  stream fold, and compare the digest before returning an entry. Corrupted
+  or directly edited rows fail hard rather than returning a hit; the
+  digest catches corruption and naive edits, while cryptographic
+  authenticity waits on signed entries.
+- **Opt-in CLI surface (`brigade-verify cas`)**: `put --request-file PATH`
+  (with optional `--custody-db` for the stamp check), `get --key-hex`,
+  `lookup --input-file`, and `stats`. Get/lookup/stats open the store
+  read-only and do not create it when absent. No existing command changes
+  behavior, the `serve` daemon stays read-only and untouched, and no
+  Python gate, selector, workflow, or cache-hit path changes.
+- **Coverage**: Rust unit tests in `src/cas.rs` (closure invalidation
+  semantics for touched/test/unrelated/covered files, env and version key
+  changes, invalid input refusal, put/get/lookup/stats and payload
+  round-trip, non-hermetic refusal writing nothing, custody stamp
+  validation including revoked/tampered/unsigned refusal, reopen and
+  foreign schema refusal, additive coexistence with receipt tables, and
+  scrubbed-env fingerprint wiring) plus `engines/verify/tests/phase3a.rs`
+  driving the real CLI on Windows and Linux.
+
 ## CLI
 
 ```text
@@ -546,6 +631,22 @@ brigade-verify principal --db .brigade/verify/receipts.db \
 brigade-verify principal --db .brigade/verify/receipts.db \
   --custody-dir ~/.brigade-verifier revoke --principal-id verifier-a \
   --actor admin --i-am-the-verifier-principal
+
+brigade-verify cas --db .brigade/verify/cas.db put \
+  --request-file cas-put-request.json
+  # request JSON: key_input (nodeid, observed_files, file_hashes,
+  # env_fingerprint, engine_version, plugin_version), result (events_jsonl,
+  # outcome, log_digests), HermeticManifest; refuses non-hermetic writes
+
+brigade-verify cas --db .brigade/verify/cas.db put \
+  --request-file cas-put-request.json --custody-db .brigade/verify/receipts.db
+  # requires a CasCustodyStamp in the request and validates principal,
+  # key id, current generation, and policy digest against the receipt index
+
+brigade-verify cas --db .brigade/verify/cas.db get --key-hex <sha256>
+brigade-verify cas --db .brigade/verify/cas.db lookup --input-file cas-key-input.json
+brigade-verify cas --db .brigade/verify/cas.db stats
+  # read commands open read-only and print null/zero stats if absent
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
@@ -582,8 +683,11 @@ absolute by normalization and will not match repo-relative edges.
   and generation-bound publication - all in shadow/opt-in mode only. The
   custody surface executes no checks, signs no gate receipts by default,
   and retires no selector.
-- Per-nodeid CAS result cache and changed-line/mutation/quarantine signals
-  (RFC Phase 3).
+- Phase 3A ships the local per-nodeid CAS core, pure key computation, and
+  hermetic-only local store in shadow/opt-in mode; it never serves a hit
+  to a gate. Signed Hub-side CAS entries, cache-hit serving and escape
+  audits, and changed-line/mutation/quarantine signals remain later Phase 3
+  slices (RFC Phase 3).
 - Retiring the five legacy selectors after the escape-rate gate passes
   (post-gate Phase 1F). This slice adds path-filtered `verify-engine-*` CI
   jobs (MSRV check, build/test on Linux, test on Windows) to `.github/workflows/ci.yml`
