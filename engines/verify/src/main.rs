@@ -121,6 +121,97 @@ enum Command {
     /// 7 no gated changed lines (no_changed_lines or all_waived), 1 on
     /// invalid input.
     ChangedLines(ChangedLinesArgs),
+    /// Track intermittent flakes and report the quarantine SLO (Phase 3,
+    /// RFC 3.3 / 3.6; shadow/opt-in only, never enforces gate behavior).
+    Quarantine(QuarantineArgs),
+}
+
+#[derive(Debug, Args)]
+struct QuarantineArgs {
+    /// Dedicated local quarantine SQLite store path (created only by
+    /// mutating actions).
+    #[arg(long, default_value = ".brigade/verify/quarantine.db")]
+    db: PathBuf,
+    #[command(subcommand)]
+    action: QuarantineAction,
+}
+
+#[derive(Debug, Args)]
+struct QuarantinePolicyFlags {
+    /// Optional policy JSON (schema brigade.verify-quarantine-policy.v1).
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Intermittent observations required to quarantine a nodeid (default 1).
+    #[arg(long)]
+    intermittent_threshold: Option<u64>,
+    /// Consecutive clean passes required to auto-release (default 50).
+    #[arg(long)]
+    clean_streak: Option<u64>,
+    /// Maximum quarantined suite share in basis points, 0..=10000 (default 200 = 2%).
+    #[arg(long)]
+    max_quarantined_bps: Option<u32>,
+    /// Days before a quarantined nodeid is flagged stale for fix-or-delete (default 30).
+    #[arg(long)]
+    stale_after_days: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+enum QuarantineAction {
+    /// Ingest one or more RFC 3.3 / legacy JSONL event streams into the
+    /// quarantine store (idempotent by run-id or content digest).
+    Update {
+        /// Per-nodeid JSONL event file. Repeatable; files merge into one run.
+        #[arg(long, required = true)]
+        events: Vec<PathBuf>,
+        /// Optional logical run identifier for deduplication; derived from
+        /// stream content SHA-256 when omitted.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Observation timestamp (Unix seconds); defaults to current UTC time.
+        #[arg(long)]
+        observed_at_unix: Option<i64>,
+        #[command(flatten)]
+        policy: QuarantinePolicyFlags,
+    },
+    /// Report quarantine SLO totals, quarantined percentage, and stale list
+    /// (read-only; does not create the store if absent).
+    Status {
+        /// Evaluation timestamp (Unix seconds); defaults to current UTC time.
+        #[arg(long)]
+        as_of_unix: Option<i64>,
+        #[command(flatten)]
+        policy: QuarantinePolicyFlags,
+    },
+    /// Explicitly release a quarantined nodeid (for example after a fix).
+    Release {
+        #[arg(long)]
+        nodeid: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "operator")]
+        actor: String,
+        #[arg(long)]
+        at_unix: Option<i64>,
+        #[command(flatten)]
+        policy: QuarantinePolicyFlags,
+    },
+    /// List tracked nodeids in deterministic sorted order (read-only; does
+    /// not create the store if absent).
+    List {
+        /// Optional state filter: observed, quarantined, or released.
+        #[arg(long)]
+        state: Option<String>,
+        /// Show only stale quarantined nodeids (> stale-after-days).
+        #[arg(long)]
+        stale_only: bool,
+        /// Include append-only transition history for each nodeid.
+        #[arg(long)]
+        include_history: bool,
+        #[arg(long)]
+        as_of_unix: Option<i64>,
+        #[command(flatten)]
+        policy: QuarantinePolicyFlags,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -724,6 +815,139 @@ fn changed_lines(args: &ChangedLinesArgs) -> Result<()> {
     Ok(())
 }
 
+fn resolve_quarantine_policy(
+    flags: &QuarantinePolicyFlags,
+) -> Result<brigade_verify_engine::QuarantinePolicy> {
+    let mut policy = match &flags.policy {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading quarantine policy {}", path.display()))?;
+            brigade_verify_engine::parse_policy_json(&text)
+                .with_context(|| format!("validating quarantine policy {}", path.display()))?
+        }
+        None => brigade_verify_engine::QuarantinePolicy::default(),
+    };
+    if let Some(v) = flags.intermittent_threshold {
+        policy.intermittent_threshold = v;
+    }
+    if let Some(v) = flags.clean_streak {
+        policy.clean_streak_to_release = v;
+    }
+    if let Some(v) = flags.max_quarantined_bps {
+        policy.max_quarantined_bps = v;
+    }
+    if let Some(v) = flags.stale_after_days {
+        policy.stale_after_days = v;
+    }
+    policy.validate()?;
+    Ok(policy)
+}
+
+fn run_quarantine(args: &QuarantineArgs) -> Result<()> {
+    use brigade_verify_engine::quarantine::{
+        IngestRequest, QUARANTINE_LIST_SCHEMA, QuarantineListReport, QuarantineState,
+        QuarantineStore, content_digest_for_streams, empty_status_report,
+    };
+    match &args.action {
+        QuarantineAction::Update {
+            events,
+            run_id,
+            observed_at_unix,
+            policy,
+        } => {
+            // Validate policy and parse all event streams BEFORE opening the
+            // store so malformed input creates no DB file.
+            let resolved_policy = resolve_quarantine_policy(policy)?;
+            let observed_at = observed_at_unix.unwrap_or_else(now_unix);
+            let mut raw_streams: Vec<Vec<u8>> = Vec::with_capacity(events.len());
+            let mut merged = Batch::default();
+            for path in events {
+                let bytes =
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                let text = std::str::from_utf8(&bytes).with_context(|| {
+                    format!("{}: event stream is not valid UTF-8", path.display())
+                })?;
+                let b = parse_batch(text, &path.display().to_string())?;
+                merged.events.extend(b.events);
+                merged.metas.extend(b.metas);
+                raw_streams.push(bytes);
+            }
+            let content_sha256 = content_digest_for_streams(&raw_streams);
+            let store = QuarantineStore::open(&args.db)?;
+            let report = store.ingest_batch(&IngestRequest {
+                batch: &merged,
+                content_sha256,
+                run_id: run_id.clone(),
+                observed_at_unix: observed_at,
+                stream_count: raw_streams.len(),
+                policy: &resolved_policy,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        QuarantineAction::Status { as_of_unix, policy } => {
+            let resolved_policy = resolve_quarantine_policy(policy)?;
+            let as_of = as_of_unix.unwrap_or_else(now_unix);
+            let report = if args.db.exists() {
+                let store = QuarantineStore::open_read_only(&args.db)?;
+                store.status(as_of, &resolved_policy)?
+            } else {
+                empty_status_report(as_of, &resolved_policy)?
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        QuarantineAction::Release {
+            nodeid,
+            reason,
+            actor,
+            at_unix,
+            policy,
+        } => {
+            let resolved_policy = resolve_quarantine_policy(policy)?;
+            let at = at_unix.unwrap_or_else(now_unix);
+            if !args.db.exists() {
+                anyhow::bail!("quarantine store {} does not exist", args.db.display());
+            }
+            let store = QuarantineStore::open(&args.db)?;
+            let view = store.release_nodeid(nodeid, reason, actor, at, &resolved_policy)?;
+            println!("{}", serde_json::to_string_pretty(&view)?);
+        }
+        QuarantineAction::List {
+            state,
+            stale_only,
+            include_history,
+            as_of_unix,
+            policy,
+        } => {
+            let resolved_policy = resolve_quarantine_policy(policy)?;
+            let state_filter = match state {
+                Some(raw) => Some(QuarantineState::parse(raw)?),
+                None => None,
+            };
+            let as_of = as_of_unix.unwrap_or_else(now_unix);
+            let report = if args.db.exists() {
+                let store = QuarantineStore::open_read_only(&args.db)?;
+                store.list(
+                    state_filter,
+                    *stale_only,
+                    as_of,
+                    &resolved_policy,
+                    *include_history,
+                )?
+            } else {
+                QuarantineListReport {
+                    schema: QUARANTINE_LIST_SCHEMA.into(),
+                    mode: "shadow".into(),
+                    as_of_unix: as_of,
+                    count: 0,
+                    nodeids: Vec::new(),
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
@@ -1190,6 +1414,7 @@ fn main() -> Result<()> {
             }
         },
         Command::ChangedLines(args) => changed_lines(args)?,
+        Command::Quarantine(args) => run_quarantine(args)?,
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {
                 (Some(json), None) => json.clone(),
