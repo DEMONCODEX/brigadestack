@@ -1943,6 +1943,25 @@ pub fn record_held_out_result(
         bail!("receipt id {record_id:?} already exists in receipt index; use a distinct record_id");
     }
 
+    let detail_bundle = HeldOutPrincipalDetail {
+        schema: HELD_OUT_DETAIL_SCHEMA.to_string(),
+        record_id: record_id.clone(),
+        head_sha: head_sha.clone(),
+        set_id,
+        set_version,
+        set_digest,
+        recorded_at_unix: input.recorded_at_unix,
+        detail_digest: withheld_detail_digest,
+        cases: sorted_cases,
+    };
+    let detail_json = serde_json::to_string_pretty(&detail_bundle)?;
+    if detail_json.len() as u64 > MAX_HELD_OUT_TOTAL_BYTES {
+        bail!(
+            "withheld detail bundle size ({} bytes) exceeds maximum ({MAX_HELD_OUT_TOTAL_BYTES} bytes)",
+            detail_json.len()
+        );
+    }
+
     // Sign first so any custody/key/revocation error refuses before writing
     // any withheld detail file to disk.
     let signed_receipt = sign_receipt(
@@ -1955,22 +1974,8 @@ pub fn record_held_out_result(
 
     ensure_restricted_dir(opts.store_dir)?;
     ensure_restricted_dir(&opts.store_dir.join(DETAILS_DIR))?;
-    let detail_bundle = HeldOutPrincipalDetail {
-        schema: HELD_OUT_DETAIL_SCHEMA.to_string(),
-        record_id: record_id.clone(),
-        head_sha,
-        set_id,
-        set_version,
-        set_digest,
-        recorded_at_unix: input.recorded_at_unix,
-        detail_digest: withheld_detail_digest,
-        cases: sorted_cases,
-    };
     let detail_file = detail_path(opts.store_dir, &record_id);
-    write_restricted_file(
-        &detail_file,
-        serde_json::to_string_pretty(&detail_bundle)?.as_bytes(),
-    )?;
+    write_restricted_file(&detail_file, detail_json.as_bytes())?;
 
     if opts.store_in_index {
         let mut stored = receipt;
@@ -2114,6 +2119,12 @@ pub fn audit_held_out_detail(
     let file = detail_path(store_dir, &record_id);
     check_restricted_file_permissions(&file)?;
     let bytes = read_bounded_nofollow(&file, MAX_HELD_OUT_TOTAL_BYTES)?;
+    if bytes.len() as u64 > MAX_HELD_OUT_TOTAL_BYTES {
+        bail!(
+            "withheld detail bundle {} exceeds maximum size ({MAX_HELD_OUT_TOTAL_BYTES} bytes)",
+            file.display()
+        );
+    }
     let detail: HeldOutPrincipalDetail = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing withheld detail {}", file.display()))?;
 
