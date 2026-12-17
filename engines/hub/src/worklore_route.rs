@@ -172,15 +172,17 @@ impl Worklore {
         let path = parts.uri.path().to_owned();
         let query = parts.uri.query().map(str::to_owned);
         let clock = self.clock.clone();
+        let holder = header(parts, "x-worklore-holder");
         let result = self
             .readers
             .submit(move |c| {
-                Ok(worklore::handle_get(
+                Ok(worklore::handle_get_with_holder(
                     c,
                     &path,
                     query.as_deref(),
                     caller.as_deref(),
                     clock.as_deref(),
+                    holder.as_deref(),
                 ))
             })
             .await;

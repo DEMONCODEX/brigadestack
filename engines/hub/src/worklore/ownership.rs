@@ -6,12 +6,15 @@ use super::campaigns::{
     self, item_acceptance, item_attempt_count, item_blocker_truthy, item_description,
     item_review_after, item_status_text, member_fingerprint, spec_fingerprint,
 };
+use super::liveness;
 use super::store::{get_item, query, sql_text};
 use super::{
     WErr, WResult, parse_datetime_with_tz, parse_iso_us, parse_stored, py_int, py_object, py_str,
-    py_text, status_for,
+    py_text, status_for, utc_now,
 };
 use crate::policy::PyValue;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::Connection;
 use std::collections::HashMap;
 
@@ -92,17 +95,253 @@ pub fn current(c: &Connection, work_id: &str) -> WResult<PyValue> {
     }
 }
 
-pub fn current_public(c: &Connection, work_id: &str) -> WResult<PyValue> {
-    let snapshot = current(c, work_id)?;
+pub fn strip_holder_hash(snapshot: PyValue) -> PyValue {
     match snapshot {
-        PyValue::Object(fields) => Ok(PyValue::Object(
+        PyValue::Object(fields) => PyValue::Object(
             fields
                 .into_iter()
                 .filter(|(key, _)| key != "holder_hash")
                 .collect(),
-        )),
-        other => Ok(other),
+        ),
+        other => other,
     }
+}
+
+pub fn current_public(c: &Connection, work_id: &str) -> WResult<PyValue> {
+    Ok(strip_holder_hash(current(c, work_id)?))
+}
+
+/// `worklore_prepared_handoff._current_ownership`: require the stored
+/// ownership snapshot to carry every field the handoff projection reads.
+pub fn prepared_current(c: &Connection, work_id: &str) -> WResult<PyValue> {
+    if external_history_exists(c, work_id)? {
+        return Err(WErr::new(
+            "ownership-conflict",
+            "unsupported external ownership version; ownership unchanged",
+        ));
+    }
+    let placeholders = vec!["?"; EVENT_TYPES.len()].join(",");
+    let sql = format!(
+        "SELECT detail_json FROM work_events WHERE work_id=? AND event_type IN ({placeholders}) ORDER BY seq DESC LIMIT 1"
+    );
+    let mut params = vec![sql_text(work_id)];
+    for event_type in EVENT_TYPES {
+        params.push(sql_text(event_type));
+    }
+    let rows = query(c, &sql, &params)?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(strip_holder_hash(initial()));
+    };
+    let internal = || WErr::new("internal-error", "internal error");
+    let parsed = parse_stored(&py_str(&row[0])).map_err(|_| internal())?;
+    let Some(snapshot) = parsed
+        .get("ownership")
+        .filter(|v| matches!(v, PyValue::Object(_)))
+    else {
+        return Err(internal());
+    };
+    let required = [
+        "state",
+        "revision",
+        "generation",
+        "owner_node",
+        "offered_to",
+        "last_seq",
+        "updated_at",
+        "liveness",
+        "repo_identity",
+        "write_scope",
+        "source_revision",
+        "next_action",
+        "evidence_refs",
+        "last_report",
+        "conflict_check",
+    ];
+    if required.iter().any(|key| snapshot.get(key).is_none()) {
+        return Err(internal());
+    }
+    Ok(strip_holder_hash(snapshot.clone()))
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut output = String::with_capacity(64);
+    const HEX: &[u8] = b"0123456789abcdef";
+    for byte in Sha256::digest(bytes) {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 15) as usize] as char);
+    }
+    output
+}
+
+/// `worklore_ownership.nonce_hash`: validate the canonical 32-byte base64url
+/// holder capability and return only its SHA-256 digest.
+pub fn nonce_hash(raw: &str) -> WResult<String> {
+    let bytes = raw.as_bytes();
+    let syntax_ok = bytes.len() == 43
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !syntax_ok {
+        return Err(WErr::field_bound(
+            "holder header must contain a canonical 32-byte base64url nonce",
+        ));
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| WErr::field_bound("holder header is invalid"))?;
+    if decoded.len() != 32 || URL_SAFE_NO_PAD.encode(&decoded) != raw {
+        return Err(WErr::field_bound("holder header is invalid"));
+    }
+    Ok(sha256_bytes_hex(&decoded))
+}
+
+/// `worklore_ownership.generation_start_seq`.
+pub fn generation_start_seq(
+    c: &Connection,
+    work_id: &str,
+    snapshot: &PyValue,
+) -> WResult<Option<i64>> {
+    let Some(generation) = snapshot.get("generation") else {
+        return Ok(None);
+    };
+    let bound = match generation {
+        PyValue::Bool(_)
+        | PyValue::Float(_)
+        | PyValue::Str(_)
+        | PyValue::Null
+        | PyValue::Array(_)
+        | PyValue::Object(_) => return Ok(None),
+        PyValue::Int(value) => {
+            if *value < 1 {
+                return Ok(None);
+            }
+            *value
+        }
+        PyValue::UInt(value) => {
+            if *value == 0 {
+                return Ok(None);
+            }
+            i64::try_from(*value)
+                .map_err(|_| WErr::field_bound("request field is out of bounds"))?
+        }
+        PyValue::BigInt(text) => match text.parse::<i64>() {
+            Ok(value) if value >= 1 => value,
+            Ok(_) => return Ok(None),
+            Err(_) => return Err(WErr::field_bound("request field is out of bounds")),
+        },
+    };
+    let placeholders = vec!["?"; EVENT_TYPES.len()].join(",");
+    let sql = format!(
+        "SELECT MIN(seq) FROM work_events WHERE work_id=? AND event_type IN ({placeholders}) \
+         AND json_extract(detail_json, '$.ownership.generation') = ?"
+    );
+    let mut params = vec![sql_text(work_id)];
+    for event_type in EVENT_TYPES {
+        params.push(super::store::sql_text(event_type));
+    }
+    params.push(rusqlite::types::Value::Integer(bound));
+    let row = match query(c, &sql, &params) {
+        Ok(rows) => rows.into_iter().next(),
+        Err(_) => None,
+    };
+    if let Some(row) = row {
+        if let Some(value) = row.first().and_then(|value| match value {
+            PyValue::Int(v) => Some(*v),
+            _ => None,
+        }) {
+            return Ok(Some(value));
+        }
+    }
+    match snapshot.get("last_seq") {
+        Some(PyValue::Int(value)) => Ok(Some(*value)),
+        Some(PyValue::UInt(value)) => {
+            Ok(Some(i64::try_from(*value).map_err(|_| {
+                WErr::field_bound("request field is out of bounds")
+            })?))
+        }
+        Some(PyValue::BigInt(text)) => {
+            Ok(Some(text.parse::<i64>().map_err(|_| {
+                WErr::field_bound("request field is out of bounds")
+            })?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn checkpoint_authorize(
+    authority: &PyValue,
+    actor_id: &str,
+    is_admin: bool,
+    digest: &str,
+) -> WResult<()> {
+    if is_admin {
+        return Err(WErr::forbidden(
+            "node holder authority required",
+            "holder-mismatch",
+        ));
+    }
+    // The call always passes the snapshot's own generation, matching Python.
+    let expected_node = authority.get("owner_node").and_then(py_text);
+    if expected_node != Some(actor_id) {
+        return Err(WErr::forbidden(
+            "ownership holder does not match",
+            "holder-mismatch",
+        ));
+    }
+    let stored_hash = match authority.get("holder_hash") {
+        Some(value) if value.truthy() => py_str(value),
+        _ => String::new(),
+    };
+    if stored_hash != digest {
+        return Err(WErr::forbidden(
+            "ownership holder does not match",
+            "holder-mismatch",
+        ));
+    }
+    Ok(())
+}
+
+/// `worklore_ownership.get_ownership`: ownership projection plus derived
+/// liveness, with optional holder capability verification.
+pub fn get_ownership(
+    c: &Connection,
+    work_id: &str,
+    actor_id: &str,
+    is_admin: bool,
+    holder_nonce: Option<&str>,
+    clock: Option<&str>,
+) -> WResult<PyValue> {
+    super::store::get_item(c, work_id)?;
+    let snapshot = current(c, work_id)?;
+    let observed_at = utc_now(clock);
+    if let Some(nonce) = holder_nonce {
+        let digest = nonce_hash(nonce)?;
+        checkpoint_authorize(&snapshot, actor_id, is_admin, &digest)?;
+        if expired(&snapshot, &utc_now(clock)) {
+            return Err(WErr::new(
+                "stale-generation",
+                "campaign ownership lease expired",
+            ));
+        }
+    }
+    let generation_start = generation_start_seq(c, work_id, &snapshot)?;
+    let facts = liveness::owner_facts(c, &snapshot, work_id, &observed_at, generation_start);
+    let mut projection = strip_holder_hash(snapshot);
+    projection.set(
+        "liveness",
+        PyValue::s(liveness::derive_owner_liveness(&facts)),
+    );
+    projection.set(
+        "liveness_basis",
+        PyValue::s(liveness::derive_owner_liveness_basis(&facts)),
+    );
+    let newest = facts.newest_fact_at.clone().map(PyValue::Str);
+    projection.set(
+        "liveness_freshness",
+        PyValue::s(liveness::freshness_for(newest.as_ref(), &observed_at)),
+    );
+    Ok(projection)
 }
 
 fn parse_with_tz(raw: &str) -> Option<(i64, bool)> {

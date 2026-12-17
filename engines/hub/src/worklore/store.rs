@@ -195,6 +195,18 @@ pub fn get_item(c: &Connection, work_id: &str) -> WResult<PyValue> {
     row_to_item(&row, &summary)
 }
 
+/// `worklore_store.list_links`: every link on one item in synced-at order.
+pub fn list_links(c: &Connection, work_id: &str) -> WResult<Vec<PyValue>> {
+    let rows = query(
+        c,
+        &format!(
+            "SELECT {LINK_COLUMNS} FROM work_links WHERE work_id = ? ORDER BY synced_at ASC, link_id ASC"
+        ),
+        &[sql_text(work_id)],
+    )?;
+    rows.iter().map(row_to_link).collect()
+}
+
 pub fn row_to_link(row: &Row) -> WResult<PyValue> {
     let acceptance = load_json_field(&row[9])?;
     Ok(py_object(vec![

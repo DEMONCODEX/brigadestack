@@ -269,8 +269,11 @@ route_labels! {
         (Some("items"), Some(_), Some("execution"), None, None) => "/work/items/:id/execution",
         (Some("items"), Some(_), Some("links"), None, None) => "/work/items/:id/links",
         (Some("items"), Some(_), Some("links"), Some(_), None) => "/work/items/:id/links/:link",
+        (Some("items"), Some(_), Some("merge-completion"), None, None) => "/work/items/:id/merge-completion",
         (Some("items"), Some(_), Some("ownership"), None, None) => "/work/items/:id/ownership",
         (Some("items"), Some(_), Some("prepared-handoff"), None, None) => "/work/items/:id/prepared-handoff",
+        (Some("items"), Some(_), Some("required-checks"), None, None) => "/work/items/:id/required-checks",
+        (Some("items"), Some(_), Some("required-checks"), Some("compare"), None) => "/work/items/:id/required-checks/compare",
         (Some("items"), Some(_), Some("transitions"), None, None) => "/work/items/:id/transitions",
         (Some("queue"), Some("burn"), None, None, None) => "/work/queue/burn",
         (Some("queue"), Some("ready"), None, None, None) => "/work/queue/ready",
@@ -354,10 +357,22 @@ mod tests {
                 "/work/items/fixture/links/fixture",
                 "/work/items/:id/links/:link",
             ),
+            (
+                "/work/items/fixture/merge-completion",
+                "/work/items/:id/merge-completion",
+            ),
             ("/work/items/fixture/ownership", "/work/items/:id/ownership"),
             (
                 "/work/items/fixture/prepared-handoff",
                 "/work/items/:id/prepared-handoff",
+            ),
+            (
+                "/work/items/fixture/required-checks",
+                "/work/items/:id/required-checks",
+            ),
+            (
+                "/work/items/fixture/required-checks/compare",
+                "/work/items/:id/required-checks/compare",
             ),
             (
                 "/work/items/fixture/transitions",

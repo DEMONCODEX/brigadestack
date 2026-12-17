@@ -40,6 +40,9 @@ impl Query {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     /// `_validate_query`: the first unknown key in insertion order refuses.
     pub fn validate(&self, allowed: &[&str]) -> WResult<()> {
         for (key, _) in &self.0 {

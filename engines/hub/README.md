@@ -277,20 +277,42 @@ Python's optional `fleet_model_inventory_*` tables exist (the reader cannot
 create them). `GET /policy/status` still reports the empty/unknown queue shape
 when `work_items` is empty, including pending autotick rows and route denials.
 
-### Native Worklore reads, phase-1 and phase-2 mutations (opt-in)
+### Native Worklore reads, phase-1/phase-2 mutations and phase-3 reads (opt-in)
 
 The opt-in `work` family serves Worklore reads and phase-1/phase-2 mutations
 with `--route-mode work=native`. The default stays `proxy`; naming `work=proxy` is
 the rollback override, and `work=shadow` is refused. The native read routes are
 `GET /work/items`, `GET /work/events`, `GET /work/campaigns`,
 `GET /work/campaigns/:key`, `GET /work/queue/burn`, `GET /work/queue/ready`,
-`GET /work/items/:id` and `GET /work/items/:id/events`. Responses preserve
-Python bytes: ordered JSON with `json.dumps` spacing and ASCII escapes,
-campaign spec/member fingerprints, pagination cursors, the link projection
-(including Python's retained `source_acceptance_json` key), burn exclusion
-buckets, readiness graph and campaign/ownership authority checks, and caller
-node scoping for `burn` and `ready`. `GET /work/items/:id` also returns its
+`GET /work/items/:id`, `GET /work/items/:id/events`,
+`GET /work/items/:id/ownership`, `GET /work/items/:id/prepared-handoff`,
+`GET /work/items/:id/required-checks` and
+`GET /work/items/:id/merge-completion`. Responses preserve Python bytes:
+ordered JSON with `json.dumps` spacing and ASCII escapes, campaign
+spec/member fingerprints, pagination cursors, the link projection (including
+Python's retained `source_acceptance_json` key), burn exclusion buckets,
+readiness graph and campaign/ownership authority checks, and caller node
+scoping for `burn` and `ready`. `GET /work/items/:id` also returns its
 campaign backlink, recent events and paged links.
+
+The native phase-3 read routes cover ownership, prepared handoff, required
+checks and merge completion. `GET /work/items/:id/ownership` returns the public
+ownership snapshot with Python's derived liveness state, basis and freshness
+against the caller's clock, including interactive-session, claim, lease and
+linked-run facts; an `X-Worklore-Holder` header applies the same canonical
+nonce, holder and expired-lease checks as the holder writes. `GET
+/work/items/:id/prepared-handoff` returns the bounded read-only handoff view:
+normalized item/ownership/checkpoint fields, the stored report revalidated
+through the `fleet_dot` ownership-report allowlist, and deduplicated
+execution-linked run references with truncation. `GET
+/work/items/:id/required-checks` and `GET /work/items/:id/merge-completion`
+project the required-checks-observed event against the item/ownership/link/
+predecessor state digest, with Python's PR-link matching, inherited graph
+walker, 300-second freshness window, token and evidence-binding digests, and
+waiting-reason rules. All four read routes run write-free on the handler pool
+and keep unknown item tails proxied. Python's prepared-handoff checkpoint
+field order was also made deterministic so its JSON bytes no longer depend on
+hash-randomized set iteration.
 
 The native phase-1 mutation routes are `POST /work/items`,
 `PATCH /work/items/:id`, `POST /work/items/:id/transitions`, `POST /work/edges`
@@ -372,11 +394,11 @@ matching Python's lazy Worklore edge schema, and a native edge write creates it
 on first insert.
 
 Unported mutations stay on the Python upstream and return `Proxy` before body
-parsing or any write: `POST /work/imports`, item ownership actions, item
-`merge-completion` and `required-checks` writes and unknown mutation tails or
-methods. All unported GET item subroutes (`merge-completion`,
-`required-checks`, `prepared-handoff`, `ownership`) and unknown `/work` paths
-also stay on Python. `POST /work/imports` keeps Python's 5 MiB ceiling and
+parsing or any write: `POST /work/imports`, item ownership actions,
+`POST /work/items/:id/merge-completion`, `POST /work/items/:id/required-checks`,
+`POST /work/items/:id/required-checks/compare`, and unknown mutation tails or
+methods. Unknown `/work` and item subpaths also stay on Python.
+`POST /work/imports` keeps Python's 5 MiB ceiling and
 connection-close refusal behavior for a plain node. A `token` query parameter is refused by the front's existing rule before
 routing. A disabled gate answers 404 as in Python. With the managed upstream
 down, a native `work` family keeps serving the ported routes while proxied
