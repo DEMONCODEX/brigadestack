@@ -545,20 +545,52 @@ pub fn seal_held_out_set(opts: &SealOptions) -> Result<HeldOutSetManifest> {
     }
     file_records.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let target_dir = set_dir(&opts.store_dir, &set_id, &version);
-    if target_dir.exists() {
-        bail!(
-            "held-out set {set_id}@{version} is already sealed in {}; seal a new version instead",
-            opts.store_dir.display()
-        );
-    }
-
     ensure_restricted_dir(&opts.store_dir)?;
     ensure_restricted_dir(&opts.store_dir.join(SETS_DIR))?;
     ensure_restricted_dir(&opts.store_dir.join(SETS_DIR).join(&set_id))?;
-    ensure_restricted_dir(&target_dir)?;
+
+    let target_dir = set_dir(&opts.store_dir, &set_id, &version);
+    // Atomically claim the version directory so a concurrent seal cannot
+    // race into the same directory and delete the winner's files on error.
+    let create_res = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&target_dir)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&target_dir)
+        }
+    };
+    match create_res {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(
+                "held-out set {set_id}@{version} is already sealed in {}; seal a new version instead",
+                opts.store_dir.display()
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("creating held-out set directory {}", target_dir.display())
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting held-out directory {}", target_dir.display()))?;
+    }
     let blobs_root = set_blobs_dir(&opts.store_dir, &set_id, &version);
-    ensure_restricted_dir(&blobs_root)?;
+    if let Err(e) = ensure_restricted_dir(&blobs_root) {
+        let _ = unseal_writable(&target_dir);
+        let _ = std::fs::remove_dir_all(&target_dir);
+        return Err(e);
+    }
 
     let set_digest = compute_set_digest(&set_id, &version, &owner, &file_records);
     let manifest = HeldOutSetManifest {
