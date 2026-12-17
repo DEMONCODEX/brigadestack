@@ -20,5 +20,7 @@ pub mod telemetry;
 // S5 and S7 native route domains.
 pub mod claims;
 pub mod messages;
+pub mod verify_cas;
+pub mod verify_cas_route;
 pub mod wire;
 pub mod worklore;

@@ -226,6 +226,11 @@ struct Config {
     /// hub.toml containing [memory]. Defaults beside the hub database.
     #[arg(long)]
     memory_config: Option<String>,
+    /// Optional JSON config enabling the opt-in shadow `/verify-cas` route.
+    /// Absent leaves default Hub behavior unchanged. Also read from
+    /// BRIGADE_VERIFY_CAS_CONFIG when not passed on the command line.
+    #[arg(long)]
+    verify_cas_config: Option<String>,
     #[arg(long)]
     host: String,
     /// Acceptance-only clock, shared with the Python upstream.
@@ -529,6 +534,8 @@ struct App {
     messages: Option<messages_route::Messages>,
     /// None: memory is not configured and `/memory` is proxied like any unknown path.
     memory: Option<memory_route::MemoryRoute>,
+    /// None: verify-cas is not configured and default Hub behavior is unchanged.
+    verify_cas: Option<brigade_hub::verify_cas_route::VerifyCasRoute>,
     /// Managed-front lazy-family pre-ensure for proxied requests. None for
     /// standalone/external-upstream fronts, where Python still owns schema.
     schema_front: Option<SchemaFront>,
@@ -560,6 +567,7 @@ impl App {
             heartbeat: None,
             messages: None,
             memory: None,
+            verify_cas: None,
             schema_front: None,
             trust_identity,
             trust_proto,
@@ -1205,7 +1213,20 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
         },
         None => None,
     };
+    // Opt-in verify-cas authenticates and checks size before any body byte is read.
+    let verify_cas = match app
+        .verify_cas
+        .as_ref()
+        .filter(|_| brigade_hub::verify_cas_route::VerifyCasRoute::route(parts.uri.path()))
+    {
+        Some(route) => match route.admit(&parts) {
+            Ok(role) => Some((route, role)),
+            Err(refusal) => return *refusal,
+        },
+        None => None,
+    };
     mark(Stage::Handler);
+    let headers_only = headers_only && verify_cas.is_none();
     let mut budget = if headers_only {
         vec![]
     } else {
@@ -1247,6 +1268,17 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             return busy(reason);
         }
         return route.handle(&credential, &body).await;
+    }
+    if let Some((route, role)) = verify_cas {
+        let route = route.clone();
+        let body_vec = body.to_vec();
+        return match tokio::task::spawn_blocking(move || route.handle(role, &body_vec)).await {
+            Ok(resp) => resp,
+            Err(_) => json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "verify-cas worker task failed" }),
+            ),
+        };
     }
     if let Some(native) = native {
         // serde_json rejects NaN, Infinity, 1e400 and lone surrogate escapes that
@@ -1993,6 +2025,21 @@ async fn start_and_serve(
     // metrics stay NaN, because the Python upstream commits every write.
     state.modes = modes;
     state.memory = memory;
+    let verify_cas_cfg_path = config.verify_cas_config.clone().or_else(|| {
+        std::env::var("BRIGADE_VERIFY_CAS_CONFIG")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    if let Some(cfg_path) = verify_cas_cfg_path {
+        let cas_cfg =
+            brigade_hub::verify_cas::VerifyCasConfig::load(std::path::Path::new(&cfg_path))
+                .map_err(|e| format!("verify-cas configuration {cfg_path}: {e}"))?;
+        let cas_store = brigade_hub::verify_cas::HubCasStore::open(cas_cfg)
+            .map_err(|e| format!("verify-cas store {cfg_path}: {e}"))?;
+        state.verify_cas = Some(brigade_hub::verify_cas_route::VerifyCasRoute::new(
+            Arc::new(cas_store),
+        ));
+    }
     state.shadow_db = Some(path.clone());
     state.storage = storage.map(Arc::new);
     state.upstream_key = parsed_key;
