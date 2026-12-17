@@ -18,7 +18,7 @@ use super::{
 };
 use crate::policy::PyValue;
 use crate::wire::py_trim;
-use crate::writer::{ApplyError, Command, ReadTx, WriteTx};
+use crate::writer::{ApplyError, Command, Failure, ReadTx, WriteTx};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rusqlite::types::Value as Sql;
@@ -292,6 +292,7 @@ pub(super) type TResult<T> = Result<T, WriteErr>;
 pub(super) enum WriteErr {
     Domain(WErr),
     Sql(rusqlite::Error),
+    Schema,
 }
 
 impl From<WErr> for WriteErr {
@@ -1151,16 +1152,13 @@ fn patch_item(
     Ok((200, py_object(vec![("item", item)])))
 }
 
-fn edge_table_ensure(tx: &dyn WriteTx) -> rusqlite::Result<()> {
-    tx.execute(
-        "CREATE TABLE IF NOT EXISTS work_edges (edge_id TEXT PRIMARY KEY, source_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT, target_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT, edge_type TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (source_work_id, target_work_id, edge_type))",
-        &[],
-    )?;
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS work_edges_target ON work_edges (target_work_id, edge_type)",
-        &[],
-    )?;
-    Ok(())
+fn edge_table_ensure(tx: &dyn WriteTx) -> TResult<()> {
+    crate::schema::lazy::ensure(tx, "work_edges")
+        .map(|_| ())
+        .map_err(|error| match error {
+            crate::schema::lazy::EnsureError::Sqlite(error) => WriteErr::Sql(error),
+            _ => WriteErr::Schema,
+        })
 }
 
 fn has_incident_edge(tx: &dyn WriteTx, work_id: &str) -> TResult<bool> {
@@ -3777,6 +3775,7 @@ fn packed_failure(error: WriteErr) -> serde_json::Value {
             super::Outcome::Proxy => unreachable!("worklore domain errors always map"),
         },
         WriteErr::Sql(_) => unreachable!("sql errors are raised through ApplyError"),
+        WriteErr::Schema => unreachable!("schema errors are raised through ApplyError"),
     }
 }
 
@@ -3951,6 +3950,16 @@ impl WriteCommand {
 
 impl Command for WriteCommand {
     fn apply(&self, tx: &dyn WriteTx) -> Result<serde_json::Value, ApplyError> {
+        if crate::schema::newer_than_supported(tx)? {
+            return Err(ApplyError::Refused(json!({
+                "status": 503,
+                "body": PyValue::obj(vec![(
+                    "error",
+                    PyValue::s(crate::schema::NEWER_SCHEMA)
+                )])
+                .to_json()
+            })));
+        }
         let node = match crate::claims::caller(tx, &self.key, &self.admin, false, false)? {
             Ok(node) => node,
             Err((status, body)) => {
@@ -3987,6 +3996,10 @@ impl Command for WriteCommand {
                 Err(ApplyError::Refused(packed_failure(WriteErr::Domain(error))))
             }
             Err(WriteErr::Sql(error)) => Err(error.into()),
+            Err(WriteErr::Schema) => Err(ApplyError::Rejected(Failure {
+                status: 503,
+                reason: "schema-changed",
+            })),
         }
     }
 }
@@ -4266,11 +4279,13 @@ mod tests {
              CREATE INDEX work_events_attempt_work_seq ON work_events (work_id, event_type, seq);
              CREATE TABLE work_links (link_id TEXT PRIMARY KEY, work_id TEXT, link_type TEXT, external_key TEXT, display_ref TEXT, url TEXT, external_state TEXT, external_updated_at TEXT, source_policy TEXT, source_acceptance_json TEXT, synced_at TEXT, stale_at TEXT, adapter_id TEXT, owner_node TEXT, source_version TEXT);
              CREATE TABLE work_create_keys (actor_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL, work_id TEXT NOT NULL, received_at TEXT NOT NULL);
-             CREATE TABLE work_edges (edge_id TEXT PRIMARY KEY, source_work_id TEXT NOT NULL, target_work_id TEXT NOT NULL, edge_type TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (source_work_id, target_work_id, edge_type));
+             CREATE TABLE work_edges (edge_id TEXT PRIMARY KEY, source_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT, target_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT, edge_type TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (source_work_id, target_work_id, edge_type));
+             CREATE INDEX work_edges_target ON work_edges (target_work_id, edge_type);
              CREATE TABLE work_campaigns (campaign_key TEXT PRIMARY KEY, work_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, created_by TEXT NOT NULL);
              CREATE TABLE work_campaign_members (campaign_key TEXT NOT NULL, repo TEXT NOT NULL, work_id TEXT NOT NULL UNIQUE, override TEXT NOT NULL DEFAULT '', spec_fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (campaign_key, repo));
              CREATE TABLE nodes (node_id TEXT PRIMARY KEY, token_sha256 TEXT, label TEXT, created_at TEXT, revoked_at TEXT);
-             CREATE TABLE events (node_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, ts TEXT NOT NULL, received_at TEXT NOT NULL);",
+             CREATE TABLE events (node_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, ts TEXT NOT NULL, received_at TEXT NOT NULL);
+             PRAGMA user_version=51;",
         )
         .unwrap();
         conn
@@ -4463,6 +4478,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status_col, "defining");
+    }
+
+    #[test]
+    fn edge_write_creates_lazy_schema_and_refuses_newer_schema() {
+        let conn = setup();
+        conn.execute_batch("DROP TABLE work_edges").unwrap();
+        for title in ["First", "Second"] {
+            let body = format!(r#"{{"title":"{title}","kind":"repo"}}"#);
+            let create = command(MutationRoute::CreateItem, &body, None, None);
+            assert_eq!(run(&conn, &create).0, 201);
+        }
+        let ids: Vec<String> = conn
+            .prepare("SELECT work_id FROM work_items ORDER BY title")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let edge_body = format!(
+            r#"{{"source":"{}","target":"{}","type":"blocks"}}"#,
+            ids[0], ids[1]
+        );
+        let edge = command(MutationRoute::EdgesPost, &edge_body, None, None);
+        let (status, body) = run(&conn, &edge);
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(count(&conn, "work_edges"), 1);
+        let objects: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE \
+                 (type='table' AND name='work_edges') OR \
+                 (type='index' AND name='work_edges_target')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(objects, 2);
+        crate::schema::lazy::validate(&conn, "work_edges").unwrap();
+        conn.pragma_update(None, "user_version", 52_i64).unwrap();
+        let (status, body) = run(&conn, &edge);
+        assert_eq!(status, 503);
+        assert_eq!(body["error"], crate::schema::NEWER_SCHEMA);
     }
 
     #[test]

@@ -1,4 +1,9 @@
-"""Record exact fresh/upgrade differences and their fixture provenance."""
+"""Record exact fresh/upgrade differences and their fixture provenance.
+
+Lazy/optional family DDL itself is captured in `lazy-v51.json` by
+`lockstep.py --capture-lazy`; this inventory records their snapshot differences
+from the lazy fixture just like any other upgrade layout.
+"""
 
 import json
 import pathlib

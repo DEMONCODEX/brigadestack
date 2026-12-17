@@ -143,6 +143,87 @@ def test_new_lazy_table_requires_optional_contract(tmp_path: Path, monkeypatch: 
         runpy.run_path(str(LOCKSTEP))["fixtures"](tmp_path)
 
 
+def test_lazy_contract_matches_python_and_covers_every_optional_family() -> None:
+    import json
+
+    lockstep = runpy.run_path(str(LOCKSTEP))
+    required = json.loads(lockstep["REQUIRED"].read_text(encoding="utf-8"))
+    lockstep["check_lazy_contract"](required)
+    recorded = json.loads(lockstep["LAZY_CONTRACT"].read_text(encoding="utf-8"))
+    assert {"work_edges", "fleet_model_inventory", "fleet_policy_migration"} <= set(recorded["families"])
+    spec = recorded["families"]["fleet_policy_migration"]
+    assert sum(1 for obj in spec["objects"] if obj["kind"] == "trigger") == 12
+    assert recorded["families"]["fleet_t3_observations"]["column_upgrades"][0]["column"] == "memory_used"
+
+
+def test_lazy_ddl_drift_requires_regeneration(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from brigade import fleet_mcp_inventory
+
+    lockstep = runpy.run_path(str(LOCKSTEP))
+    required = json.loads(lockstep["REQUIRED"].read_text(encoding="utf-8"))
+    original = fleet_mcp_inventory.ensure_schema
+
+    def changed(conn: sqlite3.Connection) -> None:
+        original(conn)
+        conn.execute("CREATE TABLE IF NOT EXISTS fleet_mcp_reports_extra (value TEXT)")
+
+    monkeypatch.setattr(fleet_mcp_inventory, "ensure_schema", changed)
+    with pytest.raises(AssertionError, match="lazy-v51.json drifted"):
+        lockstep["check_lazy_contract"](required)
+
+
+def test_lazy_contract_schema_survives_python_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import re
+
+    lockstep = runpy.run_path(str(LOCKSTEP))
+    recorded = json.loads(lockstep["LAZY_CONTRACT"].read_text(encoding="utf-8"))
+    path = tmp_path / "hub.db"
+    conn = fleet_hub.init_db(path)
+    try:
+        for spec in recorded["families"].values():
+            lockstep["_apply_lazy_spec"](conn, spec)
+        conn.commit()
+        before = lockstep["snapshot"](conn)
+        schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    finally:
+        conn.close()
+    # Standalone --engine python rollback opens the same file through init_db.
+    statements: list[str] = []
+    real_connect = fleet_hub.sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(fleet_hub.sqlite3, "connect", traced_connect)
+    with closing(fleet_hub.init_db(path)) as reopened:
+        after = lockstep["snapshot"](reopened)
+        assert reopened.execute("PRAGMA schema_version").fetchone()[0] == schema_version
+    writes = [
+        statement
+        for statement in statements
+        if re.match(r"\s*(CREATE|ALTER|DROP|BEGIN|INSERT|UPDATE|DELETE)\b", statement, re.I)
+    ]
+    assert writes == [], writes
+    assert after == before
+    for name in (
+        "work_edges",
+        "fleet_model_inventory_observations",
+        "fleet_mcp_reports",
+        "fleet_skill_reports",
+        "fleet_project_boards",
+        "fleet_node_projects",
+        "fleet_t3_observations",
+        "fleet_policy_migration",
+    ):
+        assert name in after["tables"], name
+    assert "fleet_policy_guard_model_policy_insert" in after["triggers"]
+
+
 def test_same_version_repair_variants_are_in_the_reviewed_contract(tmp_path: Path) -> None:
     import json
 

@@ -3,8 +3,9 @@
 A Rust HTTP front for the Python Fleet Hub. Operators run it through
 `brigade fleet serve --engine rust` (S10), which prepares the database schema
 (Rust creates, validates, or applies same-version additive repairs to
-fresh/current v51 files; legacy pre-v51 files use Python's `init_db` migration
-fallback), checks the binary against its recorded
+fresh/current v51 files and lazily creates its native optional families from
+the reviewed `lazy-v51.json` catalog; legacy pre-v51 files use Python's
+`init_db` migration fallback), checks the binary against its recorded
 checksum and supervises it. Install it with
 `brigade setup --component brigade-hub` (Linux only). Cutover and rollback:
 [docs/runbooks/fleet-hub-rust-engine.md](../../docs/runbooks/fleet-hub-rust-engine.md).
@@ -274,13 +275,18 @@ memory policy prechecks (`422 invalid-memory-policy`), stale versions
 (`409 revision-conflict`) and verifier refusals match Python's status and
 payload bytes.
 
-Three Python-only edges leave the request to the upstream instead of guessing:
-an out-of-range history `limit` (`list_revisions` currently raises an uncaught
-`FleetHubError` there), `GET /policy/status` while `work_items` has rows (the
-Worklore burn evaluator is not ported yet), and `GET /policy/inventory` before
-Python's optional `fleet_model_inventory_*` tables exist (the reader cannot
-create them). `GET /policy/status` still reports the empty/unknown queue shape
-when `work_items` is empty, including pending autotick rows and route denials.
+`GET /policy/inventory` lazily creates the optional
+`fleet_model_inventory_observations`, `fleet_model_inventory_projections`,
+`fleet_model_inventory_aliases` tables and `idx_fmi_obs_coverage` index on its
+first native use through the shared writer, validating the exact reviewed shape
+before commit; a read-only reader never creates schema, and without a writer
+the route keeps its proxy fallback. Two Python-only edges leave the request to
+the upstream instead of guessing: an out-of-range history `limit`
+(`list_revisions` currently raises an uncaught `FleetHubError` there) and
+`GET /policy/status` while `work_items` has rows (the Worklore burn evaluator
+is not ported yet). `GET /policy/status` still reports the empty/unknown queue
+shape when `work_items` is empty, including pending autotick rows and route
+denials.
 
 ### Native Worklore reads and mutations (opt-in)
 
@@ -426,7 +432,9 @@ the lookup pool. A lookup timeout returns 503 `credential-lookup` and a reader
 timeout returns 503 `reader-timeout`. Native reads never write or create
 schema. `work_edges` is treated as absent when the optional table is missing,
 matching Python's lazy Worklore edge schema, and a native edge write creates it
-on first insert.
+from the reviewed `lazy-v51.json` catalog on first insert, validating the exact
+table and index shape in the shared writer transaction and rolling back on
+failure.
 
 The native phase-5 ownership action route is `POST /work/items/:id/ownership`
 for all nine Python actions (`offer`, `withdraw`, `accept`, `take`,
@@ -474,7 +482,7 @@ native families.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
-natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases and same-version v51 additive repairs; Python's `init_db` remains the migration fallback for pre-v51 files and the managed upstream skips it only after a read-only handoff check. Optional/lazy families (listed in the Rust engine runbook) stay Python-owned on demand until the follow-up schema cutover.
+natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases, same-version v51 additive repairs, and the reviewed lazy-family catalog (`lazy-v51.json`); Python's `init_db` remains the migration fallback for pre-v51 files and the managed upstream skips it only after a read-only handoff check. Native Worklore edge writes and native policy inventory reads create their optional families themselves; optional families whose first-use routes are still proxied remain created on demand by Python's matching `ensure_schema`, as listed in the Rust engine runbook.
 
 S7 claims handlers run natively by default (`--route-mode claims=proxy` rolls back).
 This serves `GET /claims` and every `POST /claims` action natively, with

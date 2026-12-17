@@ -12,18 +12,22 @@ Both engines serve the same `fleet-hub.db`. The Python hub runs on as the
 Rust hub's managed loopback upstream for proxied routes, so a rollback is a
 restart with `--engine python`, on the same file.
 
-Rust owns schema readiness for fresh, current-v51, and same-version additive
-repairs: `brigade-hub` creates the canonical v51 schema and default rows (in
-WAL mode, with `user_version=51`), validates an existing v51 file, or repairs
-missing additive columns, indexes, triggers, tables, and backfills in one
-audited write transaction. Pre-v51 databases still fall back to Python's
-`fleet_hub.init_db` for historical migrations before Rust re-validates them; a
-newer `user_version` is refused before anything binds. When Rust has ensured
-the schema, the managed Python upstream verifies the handoff read-only and
-skips its own `init_db` call; it still falls back to `init_db` for a legacy
-file, missing additive repair, or claim-fence refusal. Optional/lazy schema
-families remain Python-owned on demand until the follow-up schema cutover, and
-Python remains the route and authorization authority for proxied routes.
+Rust owns schema readiness for fresh, current-v51, same-version additive
+repairs, and the reviewed lazy-family catalog: `brigade-hub` creates the
+canonical v51 schema and default rows (in WAL mode, with `user_version=51`),
+validates an existing v51 file, or repairs missing additive columns, indexes,
+triggers, tables, and backfills in one audited write transaction. Pre-v51
+databases still fall back to Python's `fleet_hub.init_db` for historical
+migrations before Rust re-validates them; a newer `user_version` is refused
+before anything binds. When Rust has ensured the schema, the managed Python
+upstream verifies the handoff read-only and skips its own `init_db` call; it
+still falls back to `init_db` for a legacy file, missing additive repair, or
+claim-fence refusal. Rust also validates the exact optional/lazy table and
+trigger shapes in `required.json` and creates `work_edges` on the first native
+Worklore edge write and the model inventory family on the first native
+`GET /policy/inventory`. Other lazy families are still created on demand by
+Python route handlers while those routes stay proxied, and Python remains the
+route and authorization authority for proxied routes.
 
 `--engine auto` is the default: it runs the Rust hub on Linux when a verified
 `brigade-hub` is installed (or `BRIGADE_HUB_BINARY` names one with its
@@ -47,7 +51,8 @@ broken Rust hub must stop startup instead.
 `brigade fleet serve --engine rust` keeps every flag `fleet serve` has. It:
 
 1. prepares the database schema before anything binds: `brigade-hub` creates,
-   validates, or applies same-version v51 additive repairs itself, while a
+   validates, or applies same-version v51 additive repairs itself, and lazily
+   creates its native optional families from the reviewed catalog, while a
    pre-v51 database is migrated through Python's `fleet_hub.init_db` before the
    Rust front starts. A file with a newer `user_version` is refused. The
    managed Python upstream then verifies the schema read-only and skips
@@ -92,6 +97,31 @@ every repaired table layout. Rust runs repairs under `BEGIN IMMEDIATE`, with
 `HUB_AUDIT_FILE` tracing every write and `HUB_AUDIT_DB_ROUTE` redirecting the
 whole bootstrap connection, and rolls back on any validation failure.
 
+Rust also owns the reviewed lazy-family catalog in
+`engines/hub/schema/lazy-v51.json`, generated from Python's `ensure_schema`
+functions by `engines/hub/schema/lockstep.py --capture-lazy` (`--generate`
+refreshes it with the other contracts). Lockstep verifies that every optional
+table and trigger in `required.json` is covered by exactly one family, that
+each family's DDL recreates the exact reviewed structure, that repeated ensures
+are idempotent, and that the additive `memory_used` upgrade for
+`fleet_t3_observations` matches the legacy and current variants. On native
+paths, Rust ensures:
+
+- `work_edges` on the first `POST /work/edges` (single or batch), through the
+  shared hub writer transaction;
+- `fleet_model_inventory_observations`, `fleet_model_inventory_projections`,
+  `fleet_model_inventory_aliases`, and `idx_fmi_obs_coverage` on the first
+  native `GET /policy/inventory` when `policy=native` has a writer. The reader
+  pool itself stays query-only; without a writer that route keeps its proxy
+  fallback.
+
+Both native paths recheck that the database is still the supported schema
+version before DDL, validate the resulting optional shape against
+`required.json` before commit, run inside the audited writer transaction (or a
+standalone bootstrap transaction with WAL and secure storage), and roll back
+on failure. Fresh v51 still leaves these families absent, and `required.json`
+accepts only absence or the exact reviewed structure.
+
 Managed Rust sets `BRIGADE_HUB_SCHEMA_OWNER=rust` on its Python child only
 together with the per-start managed loopback key. The Python startup helper
 checks that handoff read-only: current `user_version=51`, complete additive
@@ -102,23 +132,27 @@ schema), it falls back to `hub.init_db` before serving. Startup retention
 skips the write transaction when there is no expired or duplicate data to
 remove; expired rows still trigger the same transaction and purge batches as
 before. `--engine python` never sets the handoff and keeps Python as the
-rollback schema owner.
+rollback schema owner. Optional families that Rust created remain valid under
+rollback: Python's `init_db` and `ensure_schema` see their exact reviewed
+structures and leave them in place.
 
-Still Python-owned until the follow-up schema cutover:
+Still Python-owned until follow-up route cutovers:
 
 - Pre-v51 historical migrations (`fleet_hub.init_db` fallback in
   `fleet_hub_engine.prepare_schema` and the managed upstream fallback).
-- Lazy/optional schema families created on demand by Python route handlers:
-  `work_edges`; `fleet_mcp_reports`; `fleet_model_inventory_observations`,
-  `fleet_model_inventory_projections`, and `fleet_model_inventory_aliases`;
-  `fleet_skill_reports`, `fleet_skill_review_drafts`, and
-  `fleet_skill_review_events`; `fleet_project_boards`; `fleet_node_projects`
-  and `fleet_node_project_snapshots`; `fleet_t3_observations`;
-  `fleet_policy_migration`; and the twelve `fleet_policy_guard_*` triggers.
-  Fresh v51 leaves these absent; each is created by its Python
-  `ensure_schema` when the feature is first used, and `required.json` accepts
-  only absence or the exact reviewed structure.
 - Direct `hub.init_db` callers in Python tools, tests, and backup staging.
+- Python's on-demand `ensure_schema` for optional families whose first-use
+  routes are still proxied: `fleet_mcp_reports`; `fleet_skill_reports`,
+  `fleet_skill_review_drafts`, and `fleet_skill_review_events`;
+  `fleet_project_boards`; `fleet_node_projects` and
+  `fleet_node_project_snapshots`; `fleet_t3_observations`;
+  `fleet_policy_migration` and the twelve `fleet_policy_guard_*` triggers;
+  `work_edges` when `work=proxy`; and the model inventory family when
+  `policy=proxy`, through Python's `inventory-ingest` action, or on any
+  non-native path. Rust validates all of these structures whenever present, and
+  its lazy catalog can ensure any family when a native path takes over; the
+  remaining follow-up is wiring those proxied route handlers to Rust-owned DDL
+  without breaking standalone Python rollback.
 
 ## Settings
 

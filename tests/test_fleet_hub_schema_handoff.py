@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import json
 import re
+import runpy
 import sqlite3
 from pathlib import Path
 
@@ -191,6 +193,54 @@ def test_managed_handoff_migrates_legacy_database_via_init_db_fallback(
         assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert not fleet_hub._missing_additive_columns(conn)
+
+
+def test_managed_handoff_accepts_rust_created_lazy_optional_families(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lockstep = runpy.run_path(str(Path(__file__).resolve().parents[1] / "engines/hub/schema/lockstep.py"))
+    recorded = json.loads(lockstep["LAZY_CONTRACT"].read_text(encoding="utf-8"))
+    path = _canonical(tmp_path / "hub.db")
+    with closing(sqlite3.connect(path)) as conn:
+        for spec in recorded["families"].values():
+            lockstep["_apply_lazy_spec"](conn, spec)
+        conn.commit()
+        before_schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    before_objects = _schema_objects(path)
+    _managed(monkeypatch)
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("managed Rust handoff must not call Python init_db with lazy optional families")
+
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    statements = _trace_connect(monkeypatch)
+    server = fleet_hub.make_server(HOST, 0, path, TOKEN)
+    try:
+        writes = [statement for statement in statements if WRITE.match(statement)]
+        assert writes == [], f"managed Python startup rewrote lazy optional families: {writes}"
+    finally:
+        server.server_close()
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA schema_version").fetchone()[0] == before_schema_version
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type IN ('table', 'trigger')")}
+        assert {
+            "work_edges",
+            "fleet_mcp_reports",
+            "fleet_model_inventory_observations",
+            "fleet_model_inventory_projections",
+            "fleet_model_inventory_aliases",
+            "fleet_skill_reports",
+            "fleet_skill_review_drafts",
+            "fleet_skill_review_events",
+            "fleet_project_boards",
+            "fleet_node_projects",
+            "fleet_node_project_snapshots",
+            "fleet_t3_observations",
+            "fleet_policy_migration",
+            "fleet_policy_guard_model_policy_insert",
+        } <= names
+    assert _schema_objects(path) == before_objects
 
 
 def test_managed_handoff_still_applies_startup_retention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

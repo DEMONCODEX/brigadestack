@@ -22,7 +22,7 @@ pub const FRESH_V51_SEED_SQL: &str = include_str!("../../schema/fresh-v51-seed.s
 /// included, so seeded rows carry no fraction at a whole-second clock value
 /// and carry microseconds otherwise, exactly as Python would stamp them.
 const SEED_NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')";
-const BUSY_TIMEOUT: Duration = Duration::from_millis(30_000);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(30_000);
 
 /// The seed script with every seeded timestamp stamped from `clock` (the
 /// `--test-clock-file` path, if any) instead of SQLite's wall-clock `'now'`.
@@ -197,7 +197,7 @@ fn create_fresh(
     Ok(Ensured::Created)
 }
 
-fn user_version(conn: &Connection) -> Result<i64, String> {
+pub(crate) fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| error.to_string())
 }
@@ -212,7 +212,7 @@ fn schema_objects(conn: &Connection) -> Result<i64, String> {
     .map_err(|error| error.to_string())
 }
 
-fn unsupported(path: &Path, version: i64, supported: i64) -> String {
+pub(crate) fn unsupported(path: &Path, version: i64, supported: i64) -> String {
     format!(
         "{}: fleet hub database {} has schema version {version}; this brigade supports {supported}",
         super::NEWER_SCHEMA,
@@ -220,7 +220,7 @@ fn unsupported(path: &Path, version: i64, supported: i64) -> String {
     )
 }
 
-fn ensure_wal(conn: &Connection) -> Result<(), String> {
+pub(crate) fn ensure_wal(conn: &Connection) -> Result<(), String> {
     let current: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(|error| error.to_string())?;
@@ -241,7 +241,7 @@ fn ensure_wal(conn: &Connection) -> Result<(), String> {
 
 /// Match Python's `_secure_hub_database_storage`: private parent when created,
 /// regular database/sidecar files, and mode 0600 for the database files.
-fn secure_storage(path: &Path) -> Result<(), String> {
+pub(crate) fn secure_storage(path: &Path) -> Result<(), String> {
     if path.file_name().is_none() {
         return Err(format!(
             "fleet hub database path has no file name: {}",

@@ -1,10 +1,14 @@
 # Hub schema variants
 
-Python owns all migrations. Rust owns fresh v51 creation, current-v51
-validation, and the same-version v51 additive repairs mirrored from Python's
-`_missing_additive_columns`, `fleet_hub_events.ensure_schema`, and
-`fleet_hub_claims.validate_schema`. `repair-v51.json` is generated from
-Python's schema modules by `lockstep.py --capture-repair`. Rust accepts a
+Python owns all pre-v51 migrations and the first-use `ensure_schema` calls for
+optional families whose routes are still proxied. Rust owns fresh v51 creation,
+current-v51 validation, same-version v51 additive repairs mirrored from
+Python's `_missing_additive_columns`, `fleet_hub_events.ensure_schema`, and
+`fleet_hub_claims.validate_schema`, and the reviewed lazy-family DDL catalog
+in `lazy-v51.json`. `repair-v51.json` is generated from Python's schema
+modules by `lockstep.py --capture-repair`, and `lazy-v51.json` is generated
+from Python's `ensure_schema` functions by `lockstep.py --capture-lazy`
+(`--generate` rewrites all three contracts). Rust accepts a
 complete recorded table variant, including column order, normalized DDL,
 nullability, defaults, checks, keys, foreign keys, and indexes. It never
 combines per-column alternatives. `required.json` contains the accepted
@@ -88,7 +92,15 @@ fleet_model_inventory_{observations,projections,aliases},
 fleet_skill_{reports,review_drafts,review_events}, fleet_project_boards,
 fleet_node_projects, fleet_node_project_snapshots, fleet_t3_observations,
 fleet_policy_migration and the twelve fleet_policy_guard triggers.
-Their indexes and complete structures remain mandatory when present.
+Their indexes and complete structures remain mandatory when present. Fresh v51
+leaves them absent; `lazy-v51.json` records the exact Python `ensure_schema`
+statements and objects for each family, including the `memory_used` additive
+column upgrade for a pre-memory `fleet_t3_observations` table. Lockstep
+verifies the catalog recreates the exact `required.json` optional shapes,
+covers every optional table and trigger not created at startup, and is
+idempotent. Native Rust paths create `work_edges` on first edge write and the
+model inventory family on first native inventory read; families whose
+first-use routes are still proxied are still created by Python on demand.
 CI-node cache and fleet-export DDL belong to separate databases.
 
 `required.json` variants include the output of every subset of registered
@@ -98,5 +110,5 @@ can produce.
 
 Regenerate through `brigade work verify run`: run `capture_upgrades.py` from
 the repository root for history captures (`--chains` for chain fixtures), `lockstep.py --generate` for the
-contract (including `repair-v51.json`), and `inventory.py` for exact differences. Lockstep tests consume
+contracts (including `repair-v51.json` and `lazy-v51.json`), and `inventory.py` for exact differences. Lockstep tests consume
 recorded fixtures and compare against the reviewed contract, without updating it.
