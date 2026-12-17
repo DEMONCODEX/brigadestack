@@ -422,3 +422,19 @@ def test_same_branch_pr_in_other_repo_does_not_land_bound_session(tmp_path: Path
     )
     row = next(r for r in payload["entries"] if r.get("task_id") == _SID)
     assert row["classification"] != "landed" and row["pr"] is None
+
+
+def test_doctor_ignores_registered_inventory(tmp_path: Path, capsys, monkeypatch):
+    _configure(monkeypatch)
+    for index in range(3):
+        cloud_tracker.register(tmp_path, provider="devin-cloud", task_id=f"devin-{index:032x}", label="x")
+    probes: list[Any] = []
+
+    def fake_observe(session_ids, **kwargs):
+        probes.append((list(session_ids), kwargs))
+        return cloud_tracker.ProviderObservation(True, True, None, {}, complete=True)
+
+    monkeypatch.setattr(devin_cloud, "observe", fake_observe)
+    rc = cli.main(["run", "cloud", "doctor", "--target", str(tmp_path), "--provider", "devin-cloud", "--json"])
+    assert rc == 0 and json.loads(capsys.readouterr().out)["ok"] is True
+    assert probes == [([], {"check_credentials": True})]

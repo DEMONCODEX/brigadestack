@@ -897,9 +897,11 @@ def _dispatch_cloud_ops(args, target: Path) -> int:
 
     if args.provider == "grokbot-cloud":
         observation = _observe_explicit_grokbot()
-    elif args.provider == "devin-cloud":
-        # Doctor probes the key with GET /v3/self; neither command creates a session.
-        observation = cloud_tracker.observe_provider(args.provider, target, check_credentials=True)
+    elif args.provider == "devin-cloud" and command == "doctor":
+        from .. import devin_cloud
+
+        # Doctor only probes the key with GET /v3/self; it never reads inventory or creates a session.
+        observation = devin_cloud.observe((), check_credentials=True)
     else:
         observation = cloud_tracker.observe_provider(args.provider, target)
     provider_result: dict[str, Any] = {
