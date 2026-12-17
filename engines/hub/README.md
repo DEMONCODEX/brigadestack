@@ -5,9 +5,9 @@ A Rust HTTP front for the Python Fleet Hub. Operators run it through
 (Rust creates, validates, or applies same-version additive repairs to
 fresh/current v51 files and lazily creates optional families from the reviewed
 `lazy-v51.json` catalog on first native use or for a matched proxied route
-before forwarding it to Python; legacy pre-v51 files use Python's `init_db`
-migration fallback), checks the binary against its recorded checksum and
-supervises it. Install it with
+carrying a live bearer credential before forwarding it to Python; legacy
+pre-v51 files use Python's `init_db` migration fallback), checks the binary
+against its recorded checksum and supervises it. Install it with
 `brigade setup --component brigade-hub` (Linux only). Cutover and rollback:
 [docs/runbooks/fleet-hub-rust-engine.md](../../docs/runbooks/fleet-hub-rust-engine.md).
 `brigade-hub --version` prints the version and starts nothing. Install the matching Python package
@@ -47,13 +47,14 @@ operator must retain the upstream's checkpoint owner. Managed Rust also sets
 Python startup helper verifies current v51, complete additive repairs, and
 valid claim fences read-only before skipping `hub.init_db`; any failed check
 falls back to `hub.init_db` so legacy migration and repairs still run. For a
-matched proxied lazy first-use request the front pre-ensures the family in the
-audited shared writer transaction and adds the internal
-`X-Brigade-Schema-Ensured` header (after stripping any client value). The
-Python child trusts that header only with the verified managed handshake,
-checks the family objects are present, and skips its local `ensure_schema`
-DDL for that request; unclassified requests and standalone Python keep the
-existing ensure DDL.
+matched proxied lazy first-use request carrying a live bearer credential
+recognized by the front's lookup, the front pre-ensures the family in the
+audited shared writer transaction, refreshes the maintenance schema gate, and
+adds the internal `X-Brigade-Schema-Ensured` header (after stripping any client
+value). The Python child trusts that header only with the verified managed
+handshake, checks the family objects are present, and skips its local
+`ensure_schema` DDL for that request; anonymous, browser-session-only,
+unclassified requests, and standalone Python keep the existing ensure DDL.
 
 Rust resolves the database path through the matching Python runtime before
 starting either storage or the managed child, using `Path.home()` for the
@@ -493,7 +494,7 @@ native families.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
-natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases, same-version v51 additive repairs, and the reviewed lazy-family catalog (`lazy-v51.json`); Python's `init_db` remains the migration fallback for pre-v51 files and the managed upstream skips it only after a read-only handoff check. Native Worklore edge writes and native policy inventory reads create their optional families themselves, and the managed front pre-ensures the remaining proxied lazy families through the shared writer before forwarding matched requests; the Python child verifies the keyed `X-Brigade-Schema-Ensured` handoff and skips local DDL only for that request. Unclassified paths, direct callers, and standalone `--engine python` keep Python's on-demand `ensure_schema` DDL, as listed in the Rust engine runbook.
+natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases, same-version v51 additive repairs, and the reviewed lazy-family catalog (`lazy-v51.json`); Python's `init_db` remains the migration fallback for pre-v51 files and the managed upstream skips it only after a read-only handoff check. Native Worklore edge writes and native policy inventory reads create their optional families themselves, and for matched proxied requests carrying a live bearer credential the managed front pre-ensures the remaining lazy families through the shared writer before forwarding; the Python child verifies the keyed `X-Brigade-Schema-Ensured` handoff and skips local DDL only for that request. Anonymous, browser-session-only, unclassified paths, direct callers, and standalone `--engine python` keep Python's on-demand `ensure_schema` DDL, as listed in the Rust engine runbook.
 
 S7 claims handlers run natively by default (`--route-mode claims=proxy` rolls back).
 This serves `GET /claims` and every `POST /claims` action natively, with

@@ -1,15 +1,17 @@
 # Hub schema variants
 
 Python owns all pre-v51 migrations, direct `init_db` callers, and the fallback
-first-use `ensure_schema` DDL for standalone Python and unclassified callers.
-Rust owns fresh v51 creation, current-v51 validation, same-version v51
-additive repairs mirrored from Python's `_missing_additive_columns`,
+first-use `ensure_schema` DDL for standalone Python, anonymous or
+browser-session-only proxied requests, and unclassified callers. Rust owns
+fresh v51 creation, current-v51 validation, same-version v51 additive repairs
+mirrored from Python's `_missing_additive_columns`,
 `fleet_hub_events.ensure_schema`, and `fleet_hub_claims.validate_schema`, the
 reviewed lazy-family DDL catalog in `lazy-v51.json`, and the managed front's
-pre-ensure of proxied lazy first-use families through the audited shared
-writer (marked to the keyed Python child with the internal ensured-family
-header so its matching `ensure_schema` verifies the objects read-only and
-skips local DDL). `repair-v51.json` is generated from Python's schema
+pre-ensure of proxied lazy first-use families for requests carrying a live
+bearer credential recognized by its lookup, through the audited shared writer
+(marked to the keyed Python child with the internal ensured-family header so
+its matching `ensure_schema` verifies the objects read-only and skips local
+DDL). `repair-v51.json` is generated from Python's schema
 modules by `lockstep.py --capture-repair`, and `lazy-v51.json` is generated
 from Python's `ensure_schema` functions by `lockstep.py --capture-lazy`
 (`--generate` rewrites all three contracts). Rust accepts a
@@ -105,11 +107,14 @@ covers every optional table and trigger not created at startup, and is
 idempotent. Native Rust paths create `work_edges` on first edge write and the
 model inventory family on first native inventory read; the managed front
 pre-ensures all remaining proxied lazy families on their matched first-use
-routes/actions before forwarding, including `work_edges` under `work=proxy`
-and model inventory under `policy=proxy`/`inventory-ingest`/non-native paths,
-and marks the request so Python skips local DDL only after verifying the
-objects exist. Unclassified paths and standalone `--engine python` keep
-Python's on-demand DDL. `fleet_policy_migration` (and its twelve guard
+routes/actions for requests carrying a live bearer credential recognized by its
+lookup before forwarding, including `work_edges` under `work=proxy` (with
+Python's non-empty path-segment slash normalization) and model inventory under
+`policy=proxy`/`inventory-ingest`/non-native paths, refreshes the maintenance
+schema gate, and marks the request so Python skips local DDL only after
+verifying the objects exist. Anonymous, browser-session-only, unclassified
+paths, and standalone `--engine python` keep Python's on-demand DDL.
+`fleet_policy_migration` (and its twelve guard
 triggers) has no HTTP first-use route in this revision, so direct library
 callers still run Python DDL. CI-node cache and fleet-export DDL belong to
 separate databases.

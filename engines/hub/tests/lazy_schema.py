@@ -352,6 +352,96 @@ class LazySchema(unittest.TestCase):
             finally:
                 hc.stop_hub(hub)
 
+    def test_unauthorized_and_malformed_proxied_requests_create_no_lazy_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            hub = hc.launch_hub(
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=work,
+                startup_timeout=30,
+                env_overrides={"BRIGADE_WORKLORE_ENABLED": "1"},
+            )
+            try:
+                db = work / "hub.db"
+                before_cookie = schema_cookie(db)
+                before_objects = schema_objects(db)
+                self.assertTrue(before_objects.isdisjoint(set().union(*FAMILY_OBJECTS.values())))
+                invalid = [
+                    ("POST", "/mcp/report", {"schema_version": 1, "servers": []}),
+                    ("POST", "/skills/report", {}),
+                    ("POST", "/projects/board", {}),
+                    ("POST", "/policy", {"action": "inventory-ingest"}),
+                    ("POST", "/policy", {"action": "projects-observe"}),
+                    ("POST", "/policy", {"action": "t3-observe"}),
+                    ("POST", "/work//edges", {"source": "a", "target": "b", "type": "blocks"}),
+                    ("POST", "/work/edges/", {"edges": []}),
+                    ("GET", "/deck/mcp", None),
+                    ("GET", "/deck/skills", None),
+                    ("GET", "/deck/policy", None),
+                    ("GET", "/deck/repos", None),
+                    ("GET", "/policy/inventory", None),
+                ]
+                for method, path, body in invalid:
+                    for token in (None, "junk"):
+                        response = hc.request(hub.url, method, path, token=token, body=body)
+                        self.assertIn(response.status, (401, 403), (method, path, token, response.body))
+                malformed = hc.request(
+                    hub.url,
+                    "POST",
+                    "/policy",
+                    token=hub.admin_token,
+                    raw=b'{"action":"inventory-ingest"',
+                )
+                self.assertEqual(malformed.status, 400, malformed.body)
+                self.assertEqual(schema_cookie(db), before_cookie)
+                self.assertEqual(schema_objects(db), before_objects)
+            finally:
+                hc.stop_hub(hub)
+
+    def test_worklore_slash_variants_and_batch_use_rust_owned_ddl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            hub = hc.launch_hub(
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=work,
+                startup_timeout=30,
+                env_overrides={"BRIGADE_WORKLORE_ENABLED": "1"},
+            )
+            try:
+                db = work / "hub.db"
+                self.assertTrue(schema_objects(db).isdisjoint(FAMILY_OBJECTS["work_edges"]))
+                with closing(sqlite3.connect(db, timeout=10)) as conn:
+                    for work_id in ("work-a", "work-b", "work-c"):
+                        insert_work_item(conn, work_id)
+                    conn.commit()
+                created = hc.request(
+                    hub.url,
+                    "POST",
+                    "/work//edges",
+                    token=hub.admin_token,
+                    body={"source": "work-a", "target": "work-b", "type": "blocks"},
+                )
+                self.assertEqual(created.status, 201, created.body)
+                self.assertLessEqual(FAMILY_OBJECTS["work_edges"], schema_objects(db))
+                cookie = schema_cookie(db)
+                batch = hc.request(
+                    hub.url,
+                    "POST",
+                    "/work/edges/",
+                    token=hub.admin_token,
+                    body={
+                        "edges": [
+                            {"source": "work-b", "target": "work-c", "type": "blocks"},
+                        ]
+                    },
+                )
+                self.assertEqual(batch.status, 200, batch.body)
+                self.assertEqual(schema_cookie(db), cookie)
+            finally:
+                hc.stop_hub(hub)
+
     def test_malformed_family_and_newer_schema_refuse_without_partial_schema(self):
         # Malformed existing optional family: the front refuses before proxying.
         with tempfile.TemporaryDirectory() as directory:

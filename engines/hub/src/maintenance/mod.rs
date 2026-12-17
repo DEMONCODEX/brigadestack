@@ -186,6 +186,25 @@ impl FileState {
 enum Command {
     Stop,
     Sample(tokio::sync::oneshot::Sender<Result<i64, String>>),
+    SchemaChanged(tokio::sync::oneshot::Sender<Result<(), String>>),
+}
+
+fn refresh_schema(
+    connection: &Connection,
+    gate: &SchemaGate,
+    schema_cookie: &mut Option<(i64, i64)>,
+) -> Result<(), String> {
+    let cookie = (
+        connection
+            .pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?,
+        connection
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?,
+    );
+    gate.recheck(connection)?;
+    *schema_cookie = Some(cookie);
+    Ok(())
 }
 pub struct Maintenance {
     pub disk: Arc<DiskPressure>,
@@ -201,6 +220,19 @@ impl Maintenance {
         let (reply, receive) = tokio::sync::oneshot::channel();
         self.stop
             .try_send(Command::Sample(reply))
+            .map_err(|_| "maintenance-queue-full")?;
+        tokio::time::timeout(Duration::from_secs(2), receive)
+            .await
+            .map_err(|_| "maintenance-timeout")?
+            .map_err(|_| "maintenance-stopped")?
+    }
+    /// Revalidate and record a schema change made by the shared Rust writer
+    /// before the request that made it returns, so the next admission check
+    /// does not observe a stale cookie and briefly close the write gate.
+    pub async fn refresh_schema(&self) -> Result<(), String> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        self.stop
+            .try_send(Command::SchemaChanged(reply))
             .map_err(|_| "maintenance-queue-full")?;
         tokio::time::timeout(Duration::from_secs(2), receive)
             .await
@@ -281,6 +313,10 @@ impl Maintenance {
                             .pragma_query_value(None, "data_version", |r| r.get(0))
                             .map_err(|e| e.to_string());
                         let _ = reply.send(sample);
+                    }
+                    Ok(Command::SchemaChanged(reply)) => {
+                        let result = refresh_schema(&files[0].connection, &s, &mut schema_cookie);
+                        let _ = reply.send(result);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }

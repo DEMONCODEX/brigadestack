@@ -40,15 +40,22 @@ pub fn required_families(method: &str, path: &str, body: &[u8]) -> Vec<&'static 
             "/policy/inventory" => vec!["fleet_model_inventory"],
             _ => Vec::new(),
         },
-        "POST" => match path {
-            "/mcp/report" => vec!["fleet_mcp_reports"],
-            "/skills/report" | "/deck/skills" => vec!["fleet_skills_review"],
-            "/projects/board" => vec!["fleet_project_boards"],
-            "/deck/policy" | "/deck/pr-rules" => vec!["fleet_model_inventory"],
-            "/work/edges" => vec!["work_edges"],
-            "/policy" => policy_action_families(body),
-            _ => Vec::new(),
-        },
+        "POST" => {
+            // Python's Worklore dispatcher splits the path into non-empty
+            // segments, so /work//edges and /work/edges/ are the same route.
+            let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+            if segments == ["work", "edges"] {
+                return vec!["work_edges"];
+            }
+            match path {
+                "/mcp/report" => vec!["fleet_mcp_reports"],
+                "/skills/report" | "/deck/skills" => vec!["fleet_skills_review"],
+                "/projects/board" => vec!["fleet_project_boards"],
+                "/deck/policy" | "/deck/pr-rules" => vec!["fleet_model_inventory"],
+                "/policy" => policy_action_families(body),
+                _ => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -94,7 +101,7 @@ mod tests {
 
     #[test]
     fn every_proxied_first_use_route_maps_to_its_family() {
-        let cases: [(&str, &str, &str, &[&str]); 21] = [
+        let cases: [(&str, &str, &str, &[&str]); 26] = [
             ("GET", "/deck/mcp", "", &["fleet_mcp_reports"]),
             ("POST", "/mcp/report", "{}", &["fleet_mcp_reports"]),
             ("GET", "/deck/skills", "", &["fleet_skills_review"]),
@@ -131,6 +138,11 @@ mod tests {
                 &["fleet_t3_observations"],
             ),
             ("POST", "/work/edges", "{}", &["work_edges"]),
+            ("POST", "/work//edges", "{}", &["work_edges"]),
+            ("POST", "/work/edges/", "{}", &["work_edges"]),
+            ("POST", "/work///edges/", "{}", &["work_edges"]),
+            ("POST", "/work/edges/extra", "{}", &[]),
+            ("POST", "/work/edges/%65", "{}", &[]),
             ("GET", "/unknown", "", &[]),
             ("POST", "/unknown", "{}", &[]),
             ("POST", "/policy", r#"{"action":"save"}"#, &[]),

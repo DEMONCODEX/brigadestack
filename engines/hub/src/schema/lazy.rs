@@ -325,7 +325,10 @@ pub struct EnsureCommand {
 impl writer::Command for EnsureCommand {
     fn apply(&self, tx: &dyn writer::WriteTx) -> Result<serde_json::Value, writer::ApplyError> {
         match ensure(tx, self.family) {
-            Ok(_) => Ok(serde_json::json!({"ok": true})),
+            Ok(outcome) => Ok(serde_json::json!({
+                "ok": true,
+                "changed": !matches!(outcome, LazyEnsured::Present),
+            })),
             Err(EnsureError::Sqlite(error)) => Err(error.into()),
             Err(_) => Err(writer::ApplyError::Rejected(writer::Failure {
                 status: 503,

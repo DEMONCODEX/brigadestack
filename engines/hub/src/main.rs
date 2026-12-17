@@ -415,6 +415,7 @@ struct SchemaFront {
     arbiter: Arc<brigade_hub::writer::Arbiter>,
     writer: Arc<std::sync::Mutex<Option<brigade_hub::writer::Writer>>>,
     telemetry: Arc<brigade_hub::telemetry::Telemetry>,
+    maintenance: Option<Arc<brigade_hub::maintenance::Maintenance>>,
 }
 
 impl SchemaFront {
@@ -474,7 +475,23 @@ impl SchemaFront {
             })),
             Err(error) => Err(error),
         };
-        result.map(|_| ())
+        let outcome = result?;
+        let changed = outcome
+            .get("changed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if changed {
+            if let Some(maintenance) = &self.maintenance {
+                maintenance
+                    .refresh_schema()
+                    .await
+                    .map_err(|_| brigade_hub::writer::Failure {
+                        status: 503,
+                        reason: "schema-changed",
+                    })?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1288,7 +1305,14 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     }
     let mut schema_ensured: Vec<&'static str> = Vec::new();
     if let Some(schema) = app.schema_front.clone() {
-        if !app.upstream.read().unwrap().is_empty() {
+        // Only pre-ensure after the front's own lookup recognized a live bearer
+        // credential (admin, node, or message principal). Browser-cookie and
+        // anonymous requests stay behind Python's route authorization and
+        // existing DDL fallback rather than letting an unauthenticated caller
+        // create optional tables or emit writer audit records.
+        if credential.lane == admission::Lane::Credential
+            && !app.upstream.read().unwrap().is_empty()
+        {
             let families = brigade_hub::schema::proxy::required_families(
                 parts.method.as_str(),
                 parts.uri.path(),
@@ -1973,6 +1997,7 @@ async fn start_and_serve(
             arbiter: arbiter.clone(),
             writer: Arc::new(Mutex::new(writer.clone())),
             telemetry: state.telemetry.clone(),
+            maintenance: state.storage.clone(),
         })
     } else {
         None

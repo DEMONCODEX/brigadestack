@@ -2,13 +2,15 @@
 
 The Rust hub owns fresh/current-v51 schema readiness and the reviewed lazy
 catalogue. In managed mode it pre-ensures the lazy family for a matched
-proxied first-use request in its audited writer transaction and marks that
-upstream request with ``X-Brigade-Schema-Ensured``. Python trusts the mark only
-on the keyed managed loopback child, verifies the family objects are present
-read-only, and skips its local ``ensure_schema`` DDL for that request. Every
-other caller -- standalone ``--engine python`` rollback, direct library
-callers, tests, backup staging, non-managed upstreams, and unclassified paths
-without the mark -- keeps Python's existing on-demand DDL.
+proxied first-use request carrying a live bearer credential recognized by the
+front's lookup (admin, node, or message principal) in its audited writer
+transaction and marks that upstream request with `X-Brigade-Schema-Ensured`.
+Python trusts the mark only on the keyed managed loopback child, verifies the
+family objects are present read-only, and skips its local `ensure_schema` DDL
+for that request. Every other caller -- anonymous or browser-session-only
+requests, standalone `--engine python` rollback, direct library callers, tests,
+backup staging, non-managed upstreams, and unclassified paths without the mark
+-- keeps Python's existing on-demand DDL.
 """
 
 from __future__ import annotations
