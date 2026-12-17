@@ -1,15 +1,23 @@
 name: verify-shadow-nightly
 
 # Phase 1D of #3569: nightly shadow measurement of the Rust verify engine.
-# The full Python suite runs once per shard with the RFC 3.3 plugin
-# (scripts/brigade_verify_plugin.py via ci_pytest_shard.py
-# --verify-events-out), then brigade-verify edges/summarize/plan/shadow/
-# evaluate are measured against that evidence. Scheduled and manual only:
-# no PR or push trigger, per-test tracing stays off the PR critical path,
-# and nothing here is in any required gate. Every run with a complete
-# report is one measurement day toward the RFC Phase 1 verdict-agreement
-# gate (7 days) and the Phase 2 escape-rate gate (14 days); legacy
-# selectors keep deciding until those gates pass.
+# Each shard runs the full Python suite twice with the RFC 3.3 plugin
+# (scripts/brigade_verify_plugin.py via ci_pytest_shard.py):
+# 1. An untraced outcome pass (--verify-no-trace) for clean ground truth
+#    (terminal outcomes, failures, skipped/conflicted/recovered nodeids),
+#    so sys.settrace overhead cannot break wall-clock budget assertions and
+#    manufacture false nightly failures.
+# 2. A traced edge-collection pass (default sys.settrace) for real per-nodeid
+#    touched/covered dynamic edges consumed only by brigade-verify edges.
+#    Traced outcomes are never used as ground truth or evaluate verdicts.
+# The report job measures edges from the traced artifacts and
+# summarize/evaluate/shadow from the untraced outcome artifacts, validates
+# both sets of six shard files, and joins them into one report artifact.
+# Scheduled and manual only: no PR or push trigger, per-test tracing stays
+# off the PR critical path, and nothing here is in any required gate. Every
+# run with a complete report is one measurement day toward the RFC Phase 1
+# verdict-agreement gate (7 days) and the Phase 2 escape-rate gate (14 days);
+# legacy selectors keep deciding until those gates pass.
 
 on:
   schedule:
@@ -51,20 +59,33 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,connector]"
       # The plugin's sys.settrace capture must not run alongside
-      # pytest-cov, so this shard command carries no coverage flags.
+      # pytest-cov, so both shard commands carry no coverage flags.
       # A failing shard still uploads its events; test outcomes ride
       # in the events themselves (the report job needs no per-shard
       # step outcome, which a matrix job cannot expose reliably).
-      - name: Observe full suite with verify events
-        id: observe
+      - name: Collect untraced ground-truth outcomes
+        id: observe_outcomes
         continue-on-error: true
-        run: python scripts/ci_pytest_shard.py --verify-events-out verify-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
-      - name: Upload verify events
+        run: python scripts/ci_pytest_shard.py --verify-events-out verify-outcomes-${{ matrix.shard }}.jsonl --verify-no-trace --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
+      - name: Upload verify outcomes
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: verify-events-${{ matrix.shard }}
-          path: verify-events-${{ matrix.shard }}.jsonl
+          name: verify-outcomes-${{ matrix.shard }}
+          path: verify-outcomes-${{ matrix.shard }}.jsonl
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+      - name: Collect traced dynamic edges
+        id: observe_edges
+        continue-on-error: true
+        run: python scripts/ci_pytest_shard.py --verify-events-out verify-edges-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
+      - name: Upload verify edges
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-edges-${{ matrix.shard }}
+          path: verify-edges-${{ matrix.shard }}.jsonl
           if-no-files-found: warn
           overwrite: true
           retention-days: 7
@@ -97,12 +118,19 @@ jobs:
       - name: Build brigade-verify (release)
         working-directory: engines/verify
         run: cargo build --release --locked
-      - name: Download shard verify events
+      - name: Download shard verify outcomes
         continue-on-error: true
         uses: actions/download-artifact@v8.0.2
         with:
-          pattern: verify-events-*
-          path: verify-events-in
+          pattern: verify-outcomes-*
+          path: verify-outcomes-in
+          merge-multiple: true
+      - name: Download shard verify edges
+        continue-on-error: true
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: verify-edges-*
+          path: verify-edges-in
           merge-multiple: true
       # Shadow measurement only: plan/shadow/evaluate exit codes
       # (shadow escape, fail verdict, indeterminate) are recorded in
@@ -117,29 +145,35 @@ jobs:
           mkdir -p verify-shadow-out
           BIN="$PWD/engines/verify/target/release/brigade-verify"
           shopt -s nullglob
-          files=(verify-events-in/*.jsonl)
-          printf 'shards_found=%s\n' "${#files[@]}" > verify-shadow-out/codes.txt
+          outcome_files=(verify-outcomes-in/*.jsonl)
+          edge_files=(verify-edges-in/*.jsonl)
+          printf 'shards_found=%s\n' "${#outcome_files[@]}" > verify-shadow-out/codes.txt
           git diff --name-only HEAD^1 HEAD > verify-shadow-out/changed.txt
           printf 'changed=%s\n' "$?" >> verify-shadow-out/codes.txt
           python3 scripts/ci_test_selection.py --base HEAD^1 --head HEAD --output verify-shadow-out/legacy-plan.json
           printf 'legacy_plan=%s\n' "$?" >> verify-shadow-out/codes.txt
-          event_args=()
-          if [ "${#files[@]}" -gt 0 ]; then
-            for f in "${files[@]}"; do event_args+=(--events "$f"); done
-            "$BIN" edges "${event_args[@]}" > verify-shadow-out/dynamic-edges.json
+          edge_args=()
+          if [ "${#edge_files[@]}" -gt 0 ]; then
+            for f in "${edge_files[@]}"; do edge_args+=(--events "$f"); done
+            "$BIN" edges "${edge_args[@]}" > verify-shadow-out/dynamic-edges.json
             printf 'edges=%s\n' "$?" >> verify-shadow-out/codes.txt
-            "$BIN" summarize "${event_args[@]}" > verify-shadow-out/events-summary.json
-            printf 'summarize=%s\n' "$?" >> verify-shadow-out/codes.txt
           else
             printf 'edges=missing\n' >> verify-shadow-out/codes.txt
+          fi
+          outcome_args=()
+          if [ "${#outcome_files[@]}" -gt 0 ]; then
+            for f in "${outcome_files[@]}"; do outcome_args+=(--events "$f"); done
+            "$BIN" summarize "${outcome_args[@]}" > verify-shadow-out/events-summary.json
+            printf 'summarize=%s\n' "$?" >> verify-shadow-out/codes.txt
+          else
             printf 'summarize=missing\n' >> verify-shadow-out/codes.txt
           fi
           python3 scripts/ci_verify_shadow_report.py prepare --events-summary verify-shadow-out/events-summary.json --legacy-plan verify-shadow-out/legacy-plan.json --out-dir verify-shadow-out
           printf 'prepare=%s\n' "$?" >> verify-shadow-out/codes.txt
           "$BIN" plan --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt > verify-shadow-out/plan.json
           printf 'plan=%s\n' "$?" >> verify-shadow-out/codes.txt
-          if [ "${#files[@]}" -gt 0 ]; then
-            "$BIN" evaluate --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt "${event_args[@]}" > verify-shadow-out/evaluate.json
+          if [ "${#outcome_files[@]}" -gt 0 ]; then
+            "$BIN" evaluate --changed-file verify-shadow-out/changed.txt --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt "${outcome_args[@]}" > verify-shadow-out/evaluate.json
             printf 'evaluate=%s\n' "$?" >> verify-shadow-out/codes.txt
           else
             printf 'evaluate=missing\n' >> verify-shadow-out/codes.txt
@@ -149,7 +183,7 @@ jobs:
           shards_found=$(sed -n 's/^shards_found=//p' verify-shadow-out/codes.txt | head -n 1)
           # Run report, record its code, then run it once more so the
           # report JSON's own codes snapshot includes report=<code>.
-          report_cmd=(python3 scripts/ci_verify_shadow_report.py report --events-summary verify-shadow-out/events-summary.json --edges verify-shadow-out/dynamic-edges.json --plan verify-shadow-out/plan.json --evaluate verify-shadow-out/evaluate.json --shadow verify-shadow-out/shadow.json --legacy-plan verify-shadow-out/legacy-plan.json --codes verify-shadow-out/codes.txt --events-dir verify-events-in --shards-expected 6 --shards-found "${shards_found:-0}" --observe-result "$OBSERVE_RESULT" --output verify-shadow-out/verify-shadow-report.json)
+          report_cmd=(python3 scripts/ci_verify_shadow_report.py report --events-summary verify-shadow-out/events-summary.json --edges verify-shadow-out/dynamic-edges.json --plan verify-shadow-out/plan.json --evaluate verify-shadow-out/evaluate.json --shadow verify-shadow-out/shadow.json --legacy-plan verify-shadow-out/legacy-plan.json --codes verify-shadow-out/codes.txt --events-dir verify-outcomes-in --edges-dir verify-edges-in --shards-expected 6 --shards-found "${shards_found:-0}" --observe-result "$OBSERVE_RESULT" --output verify-shadow-out/verify-shadow-report.json)
           "${report_cmd[@]}"
           printf 'report=%s\n' "$?" >> verify-shadow-out/codes.txt
           "${report_cmd[@]}" > /dev/null

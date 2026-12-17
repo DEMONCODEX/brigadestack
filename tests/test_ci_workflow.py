@@ -3560,21 +3560,34 @@ def test_verify_shadow_observe_job_collects_events_without_coverage():
     assert "persist-credentials: false" in observe
     assert 'python-version: "3.12"' in observe
     assert 'python -m pip install -e ".[dev,connector]"' in observe
-    step = _workflow_step_section(text, "verify-observe", "Observe full suite with verify events")
-    assert "continue-on-error: true" in step
+    outcomes_step = _workflow_step_section(text, "verify-observe", "Collect untraced ground-truth outcomes")
+    assert "continue-on-error: true" in outcomes_step
     assert (
-        "python scripts/ci_pytest_shard.py --verify-events-out verify-events-${{ matrix.shard }}.jsonl"
-        ' --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal' in step
+        "python scripts/ci_pytest_shard.py --verify-events-out verify-outcomes-${{ matrix.shard }}.jsonl"
+        ' --verify-no-trace --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal'
+        in outcomes_step
     )
-    # The plugin tracer must not fight pytest-cov in the same run.
-    assert "--cov" not in step
-    upload = _workflow_step_section(text, "verify-observe", "Upload verify events")
-    assert "if: ${{ always() }}" in upload
-    assert "uses: actions/upload-artifact@v7" in upload
-    assert "name: verify-events-${{ matrix.shard }}" in upload
-    # Raw per-shard events are consumed in the same run; only the joined
-    # report artifact earns the 30-day measurement retention.
-    assert "retention-days: 7" in upload
+    edges_step = _workflow_step_section(text, "verify-observe", "Collect traced dynamic edges")
+    assert "continue-on-error: true" in edges_step
+    assert (
+        "python scripts/ci_pytest_shard.py --verify-events-out verify-edges-${{ matrix.shard }}.jsonl"
+        ' --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal' in edges_step
+    )
+    assert "--verify-no-trace" not in edges_step
+    # The plugin tracer must not fight pytest-cov in either pass.
+    assert "--cov" not in outcomes_step
+    assert "--cov" not in edges_step
+    for name, artifact in (
+        ("Upload verify outcomes", "verify-outcomes-${{ matrix.shard }}"),
+        ("Upload verify edges", "verify-edges-${{ matrix.shard }}"),
+    ):
+        upload = _workflow_step_section(text, "verify-observe", name)
+        assert "if: ${{ always() }}" in upload
+        assert "uses: actions/upload-artifact@v7" in upload
+        assert f"name: {artifact}" in upload
+        # Raw per-shard events are consumed in the same run; only the joined
+        # report artifact earns the 30-day measurement retention.
+        assert "retention-days: 7" in upload
 
 
 def test_verify_shadow_report_job_measures_without_blocking():
@@ -3589,24 +3602,32 @@ def test_verify_shadow_report_job_measures_without_blocking():
     assert "persist-credentials: false" in report
     assert "working-directory: engines/verify" in report
     assert "cargo build --release --locked" in report
-    assert "pattern: verify-events-*" in report
+    assert "pattern: verify-outcomes-*" in report
+    assert "pattern: verify-edges-*" in report
+    assert "path: verify-outcomes-in" in report
+    assert "path: verify-edges-in" in report
     assert "merge-multiple: true" in report
 
     measure = _workflow_step_section(text, "verify-report", "Measure shadow verdict and escapes")
     assert "continue-on-error: true" in measure
     # Measurement exits are recorded, never propagated as job failures.
     assert "set +e" in measure
+    assert "outcome_files=(verify-outcomes-in/*.jsonl)" in measure
+    assert "edge_files=(verify-edges-in/*.jsonl)" in measure
     for command in (
-        '"$BIN" edges "${event_args[@]}" > verify-shadow-out/dynamic-edges.json',
-        '"$BIN" summarize "${event_args[@]}" > verify-shadow-out/events-summary.json',
+        '"$BIN" edges "${edge_args[@]}" > verify-shadow-out/dynamic-edges.json',
+        '"$BIN" summarize "${outcome_args[@]}" > verify-shadow-out/events-summary.json',
         "python3 scripts/ci_verify_shadow_report.py prepare",
         '"$BIN" plan --changed-file verify-shadow-out/changed.txt'
         " --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt",
-        '"$BIN" evaluate --changed-file verify-shadow-out/changed.txt',
+        '"$BIN" evaluate --changed-file verify-shadow-out/changed.txt'
+        " --dynamic verify-shadow-out/dynamic-edges.json --known verify-shadow-out/known.txt"
+        ' "${outcome_args[@]}" > verify-shadow-out/evaluate.json',
         '"$BIN" shadow --changed-file verify-shadow-out/changed.txt',
         "--legacy verify-shadow-out/legacy.txt --ground-truth verify-shadow-out/ground-truth.txt",
         "python3 scripts/ci_verify_shadow_report.py report",
-        "--events-dir verify-events-in",
+        "--events-dir verify-outcomes-in",
+        "--edges-dir verify-edges-in",
         "--output verify-shadow-out/verify-shadow-report.json",
     ):
         assert command in measure, command
@@ -3662,6 +3683,12 @@ def test_verify_shadow_nightly_yaml_parses_and_measure_order_is_pinned():
         )
     ]
     assert order == sorted(order)
+    # Untraced outcome artifacts feed summarize/evaluate; traced edge artifacts
+    # feed only edges, so trace-overhead failures cannot become ground truth.
+    assert '"$BIN" edges "${edge_args[@]}"' in measure
+    assert '"$BIN" summarize "${outcome_args[@]}"' in measure
+    assert "--events-dir verify-outcomes-in" in measure
+    assert "--edges-dir verify-edges-in" in measure
 
     # One shard count, checked everywhere it is spelled: matrix, launcher
     # flag, expected-shards argument, and the helper default.

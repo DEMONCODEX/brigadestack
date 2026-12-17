@@ -49,7 +49,16 @@ LEGACY_PLAN = {
 }
 
 
-def _report(tmp_path, *, summary=None, verdict="fail", shadow=None, codes=None, errors=None):
+def _report(
+    tmp_path,
+    *,
+    summary=None,
+    verdict="fail",
+    shadow=None,
+    codes=None,
+    errors=None,
+    edge_evidence=None,
+):
     return build_report(
         events_summary=SUMMARY if summary is None else summary,
         edges=[{"nodeid": "tests/test_a.py::test_x", "touched": ["src/foo.py"]}],
@@ -75,6 +84,7 @@ def _report(tmp_path, *, summary=None, verdict="fail", shadow=None, codes=None, 
         shards_found=6,
         observe_result="success",
         input_errors=errors or [],
+        edge_evidence=edge_evidence,
     )
 
 
@@ -121,7 +131,32 @@ def test_shard_evidence_requires_a_usable_event_per_file(tmp_path):
     assert evidence["found"] == 4
     assert evidence["usable"] == 2
     assert len(evidence["errors"]) == 2
+    assert any("shard events hold no usable event" in error for error in evidence["errors"])
     assert shard_evidence(tmp_path / "missing") == {"found": 0, "usable": 0, "errors": []}
+    edge_errors = shard_evidence(events, label="edge shard")["errors"]
+    assert any(error.startswith("edge shard events hold no usable event") for error in edge_errors)
+
+
+def test_report_requires_both_outcome_and_edge_shard_evidence_when_provided(tmp_path):
+    report = _report(tmp_path, edge_evidence={"found": 6, "usable": 6, "errors": []})
+    assert report["status"] == "ok"
+    assert report["edge_shards"] == {"expected": 6, "found": 6, "usable": 6}
+    assert any("edge shards: usable 6/6" in line for line in summary_lines(report))
+
+    missing = _report(tmp_path, edge_evidence={"found": 5, "usable": 5, "errors": []})
+    assert missing["status"] == "incomplete"
+    assert "expected 6 edge shard event files, found 5" in missing["errors"]
+
+    empty = _report(
+        tmp_path,
+        edge_evidence={
+            "found": 6,
+            "usable": 5,
+            "errors": ["edge shard events hold no usable event: verify-edges-5.jsonl"],
+        },
+    )
+    assert empty["status"] == "incomplete"
+    assert any("edge shard events hold no usable event" in error for error in empty["errors"])
 
 
 def test_validate_codes_distinguishes_infra_failures_from_outcomes():

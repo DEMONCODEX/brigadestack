@@ -2,12 +2,14 @@
 """Join nightly verify-engine artifacts into one shadow report (SHADOW MODE).
 
 Phase 1D of #3569. The scheduled ``verify-shadow-nightly`` workflow runs the
-full Python suite once per shard with the RFC 3.3 plugin
-(``ci_pytest_shard.py --verify-events-out``), then measures the Rust engine
-against that evidence: ``brigade-verify edges`` builds dynamic edges,
-``summarize`` folds the merged events into final outcomes, ``plan
---dynamic`` and ``shadow``/``evaluate`` compare the new planner with the
-legacy selector and the ground-truth failures.
+full Python suite twice per shard with the RFC 3.3 plugin
+(``ci_pytest_shard.py --verify-events-out``): an untraced ``--verify-no-trace``
+pass for clean ground-truth outcomes, and a traced pass for dynamic edges.
+The report job measures the Rust engine against those separate artifacts:
+``brigade-verify edges`` builds dynamic edges from the traced events,
+``summarize`` folds the untraced outcome events into final outcomes, and
+``plan --dynamic`` and ``shadow``/``evaluate`` compare the new planner with
+the legacy selector and the clean ground-truth failures.
 
 This script has two modes:
 
@@ -22,8 +24,8 @@ This script has two modes:
   is always 0. A measurement outcome (a shadow escape, a fail verdict)
   is data, not a job failure; the Python gate still decides. Only
   ``status: ok`` counts as a measurement day, so incomplete markers
-  include: a shard file with no usable event, a recorded infra-step
-  failure, and a legacy selector error plan.
+  include: an outcome or traced-edge shard file with no usable event, a
+  recorded infra-step failure, and a legacy selector error plan.
 
 The clocks this starts: a run whose report has ``status: ok`` is one
 measurement day. Verdict agreement is ``pass`` exactly when the
@@ -297,14 +299,15 @@ def validate_codes(codes: dict[str, str]) -> list[str]:
     return errors
 
 
-def shard_evidence(events_dir: Path) -> dict:
+def shard_evidence(events_dir: Path, *, label: str = "shard") -> dict:
     """Per-shard evidence check: every shard file must hold usable events.
 
     This is not aggregation (the Rust engine owns the retry fold): it only
     proves each shard file is present and holds at least one line that
     parses as a protocol object. A shard that crashed after the plugin
     truncated its output file leaves an empty file, which the old
-    file-count check counted as a complete shard.
+    file-count check counted as a complete shard. ``label`` distinguishes
+    outcome shards from traced-edge shards in errors.
     """
     errors: list[str] = []
     files = sorted(events_dir.glob("*.jsonl")) if events_dir.is_dir() else []
@@ -313,7 +316,7 @@ def shard_evidence(events_dir: Path) -> dict:
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError as exc:
-            errors.append(f"shard events unreadable: {path.name}: {type(exc).__name__}")
+            errors.append(f"{label} events unreadable: {path.name}: {type(exc).__name__}")
             continue
         saw_event = False
         for line in lines:
@@ -329,7 +332,7 @@ def shard_evidence(events_dir: Path) -> dict:
         if saw_event:
             usable += 1
         else:
-            errors.append(f"shard events hold no usable event: {path.name}")
+            errors.append(f"{label} events hold no usable event: {path.name}")
     return {"found": len(files), "usable": usable, "errors": errors}
 
 
@@ -347,6 +350,7 @@ def build_report(
     observe_result: str,
     input_errors: list[str],
     shard_evidence: dict | None = None,
+    edge_evidence: dict | None = None,
 ) -> dict:
     errors = list(input_errors)
     errors.extend(validate_codes(codes))
@@ -357,6 +361,14 @@ def build_report(
         errors.extend(_str_list(shard_evidence.get("errors")))
         shards_found = shard_evidence.get("found", shards_found)
         shards_usable = shard_evidence.get("usable", shards_found)
+    edge_shards = None
+    if edge_evidence is not None:
+        errors.extend(_str_list(edge_evidence.get("errors")))
+        edge_found = edge_evidence.get("found", 0)
+        edge_usable = edge_evidence.get("usable", edge_found)
+        if edge_found != shards_expected:
+            errors.append(f"expected {shards_expected} edge shard event files, found {edge_found}")
+        edge_shards = {"expected": shards_expected, "found": edge_found, "usable": edge_usable}
 
     terminal = _str_list(events_summary.get("terminal_nodeids"))
     failed = _str_list(events_summary.get("failed_nodeids"))
@@ -424,6 +436,7 @@ def build_report(
             "usable": shards_usable,
             "observe_result": observe_result,
         },
+        "edge_shards": edge_shards,
         "events": {
             "terminal_count": len(terminal),
             "passed_count": _count(events_summary, "passed_nodeids"),
@@ -496,6 +509,12 @@ def summary_lines(report: dict) -> list[str]:
             f"(rate {selection['selection_rate_including_canary']}), "
             f"outside_known={selection.get('selected_outside_known_count', 0)}"
         )
+    edge_shards = report.get("edge_shards")
+    if isinstance(edge_shards, dict):
+        lines.append(
+            f"- edge shards: usable {edge_shards.get('usable', edge_shards.get('found', 0))}"
+            f"/{edge_shards.get('expected', 0)} (traced dynamic edges)"
+        )
     shadow = report["shadow"]
     if shadow is None:
         lines.append("- escapes: unavailable (no shadow report)")
@@ -535,6 +554,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rep.add_argument("--legacy-plan", type=Path)
     rep.add_argument("--codes", type=Path, required=True)
     rep.add_argument("--events-dir", type=Path)
+    rep.add_argument("--edges-dir", type=Path, help="Directory of traced-edge shard JSONL files to validate")
     rep.add_argument("--shards-expected", type=int, default=EXPECTED_SHARDS)
     rep.add_argument("--shards-found", type=int, default=0)
     rep.add_argument("--observe-result", default="unknown")
@@ -599,6 +619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         legacy = _load_json(args.legacy_plan, errors, "legacy plan") if args.legacy_plan else {}
         codes = _codes(args.codes, errors)
         evidence = shard_evidence(args.events_dir) if args.events_dir else None
+        edge_evidence = shard_evidence(args.edges_dir, label="edge shard") if args.edges_dir else None
         report = build_report(
             events_summary=summary,
             edges=edges,
@@ -612,6 +633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             observe_result=args.observe_result,
             input_errors=errors,
             shard_evidence=evidence,
+            edge_evidence=edge_evidence,
         )
     except Exception as exc:  # noqa: BLE001 - shadow reporting must never fail the workflow
         report = {
@@ -620,6 +642,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "errors": [f"report failed: {type(exc).__name__}: {exc}"],
             "mode": "shadow",
             "shards": {"expected": EXPECTED_SHARDS, "found": 0, "usable": 0, "observe_result": "unknown"},
+            "edge_shards": None,
             "events": {
                 "terminal_count": 0,
                 "passed_count": 0,
