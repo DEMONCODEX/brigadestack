@@ -793,6 +793,7 @@ def build_mutation_plan(repo_root: Path, diff_text: str) -> dict[str, Any]:
     all_candidates: list[MutationCandidate] = []
     all_skipped: list[SkippedEntry] = []
     changed_files_summary: list[dict[str, Any]] = []
+    file_digests: dict[str, str] = {}
 
     for change in changes:
         changed_files_summary.append(
@@ -845,7 +846,8 @@ def build_mutation_plan(repo_root: Path, diff_text: str) -> dict[str, Any]:
             continue
 
         try:
-            source = resolved.read_text(encoding="utf-8")
+            raw_bytes = resolved.read_bytes()
+            source = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             all_skipped.append(
                 SkippedEntry(
@@ -867,6 +869,7 @@ def build_mutation_plan(repo_root: Path, diff_text: str) -> dict[str, Any]:
             )
             continue
 
+        file_digests[change.path] = hashlib.sha256(raw_bytes).hexdigest()
         file_candidates, file_skipped = _plan_file_mutations(change.path, source, change.changed_lines)
         all_candidates.extend(file_candidates)
         all_skipped.extend(file_skipped)
@@ -881,6 +884,7 @@ def build_mutation_plan(repo_root: Path, diff_text: str) -> dict[str, Any]:
         "candidates": [c.to_dict() for c in all_candidates],
         "changed_files": changed_files_summary,
         "diff_sha256": diff_sha256,
+        "file_digests": dict(sorted(file_digests.items())),
         "gate_integrated": False,
         "mode": "shadow",
         "schema": PLAN_SCHEMA,
@@ -1046,6 +1050,10 @@ def run_mutation_probe(
     raw_candidates = manifest.get("candidates")
     if not isinstance(raw_candidates, list):
         raise ValueError("manifest['candidates'] must be a list")
+    raw_digests = manifest.get("file_digests")
+    expected_digests: dict[str, str] = {}
+    if isinstance(raw_digests, dict):
+        expected_digests = {str(k): str(v) for k, v in raw_digests.items()}
 
     # Pre-validate path containment for every candidate against repo_root before copying.
     for cand in raw_candidates:
@@ -1139,6 +1147,21 @@ def run_mutation_probe(
 
             if cand_path not in original_cache:
                 original_cache[cand_path] = target_file.read_bytes()
+
+            expected_digest = expected_digests.get(cand_path)
+            if expected_digest is not None:
+                actual_digest = hashlib.sha256(original_cache[cand_path]).hexdigest()
+                if actual_digest != expected_digest:
+                    results.append(
+                        make_result(
+                            cand,
+                            "error",
+                            "stale_manifest: source file changed since plan",
+                            None,
+                            0.0,
+                        )
+                    )
+                    continue
 
             try:
                 original_source = original_cache[cand_path].decode("utf-8")

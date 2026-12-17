@@ -504,6 +504,26 @@ class TestRunnerIsolationAndBudgets:
         assert spawn_report["counts"]["unscored"] == 0
         assert all(r["reason"].startswith("runner_spawn_error:") for r in spawn_report["results"])
 
+    def test_stale_manifest_rejected_when_source_file_changes(self, tmp_path: Path) -> None:
+        repo, diff_text = _make_toy_repo(tmp_path)
+        plan = probe.build_mutation_plan(repo, diff_text)
+        assert "calc.py" in plan["file_digests"]
+
+        # Edit calc.py after planning so the file digest no longer matches.
+        calc_path = repo / "calc.py"
+        calc_path.write_text(calc_path.read_text(encoding="utf-8") + "\n# edited after plan\n", encoding="utf-8")
+
+        report = probe.run_mutation_probe(
+            repo,
+            plan,
+            [sys.executable, "-c", "import sys; sys.exit(0)"],
+            budget=probe.BudgetConfig(max_candidates=10, max_wall_seconds=30.0),
+        )
+        assert report["counts"]["error"] == plan["candidate_count"]
+        assert report["counts"]["killed"] == 0
+        assert report["counts"]["survived"] == 0
+        assert all(r["reason"] == "stale_manifest: source file changed since plan" for r in report["results"])
+
 
 class TestPathContainmentAndSymlinks:
     @pytest.mark.parametrize(
