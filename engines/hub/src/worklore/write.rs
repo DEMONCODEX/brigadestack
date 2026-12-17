@@ -2484,6 +2484,43 @@ fn reject_nonce_echo(raw: &PyValue, key: Option<&PyValue>, nonce: &str) -> TResu
     Ok(())
 }
 
+/// Python `_check_bracketed_netloc` + `_check_bracketed_host`: brackets in
+/// the netloc must hold an IPv6 or IPvFuture host and no userinfo or text may
+/// sit outside them (userinfo before '@' is still rejected as private-data
+/// later, but only after this structural validation passes).
+fn valid_bracketed_netloc(netloc: &str) -> bool {
+    let hostinfo = match netloc.rfind('@') {
+        Some(index) => &netloc[index + 1..],
+        None => netloc,
+    };
+    let hostname = if let Some((before_bracket, bracketed)) = hostinfo.split_once('[') {
+        if !before_bracket.is_empty() {
+            return false;
+        }
+        let Some((hostname, port)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !port.is_empty() && !port.starts_with(':') {
+            return false;
+        }
+        hostname
+    } else {
+        hostinfo
+            .split_once(':')
+            .map_or(hostinfo, |(hostname, _)| hostname)
+    };
+    if let Some(rest) = hostname.strip_prefix('v') {
+        let Some((version, tail)) = rest.split_once('.') else {
+            return false;
+        };
+        !version.is_empty()
+            && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !tail.is_empty()
+    } else {
+        hostname.parse::<std::net::Ipv6Addr>().is_ok()
+    }
+}
+
 /// Python `safe_https_url`: only absolute https URLs with a host and no
 /// userinfo, matched before the shared private-data checks.
 fn safe_https_url(value: &PyValue, field: &str) -> TResult<Option<String>> {
@@ -2525,6 +2562,14 @@ fn safe_https_url(value: &PyValue, field: &str) -> TResult<Option<String>> {
         .unwrap_or(after_slashes.len());
     let netloc = &after_slashes[..netloc_end];
     if netloc.is_empty() {
+        return Err(invalid().into());
+    }
+    // Python urlsplit rejects unbalanced or malformed bracketed hosts before
+    // safe_https_url inspects userinfo, so these stay field-bound even when
+    // the netloc also contains '@'.
+    let has_open = netloc.contains('[');
+    let has_close = netloc.contains(']');
+    if has_open != has_close || (has_open && !valid_bracketed_netloc(netloc)) {
         return Err(invalid().into());
     }
     if netloc.contains('@') {
@@ -4517,24 +4562,81 @@ mod tests {
 
         let valid = safe_https_url(&PyValue::s("https://example.com:080"), "url").unwrap();
         assert_eq!(valid.as_deref(), Some("https://example.com:080"));
-        assert!(
-            safe_https_url(&PyValue::s("https://[::1]:443/x"), "url")
-                .unwrap()
-                .is_some()
-        );
-        for (url, expected) in [
-            ("http://example.com", "url must be an https URL"),
-            ("https:///path", "url must be an https URL"),
-            ("https://example.com:", "url must be an https URL"),
-            ("https://example.com:65536", "url must be an https URL"),
-            ("https://user:pass@x", "url must not embed URL credentials"),
-            ("https://exa mple.com", "url must be an https URL"),
+        for valid_url in [
+            "https://[::1]:443/x",
+            "https://[2001:db8::1]:8443/path",
+            "https://[::ffff:192.0.2.1]",
+            "https://[v1.x]",
+        ] {
+            assert!(
+                safe_https_url(&PyValue::s(valid_url), "url")
+                    .unwrap()
+                    .is_some(),
+                "{valid_url}"
+            );
+        }
+        for (url, expected_code, expected) in [
+            (
+                "http://example.com",
+                "field-bound",
+                "url must be an https URL",
+            ),
+            ("https:///path", "field-bound", "url must be an https URL"),
+            (
+                "https://example.com:",
+                "field-bound",
+                "url must be an https URL",
+            ),
+            (
+                "https://example.com:65536",
+                "field-bound",
+                "url must be an https URL",
+            ),
+            (
+                "https://user:pass@x",
+                "private-data",
+                "url must not embed URL credentials",
+            ),
+            (
+                "https://exa mple.com",
+                "field-bound",
+                "url must be an https URL",
+            ),
             (
                 "https://example.com/a\nb",
+                "field-bound",
                 "url must not contain control characters",
             ),
+            ("https://[:]", "field-bound", "url must be an https URL"),
+            ("https://[:::]", "field-bound", "url must be an https URL"),
+            ("https://[1]", "field-bound", "url must be an https URL"),
+            (
+                "https://[1.2.3.4]",
+                "field-bound",
+                "url must be an https URL",
+            ),
+            ("https://a[b]c", "field-bound", "url must be an https URL"),
+            ("https://[", "field-bound", "url must be an https URL"),
+            ("https://]", "field-bound", "url must be an https URL"),
+            ("https://u[1]@x", "field-bound", "url must be an https URL"),
+            ("https://u@x[1]", "field-bound", "url must be an https URL"),
+            (
+                "https://u@[1.2.3.4]",
+                "field-bound",
+                "url must be an https URL",
+            ),
+            (
+                "https://u@[::1]",
+                "private-data",
+                "url must not embed URL credentials",
+            ),
+            ("https://[vZ.x]", "field-bound", "url must be an https URL"),
+            ("https://[v1.]", "field-bound", "url must be an https URL"),
+            ("https://[V1.x]", "field-bound", "url must be an https URL"),
+            ("https://[::1]x", "field-bound", "url must be an https URL"),
         ] {
             let error = domain_error(safe_https_url(&PyValue::s(url), "url"));
+            assert_eq!(error.code, expected_code, "{url}");
             assert_eq!(error.message, expected, "{url}");
         }
         assert!(safe_https_url(&PyValue::Null, "url").unwrap().is_none());

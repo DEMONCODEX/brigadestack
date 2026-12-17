@@ -4094,6 +4094,60 @@ class WorkloreMutationParity(unittest.TestCase):
                         {"link_type": "bogus"},
                     )
                     self.assertEqual(response.status, expected, who)
+                # A valid body still hits the operator gate for a plain node.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-13-links/links",
+                    "node-b",
+                    {"link_type": "url", "external_key": "https://example.test/gated"},
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed, {"error": "operator token required", "code": "forbidden"})
+                # Malformed bodies and raw framing parity on a phase-2 route.
+                for raw in (b"{", b"[]", b'"x"'):
+                    pair.compare("POST", "/work/items/wl-13-links/links", "admin", raw=raw)
+                for label, extra_headers, raw_body, expected_body in (
+                    (
+                        "missing-cl",
+                        [],
+                        b"",
+                        b'{"error": "bad Content-Length or Transfer-Encoding"}',
+                    ),
+                    (
+                        "te-chunked",
+                        ["Transfer-Encoding: chunked"],
+                        b"2\r\n{}\r\n0\r\n\r\n",
+                        b'{"error":"bad Content-Length or Transfer-Encoding"}',
+                    ),
+                    (
+                        "malformed-json-cl",
+                        ["Content-Length: 1"],
+                        b"{",
+                        b'{"error":"body is not valid JSON"}',
+                    ),
+                ):
+                    raw_responses = [
+                        send_raw(
+                            hub,
+                            "POST",
+                            "/work/items/wl-13-links/links",
+                            hub.admin_token,
+                            extra_headers,
+                            raw_body,
+                        )
+                        for hub in hubs
+                    ]
+                    for response in raw_responses:
+                        self.assertEqual(response.status, 400, label)
+                    self.assertEqual(raw_responses[0].body, raw_responses[1].body, label)
+                    if label != "malformed-json-cl":
+                        self.assertEqual(raw_responses[0].body, expected_body, label)
+                    for header in ("content-type", "cache-control", "referrer-policy"):
+                        self.assertEqual(
+                            raw_responses[0].headers.get(header),
+                            raw_responses[1].headers.get(header),
+                            (label, header),
+                        )
                 pair.compare(
                     "POST",
                     "/work/items/missing/links",
@@ -4123,6 +4177,21 @@ class WorkloreMutationParity(unittest.TestCase):
                     {"link_type": "url", "external_key": "key-1", "url": "https://%65xample.com"},
                     {"link_type": "url", "external_key": "key-1", "url": "https://\u4f8b\u3048.jp"},
                     {"link_type": "url", "external_key": "key-1", "url": "https://::1"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[:]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[:::]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[1]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[1.2.3.4]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://a[b]c"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://["},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://u[1]@x"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://u@x[1]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://u@[1.2.3.4]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://u@[::1]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[vZ.x]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[v1.]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[V1.x]"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://[::1]x"},
                     {"link_type": "url", "external_key": "key-1", "url": "https://example.com\\path"},
                     {"link_type": "url", "external_key": "key-1", "url": "https://example.com/path "},
                     {"link_type": "url", "external_key": "key-1", "url": "https://example.com", "display_ref": 1},
@@ -4174,6 +4243,16 @@ class WorkloreMutationParity(unittest.TestCase):
                 self.assertEqual(response.status, 201)
                 for body in (
                     {"link_type": "url", "external_key": "https://example.com:080"},
+                    {
+                        "link_type": "url",
+                        "external_key": "ipv6-url",
+                        "url": "https://[2001:db8::1]:8443/path",
+                    },
+                    {
+                        "link_type": "url",
+                        "external_key": "ipvfuture-url",
+                        "url": "https://[v1.x]/path",
+                    },
                     {
                         "link_type": "github",
                         "external_key": "ipv6",

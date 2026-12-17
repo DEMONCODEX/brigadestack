@@ -330,7 +330,11 @@ execution links including own-run enforcement, hub-run lookup, cross-item and
 historical campaign relink conflicts, fleet-run retention trimming, campaign
 holder/generation capability checks and nonce-echo rejection. Campaign holder
 capability, `X-Worklore-Generation` and `X-Worklore-Holder` follow Python's
-`require_campaign_write` and nonce rules.
+`require_campaign_write` and nonce rules. Known residual: a non-string JSON
+array/object `link_type` makes Python's set-membership check raise `TypeError`
+(proxy `502 upstream-outcome-unknown`) while the native route answers
+`403 link-forbidden`; this is a Python-side crash and stays a follow-up rather
+than changing Python semantics here.
 
 The feature gate matches `worklore_http.enabled()` and runs before auth:
 `BRIGADE_WORKLORE_ENABLED` when recognized (`1`/`true`/`yes`/`on` or
