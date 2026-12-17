@@ -133,9 +133,12 @@ covers every lazy family in the catalog on whichever proxied route or action
 reaches it — MCP reports/deck, skills reports/review pages, project boards,
 node projects/snapshots, T3 observations, model inventory, Worklore edges under
 `work=proxy` including Python's non-empty path-segment slash variants, and
-policy migration when called — while malformed, unauthenticated, forbidden, or
-unclassified requests are refused or validated by Python before any Rust DDL.
-Every Rust-ensured path rechecks that the database is still the supported
+policy migration when called. Authenticated route, role, JSON/schema, and
+binding-mismatch refusals that run before a handler's lazy `ensure_schema` are
+returned by Python without any Rust DDL; admin dashboard form paths verify
+their CSRF authorization before lazy `ensure_schema` (semantic form-field
+errors may be reported after first-use table creation). Every Rust-ensured path
+rechecks that the database is still the supported
 schema version before DDL, validates the family against `required.json`
 (including an already-present family) before commit, runs inside the audited
 writer transaction (or a standalone bootstrap transaction with WAL and secure

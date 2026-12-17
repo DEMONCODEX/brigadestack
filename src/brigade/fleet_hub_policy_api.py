@@ -1173,7 +1173,6 @@ def _ingest_inventory(
     caller_node: str | None,
     is_admin: bool,
 ) -> dict[str, Any]:
-    fleet_model_inventory.ensure_schema(conn)
     envelope = _inventory_envelope(body)
     current = fleet_hub_policy.current_policy(conn)
     collectors = (current["document"].get("routing") or {}).get("inventory_collectors") or {}
@@ -1252,6 +1251,7 @@ def _ingest_inventory(
         if trusted_source == "manual:browser":
             raise _error("auth-failed", "manual:browser inventory is limited to the admin token", status=403)
         payload["source"] = trusted_source
+    fleet_model_inventory.ensure_schema(conn)
     try:
         return fleet_model_inventory.ingest(conn, payload, trusted_source=trusted_source)
     except fleet_model_inventory.InventorySourceRejectedError as exc:

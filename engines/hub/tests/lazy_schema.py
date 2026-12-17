@@ -374,6 +374,28 @@ class LazySchema(unittest.TestCase):
                 )
                 self.assertEqual(added.status, 200, added.body)
                 node_token = added.json["token"]
+                doc = fleet_policy.empty_document()
+                doc["machines"] = {
+                    "worker-a": {
+                        "os": "linux",
+                        "node_id": "schema-probe",
+                        "concurrency": 1,
+                        "t3_environment_id": "env-1",
+                    }
+                }
+                saved = hc.request(
+                    hub.url,
+                    "POST",
+                    "/policy",
+                    token=hub.admin_token,
+                    body={
+                        "action": "save",
+                        "expected_version": 1,
+                        "reason": "schema probe fixture",
+                        "document": doc,
+                    },
+                )
+                self.assertEqual(saved.status, 200, saved.body)
                 before_cookie = schema_cookie(db)
                 before_objects = schema_objects(db)
                 self.assertTrue(before_objects.isdisjoint(set().union(*FAMILY_OBJECTS.values())))
@@ -420,9 +442,28 @@ class LazySchema(unittest.TestCase):
                     (hub.admin_token, "/projects/board", {}),
                     (node_token, "/work//edges", {"source": "work-a", "target": "work-b", "type": "blocks"}),
                     (node_token, "/work/edges/", {"edges": []}),
+                    (hub.admin_token, "/policy", {"action": "inventory-ingest"}),
+                    (node_token, "/policy", {"action": "inventory-ingest"}),
+                    (
+                        node_token,
+                        "/policy",
+                        {
+                            "action": "projects-observe",
+                            "node_id": "schema-probe",
+                            "environment_id": "env-2",
+                            "ttl_seconds": 60,
+                            "observed_at": datetime.now(timezone.utc).isoformat(),
+                            "projects": [
+                                {
+                                    "project_id": "mcp:probe",
+                                    "repo_key": "github.com/escoffier-labs/brigade",
+                                }
+                            ],
+                        },
+                    ),
                 ]:
                     response = hc.request(hub.url, "POST", path, token=token, body=body)
-                    self.assertEqual(response.status, 403, (path, response.body))
+                    self.assertEqual(response.status, 403, (path, body, response.body))
                 self.assertEqual(schema_cookie(db), before_cookie)
                 self.assertEqual(schema_objects(db), before_objects)
             finally:
