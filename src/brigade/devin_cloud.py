@@ -343,10 +343,9 @@ def _call(config: DevinConfig, url: str, *, body: dict[str, Any] | None = None, 
     except urllib.error.HTTPError as exc:
         # Never read or echo the body: it may repeat the prompt or other private text.
         raise DevinCloudError(f"Devin Cloud request failed (HTTP {exc.code})", reason=_http_reason(exc.code)) from None
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise DevinCloudError("Devin Cloud request failed", reason="transport-failure") from None
     except Exception:
-        raise DevinCloudError("Devin Cloud request failed") from None
+        # Includes truncated reads (http.client.IncompleteRead): the request may have landed.
+        raise DevinCloudError("Devin Cloud request failed", reason="transport-failure") from None
 
 
 def sanitize_session(payload: object, *, repo: str | None = None) -> dict[str, Any] | None:

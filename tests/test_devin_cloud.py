@@ -623,3 +623,14 @@ def test_fake_server_rejection_is_sanitized(fake_devin, monkeypatch):
     result = devin_cloud.launch_session(devin_cloud.load_config(), repo="owner/repo", prompt="reject me")
     assert result.reason == "submit-failed" and calls["release"]
     assert "reject me" not in repr(result)
+
+
+def test_truncated_create_response_holds_lease(monkeypatch):
+    import http.client
+
+    calls = _grant_lease(monkeypatch)
+    response = MagicMock()
+    response.read.side_effect = http.client.IncompleteRead(b'{"session_id"', 40)
+    result = devin_cloud.launch_session(_config(), repo="owner/repo", prompt=_PROMPT, opener=FakeOpener([response]))
+    assert result.reason == "uncertain"
+    assert calls["release"] == []
