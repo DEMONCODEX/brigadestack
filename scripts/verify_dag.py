@@ -729,6 +729,8 @@ def run_dag(
             slice_timeout = 0.05 if deadline is None else min(0.05, max(0.005, deadline - now))
             try:
                 returncode = proc.wait(timeout=slice_timeout)
+                if cancel_event.is_set() and returncode != 0:
+                    was_cancelled = True
                 break
             except subprocess.TimeoutExpired:
                 continue
