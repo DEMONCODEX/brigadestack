@@ -847,10 +847,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    sha256_bytes(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    brigade_verify_engine::sha256_hex(data)
 }
 
 fn decode_hex_32(s: &str, what: &str) -> Result<[u8; 32], HubCasError> {
