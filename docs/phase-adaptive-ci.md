@@ -605,6 +605,33 @@ JSONL events are active on the hot PR `test-shards` path, with negligible
 overhead and no SQLite locking. On the coverage shards the hot PR path collects
 plain `--cov="$PWD/src/brigade" --cov-report=` as before.
 
+Duration-weighted Python shard balancing (Phase 2/3 of
+[#3569](https://github.com/escoffier-labs/brigadestack/issues/3569)) builds a
+deterministic shard plan (`scripts/ci_shard_plan.json`) directly from those
+`nodeid-events-*` JSONL artifacts with `scripts/ci_shard_plan.py`:
+
+```bash
+gh run download <run-id> -p "nodeid-events-3.12-*" -D /tmp/nodeid-events
+python3 scripts/ci_shard_plan.py --shard-count 6 --min-duration 0.5 \
+  --output scripts/ci_shard_plan.json /tmp/nodeid-events
+python3 scripts/ci_shard_plan.py --shard-count 6 --verify scripts/ci_shard_plan.json
+```
+
+`scripts/ci_shard_plan.py` resolves retries per input file (preferring the
+highest passing attempt, or highest attempt otherwise, taking the median across
+duplicate records), takes the median duration across files (with optional
+`--outlier-cap`), pre-seeds per-shard baseline loads from fast nodeids below
+`--min-duration` using the existing `sha256` hash split, and LPT-packs the
+remaining nodeids with a deterministic lexicographical `nodeid` tie-break. Each
+plan records per-shard estimated seconds and a canonical SHA-256 `digest` over
+`(schema, shard_count, assignments)`. `scripts/ci_pytest_shard.py` accepts
+`--shard-plan <path>` or `BRIGADE_CI_SHARD_PLAN` (CLI overrides env, forwarded
+to xdist workers and retry children), refuses malformed or mismatched plans, and
+falls back to `shard_for_nodeid` for unknown nodeids or whenever no plan is
+provided. `.github/workflows/ci.yml` wires `BRIGADE_CI_SHARD_PLAN` conditionally
+via `hashFiles('scripts/ci_shard_plan.json')`, so removing the plan file falls
+back to the hash split without changing workflow behavior.
+
 Phase 1C of the verify engine ([#3569](https://github.com/escoffier-labs/brigadestack/issues/3569))
 adds the RFC-shaped sibling: `scripts/ci_pytest_shard.py --verify-events-out <path>`
 registers `scripts/brigade_verify_plugin.py`, which emits per-nodeid `touched`
