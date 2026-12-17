@@ -441,6 +441,28 @@ class TestRunnerIsolationAndBudgets:
         assert report["status"] == "error"
         assert all(r["outcome"] == "error" and r["reason"] == "candidate_timeout" for r in report["results"])
 
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group test")
+    def test_timeout_kills_orphaned_child_holding_pipe(self, tmp_path: Path) -> None:
+        pid_file = tmp_path / "child.pid"
+        # Parent spawns a sleeping child inheriting stdout/stderr, writes child's pid, and exits immediately.
+        script = (
+            "import pathlib, subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')"
+        )
+        exit_code, _dur, timed_out, spawn_err = probe._run_test_subprocess(
+            [sys.executable, "-c", script],
+            tmp_path,
+            0.2,
+            probe.time.monotonic,
+        )
+        assert spawn_err is None
+        assert timed_out is True
+        assert exit_code is None
+        child_pid = int(pid_file.read_text(encoding="utf-8"))
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
     def test_malformed_and_unrunnable_candidates_are_error_not_unscored(self, tmp_path: Path) -> None:
         repo, _ = _make_toy_repo(tmp_path)
         manifest = {

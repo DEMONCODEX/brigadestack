@@ -976,15 +976,30 @@ def _apply_candidate_to_source(source: str, candidate: dict[str, Any]) -> tuple[
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        if os.name == "posix":
+    if os.name == "posix":
+        try:
             os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except ProcessLookupError:
-        pass
+        except (ProcessLookupError, PermissionError, OSError):
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    else:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
     try:
         proc.wait(timeout=5.0)
     except subprocess.TimeoutExpired:
@@ -1015,16 +1030,20 @@ def _run_test_subprocess(
     """Run ``test_argv`` in ``cwd``. Returns ``(exit_code, duration_s, timed_out, spawn_error)``."""
     env = _build_subprocess_env(cwd)
     started = clock()
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    else:
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
     try:
-        proc = subprocess.Popen(
-            test_argv,
-            cwd=str(cwd),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=(os.name == "posix"),
-        )
+        proc = subprocess.Popen(test_argv, **popen_kwargs)
     except OSError as exc:
         return (None, max(0.0, clock() - started), False, f"runner_spawn_error: {exc}")
 
