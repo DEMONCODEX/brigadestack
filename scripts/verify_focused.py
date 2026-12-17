@@ -18,15 +18,112 @@ other cache is shared concurrently.
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 USAGE = "usage: ./scripts/verify-focused <pytest-selector>..."
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUTHY
+
+
+def _load_verify_dag() -> ModuleType:
+    module_path = Path(__file__).resolve().parent / "verify_dag.py"
+    spec = importlib.util.spec_from_file_location("verify_dag", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _parse_dag_options(arguments: list[str]) -> tuple[dict[str, object], list[str]]:
+    """Strip leading opt-in --dag* flags; leave all other arguments verbatim for pytest."""
+    enabled = _env_flag("BRIGADE_VERIFY_DAG")
+    options: dict[str, object] = {
+        "enabled": enabled,
+        "no_cache": _env_flag("BRIGADE_VERIFY_DAG_NO_CACHE"),
+        "cache_dir": os.environ.get("BRIGADE_VERIFY_DAG_CACHE_DIR") or None,
+        "timeout": float(os.environ["BRIGADE_VERIFY_DAG_TIMEOUT"])
+        if os.environ.get("BRIGADE_VERIFY_DAG_TIMEOUT")
+        else None,
+        "jobs": int(os.environ["BRIGADE_VERIFY_DAG_JOBS"]) if os.environ.get("BRIGADE_VERIFY_DAG_JOBS") else None,
+        "report": os.environ.get("BRIGADE_VERIFY_DAG_REPORT") or None,
+        "fail_fast": False,
+        "static_only": False,
+    }
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        if token == "--dag":
+            options["enabled"] = True
+            index += 1
+        elif token == "--dag-no-cache":
+            options["enabled"] = True
+            options["no_cache"] = True
+            index += 1
+        elif token == "--dag-fail-fast":
+            options["enabled"] = True
+            options["fail_fast"] = True
+            index += 1
+        elif token == "--dag-static-only":
+            options["enabled"] = True
+            options["static_only"] = True
+            index += 1
+        elif token.startswith("--dag-cache-dir="):
+            options["enabled"] = True
+            options["cache_dir"] = token.split("=", 1)[1]
+            index += 1
+        elif token == "--dag-cache-dir":
+            if index + 1 >= len(arguments):
+                raise ValueError("--dag-cache-dir requires a path")
+            options["enabled"] = True
+            options["cache_dir"] = arguments[index + 1]
+            index += 2
+        elif token.startswith("--dag-timeout="):
+            options["enabled"] = True
+            options["timeout"] = float(token.split("=", 1)[1])
+            index += 1
+        elif token == "--dag-timeout":
+            if index + 1 >= len(arguments):
+                raise ValueError("--dag-timeout requires a number of seconds")
+            options["enabled"] = True
+            options["timeout"] = float(arguments[index + 1])
+            index += 2
+        elif token.startswith("--dag-jobs="):
+            options["enabled"] = True
+            options["jobs"] = int(token.split("=", 1)[1])
+            index += 1
+        elif token == "--dag-jobs":
+            if index + 1 >= len(arguments):
+                raise ValueError("--dag-jobs requires an integer")
+            options["enabled"] = True
+            options["jobs"] = int(arguments[index + 1])
+            index += 2
+        elif token.startswith("--dag-report="):
+            options["enabled"] = True
+            options["report"] = token.split("=", 1)[1]
+            index += 1
+        elif token == "--dag-report":
+            if index + 1 >= len(arguments):
+                raise ValueError("--dag-report requires a path")
+            options["enabled"] = True
+            options["report"] = arguments[index + 1]
+            index += 2
+        else:
+            break
+    return options, arguments[index:]
 
 
 def static_checks() -> list[tuple[str, list[str]]]:
@@ -167,14 +264,52 @@ def run_static_wave(checks: list[tuple[str, list[str]]]) -> int:
         signal.signal(signal.SIGTERM, previous_term)
 
 
+def run_static_dag(options: dict[str, object]) -> int:
+    verify_dag = _load_verify_dag()
+    cache_dir_raw = options["cache_dir"]
+    cache_dir = Path(str(cache_dir_raw)) if cache_dir_raw else None
+    report = verify_dag.run_dag(
+        verify_dag.default_static_dag_nodes(REPO_ROOT),
+        repo_root=REPO_ROOT,
+        cache_dir=cache_dir,
+        use_cache=not bool(options["no_cache"]),
+        max_workers=options["jobs"],
+        default_timeout_s=options["timeout"],
+        fail_fast=bool(options["fail_fast"]),
+        replay_output=True,
+    )
+    report_path_raw = options["report"]
+    if report_path_raw:
+        report_path = Path(str(report_path_raw))
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report.to_json_dict(), indent=2) + "\n", encoding="utf-8")
+    return int(report.exit_code)
+
+
 def main(argv: list[str] | None = None) -> int:
-    arguments = sys.argv[1:] if argv is None else argv
-    if not arguments:
+    raw_arguments = sys.argv[1:] if argv is None else argv
+    if not raw_arguments:
         print(USAGE, file=sys.stderr)
         return 2
-    wave_status = run_static_wave(static_checks())
+    try:
+        dag_options, arguments = _parse_dag_options(list(raw_arguments))
+    except ValueError as exc:
+        print(f"verify-focused: {exc}", file=sys.stderr)
+        return 2
+    if dag_options["static_only"] and arguments:
+        print("verify-focused: --dag-static-only does not accept pytest arguments", file=sys.stderr)
+        return 2
+    if not arguments and not dag_options["static_only"]:
+        print(USAGE, file=sys.stderr)
+        return 2
+    if dag_options["enabled"]:
+        wave_status = run_static_dag(dag_options)
+    else:
+        wave_status = run_static_wave(static_checks())
     if wave_status:
         return wave_status
+    if dag_options["static_only"]:
+        return 0
     tool_dir = Path(os.environ.get("PY", ".venv/bin"))
     command = [str(tool_dir / "pytest"), "-q", *arguments]
     try:
