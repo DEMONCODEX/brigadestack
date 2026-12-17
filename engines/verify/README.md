@@ -559,8 +559,9 @@ crate exists to produce.
   files are listed under `deleted_files` and removed lines are ignored.
   Pure renames/copies without hunks contribute no changed lines. Hunk
   counts are checked exactly: a hunk that ends early, runs long, overlaps
-  or precedes the previous hunk, has a malformed or empty header, or is
-  truncated at end of input is refused. Combined (`diff --cc`) diffs,
+  or precedes the previous hunk on either the old or new side, has a
+  malformed or empty header, or is truncated at end of input is refused, as
+  is a file section with `---`/`+++` headers but no hunk. Combined (`diff --cc`) diffs,
   unknown headers, preamble text, duplicate file sections, `--no-prefix`
   output, and absolute or escaping paths are also refused. An empty diff is
   valid and has no changed lines.

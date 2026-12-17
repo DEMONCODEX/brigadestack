@@ -109,6 +109,7 @@ struct Section {
     binary: bool,
     hunks: usize,
     last_new_end: u64,
+    last_old_end: u64,
     added: Vec<AddedLine>,
 }
 
@@ -190,7 +191,16 @@ pub fn parse_unified_diff(text: &str) -> Result<ParsedDiff> {
             }
             let (git_old, git_new) = match parse_git_header_paths(rest) {
                 Some((o, nw)) => (Some(o), Some(nw)),
-                None => (None, None),
+                None => {
+                    // Ambiguous unquoted paths (spaces in a rename) still
+                    // need the default a/ and b/ prefixes.
+                    let prefixed = (rest.starts_with("a/") || rest.starts_with("\"a/"))
+                        && (rest.contains(" b/") || rest.contains(" \"b/"));
+                    if !prefixed {
+                        bail!("diff line {n}: \"diff --git\" header lacks a/ and b/ prefixes");
+                    }
+                    (None, None)
+                }
             };
             section = Some(Section {
                 start_line: n,
@@ -253,9 +263,21 @@ pub fn parse_unified_diff(text: &str) -> Result<ParsedDiff> {
                     } else {
                         new_start >= sec.last_new_end
                     };
-                    if !in_order {
+                    let old_in_order = if old_count > 0 {
+                        sec.hunks == 0 || old_start > sec.last_old_end
+                    } else {
+                        old_start >= sec.last_old_end
+                    };
+                    if !in_order || !old_in_order {
                         bail!("diff line {n}: hunk overlaps or precedes the previous hunk");
                     }
+                    sec.last_old_end = if old_count > 0 {
+                        old_start
+                            .checked_add(old_count - 1)
+                            .ok_or_else(|| anyhow!("diff line {n}: hunk range overflows"))?
+                    } else {
+                        old_start
+                    };
                     sec.last_new_end = if new_count > 0 {
                         new_start
                             .checked_add(new_count - 1)
@@ -346,6 +368,9 @@ fn parse_extended_header(sec: &mut Section, line: &str, n: usize, state: &mut St
 
 fn finish_section(sec: Section, out: &mut ParsedDiff, seen: &mut BTreeSet<String>) -> Result<()> {
     let at = sec.start_line;
+    if sec.plus_seen && sec.hunks == 0 {
+        bail!("diff line {at}: \"---\"/\"+++\" headers without any hunk (truncated diff?)");
+    }
     if sec.deleted || sec.new_is_null {
         let old = sec
             .old_path
@@ -1246,6 +1271,14 @@ mod tests {
             format!("{head}@@ -1 +1 @@\n-a\n+b\n{head}@@ -3 +3 @@\n-a\n+b\n"),
             // truncated at EOF
             format!("{head}@@ -1,3 +1,3 @@\n-a\n"),
+            // truncated after +++ (also before a following section)
+            head.to_string(),
+            format!("{head}diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-a\n+b\n"),
+            // hunks overlapping on the old side only
+            format!("{head}@@ -1,3 +1 @@\n-a\n-b\n-c\n+d\n@@ -2 +5 @@\n-e\n+f\n"),
+            // noprefix rename-only section
+            "diff --git old.py new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
+                .to_string(),
         ];
         for (i, text) in cases.iter().enumerate() {
             assert!(
@@ -1253,6 +1286,25 @@ mod tests {
                 "case {i} must be refused: {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn rename_with_spaces_keeps_ambiguous_header() {
+        let text = concat!(
+            "diff --git a/x y.py b/z w.py\n",
+            "similarity index 90%\n",
+            "rename from x y.py\n",
+            "rename to z w.py\n",
+            "--- a/x y.py\n",
+            "+++ b/z w.py\n",
+            "@@ -1,0 +2 @@\n",
+            "+k = 1\n",
+            "@@ -3 +3,0 @@\n",
+            "-gone\n",
+        );
+        let d = parse_unified_diff(text).unwrap();
+        assert_eq!(d.files[0].old_path.as_deref(), Some("x y.py"));
+        assert_eq!(lines(&d, "z w.py"), vec![2]);
     }
 
     #[test]
