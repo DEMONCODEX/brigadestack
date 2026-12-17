@@ -94,7 +94,8 @@ released.
 - `send_message` and `archive_session` exist in the adapter for later
   conductor use and are not exposed as CLI commands.
 - Status reads only registered sessions (at most 100 per pass, newest
-  first) and does not list the whole organization. Older sessions past that
-  cap are not polled.
+  first) and does not list the whole organization. Registered sessions
+  beyond the newest 100 are not polled; rotating through them across runs
+  with saved state is a follow-up.
 - PR landing is read from the workspace repository's GitHub inventory; a
   Devin PR in another repository is not followed.
