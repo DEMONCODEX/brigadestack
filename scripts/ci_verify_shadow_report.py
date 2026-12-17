@@ -3,8 +3,10 @@
 
 Phase 1D of #3569. The scheduled ``verify-shadow-nightly`` workflow runs the
 full Python suite twice per shard with the RFC 3.3 plugin
-(``ci_pytest_shard.py --verify-events-out``): an untraced ``--verify-no-trace``
-pass for clean ground-truth outcomes, and a traced pass for dynamic edges.
+(``ci_pytest_shard.py --verify-events-out``): an instrumentation-free
+``--verify-outcomes-only`` pass (no ``sys.settrace``, no audit hook, no
+touched/covered capture) for clean ground-truth outcomes, and a traced pass
+for dynamic edges.
 The report job measures the Rust engine against those separate artifacts:
 ``brigade-verify edges`` builds dynamic edges from the traced events,
 ``summarize`` folds the untraced outcome events into final outcomes, and

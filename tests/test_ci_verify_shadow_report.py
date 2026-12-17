@@ -137,6 +137,18 @@ def test_shard_evidence_requires_a_usable_event_per_file(tmp_path):
     assert any(error.startswith("edge shard events hold no usable event") for error in edge_errors)
 
 
+def test_shard_evidence_accepts_outcome_only_events_without_touched_or_covered(tmp_path):
+    events = tmp_path / "outcomes"
+    events.mkdir()
+    (events / "verify-outcomes-0.jsonl").write_text(
+        '{"event":"meta","capture":false,"trace":false}\n'
+        '{"event":"start","nodeid":"tests/test_a.py::test_x","retry":0}\n'
+        '{"event":"pass","nodeid":"tests/test_a.py::test_x","duration_s":0.1,"retry":0}\n',
+        encoding="utf-8",
+    )
+    assert shard_evidence(events) == {"found": 1, "usable": 1, "errors": []}
+
+
 def test_report_requires_both_outcome_and_edge_shard_evidence_when_provided(tmp_path):
     report = _report(tmp_path, edge_evidence={"found": 6, "usable": 6, "errors": []})
     assert report["status"] == "ok"

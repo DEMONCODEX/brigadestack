@@ -409,6 +409,96 @@ def test_ci_shard_forwards_verify_events_path_and_retry_env(monkeypatch, tmp_pat
     assert ci_pytest_shard.VERIFY_EVENTS_ENV not in plain_env
 
 
+def test_plugin_outcomes_only_emits_outcomes_without_hooks_or_capture(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "data.txt").write_text("payload")
+    (tmp_path / "test_probe.py").write_text(
+        "import os\n"
+        "import sys\n"
+        "import pytest\n"
+        "import brigade_verify_plugin as plugin\n\n"
+        "def test_passes_without_hooks():\n"
+        "    with open('data.txt', encoding='utf-8') as handle:\n"
+        "        assert handle.read() == 'payload'\n"
+        "    assert plugin._AUDIT_REGISTERED is False\n"
+        "    assert not plugin._ACTIVE_CAPTURES\n"
+        "    assert sys.gettrace() is None\n\n"
+        "def test_does_not_lstat_guarded_temp(tmp_path, monkeypatch):\n"
+        "    real_lstat = os.lstat\n"
+        "    def guarded(path, *args, **kwargs):\n"
+        "        if str(path).endswith('.checkpoint.test.tmp'):\n"
+        "            raise AssertionError('observer lstat on guarded temp path')\n"
+        "        return real_lstat(path, *args, **kwargs)\n"
+        "    monkeypatch.setattr(os, 'lstat', guarded)\n"
+        "    (tmp_path / '.checkpoint.test.tmp').write_bytes(b'x')\n\n"
+        "def test_fails():\n"
+        "    assert False\n\n"
+        "def test_skips():\n"
+        "    pytest.skip('later')\n"
+    )
+    events = tmp_path / "events.jsonl"
+    result = _run_plugin(tmp_path, events, "--brigade-verify-outcomes-only")
+    assert result.returncode == 1, result.stdout + result.stderr
+    rows = _lines(events)
+    metas = [row for row in rows if row["event"] == "meta"]
+    assert metas and all(row["capture"] is False and row["trace"] is False for row in metas)
+    assert all("touched" not in row and "covered" not in row for row in rows)
+    starts = {row["nodeid"] for row in rows if row["event"] == "start"}
+    terminals = {row["nodeid"]: row for row in rows if row["event"] in ("pass", "fail", "error", "skip")}
+    assert (
+        starts
+        == set(terminals)
+        == {
+            "test_probe.py::test_passes_without_hooks",
+            "test_probe.py::test_does_not_lstat_guarded_temp",
+            "test_probe.py::test_fails",
+            "test_probe.py::test_skips",
+        }
+    )
+    assert terminals["test_probe.py::test_passes_without_hooks"]["event"] == "pass"
+    assert terminals["test_probe.py::test_passes_without_hooks"]["duration_s"] >= 0
+    assert terminals["test_probe.py::test_does_not_lstat_guarded_temp"]["event"] == "pass"
+    assert terminals["test_probe.py::test_fails"]["event"] == "fail"
+    assert terminals["test_probe.py::test_skips"]["event"] == "skip"
+    assert terminals["test_probe.py::test_skips"]["reason"]
+
+
+def test_ci_shard_verify_outcomes_only_has_no_hooks_or_capture(tmp_path):
+    _probe(tmp_path)
+    events = tmp_path / "verify-outcomes.jsonl"
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("COV_CORE_", "COVERAGE_"))}
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "ci_pytest_shard.py"),
+            "--verify-events-out",
+            str(events),
+            "--verify-outcomes-only",
+            "--shard-index",
+            "0",
+            "--shard-count",
+            "1",
+            "--",
+            "-q",
+            str(tmp_path / "test_probe.py"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    rows = _lines(events)
+    metas = [row for row in rows if row["event"] == "meta"]
+    assert metas and all(row["capture"] is False and row["trace"] is False for row in metas)
+    assert all("touched" not in row and "covered" not in row for row in rows)
+    terminals = {row["nodeid"]: row for row in rows if row["event"] in ("pass", "fail", "error", "skip")}
+    assert terminals["test_probe.py::test_f"]["event"] == "pass"
+    assert terminals["test_probe.py::test_fail"]["event"] == "fail"
+    assert terminals["test_probe.py::test_skip"]["event"] == "skip"
+
+
 def test_ci_shard_verify_no_trace_emits_outcome_only_events(tmp_path):
     _probe(tmp_path)
     events = tmp_path / "verify-outcomes.jsonl"
@@ -621,7 +711,13 @@ def test_retry_env_carries_verify_root(monkeypatch, tmp_path):
         tmp_path, verify_events_out=events, verify_root=root, verify_no_trace=True
     )
     assert no_trace_env[ci_pytest_shard.VERIFY_NO_TRACE_ENV] == "1"
+    outcomes_only_env = ci_pytest_shard._retry_env(
+        tmp_path, verify_events_out=events, verify_root=root, verify_outcomes_only=True
+    )
+    assert outcomes_only_env[ci_pytest_shard.VERIFY_OUTCOMES_ONLY_ENV] == "1"
+    assert ci_pytest_shard.VERIFY_NO_TRACE_ENV not in outcomes_only_env
     monkeypatch.setenv(ci_pytest_shard.VERIFY_ROOT_ENV, str(root))
     plain = ci_pytest_shard._retry_env(tmp_path)
     assert ci_pytest_shard.VERIFY_ROOT_ENV not in plain
     assert ci_pytest_shard.VERIFY_NO_TRACE_ENV not in plain
+    assert ci_pytest_shard.VERIFY_OUTCOMES_ONLY_ENV not in plain

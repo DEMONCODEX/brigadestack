@@ -132,14 +132,16 @@ crate exists to produce.
   dispatch only, never on PRs): each of six shards runs the full suite
   twice with `ci_pytest_shard.py --verify-events-out` (no coverage flags;
   the plugin tracer must not fight pytest-cov). The first pass uses
-  `--verify-no-trace` to collect clean RFC 3.3 outcomes and failures
-  without `sys.settrace` overhead, so wall-clock budget assertions are not
-  disturbed; its `verify-outcomes-*` artifacts feed `summarize`,
-  `evaluate`, and the report's ground truth. The second pass keeps default
-  line tracing to collect real per-nodeid `touched`/`covered` dynamic
-  edges in `verify-edges-*`; those artifacts feed only
-  `brigade-verify edges` and never ground truth or evaluate verdicts. A
-  report job builds `brigade-verify`, merges the two artifact sets,
+  `--verify-outcomes-only` to emit only `meta`/`start`/terminal events with
+  no `sys.settrace`, no `sys.addaudithook` registration, and no
+  touched/covered capture, so neither tracing overhead nor audit-hook
+  path-resolution side effects can disturb timing/race assertions; its
+  `verify-outcomes-*` artifacts feed `summarize`, `evaluate`, and the
+  report's ground truth. The second pass keeps default line tracing and the
+  audit hook to collect real per-nodeid `touched`/`covered` dynamic edges
+  in `verify-edges-*`; those artifacts feed only `brigade-verify edges` and
+  never ground truth or evaluate verdicts. A report job builds
+  `brigade-verify`, merges the two artifact sets,
   validates both six-shard sets, and runs `edges`, `summarize`,
   `plan --dynamic`, `shadow`, and `evaluate` for the `HEAD^1..HEAD`
   change against the clean ground-truth failures. CLI exit codes (escape,

@@ -27,6 +27,13 @@ file itself, or bytecode caches) is dropped here instead. Relative ``os.open``
 audit events are ignored because POSIX ``dir_fd`` opens present only a single
 component of an arbitrary directory, not a cwd-relative path.
 
+For nightly ground truth, outcomes-only mode (``capture=False``,
+``--brigade-verify-outcomes-only``) emits ``meta``/``start``/terminal events
+with no ``sys.settrace``, no ``sys.addaudithook`` registration, and no touched
+or covered capture. This keeps the outcome stream free of observer side
+effects (including path-resolution lstat calls from the audit hook) while
+preserving the RFC 3.3 retry/skip/conflict semantics.
+
 Do not combine this plugin with ``pytest-cov`` in the same run: the tracer
 is for shadow observation runs, and an already-installed trace function
 (coverage.py, a debugger) makes the plugin skip line capture for that test
@@ -370,6 +377,7 @@ class VerifyEventsPlugin:
         attempt: int = 1,
         shard: str | None = None,
         trace: bool = True,
+        capture: bool = True,
     ) -> None:
         if attempt < 1:
             raise ValueError("attempt must be >= 1")
@@ -378,17 +386,20 @@ class VerifyEventsPlugin:
         self.attempt = attempt
         self.retry = attempt - 1
         self.shard = shard
-        self.trace_enabled = trace
+        self.capture_enabled = capture
+        self.trace_enabled = trace and capture
         self.phases: dict[str, dict[str, str]] = {}
         self.reasons: dict[str, dict[str, str]] = {}
         self._capture: _Capture | None = None
+        self._collecting = False
         self._previous_trace: Any = None
         self._previous_thread_trace: Any = None
         self._trace_active = False
         self._trace_warned = False
         self._meta_emitted = False
         self._reset_done = False
-        _ensure_audit_hook()
+        if self.capture_enabled:
+            _ensure_audit_hook()
 
     @property
     def trace_warned(self) -> bool:
@@ -462,10 +473,12 @@ class VerifyEventsPlugin:
             "env_fingerprint": env_fingerprint(),
             "pid": os.getpid(),
             "worker_id": _worker_id(config),
-            # Observation honesty for whole-run consumers: false means this
-            # process emitted touched-only evidence (trace disabled here or
-            # another tracer owned sys.settrace). The Rust reader ignores
-            # unknown meta fields today.
+            # Observation honesty for whole-run consumers: capture=false means
+            # this process emitted outcome-only events with no audit hook or
+            # sys.settrace; trace=false means no line capture (no-trace or
+            # outcomes-only mode, or another tracer owned sys.settrace). The
+            # Rust reader ignores unknown meta fields today.
+            "capture": self.capture_enabled,
             "trace": self.trace_enabled and sys.gettrace() is None,
         }
         if collected is not None:
@@ -491,6 +504,8 @@ class VerifyEventsPlugin:
         return self._local_tracer
 
     def _start_capture(self, item: pytest.Item) -> None:
+        if not self.capture_enabled:
+            return
         self._capture = _Capture(self.root, self.events_path)
         _ACTIVE_CAPTURES.add(self._capture)
         path = getattr(item, "path", None)
@@ -558,12 +573,14 @@ class VerifyEventsPlugin:
         start_event = self._base(item.config, "start", nodeid)
         start_event["retry"] = self.retry
         self._write(item.config, start_event)
+        self._collecting = True
         self._start_capture(item)
         try:
             outcome = yield
         finally:
             duration = round(max(0.0, time.monotonic() - started), 6)
             capture = self._stop_capture()
+            self._collecting = False
             phases = self.phases.pop(nodeid, {})
             reasons = self.reasons.pop(nodeid, {})
             kind, reason = terminal_for_phases(phases, reasons)
@@ -582,11 +599,11 @@ class VerifyEventsPlugin:
         return outcome
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        if report.when not in PHASES or self._capture is None:
-            # No capture means this process is not running the test (the
-            # xdist controller receives every forwarded report). Recording
-            # phases here would accumulate an entry per nodeid for the
-            # whole run and never be read.
+        if report.when not in PHASES or not self._collecting:
+            # Not inside an active test protocol means this process is not
+            # running the test (the xdist controller receives every forwarded
+            # report). Recording phases here would accumulate an entry per
+            # nodeid for the whole run and never be read.
             return
         self.phases.setdefault(report.nodeid, {})[report.when] = _phase_outcome(report)
         wasxfail = getattr(report, "wasxfail", None)
@@ -628,6 +645,7 @@ def make_plugin(
     attempt: int = 1,
     shard: str | None = None,
     trace: bool = True,
+    capture: bool = True,
 ) -> VerifyEventsPlugin:
     return VerifyEventsPlugin(
         events_path=events_path,
@@ -635,6 +653,7 @@ def make_plugin(
         attempt=attempt,
         shard=shard,
         trace=trace,
+        capture=capture,
     )
 
 
@@ -653,6 +672,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--brigade-verify-no-trace", action="store_true", help="Skip sys.settrace line capture; touched-only edges"
     )
+    group.addoption(
+        "--brigade-verify-outcomes-only",
+        action="store_true",
+        help="Emit only start/terminal outcome events: no sys.settrace, no audit hook, no touched/covered capture",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -661,11 +685,14 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     root = config.getoption("brigade_verify_root")
     root_path = Path(root) if root else Path(str(config.rootpath))
+    outcomes_only = bool(config.getoption("brigade_verify_outcomes_only"))
+    no_trace = bool(config.getoption("brigade_verify_no_trace"))
     plugin = make_plugin(
         Path(events_out),
         root=root_path,
         attempt=config.getoption("brigade_verify_attempt"),
         shard=config.getoption("brigade_verify_shard"),
-        trace=not bool(config.getoption("brigade_verify_no_trace")),
+        trace=not (no_trace or outcomes_only),
+        capture=not outcomes_only,
     )
     config.pluginmanager.register(plugin, PLUGIN_NAME)

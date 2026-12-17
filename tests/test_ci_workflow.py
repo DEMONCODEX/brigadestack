@@ -3560,13 +3560,14 @@ def test_verify_shadow_observe_job_collects_events_without_coverage():
     assert "persist-credentials: false" in observe
     assert 'python-version: "3.12"' in observe
     assert 'python -m pip install -e ".[dev,connector]"' in observe
-    outcomes_step = _workflow_step_section(text, "verify-observe", "Collect untraced ground-truth outcomes")
+    outcomes_step = _workflow_step_section(text, "verify-observe", "Collect clean ground-truth outcomes")
     assert "continue-on-error: true" in outcomes_step
     assert (
         "python scripts/ci_pytest_shard.py --verify-events-out verify-outcomes-${{ matrix.shard }}.jsonl"
-        ' --verify-no-trace --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal'
+        ' --verify-outcomes-only --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal'
         in outcomes_step
     )
+    assert "--verify-no-trace" not in outcomes_step
     edges_step = _workflow_step_section(text, "verify-observe", "Collect traced dynamic edges")
     assert "continue-on-error: true" in edges_step
     assert (
@@ -3574,6 +3575,7 @@ def test_verify_shadow_observe_job_collects_events_without_coverage():
         ' --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal' in edges_step
     )
     assert "--verify-no-trace" not in edges_step
+    assert "--verify-outcomes-only" not in edges_step
     # The plugin tracer must not fight pytest-cov in either pass.
     assert "--cov" not in outcomes_step
     assert "--cov" not in edges_step

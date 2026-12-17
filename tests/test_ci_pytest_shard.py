@@ -66,6 +66,24 @@ def test_main_forwards_verify_no_trace_to_shard_args(monkeypatch, tmp_path):
     recorded.clear()
     ci_pytest_shard.main(["--shard-index", "1", "--shard-count", "4", "--verify-events-out", str(events), "--", "-q"])
     assert "--ci-verify-no-trace" not in recorded["args"]
+    assert "--ci-verify-outcomes-only" not in recorded["args"]
+
+    recorded.clear()
+    ci_pytest_shard.main(
+        [
+            "--shard-index",
+            "1",
+            "--shard-count",
+            "4",
+            "--verify-events-out",
+            str(events),
+            "--verify-outcomes-only",
+            "--",
+            "-q",
+        ]
+    )
+    assert "--ci-verify-outcomes-only" in recorded["args"]
+    assert "--ci-verify-no-trace" not in recorded["args"]
 
 
 def test_main_loads_selector_as_plugin_and_forwards_pytest_arguments(monkeypatch, tmp_path):
