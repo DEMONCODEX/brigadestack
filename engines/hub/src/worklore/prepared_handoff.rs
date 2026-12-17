@@ -270,8 +270,13 @@ fn valid_repo_path(text: &str) -> bool {
 fn regex_lower(value: &str) -> Vec<char> {
     let mut out = Vec::with_capacity(value.chars().count());
     for ch in value.chars() {
+        // Python `re.IGNORECASE` Unicode simple-case equivalence for ASCII
+        // pattern letters: `i` also matches U+0130/U+0131, `s` U+017F, `k`
+        // U+212A.
         let mapped = match ch {
+            '\u{0130}' | '\u{0131}' => 'i',
             '\u{017f}' => 's',
+            '\u{212a}' => 'k',
             _ => ch,
         };
         for lowered in mapped.to_lowercase() {
@@ -286,30 +291,21 @@ fn word_char(ch: char) -> bool {
 }
 
 fn has_secret_assignment(lower: &[char]) -> bool {
+    let patterns: [&[char]; 6] = [
+        &['t', 'o', 'k', 'e', 'n'],
+        &['s', 'e', 'c', 'r', 'e', 't'],
+        &['p', 'a', 's', 's', 'w', 'o', 'r', 'd'],
+        &['a', 'p', 'i', '_', 'k', 'e', 'y'],
+        &['a', 'p', 'i', '-', 'k', 'e', 'y'],
+        &['a', 'p', 'i', 'k', 'e', 'y'],
+    ];
     let mut start = 0;
     while start < lower.len() {
-        let prev_word = start > 0 && word_char(lower[start - 1]);
         let mut matched = None;
-        for pattern in ["token", "secret", "password"] {
-            let p: Vec<char> = pattern.chars().collect();
-            if start + p.len() <= lower.len()
-                && lower[start..start + p.len()] == p[..]
-                && !prev_word
-            {
+        for p in patterns {
+            if start + p.len() <= lower.len() && lower[start..start + p.len()] == *p {
                 matched = Some(start + p.len());
                 break;
-            }
-        }
-        if matched.is_none() {
-            for pattern in ["api_key", "api-key", "apikey"] {
-                let p: Vec<char> = pattern.chars().collect();
-                if start + p.len() <= lower.len()
-                    && lower[start..start + p.len()] == p[..]
-                    && !prev_word
-                {
-                    matched = Some(start + p.len());
-                    break;
-                }
             }
         }
         if let Some(mut pos) = matched {
@@ -459,36 +455,113 @@ fn acceptance(raw: &PyValue) -> V<Vec<String>> {
     Ok(out)
 }
 
+fn cidr_v4(value: u32, network: u32, prefix: u32) -> bool {
+    if prefix == 0 {
+        true
+    } else {
+        let shift = 32 - prefix;
+        value >> shift == network >> shift
+    }
+}
+
+fn v4_u32(octets: [u8; 4]) -> u32 {
+    u32::from_be_bytes(octets)
+}
+
+/// Python 3.12 `IPv4Address.is_private` constants.
+fn is_private_v4(octets: [u8; 4]) -> bool {
+    let value = v4_u32(octets);
+    let network =
+        |a: u8, b: u8, c: u8, d: u8, prefix: u32| cidr_v4(value, v4_u32([a, b, c, d]), prefix);
+    let private = network(0, 0, 0, 0, 8)
+        || network(10, 0, 0, 0, 8)
+        || network(127, 0, 0, 0, 8)
+        || network(169, 254, 0, 0, 16)
+        || network(172, 16, 0, 0, 12)
+        || network(192, 0, 0, 0, 24)
+        || network(192, 0, 0, 170, 31)
+        || network(192, 0, 2, 0, 24)
+        || network(192, 168, 0, 0, 16)
+        || network(198, 18, 0, 0, 15)
+        || network(198, 51, 100, 0, 24)
+        || network(203, 0, 113, 0, 24)
+        || network(240, 0, 0, 0, 4)
+        || network(255, 255, 255, 255, 32);
+    let exception = network(192, 0, 0, 9, 32) || network(192, 0, 0, 10, 32);
+    private && !exception
+}
+
+/// Python 3.12 `IPv4Address.is_global` (special-use exceptions included).
 fn is_global_v4(octets: [u8; 4]) -> bool {
-    let [a, b, c, _] = octets;
-    !(a == 0
-        || a == 10
-        || a == 127
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 224)
+    let shared = cidr_v4(v4_u32(octets), v4_u32([100, 64, 0, 0]), 10);
+    !shared && !is_private_v4(octets)
+}
+
+const fn v6_u128(segments: [u16; 8]) -> u128 {
+    ((segments[0] as u128) << 112)
+        | ((segments[1] as u128) << 96)
+        | ((segments[2] as u128) << 80)
+        | ((segments[3] as u128) << 64)
+        | ((segments[4] as u128) << 48)
+        | ((segments[5] as u128) << 32)
+        | ((segments[6] as u128) << 16)
+        | (segments[7] as u128)
+}
+
+fn cidr_v6(value: u128, network: u128, prefix: u32) -> bool {
+    if prefix == 0 {
+        true
+    } else {
+        let shift = 128 - prefix;
+        value >> shift == network >> shift
+    }
+}
+
+/// Python 3.12 `IPv6Address.is_global`/`is_multicast`/`is_unspecified`, mapped
+/// through the same IPv4-mapped rule as `IPv6Address.is_private`.
+fn is_public_v6(segments: [u16; 8], multicast: bool) -> bool {
+    let value = v6_u128(segments);
+    if multicast || value == 0 {
+        return false;
+    }
+    if (value >> 32) == 0xffff {
+        // `IPv6Address.is_private` delegates to `ipv4_mapped.is_private`;
+        // `is_global` is its inverse, so the 100.64.0.0/10 shared-address
+        // exception is *accepted* here, matching Python 3.12.
+        let octets = (value as u32).to_be_bytes();
+        return !is_private_v4(octets);
+    }
+    let private = cidr_v6(value, v6_u128([0, 0, 0, 0, 0, 0, 0, 1]), 128)
+        || cidr_v6(value, v6_u128([0, 0, 0, 0, 0, 0, 0, 0]), 128)
+        || cidr_v6(value, v6_u128([0, 0, 0, 0, 0, 0xffff, 0, 0]), 96)
+        || cidr_v6(value, v6_u128([0x64, 0xff9b, 1, 0, 0, 0, 0, 0]), 48)
+        || cidr_v6(value, v6_u128([0x100, 0, 0, 0, 0, 0, 0, 0]), 64)
+        || cidr_v6(value, v6_u128([0x2001, 0, 0, 0, 0, 0, 0, 0]), 23)
+        || cidr_v6(value, v6_u128([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0]), 32)
+        || cidr_v6(value, v6_u128([0x2002, 0, 0, 0, 0, 0, 0, 0]), 16)
+        || cidr_v6(value, v6_u128([0xfc00, 0, 0, 0, 0, 0, 0, 0]), 7)
+        || cidr_v6(value, v6_u128([0xfe80, 0, 0, 0, 0, 0, 0, 0]), 10);
+    let exception = cidr_v6(value, v6_u128([0x2001, 1, 0, 0, 0, 0, 0, 1]), 128)
+        || cidr_v6(value, v6_u128([0x2001, 1, 0, 0, 0, 0, 0, 2]), 128)
+        || cidr_v6(value, v6_u128([0x2001, 3, 0, 0, 0, 0, 0, 0]), 32)
+        || cidr_v6(value, v6_u128([0x2001, 4, 0x112, 0, 0, 0, 0, 0]), 48)
+        || cidr_v6(value, v6_u128([0x2001, 0x20, 0, 0, 0, 0, 0, 0]), 28)
+        || cidr_v6(value, v6_u128([0x2001, 0x30, 0, 0, 0, 0, 0, 0]), 28);
+    !private || exception
 }
 
 fn public_evidence_host(host: &str) -> V<()> {
     if let Ok(address) = host.parse::<std::net::IpAddr>() {
         let global = match address {
-            std::net::IpAddr::V4(v4) => is_global_v4(v4.octets()),
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                is_global_v4(octets)
+                    && !cidr_v4(v4_u32(octets), v4_u32([224, 0, 0, 0]), 4)
+                    && octets != [0, 0, 0, 0]
+            }
             std::net::IpAddr::V6(v6) => {
-                let segments = v6.segments();
-                !(v6.is_unspecified()
-                    || v6.is_loopback()
-                    || v6.is_multicast()
-                    || (segments[0] & 0xfe00) == 0xfc00
-                    || (segments[0] & 0xffc0) == 0xfe80
-                    || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+                let multicast = (v6.segments()[0] & 0xff00) == 0xff00;
+                is_public_v6(v6.segments(), multicast)
             }
         };
         return if global { Ok(()) } else { Err(()) };
@@ -1385,8 +1458,33 @@ mod tests {
             fleet_text(&PyValue::s("receipt-a"), "ref", 128, false),
             Ok("receipt-a".into())
         );
-        assert!(fleet_text(&PyValue::s("token: abcdef"), "ref", 128, false).is_err());
-        assert!(fleet_text(&PyValue::s("Bearer abc"), "ref", 128, false).is_err());
+        for secret in [
+            "token: abcdef",
+            "mysecret=abc",
+            "my token: short",
+            "xsecret=abc",
+            "ap\u{0131}_key: x",
+            "ap\u{0130}_key: x",
+            "ap\u{0131}key=x",
+            "\u{017f}ecret=x",
+            "api_\u{212a}ey=x",
+            "token\u{00a0}: x",
+            "Bearer abc",
+            "cookie: x",
+            "author\u{0131}zation: x",
+        ] {
+            assert!(
+                fleet_text(&PyValue::s(secret), "ref", 128, false).is_err(),
+                "{secret:?}"
+            );
+        }
+        for allowed in ["tokenizer ready", "b e a r e r x", "monkey=1"] {
+            assert_eq!(
+                fleet_text(&PyValue::s(allowed), "ref", 128, false),
+                Ok(allowed.into()),
+                "{allowed:?}"
+            );
+        }
         assert!(fleet_text(&PyValue::s("/home/alice/x"), "ref", 128, false).is_err()); // <!-- content-guard: allow home-path -->
         assert!(fleet_text(&PyValue::s("~/secret"), "ref", 128, false).is_err());
         assert!(fleet_text(&PyValue::s("a%20b"), "ref", 128, false).is_err());
@@ -1403,13 +1501,66 @@ mod tests {
 
     #[test]
     fn evidence_hosts_must_look_public() {
-        assert!(public_evidence_host("example.com").is_ok());
-        assert!(public_evidence_host("127.0.0.1").is_err()); // <!-- content-guard: allow loopback-ipv4 -->
-        assert!(public_evidence_host("10.0.0.1").is_err()); // <!-- content-guard: allow private-ipv4 -->
-        assert!(public_evidence_host("localhost").is_err()); // <!-- content-guard: allow localhost-bare -->
-        assert!(public_evidence_host("127.example.com").is_ok());
+        for host in [
+            "example.com",
+            "192.0.0.9",
+            "192.0.0.10",
+            "192.88.99.0",
+            "192.88.99.1",
+            "192.88.99.255",
+            "127.example.com",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "::ffff:100.64.0.1",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:20::1",
+            "2001:30::1",
+            "64:ff9b::1",
+        ] {
+            assert!(public_evidence_host(host).is_ok(), "{host}");
+        }
+        for host in [
+            "127.0.0.1",       // <!-- content-guard: allow loopback-ipv4 -->
+            "10.0.0.1",        // <!-- content-guard: allow private-ipv4 -->
+            "192.168.1.1",     // <!-- content-guard: allow private-ipv4 -->
+            "192.0.0.1",       // <!-- content-guard: allow private-ipv4 -->
+            "192.0.0.8",       // <!-- content-guard: allow private-ipv4 -->
+            "192.0.0.11",      // <!-- content-guard: allow private-ipv4 -->
+            "192.0.2.1",       // <!-- content-guard: allow private-ipv4 -->
+            "198.18.0.1",      // <!-- content-guard: allow private-ipv4 -->
+            "224.0.0.1",       // <!-- content-guard: allow private-ipv4 -->
+            "240.0.0.1",       // <!-- content-guard: allow private-ipv4 -->
+            "255.255.255.255", // <!-- content-guard: allow private-ipv4 -->
+            "localhost",       // <!-- content-guard: allow localhost-bare -->
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",   // <!-- content-guard: allow loopback-ipv4 -->
+            "::ffff:10.0.0.1",    // <!-- content-guard: allow private-ipv4 -->
+            "::ffff:192.168.1.1", // <!-- content-guard: allow private-ipv4 -->
+            "::ffff:192.0.0.8",
+            "::ffff:240.0.0.1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2002:7f00:1::",
+            "2001:db8::1",
+            "fc00::1",
+            "fd00::1",
+            "fe80::1",
+            "ff02::1",
+            "64:ff9b:1::1",
+            "2001:1::3",
+        ] {
+            assert!(public_evidence_host(host).is_err(), "{host}");
+        }
         assert!(public_evidence_host("example.123").is_err());
         assert!(valid_https_reference("https://example.com/check/1").is_ok());
+        assert!(valid_https_reference("https://192.0.0.9/x").is_ok());
+        assert!(valid_https_reference("https://[::ffff:8.8.8.8]/x").is_ok());
+        assert!(valid_https_reference("https://[::ffff:127.0.0.1]/x").is_err()); // <!-- content-guard: allow loopback-ipv4 -->
+        assert!(valid_https_reference("https://[100::1]/x").is_err());
         assert!(valid_https_reference("https://example.com:8443/check").is_err());
     }
 

@@ -231,7 +231,7 @@ pub fn py_text(value: &PyValue) -> Option<&str> {
 /// Parse stored JSON text the way `json.loads` does, deduplicating object keys
 /// in place and preserving insertion order.
 pub fn parse_stored(raw: &str) -> WResult<PyValue> {
-    let mut value: PyValue = serde_json::from_str(raw)
+    let mut value = crate::policy_write::parse_stored_json(raw)
         .map_err(|_| WErr::field_bound("request field is out of bounds"))?;
     dedup_pyvalue(&mut value);
     Ok(value)

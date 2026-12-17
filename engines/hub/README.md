@@ -303,8 +303,10 @@ linked-run facts; an `X-Worklore-Holder` header applies the same canonical
 nonce, holder and expired-lease checks as the holder writes. `GET
 /work/items/:id/prepared-handoff` returns the bounded read-only handoff view:
 normalized item/ownership/checkpoint fields, the stored report revalidated
-through the `fleet_dot` ownership-report allowlist, and deduplicated
-execution-linked run references with truncation. `GET
+through the same `fleet_dot` ownership-report allowlist (including Python
+3.12's syntactic IPv4/IPv6 global-unicast evidence-host policy, Unicode
+case-insensitive secret/header metadata rules and private-path matching), and
+deduplicated execution-linked run references with truncation. `GET
 /work/items/:id/required-checks` and `GET /work/items/:id/merge-completion`
 project the required-checks-observed event against the item/ownership/link/
 predecessor state digest, with Python's PR-link matching, inherited graph

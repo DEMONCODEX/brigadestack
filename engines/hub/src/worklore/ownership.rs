@@ -17,6 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::Connection;
 use std::collections::HashMap;
+use subtle::ConstantTimeEq;
 
 const EVENT_TYPES: [&str; 9] = [
     "ownership-offered",
@@ -293,7 +294,7 @@ fn checkpoint_authorize(
         Some(value) if value.truthy() => py_str(value),
         _ => String::new(),
     };
-    if stored_hash != digest {
+    if !bool::from(stored_hash.as_bytes().ct_eq(digest.as_bytes())) {
         return Err(WErr::forbidden(
             "ownership holder does not match",
             "holder-mismatch",
@@ -701,6 +702,35 @@ mod tests {
             assert!(!expired(&snapshot(not_expired), now), "{not_expired}");
         }
         assert!(!expired(&PyValue::Null, now));
+    }
+
+    #[test]
+    fn checkpoint_authorize_matches_holder_hash_in_constant_time() {
+        let digest = "a".repeat(64);
+        let matching = py_object(vec![
+            ("owner_node", PyValue::s("node-a")),
+            ("holder_hash", PyValue::s(&digest)),
+        ]);
+        assert!(checkpoint_authorize(&matching, "node-a", false, &digest).is_ok());
+        for wrong in [
+            "b".repeat(64),
+            "a".repeat(63),
+            format!("{digest}a"),
+            String::new(),
+        ] {
+            let snapshot = py_object(vec![
+                ("owner_node", PyValue::s("node-a")),
+                ("holder_hash", PyValue::s(&wrong)),
+            ]);
+            assert_eq!(
+                checkpoint_authorize(&snapshot, "node-a", false, &digest)
+                    .unwrap_err()
+                    .code,
+                "holder-mismatch"
+            );
+        }
+        assert!(checkpoint_authorize(&matching, "node-a", true, &digest).is_err());
+        assert!(checkpoint_authorize(&matching, "node-b", false, &digest).is_err());
     }
 
     #[test]

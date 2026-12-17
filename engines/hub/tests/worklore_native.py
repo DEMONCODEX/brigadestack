@@ -1993,6 +1993,120 @@ def seed_phase3(path: Path):
             node_id="admin",
             run_id="run-bad",
         )
+
+        # Prepared-handoff fleet_dot / private-path parity edges.
+        def handoff_edge_item(work_id, *, title=None, progress="edge", evidence_refs=()):
+            insert_item(
+                conn,
+                work_id,
+                title=title or work_id,
+                status="ready",
+                acceptance_json='["x"]',
+                created_at=iso(67),
+                updated_at=iso(67),
+            )
+            report = {
+                **stored_report,
+                "progress": progress,
+                "evidence_refs": list(evidence_refs),
+            }
+            snapshot = owned_snapshot(
+                work_id,
+                repo_identity="example/project",
+                write_scope=["src"],
+                source_revision="a" * 40,
+                next_action={"kind": "verify", "resume_condition": ""},
+                evidence_refs=[],
+                conflict_check="path-admission",
+                last_report=report,
+            )
+            snapshot["last_seq"] = seq
+            ownership_event(
+                work_id,
+                f"own-{work_id}",
+                "ownership-accepted",
+                snapshot,
+            )
+
+        handoff_edge_item(
+            "wl-67-v4-global",
+            progress="public v4 evidence",
+            evidence_refs=[
+                "https://192.0.0.9/x",
+                "https://192.0.0.10/x",
+                "https://192.88.99.0/x",
+                "https://192.88.99.1/x",
+                "https://192.88.99.255/x",
+            ],
+        )
+        handoff_edge_item(
+            "wl-67-v6-global",
+            progress="public v6 evidence",
+            evidence_refs=[
+                "https://[::ffff:8.8.8.8]/x",
+                "https://[::ffff:100.64.0.1]/x",
+                "https://[2001:4860:4860::8888]/x",
+                "https://[64:ff9b::1]/x",
+                "https://[2001:3::1]/x",
+            ],
+        )
+        handoff_edge_item("wl-67-secret-benign", progress="tokenizer ready")
+        for work_id, url, ip_rule in (
+            ("wl-68-v4-0008", "https://192.0.0.8/x", "private-ipv4"),
+            ("wl-68-v4-0011", "https://192.0.0.11/x", "private-ipv4"),
+            ("wl-68-v4-doc", "https://192.0.2.1/x", "private-ipv4"),
+            ("wl-68-v4-multicast", "https://224.0.0.1/x", "private-ipv4"),
+            ("wl-68-v4-broadcast", "https://255.255.255.255/x", "private-ipv4"),
+            ("wl-69-v6-mapped-loop", "https://[::ffff:127.0.0.1]/x", None),  # content-guard: allow loopback-ipv4
+            ("wl-69-v6-mapped-10", "https://[::ffff:10.0.0.1]/x", None),  # content-guard: allow private-ipv4
+            ("wl-69-v6-mapped-192", "https://[::ffff:192.168.1.1]/x", None),  # content-guard: allow private-ipv4
+            ("wl-69-v6-mapped-08", "https://[::ffff:192.0.0.8]/x", None),
+            ("wl-69-v6-discard", "https://[100::1]/x", None),
+            ("wl-69-v6-teredo", "https://[2001::1]/x", None),
+            ("wl-69-v6-bench", "https://[2001:2::1]/x", None),
+            ("wl-69-v6-6to4", "https://[2002:7f00:1::]/x", None),
+            ("wl-69-v6-doc", "https://[2001:db8::1]/x", None),
+            ("wl-69-v6-ula", "https://[fc00::1]/x", None),
+            ("wl-69-v6-link", "https://[fe80::1]/x", None),
+            ("wl-69-v6-mcast", "https://[ff02::1]/x", None),
+            ("wl-69-v6-translate1", "https://[64:ff9b:1::1]/x", None),
+            ("wl-69-v6-loop", "https://[::1]/x", None),
+            ("wl-69-v6-unspec", "https://[::]/x", None),
+        ):
+            # content-guard allow-marker is attached for the IPv4 literal rows.
+            if ip_rule:
+                # content-guard: allow private-ipv4
+                handoff_edge_item(
+                    work_id, progress=f"reject {work_id}", evidence_refs=[url]
+                )
+            else:
+                handoff_edge_item(
+                    work_id, progress=f"reject {work_id}", evidence_refs=[url]
+                )
+        for work_id, progress in (
+            ("wl-67-secret-mysecret", "mysecret=abc"),
+            ("wl-67-secret-token", "my token: short"),
+            ("wl-67-secret-xsecret", "xsecret=abc"),
+            ("wl-67-secret-dotless", "ap\u0131_key: x"),
+            ("wl-67-secret-dotted", "ap\u0130_key: x"),
+            ("wl-67-secret-dotlesskey", "ap\u0131key=x"),
+            ("wl-67-secret-longs", "\u017fecret=x"),
+            ("wl-67-secret-kelvin", "api_\u212aey=x"),
+            ("wl-67-secret-bearer", "Bearer abc"),
+            ("wl-67-secret-cookie", "cookie: x"),
+            ("wl-67-secret-authz", "author\u0131zation: x"),
+            ("wl-67-secret-nbsp", "token\u00a0: x"),
+        ):
+            handoff_edge_item(work_id, progress=progress)
+        handoff_edge_item(
+            "wl-67-private-title",
+            title="ab:/home/alice",  # content-guard: allow home-path
+        )
+        handoff_edge_item(
+            "wl-67-private-progress",
+            progress="ab:/home/alice",  # content-guard: allow home-path
+        )
+
         insert_item(
             conn,
             "wl-66-many-runs",
@@ -2266,6 +2380,20 @@ def seed_phase3(path: Path):
             "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
             "VALUES (?,?,?,?,?)",
             ("wle-p3-95", "wl-96-nopr", "wl-95-missing-pred", "blocks", iso(0)),
+        )
+        checks_item("wl-97-big-owner", links=[], owned=False)
+        big_owner_snapshot = owned_snapshot(
+            "wl-97-big-owner",
+            owner_node=10**20,
+            repo_identity="example/checks",
+            updated_at=iso(-10),
+        )
+        big_owner_snapshot["last_seq"] = seq
+        ownership_event(
+            "wl-97-big-owner",
+            "own-big-owner-97",
+            "ownership-accepted",
+            big_owner_snapshot,
         )
         conn.commit()
         return tokens
@@ -5469,6 +5597,61 @@ class WorklorePhase3Parity(unittest.TestCase):
                         "none",
                     ):
                         compare("GET", route, who)
+
+                # Prepared-handoff fleet_dot/private-path and owner-binding
+                # edges (Python oracle: valid v4 exceptions and public v6 are
+                # 200; non-public hosts, secret assignments and ambiguous
+                # private paths are 500 internal-error; oversized owner ids
+                # are 400 field-bound).
+                edge_cases = [
+                    ("wl-67-v4-global", 200),
+                    ("wl-67-v6-global", 200),
+                    ("wl-67-secret-benign", 200),
+                    ("wl-68-v4-0008", 500),
+                    ("wl-68-v4-0011", 500),
+                    ("wl-68-v4-doc", 500),
+                    ("wl-68-v4-multicast", 500),
+                    ("wl-68-v4-broadcast", 500),
+                    ("wl-69-v6-mapped-loop", 500),
+                    ("wl-69-v6-mapped-10", 500),
+                    ("wl-69-v6-mapped-192", 500),
+                    ("wl-69-v6-mapped-08", 500),
+                    ("wl-69-v6-discard", 500),
+                    ("wl-69-v6-teredo", 500),
+                    ("wl-69-v6-bench", 500),
+                    ("wl-69-v6-6to4", 500),
+                    ("wl-69-v6-doc", 500),
+                    ("wl-69-v6-ula", 500),
+                    ("wl-69-v6-link", 500),
+                    ("wl-69-v6-mcast", 500),
+                    ("wl-69-v6-translate1", 500),
+                    ("wl-69-v6-loop", 500),
+                    ("wl-69-v6-unspec", 500),
+                    ("wl-67-secret-mysecret", 500),
+                    ("wl-67-secret-token", 500),
+                    ("wl-67-secret-xsecret", 500),
+                    ("wl-67-secret-dotless", 500),
+                    ("wl-67-secret-dotted", 500),
+                    ("wl-67-secret-dotlesskey", 500),
+                    ("wl-67-secret-longs", 500),
+                    ("wl-67-secret-kelvin", 500),
+                    ("wl-67-secret-bearer", 500),
+                    ("wl-67-secret-cookie", 500),
+                    ("wl-67-secret-authz", 500),
+                    ("wl-67-secret-nbsp", 500),
+                    ("wl-67-private-title", 500),
+                    ("wl-67-private-progress", 500),
+                ]
+                for work_id, expected in edge_cases:
+                    response = compare(
+                        "GET", f"/work/items/{work_id}/prepared-handoff", "admin"
+                    )
+                    self.assertEqual(response.status, expected, work_id)
+                for suffix in ("required-checks", "merge-completion"):
+                    response = compare(
+                        "GET", f"/work/items/wl-97-big-owner/{suffix}", "admin"
+                    )
+                    self.assertEqual(response.status, 400, suffix)
 
                 # Query validation and path-segment handling.
                 for route in (

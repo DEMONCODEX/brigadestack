@@ -21,7 +21,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-rustls = { version = "=0.27.7", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio", "service"] }
-rusqlite = { version = "0.40", features = ["bundled", "hooks", "trace"] }
+rusqlite = { version = "0.40", features = ["bundled", "functions", "hooks", "trace"] }
 sha2 = "0.10"
 subtle = "2.6"
 serde = "1"

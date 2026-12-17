@@ -3,13 +3,29 @@
 //! NULL or malformed stamp fails to `unknown` instead of raising.
 
 use super::store::{Row, query, sql_text};
-use super::{parse_datetime_with_tz, py_str, py_text};
+use super::{parse_datetime_with_tz, py_text};
 use crate::policy::PyValue;
 use rusqlite::Connection;
-use rusqlite::types::Value as Sql;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Value as Sql, ValueRef};
 
 const STALE_AFTER_SECONDS: i64 = 1800;
 const CLAIM_ROW_LIMIT: i64 = 1025;
+const CASEFOLD_FUNCTION: &str = "brigade_casefold";
+const LIVE_SESSION_SQL: &str = "SELECT MAX(heartbeat_at) FROM interactive_sessions \
+     WHERE node_id = ? AND brigade_casefold(repo_identity) = ? \
+     AND state = 'active' AND expires_at > ? \
+     AND NOT (coalesce(json_extract(cloud_context_json, '$.version'), 0) = 2 \
+     AND coalesce(json_extract(cloud_context_json, '$.reported_state'), '') \
+     IN ('completed', 'failed', 'cancelled'))";
+const SESSION_SQL: &str = "SELECT state, expires_at, heartbeat_at, ended_at, \
+     CASE WHEN coalesce(json_extract(cloud_context_json, '$.version'), 0) = 2 \
+     AND coalesce(json_extract(cloud_context_json, '$.reported_state'), '') \
+     IN ('completed', 'failed', 'cancelled') THEN 1 ELSE 0 END \
+     FROM interactive_sessions \
+     WHERE node_id = ? AND brigade_casefold(repo_identity) = ? \
+     ORDER BY coalesce(ended_at, heartbeat_at) DESC, heartbeat_at DESC, started_at DESC, harness, session_id \
+     LIMIT 1";
 const TERMINAL_STATUSES: [&str; 3] = ["completed", "canceled", "archived"];
 const TERMINAL_STATES: [&str; 4] = [
     "run.completed",
@@ -163,6 +179,26 @@ fn ended_after(ended_at: &PyValue, ownership_updated: Option<&PyValue>) -> bool 
     ended > updated
 }
 
+/// Register Python `str.casefold()` for SQL, matching
+/// `worklore_liveness._register_casefold`.
+fn register_casefold(c: &Connection) {
+    let _ = c.create_scalar_function(
+        CASEFOLD_FUNCTION,
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = match ctx.get_raw(0) {
+                ValueRef::Null => String::new(),
+                ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                ValueRef::Integer(value) => value.to_string(),
+                ValueRef::Real(value) => crate::wire::py_float(value),
+                ValueRef::Blob(bytes) => format!("b'{}'", String::from_utf8_lossy(bytes)),
+            };
+            Ok(casefold(&text))
+        },
+    );
+}
+
 fn session_facts(
     c: &Connection,
     owner_node: &str,
@@ -170,46 +206,30 @@ fn session_facts(
     now_epoch: f64,
     ownership_updated: Option<&PyValue>,
 ) -> (bool, bool, Vec<PyValue>) {
+    register_casefold(c);
     let repo_fold = casefold(repo);
     let live_rows = relaxed_query(
         c,
-        "SELECT repo_identity, heartbeat_at FROM interactive_sessions \
-         WHERE node_id = ? AND state = 'active' AND expires_at > ? \
-         AND NOT (coalesce(json_extract(cloud_context_json, '$.version'), 0) = 2 \
-         AND coalesce(json_extract(cloud_context_json, '$.reported_state'), '') \
-         IN ('completed', 'failed', 'cancelled')) \
-         ORDER BY heartbeat_at DESC",
-        &[sql_text(owner_node), Sql::Real(now_epoch)],
+        LIVE_SESSION_SQL,
+        &[
+            sql_text(owner_node),
+            sql_text(&repo_fold),
+            Sql::Real(now_epoch),
+        ],
     );
-    let mut saw_matching = false;
-    for row in &live_rows {
-        if casefold(&py_str(&row[0])) != repo_fold {
-            continue;
-        }
-        saw_matching = true;
-        if !matches!(row[1], PyValue::Null) {
-            return (true, false, vec![row[1].clone()]);
-        }
-    }
-    if saw_matching {
-        // MAX(heartbeat_at) was NULL across matching rows.
-        return (false, false, Vec::new());
+    if let Some(heartbeat) = live_rows
+        .first()
+        .and_then(|row| row.first())
+        .filter(|value| !matches!(value, PyValue::Null))
+    {
+        return (true, false, vec![heartbeat.clone()]);
     }
     let rows = relaxed_query(
         c,
-        "SELECT state, expires_at, heartbeat_at, ended_at, \
-         CASE WHEN coalesce(json_extract(cloud_context_json, '$.version'), 0) = 2 \
-         AND coalesce(json_extract(cloud_context_json, '$.reported_state'), '') \
-         IN ('completed', 'failed', 'cancelled') THEN 1 ELSE 0 END, \
-         repo_identity FROM interactive_sessions \
-         WHERE node_id = ? \
-         ORDER BY coalesce(ended_at, heartbeat_at) DESC, heartbeat_at DESC, started_at DESC, harness, session_id",
-        &[sql_text(owner_node)],
+        SESSION_SQL,
+        &[sql_text(owner_node), sql_text(&repo_fold)],
     );
-    let Some(row) = rows.into_iter().find(|row| match &row[5] {
-        PyValue::Null => repo_fold.is_empty(),
-        value => casefold(&py_str(value)) == repo_fold,
-    }) else {
+    let Some(row) = rows.first() else {
         return (false, false, Vec::new());
     };
     let state = py_text(&row[0]).unwrap_or("");
@@ -453,6 +473,97 @@ mod tests {
         assert!(!names_repo(&PyValue::s("owner/other"), "owner/repo"));
         assert!(!names_repo(&PyValue::s(""), "owner/repo"));
         assert!(!names_repo(&PyValue::Int(3), "owner/repo"));
+    }
+
+    #[test]
+    fn session_facts_filters_and_folds_repository_in_sql() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE interactive_sessions (\
+             node_id TEXT, repo_identity TEXT, state TEXT, expires_at REAL, \
+             heartbeat_at TEXT, ended_at TEXT, started_at TEXT, harness TEXT, \
+             session_id TEXT, cloud_context_json TEXT)",
+        )
+        .unwrap();
+        let insert = |node: &str,
+                      repo: Option<&str>,
+                      state: &str,
+                      expires: f64,
+                      heartbeat: &str,
+                      ended: Option<&str>| {
+            c.execute(
+                "INSERT INTO interactive_sessions VALUES (?,?,?,?,?,?,?,?,?,NULL)",
+                rusqlite::params![
+                    node,
+                    repo,
+                    state,
+                    expires,
+                    heartbeat,
+                    ended,
+                    "2026-01-01T00:00:00+00:00",
+                    "claude",
+                    format!("{node}-{heartbeat}-{state}"),
+                ],
+            )
+            .unwrap();
+        };
+        for index in 0..64 {
+            insert(
+                "node-a",
+                Some("other/repo"),
+                "active",
+                2000.0,
+                &format!("2026-01-01T00:00:{:02}+00:00", index % 60),
+                None,
+            );
+        }
+        insert(
+            "node-a",
+            Some("example/STRASSE"),
+            "active",
+            1000.0,
+            "2026-01-01T00:00:05+00:00",
+            None,
+        );
+        assert_eq!(
+            session_facts(&c, "node-a", "Example/Stra\u{00df}e", 500.0, None),
+            (true, false, vec![PyValue::s("2026-01-01T00:00:05+00:00")])
+        );
+
+        for index in 0..64 {
+            insert(
+                "node-b",
+                Some("other/repo"),
+                "ended",
+                2000.0,
+                &format!("2026-01-01T01:00:{:02}+00:00", index % 60),
+                Some(&format!("2026-01-01T01:00:{:02}+00:00", index % 60)),
+            );
+        }
+        insert(
+            "node-b",
+            Some("example/STRASSE"),
+            "ended",
+            1000.0,
+            "2026-01-01T00:00:09+00:00",
+            Some("2026-01-01T00:00:10+00:00"),
+        );
+        let (live, ended, stamps) = session_facts(
+            &c,
+            "node-b",
+            "Example/Stra\u{00df}e",
+            500.0,
+            Some(&PyValue::s("2025-12-31T23:00:00+00:00")),
+        );
+        assert!(!live);
+        assert!(ended);
+        assert_eq!(
+            stamps,
+            vec![
+                PyValue::s("2026-01-01T00:00:09+00:00"),
+                PyValue::s("2026-01-01T00:00:10+00:00"),
+            ]
+        );
     }
 
     #[test]

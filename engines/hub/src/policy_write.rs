@@ -409,6 +409,12 @@ fn parse_py_json(raw: &[u8]) -> Result<PyValue, ()> {
     }
 }
 
+/// Parse stored JSON preserving Python integer-vs-float lexemes (large
+/// integers stay [`PyValue::BigInt`] instead of collapsing to an f64).
+pub(crate) fn parse_stored_json(raw: &str) -> Result<PyValue, ()> {
+    parse_py_json(raw.as_bytes())
+}
+
 // --- Errors and field parsing ----------------------------------------------
 
 #[derive(Debug, Clone)]

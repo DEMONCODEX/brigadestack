@@ -6,7 +6,7 @@ use super::campaigns;
 use super::ownership;
 use super::store::{self, get_item, query, sql_text};
 use super::{
-    WResult, compact_json, parse_datetime_with_tz, parse_stored, py_object, py_str, py_text,
+    WErr, WResult, compact_json, parse_datetime_with_tz, parse_stored, py_object, py_str, py_text,
     sha256_hex, utc_now,
 };
 use crate::policy::PyValue;
@@ -156,21 +156,27 @@ fn pr_link(c: &Connection, work_id: &str) -> WResult<Option<PrLink>> {
     Ok(Some(link))
 }
 
-fn py_to_sql(value: &PyValue) -> Sql {
+fn py_to_sql(value: &PyValue) -> WResult<Sql> {
     match value {
-        PyValue::Null => Sql::Null,
-        PyValue::Bool(b) => Sql::Integer(i64::from(*b)),
-        PyValue::Int(v) => Sql::Integer(*v),
-        PyValue::UInt(v) => i64::try_from(*v)
-            .map(Sql::Integer)
-            .unwrap_or_else(|_| Sql::Real(*v as f64)),
+        PyValue::Null => Ok(Sql::Null),
+        PyValue::Bool(b) => Ok(Sql::Integer(i64::from(*b))),
+        PyValue::Int(v) => Ok(Sql::Integer(*v)),
+        PyValue::UInt(v) => i64::try_from(*v).map(Sql::Integer).map_err(|_| {
+            // Python sqlite3 raises OverflowError for ints outside INTEGER;
+            // `worklore_http.handle` maps it to field-bound.
+            WErr::field_bound("request field is out of bounds")
+        }),
         PyValue::BigInt(text) => text
             .parse::<i64>()
             .map(Sql::Integer)
-            .unwrap_or_else(|_| Sql::Real(text.parse::<f64>().unwrap_or(0.0))),
-        PyValue::Float(v) => Sql::Real(*v),
-        PyValue::Str(s) => Sql::Text(s.clone()),
-        PyValue::Array(_) | PyValue::Object(_) => Sql::Text(value.to_json()),
+            .map_err(|_| WErr::field_bound("request field is out of bounds")),
+        PyValue::Float(v) => Ok(Sql::Real(*v)),
+        PyValue::Str(s) => Ok(Sql::Text(s.clone())),
+        // Python sqlite3 rejects list/dict bindings as ProgrammingError,
+        // which the handler maps to internal-error.
+        PyValue::Array(_) | PyValue::Object(_) => {
+            Err(WErr::new("internal-error", "internal error"))
+        }
     }
 }
 
@@ -302,13 +308,14 @@ fn snapshot(c: &Connection, work_id: &str, now: &str) -> WResult<Snapshot> {
     let graph = predecessors(c, work_id)?;
     let status = item.get("status").and_then(py_text).unwrap_or("");
     let owner_node = holder.get("owner_node").cloned().unwrap_or(PyValue::Null);
+    let owner_binding = py_to_sql(&owner_node)?;
     let active = !is_terminal_status(status)
         && holder.get("state").and_then(py_text) == Some("owned")
         && !ownership::expired(&holder, now)
         && !query(
             c,
             "SELECT 1 FROM nodes WHERE node_id=? AND revoked_at IS NULL",
-            &[py_to_sql(&owner_node)],
+            &[owner_binding],
         )?
         .is_empty();
     let identity = py_object(vec![
@@ -534,6 +541,29 @@ pub fn merge_completion_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn py_to_sql_rejects_python_overflow_like_the_handler() {
+        for value in [
+            PyValue::BigInt("9223372036854775808".into()),
+            PyValue::BigInt("-9223372036854775809".into()),
+            PyValue::UInt(u64::MAX),
+        ] {
+            let error = py_to_sql(&value).unwrap_err();
+            assert_eq!(error.code, "field-bound");
+            assert_eq!(error.message, "request field is out of bounds");
+        }
+        assert!(py_to_sql(&PyValue::Int(i64::MAX)).is_ok());
+        assert!(py_to_sql(&PyValue::Int(i64::MIN)).is_ok());
+        assert_eq!(
+            py_to_sql(&PyValue::Array(Vec::new())).unwrap_err().code,
+            "internal-error"
+        );
+        assert_eq!(
+            py_to_sql(&PyValue::Object(Vec::new())).unwrap_err().code,
+            "internal-error"
+        );
+    }
 
     #[test]
     fn repository_and_pr_reference_match_python() {
