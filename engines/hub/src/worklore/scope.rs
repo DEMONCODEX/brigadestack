@@ -1143,6 +1143,241 @@ mod tests {
         ));
     }
 
+    fn external_event_fixture(
+        state: &str,
+        updated_at: &str,
+        expires_at: &str,
+        campaign_member: bool,
+        actions: &[&str],
+        write_scope: &[&str],
+    ) -> String {
+        let principal = serde_json::json!({"kind": "agent", "id": "agent:worker"});
+        let admission = serde_json::json!({
+            "protocol_version": 1,
+            "admission_ref": "admission-1",
+            "work_id": "wl-ext",
+            "generation": 1,
+            "principal": principal,
+            "enrollment_id": "enroll-1",
+            "authorization_enrollment_epoch": "epoch-0123456789ab",
+            "repo_identity": "example/project",
+            "allowed_paths": ["external"],
+            "max_lease_seconds": 3600,
+            "actions": actions,
+            "authorization_ref": "authorization-1",
+            "approval_ref": null,
+            "campaign_member": campaign_member,
+        });
+        let binding = serde_json::json!({
+            "protocol_version": 1,
+            "admission_ref": "admission-1",
+            "work_id": "wl-ext",
+            "generation": 1,
+            "provider": "dot",
+            "task_id": "task-1",
+            "thread_id": "thread-1",
+            "repo_identity": "example/project",
+            "write_scope": write_scope,
+            "source_revision": "a".repeat(40),
+        });
+        let snapshot = serde_json::json!({
+            "state": state,
+            "generation": 1,
+            "revision": 1,
+            "owner_node": null,
+            "owner_principal": principal,
+            "admission": admission,
+            "binding": binding,
+            "holder_hash": "11".repeat(32),
+            "heartbeat": "2026-01-01T00:00:00+00:00",
+            "expires_at": expires_at,
+            "last_report": null,
+            "last_seq": 5,
+            "updated_at": updated_at,
+        });
+        serde_json::json!({
+            "external_ownership_version": 1,
+            "action": "register",
+            "fingerprint": "22".repeat(32),
+            "ownership": snapshot,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn external_peer_reservation_decoder_matches_python_shapes() {
+        let raw = external_event_fixture(
+            "active",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:05:00+00:00",
+            false,
+            &["register", "report"],
+            &["external/held"],
+        );
+        let snapshot = external_snapshot_event(
+            "wl-ext",
+            "external-ownership-registered",
+            Some(&Sql::Null),
+            raw.as_bytes(),
+            "agent",
+            "agent:worker",
+            &Sql::Integer(5),
+        );
+        assert!(snapshot.is_some());
+        let reservation = external_reservation(
+            "wl-ext".into(),
+            "external-ownership-registered",
+            Some(&Sql::Null),
+            raw.as_bytes(),
+            "agent",
+            "agent:worker",
+            &Sql::Integer(5),
+        )
+        .unwrap();
+        assert_eq!(reservation.repo, "example/project");
+        assert_eq!(reservation.paths, vec!["external/held".to_string()]);
+        assert!(reservation.owner_principal.is_some());
+
+        for (label, raw) in [
+            (
+                "campaign member",
+                external_event_fixture(
+                    "active",
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-01-01T00:05:00+00:00",
+                    true,
+                    &["register"],
+                    &["external/held"],
+                ),
+            ),
+            (
+                "missing register action",
+                external_event_fixture(
+                    "active",
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-01-01T00:05:00+00:00",
+                    false,
+                    &["report"],
+                    &["external/held"],
+                ),
+            ),
+            (
+                "out of admission scope",
+                external_event_fixture(
+                    "active",
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-01-01T00:05:00+00:00",
+                    false,
+                    &["register"],
+                    &["other/held"],
+                ),
+            ),
+            (
+                "updated before heartbeat",
+                external_event_fixture(
+                    "active",
+                    "2025-12-31T23:59:59+00:00",
+                    "2026-01-01T00:05:00+00:00",
+                    false,
+                    &["register"],
+                    &["external/held"],
+                ),
+            ),
+            (
+                "wrong state",
+                external_event_fixture(
+                    "released",
+                    "2026-01-01T00:00:00+00:00",
+                    "2026-01-01T00:05:00+00:00",
+                    false,
+                    &["register"],
+                    &["external/held"],
+                ),
+            ),
+        ] {
+            assert!(
+                external_snapshot_event(
+                    "wl-ext",
+                    "external-ownership-registered",
+                    Some(&Sql::Null),
+                    raw.as_bytes(),
+                    "agent",
+                    "agent:worker",
+                    &Sql::Integer(5),
+                )
+                .is_none(),
+                "{label}"
+            );
+        }
+        let valid = external_event_fixture(
+            "active",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:05:00+00:00",
+            false,
+            &["register"],
+            &["external/held"],
+        );
+        assert!(
+            external_snapshot_event(
+                "wl-ext",
+                "external-ownership-registered",
+                Some(&Sql::Null),
+                valid.as_bytes(),
+                "admin",
+                "agent:worker",
+                &Sql::Integer(5),
+            )
+            .is_none()
+        );
+        assert!(
+            external_snapshot_event(
+                "wl-ext",
+                "external-ownership-registered",
+                Some(&Sql::Null),
+                valid.as_bytes(),
+                "agent",
+                "agent:worker",
+                &Sql::Integer(6),
+            )
+            .is_none()
+        );
+        assert!(
+            external_snapshot_event(
+                "wl-other",
+                "external-ownership-registered",
+                Some(&Sql::Null),
+                valid.as_bytes(),
+                "agent",
+                "agent:worker",
+                &Sql::Integer(5),
+            )
+            .is_none()
+        );
+        let admission = parse_ext_admission(
+            &parse_stored(
+                &serde_json::json!({
+                    "protocol_version": 1,
+                    "admission_ref": "admission-1",
+                    "work_id": "wl-ext",
+                    "generation": 1,
+                    "principal": {"kind": "agent", "id": "agent:worker"},
+                    "enrollment_id": "enroll-1",
+                    "authorization_enrollment_epoch": "epoch-0123456789ab",
+                    "repo_identity": "Example/Project",
+                    "allowed_paths": ["external", "external"],
+                    "max_lease_seconds": 3600,
+                    "actions": ["register"],
+                    "authorization_ref": "authorization-1",
+                    "approval_ref": null,
+                    "campaign_member": false,
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        assert!(admission.is_none());
+    }
+
     #[test]
     fn reservation_rejects_inconsistent_legacy_principal_and_paths() {
         let nonce = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";

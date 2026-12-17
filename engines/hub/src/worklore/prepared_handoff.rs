@@ -608,10 +608,17 @@ fn parse_https_port(raw: &str) -> V<Option<u16>> {
     if raw.is_empty() {
         return Ok(None);
     }
-    if !raw.bytes().all(|b| b.is_ascii_digit()) || raw.len() > 5 {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) || raw.len() > 4300 {
         return Err(());
     }
-    let port: u32 = raw.parse().map_err(|_| ())?;
+    let digits = raw.trim_start_matches('0');
+    if digits.is_empty() {
+        return Ok(Some(0));
+    }
+    if digits.len() > 5 {
+        return Err(());
+    }
+    let port: u32 = digits.parse().map_err(|_| ())?;
     if port > 65535 {
         return Err(());
     }
@@ -1568,6 +1575,35 @@ mod tests {
         assert!(valid_https_reference("https://[::ffff:127.0.0.1]/x").is_err()); // <!-- content-guard: allow loopback-ipv4 -->
         assert!(valid_https_reference("https://[100::1]/x").is_err());
         assert!(valid_https_reference("https://example.com:8443/check").is_err());
+    }
+
+    #[test]
+    fn https_ports_follow_python_urlsplit_spellings() {
+        assert_eq!(parse_https_port(""), Ok(None));
+        assert_eq!(parse_https_port("0"), Ok(Some(0)));
+        assert_eq!(parse_https_port("443"), Ok(Some(443)));
+        assert_eq!(parse_https_port("000443"), Ok(Some(443)));
+        assert_eq!(parse_https_port("0000000000000000000443"), Ok(Some(443)));
+        assert_eq!(
+            parse_https_port(&format!("{}443", "0".repeat(4200))),
+            Ok(Some(443))
+        );
+        assert!(parse_https_port("444").is_ok());
+        assert!(parse_https_port("65535").is_ok());
+        assert!(parse_https_port("65536").is_err());
+        assert!(parse_https_port("999999999999999999999").is_err());
+        assert!(parse_https_port("44x").is_err());
+        assert!(parse_https_port(&"9".repeat(5000)).is_err());
+        assert!(parse_https_port(&format!("{}443", "0".repeat(5000))).is_err());
+
+        assert!(valid_https_reference("https://example.com/x").is_ok());
+        assert!(valid_https_reference("https://example.com:443/x").is_ok());
+        assert!(valid_https_reference("https://example.com:000443/x").is_ok());
+        assert!(valid_https_reference("https://example.com:/x").is_ok());
+        assert!(valid_https_reference("https://[::ffff:192.0.0.9]:000443/x").is_ok());
+        assert!(valid_https_reference("https://example.com:65536/x").is_err());
+        assert!(valid_https_reference("https://example.com:999999999999999999999/x").is_err());
+        assert!(valid_https_reference("https://example.com:44x/x").is_err());
     }
 
     #[test]

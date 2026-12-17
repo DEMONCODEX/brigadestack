@@ -96,6 +96,7 @@ pub enum MutationRoute {
     RequiredChecksCompare(String),
     MergeCompletionAccept(String),
     OwnershipAction(String),
+    ImportBatch,
 }
 
 impl MutationRoute {
@@ -109,6 +110,9 @@ impl MutationRoute {
                 | MutationRoute::LinkExecution(_)
                 | MutationRoute::OwnershipAction(_)
         )
+    }
+    pub fn is_import_batch(&self) -> bool {
+        matches!(self, MutationRoute::ImportBatch)
     }
     /// Python `_validate_query` for the routes that require an empty query.
     pub fn validate_query(&self, query: Option<&str>) -> Result<(), WErr> {
@@ -147,6 +151,7 @@ pub fn classify(method: &str, path: &str) -> MutationRoute {
         "POST" if rest == ["items"] => MutationRoute::CreateItem,
         "POST" if rest == ["campaigns"] => MutationRoute::CreateCampaign,
         "POST" if rest == ["edges"] => MutationRoute::EdgesPost,
+        "POST" if rest == ["imports"] => MutationRoute::ImportBatch,
         "POST"
             if rest.len() == 4
                 && rest[0] == "items"
@@ -300,7 +305,7 @@ impl From<rusqlite::Error> for WriteErr {
     }
 }
 
-fn field_bound<T>(message: impl Into<String>) -> TResult<T> {
+pub(super) fn field_bound<T>(message: impl Into<String>) -> TResult<T> {
     Err(WErr::field_bound(&message.into()).into())
 }
 
@@ -436,32 +441,32 @@ fn text_value(value: &PyValue) -> String {
 }
 
 #[derive(Clone, Debug)]
-struct ItemRecord {
-    work_id: String,
-    title: String,
-    description: String,
-    kind: String,
-    scope: Option<String>,
-    status: String,
-    priority: String,
-    burn_eligible: bool,
-    burn_rank: i64,
-    token_appetite: String,
-    execution_mode: String,
-    acceptance: Vec<String>,
-    blocker: Option<String>,
-    review_after: Option<String>,
-    spend_by: Option<String>,
-    ready_at: Option<String>,
-    attempt_count: i64,
-    version: i64,
-    created_at: String,
-    updated_at: String,
-    archived_at: Option<String>,
+pub(super) struct ItemRecord {
+    pub(super) work_id: String,
+    pub(super) title: String,
+    pub(super) description: String,
+    pub(super) kind: String,
+    pub(super) scope: Option<String>,
+    pub(super) status: String,
+    pub(super) priority: String,
+    pub(super) burn_eligible: bool,
+    pub(super) burn_rank: i64,
+    pub(super) token_appetite: String,
+    pub(super) execution_mode: String,
+    pub(super) acceptance: Vec<String>,
+    pub(super) blocker: Option<String>,
+    pub(super) review_after: Option<String>,
+    pub(super) spend_by: Option<String>,
+    pub(super) ready_at: Option<String>,
+    pub(super) attempt_count: i64,
+    pub(super) version: i64,
+    pub(super) created_at: String,
+    pub(super) updated_at: String,
+    pub(super) archived_at: Option<String>,
 }
 
 impl ItemRecord {
-    fn insert<T: WriteTx + ?Sized>(&self, tx: &T) -> rusqlite::Result<()> {
+    pub(super) fn insert<T: WriteTx + ?Sized>(&self, tx: &T) -> rusqlite::Result<()> {
         let acceptance = PyValue::Array(
             self.acceptance
                 .iter()
@@ -498,7 +503,7 @@ impl ItemRecord {
         Ok(())
     }
 
-    fn update<T: WriteTx + ?Sized>(&self, tx: &T) -> rusqlite::Result<()> {
+    pub(super) fn update<T: WriteTx + ?Sized>(&self, tx: &T) -> rusqlite::Result<()> {
         let acceptance = PyValue::Array(
             self.acceptance
                 .iter()
@@ -535,7 +540,7 @@ impl ItemRecord {
         Ok(())
     }
 
-    fn from_projection(current: &PyValue, work_id: &str) -> TResult<Self> {
+    pub(super) fn from_projection(current: &PyValue, work_id: &str) -> TResult<Self> {
         let acceptance = match current.get("acceptance") {
             Some(PyValue::Array(items)) => items.iter().map(text_value).collect(),
             _ => Vec::new(),
@@ -567,7 +572,7 @@ impl ItemRecord {
 }
 
 #[derive(Clone, Debug)]
-struct CreateFields {
+pub(super) struct CreateFields {
     title: String,
     kind: String,
     description: String,
@@ -620,7 +625,7 @@ impl CreateFields {
         sha256_hex(&compact_json(&value, true, false))
     }
 
-    fn item_record(&self, work_id: String, now: &str) -> ItemRecord {
+    pub(super) fn item_record(&self, work_id: String, now: &str) -> ItemRecord {
         ItemRecord {
             work_id,
             title: self.title.clone(),
@@ -805,7 +810,7 @@ fn acceptance_items(value: Option<&PyValue>, required: bool) -> TResult<Vec<Stri
     Ok(parsed)
 }
 
-fn parse_create(raw: &[(String, PyValue)]) -> TResult<CreateFields> {
+pub(super) fn parse_create(raw: &[(String, PyValue)]) -> TResult<CreateFields> {
     if let Some((unknown, _)) = raw
         .iter()
         .find(|(name, _)| !CREATE_FIELDS.contains(&name.as_str()))
@@ -966,7 +971,7 @@ pub(super) fn append_event<T: WriteTx + ?Sized>(
     )
 }
 
-fn mint(seeds: &dyn Seeds, prefix: &str) -> TResult<String> {
+pub(super) fn mint(seeds: &dyn Seeds, prefix: &str) -> TResult<String> {
     match seeds.token_hex() {
         Ok(hex) => Ok(format!("{prefix}{hex}")),
         Err(_) => Err(WErr::new("internal-error", "internal error").into()),
@@ -2403,7 +2408,7 @@ fn create_campaign(
     Ok((if created { 201 } else { 200 }, payload))
 }
 
-fn py_truthy_str(value: &PyValue) -> String {
+pub(super) fn py_truthy_str(value: &PyValue) -> String {
     if value.truthy() {
         py_str(value)
     } else {
@@ -2570,7 +2575,7 @@ fn valid_bracketed_netloc(netloc: &str) -> bool {
 
 /// Python `safe_https_url`: only absolute https URLs with a host and no
 /// userinfo, matched before the shared private-data checks.
-fn safe_https_url(value: &PyValue, field: &str) -> TResult<Option<String>> {
+pub(super) fn safe_https_url(value: &PyValue, field: &str) -> TResult<Option<String>> {
     if matches!(value, PyValue::Null) {
         return Ok(None);
     }
@@ -3919,6 +3924,14 @@ impl WriteCommand {
                 is_operator,
                 self.clock.as_deref(),
             ),
+            MutationRoute::ImportBatch => super::imports::import_batch(
+                tx,
+                &*self.seeds,
+                &self.body,
+                actor_id,
+                if is_admin { "admin" } else { actor_id },
+                self.clock.as_deref(),
+            ),
             MutationRoute::MergeCompletionAccept(work_id) => {
                 super::verification_write::accept_merge_completion(
                     tx,
@@ -4065,6 +4078,15 @@ mod tests {
             classify("POST", "/work/items/wl-1/ownership"),
             MutationRoute::OwnershipAction("wl-1".into())
         );
+        assert_eq!(
+            classify("POST", "/work/imports"),
+            MutationRoute::ImportBatch
+        );
+        assert_eq!(
+            classify("post", "/work//imports/"),
+            MutationRoute::ImportBatch
+        );
+        assert!(MutationRoute::ImportBatch.requires_operator());
         assert!(!MutationRoute::OwnershipAction("wl-1".into()).requires_operator());
         let ownership = MutationRoute::OwnershipAction("wl-1".into());
         assert!(ownership.validate_query(None).is_ok());
@@ -4076,7 +4098,7 @@ mod tests {
             ("POST", "/work/items/wl-1/ownership/extra"),
             ("POST", "/work/items/wl-1/required-checks/compare/extra"),
             ("POST", "/work/items/wl-1/merge-completion/extra"),
-            ("POST", "/work/imports"),
+            ("POST", "/work/imports/extra"),
             ("DELETE", "/work/edges"),
             ("DELETE", "/work/items/wl-1/links"),
             ("DELETE", "/work/items/wl-1/links/l1/extra"),
