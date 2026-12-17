@@ -280,8 +280,8 @@ when `work_items` is empty, including pending autotick rows and route denials.
 ### Native Worklore reads and mutations (opt-in)
 
 The opt-in `work` family serves Worklore reads, phase-1/phase-2 lifecycle
-mutations, phase-4 verification mutations and phase-5 ownership actions with
-`--route-mode work=native`.
+mutations, phase-4 verification mutations, phase-5 ownership actions and the
+final adapter import batch mutation with `--route-mode work=native`.
 The default stays `proxy`; naming `work=proxy` is the rollback override, and
 `work=shadow` is refused. The native read routes are
 `GET /work/items`, `GET /work/events`, `GET /work/campaigns`,
@@ -313,10 +313,12 @@ deduplicated execution-linked run references with truncation. `GET
 project the required-checks-observed event against the item/ownership/link/
 predecessor state digest, with Python's PR-link matching, inherited graph
 walker, 300-second freshness window, token and evidence-binding digests, and
-waiting-reason rules. All four read routes run write-free on the handler pool
-and keep unknown item tails proxied. Python's prepared-handoff checkpoint
-field order was also made deterministic so its JSON bytes no longer depend on
-hash-randomized set iteration.
+waiting-reason rules. HTTPS evidence ports follow Python `urlsplit` spellings:
+leading-zero and empty ports are accepted, while non-digit, >65535 and
+overflowing digits are refused. All four read routes run write-free on the
+handler pool and keep unknown item tails proxied. Python's prepared-handoff
+checkpoint field order was also made deterministic so its JSON bytes no longer
+depend on hash-randomized set iteration.
 
 The native phase-1 mutation routes are `POST /work/items`,
 `PATCH /work/items/:id`, `POST /work/items/:id/transitions`, `POST /work/edges`
@@ -437,20 +439,33 @@ rules. Checkpoint path admission scans the latest ownership restrictions in
 the same transaction, matching Python's repository/path-conflict bound,
 8-conflict/7 KiB output ceiling, truncated flag, credential-reflection
 refusal and `path-scope-*` payloads. All ownership writes use the shared hub
-writer, arbiter and audit rows, and their snapshots, event detail JSON order
-and error bytes match Python.
+writer, arbiter and audit rows, and their snapshots and event detail JSON
+order match Python for the ported cases. Checkpoint path validation checks
+every path before duplicate rejection, and corrupt stored ownership replay or
+report-history JSON maps to Python's 400 `field-bound` payload.
 
-Unported mutations stay on the Python upstream and return `Proxy` before body
-parsing or any write: `POST /work/imports` and unknown mutation tails or
-methods. Unknown `/work` and item subpaths also stay on Python.
-`POST /work/imports` keeps Python's 5 MiB ceiling and connection-close
-refusal behavior for a plain node; batch observation/import-key/attachment
-semantics remain the final phase-5 follow-up, so the route is still proxied
-with no partial native handling. A `token` query parameter is refused by the front's existing rule before
-routing. A disabled gate answers 404 as in Python. With the managed upstream
-down, a native `work` family keeps serving the ported routes while proxied
-routes answer 502 and the front restarts the upstream like the other native
-families.
+The final native Worklore mutation route is `POST /work/imports`. It runs on
+the shared hub writer and keeps Python's 5 MiB import body bound (other
+Worklore mutations stay at 256 KiB) and plain-node non-operator behavior:
+admin and operator calls parse and validate the body, while a plain node gets
+`403 forbidden` `operator token required` without parsing the import body;
+reserved node ids and revoked, bogus or missing bearers keep their earlier
+refusals. Validation matches Python's adapter/source namespace, observation
+field order and private-data bounds, JSON structural bounds,
+dependency/evidence shapes and Content-Length/Transfer-Encoding framing.
+Imports enforce adapter cursor ownership, per-identity revision refusals with
+`refused_details` capped at 20, canonical link/acceptance projections,
+idempotency receipts with legacy raw-hash fallback, import-key and adapter-event
+retention, storage ceilings and deterministic event detail JSON order, while
+valid and refused siblings apply atomically in one writer transaction.
+
+Unknown mutation tails and methods stay on the Python upstream and return
+`Proxy` before body parsing or any write, as do unknown `/work` and item
+subpaths. A `token` query parameter is refused by the front's existing rule
+before routing. A disabled gate answers 404 as in Python. With the managed
+upstream down, a native `work` family keeps serving the ported routes while
+proxied routes answer 502 and the front restarts the upstream like the other
+native families.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`

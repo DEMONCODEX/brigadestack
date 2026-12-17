@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WORKLORE_BODY_BYTES: i64 = 262144;
+const WORKLORE_IMPORT_BODY_BYTES: i64 = 5242880;
 
 #[derive(Clone)]
 pub struct Worklore {
@@ -77,7 +78,7 @@ fn outcome_response(outcome: Outcome) -> Option<Response<Body>> {
     }
 }
 
-fn parse_mutation_body(parts: &Parts, raw: &[u8]) -> BodyDecision {
+fn parse_mutation_body(parts: &Parts, raw: &[u8], limit: i64) -> BodyDecision {
     let method = parts.method.as_str();
     let empty_delete = method == "DELETE";
     let has_transfer_encoding = parts
@@ -100,11 +101,8 @@ fn parse_mutation_body(parts: &Parts, raw: &[u8]) -> BodyDecision {
     let Ok(length) = raw_length.trim().parse::<i64>() else {
         return BodyDecision::Plain(400, "bad Content-Length".into());
     };
-    if length > WORKLORE_BODY_BYTES {
-        return BodyDecision::Plain(
-            413,
-            format!("request body exceeds {WORKLORE_BODY_BYTES} bytes"),
-        );
+    if length > limit {
+        return BodyDecision::Plain(413, format!("request body exceeds {limit} bytes"));
     }
     if length == 0 && empty_delete {
         return BodyDecision::Object(PyValue::Object(Vec::new()));
@@ -210,15 +208,26 @@ impl Worklore {
         if route == MutationRoute::Proxy {
             return None;
         }
-        let parsed = match parse_mutation_body(parts, body) {
-            BodyDecision::Object(value) => value,
-            BodyDecision::Plain(status, message) => {
-                return Some(plain(status, &message));
-            }
-            BodyDecision::Proxy => return None,
-        };
         let operator_nodes = worklore::operator_nodes();
         let auth_caller = write::Caller::from_node(caller, &operator_nodes);
+        let skip_body =
+            route.is_import_batch() && !(auth_caller.is_admin || auth_caller.is_operator);
+        let parsed = if skip_body {
+            PyValue::Object(Vec::new())
+        } else {
+            let limit = if parts.uri.path() == "/work/imports" {
+                WORKLORE_IMPORT_BODY_BYTES
+            } else {
+                WORKLORE_BODY_BYTES
+            };
+            match parse_mutation_body(parts, body, limit) {
+                BodyDecision::Object(value) => value,
+                BodyDecision::Plain(status, message) => {
+                    return Some(plain(status, &message));
+                }
+                BodyDecision::Proxy => return None,
+            }
+        };
         if let Err(error) = write::base_guard(&auth_caller) {
             return outcome_response(error.outcome());
         }
@@ -359,39 +368,39 @@ mod tests {
             }
             builder.body(Body::empty()).unwrap().into_parts().0
         };
-        match parse_mutation_body(&make("POST", None), b"") {
+        match parse_mutation_body(&make("POST", None), b"", WORKLORE_BODY_BYTES) {
             BodyDecision::Plain(status, message) => {
                 assert_eq!(status, 400);
                 assert_eq!(message, "bad Content-Length or Transfer-Encoding");
             }
             _ => panic!("expected framing refusal"),
         }
-        match parse_mutation_body(&make("DELETE", None), b"") {
+        match parse_mutation_body(&make("DELETE", None), b"", WORKLORE_BODY_BYTES) {
             BodyDecision::Object(value) => assert!(value.as_object().is_some()),
             _ => panic!("expected empty delete object"),
         }
-        match parse_mutation_body(&make("POST", Some("0")), b"") {
+        match parse_mutation_body(&make("POST", Some("0")), b"", WORKLORE_BODY_BYTES) {
             BodyDecision::Plain(status, message) => {
                 assert_eq!(status, 400);
                 assert_eq!(message, "missing body");
             }
             _ => panic!("expected missing body"),
         }
-        match parse_mutation_body(&make("POST", Some("262145")), b"") {
+        match parse_mutation_body(&make("POST", Some("262145")), b"", WORKLORE_BODY_BYTES) {
             BodyDecision::Plain(status, message) => {
                 assert_eq!(status, 413);
                 assert_eq!(message, "request body exceeds 262144 bytes");
             }
             _ => panic!("expected size refusal"),
         }
-        match parse_mutation_body(&make("POST", Some("2")), b"hi") {
+        match parse_mutation_body(&make("POST", Some("2")), b"hi", WORKLORE_BODY_BYTES) {
             BodyDecision::Plain(status, message) => {
                 assert_eq!(status, 400);
                 assert_eq!(message, "body is not valid JSON");
             }
             _ => panic!("expected json refusal"),
         }
-        match parse_mutation_body(&make("POST", Some("2")), b"[]") {
+        match parse_mutation_body(&make("POST", Some("2")), b"[]", WORKLORE_BODY_BYTES) {
             BodyDecision::Plain(status, message) => {
                 assert_eq!(status, 400);
                 assert_eq!(message, "body is not valid JSON");

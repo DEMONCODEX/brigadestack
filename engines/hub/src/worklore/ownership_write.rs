@@ -354,15 +354,19 @@ fn parse_ownership(raw: &PyValue) -> Result<PyValue, WErr> {
         }
         set(&mut body, "repo_identity", PyValue::Str(repo));
         let mut scopes = Vec::new();
-        let mut seen = std::collections::HashSet::new();
         for value in ownership_array(get(&body, "write_scope").unwrap(), SCOPE_MAX_ITEMS)? {
             let path = ownership_path(value, "write_scope", SCOPE_PATH_MAX)?;
-            if !seen.insert(path.clone()) {
-                return Err(invalid("write_scope must contain distinct paths"));
-            }
-            scopes.push(PyValue::Str(path));
+            scopes.push(path);
         }
-        set(&mut body, "write_scope", PyValue::Array(scopes));
+        let distinct: std::collections::HashSet<&str> = scopes.iter().map(String::as_str).collect();
+        if distinct.len() != scopes.len() {
+            return Err(invalid("write_scope must contain distinct paths"));
+        }
+        set(
+            &mut body,
+            "write_scope",
+            PyValue::Array(scopes.into_iter().map(PyValue::Str).collect()),
+        );
         let revision = source_revision(get(&body, "source_revision").unwrap())?;
         set(&mut body, "source_revision", PyValue::Str(revision));
         let next = ownership_object(
@@ -810,7 +814,7 @@ fn validate_report_history(
     .map_err(WErr::from)?;
     for row in rows {
         let detail = parse_stored(&py_str(&row[0]))
-            .map_err(|_| WErr::new("internal-error", "internal error"))?;
+            .map_err(|_| WErr::field_bound("request field is out of bounds"))?;
         let Some(prior) = detail
             .get("ownership")
             .and_then(|value| value.get("last_report"))
@@ -1111,7 +1115,7 @@ pub(super) fn ownership_action(
         .map_err(WErr::from)?;
         if let Some(row) = replay.first() {
             let detail = parse_stored(&py_str(&row[2]))
-                .map_err(|_| WErr::new("internal-error", "internal error"))?;
+                .map_err(|_| WErr::field_bound("request field is out of bounds"))?;
             let recorded_action = detail.get("action").and_then(py_text);
             if py_text(&row[1]) != Some(actor_id.as_str())
                 || py_text(&row[0]) != Some(actor_type_local)
@@ -1250,7 +1254,7 @@ pub(super) fn ownership_action(
             .map_err(WErr::from)?;
             for row in accepted {
                 let detail = parse_stored(&py_str(&row[0]))
-                    .map_err(|_| WErr::new("internal-error", "internal error"))?;
+                    .map_err(|_| WErr::field_bound("request field is out of bounds"))?;
                 let stored = detail
                     .get("ownership")
                     .and_then(|value| value.get("holder_hash"))

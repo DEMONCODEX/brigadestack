@@ -2133,6 +2133,40 @@ def seed_phase3(path: Path):
             "wl-67-private-progress",
             progress="ab:/home/alice",  # content-guard: allow home-path
         )
+        handoff_edge_item(
+            "wl-67-port-leading-zero",
+            progress="leading zero port",
+            evidence_refs=["https://example.com:000443/x"],
+        )
+        handoff_edge_item(
+            "wl-67-port-many-zero",
+            progress="many leading zeros port",
+            evidence_refs=["https://example.com:" + "0" * 200 + "443/x"],
+        )
+        handoff_edge_item(
+            "wl-67-port-empty",
+            progress="empty port",
+            evidence_refs=["https://example.com:/x"],
+        )
+        handoff_edge_item(
+            "wl-67-port-explicit",
+            progress="explicit 443 port",
+            evidence_refs=[
+                "https://example.com:443/x",
+                "https://[::ffff:192.0.0.9]:000443/x",
+            ],
+        )
+        for work_id, url in (
+            ("wl-68-port-65535", "https://example.com:65535/x"),
+            ("wl-68-port-65536", "https://example.com:65536/x"),
+            ("wl-68-port-overflow", "https://example.com:999999999999999999999/x"),
+            ("wl-68-port-alpha", "https://example.com:44x/x"),
+        ):
+            handoff_edge_item(
+                work_id,
+                progress=f"reject {work_id}",
+                evidence_refs=[url],
+            )
 
         insert_item(
             conn,
@@ -3596,6 +3630,18 @@ class MutationPair:
                     campaign_members.append(
                         (row[0], row[1], work_id(row[2]), row[3], row[4], row[5])
                     )
+                import_keys = []
+                for row in connection.execute(
+                    "SELECT adapter_id, idempotency_key, fingerprint, created, updated, "
+                    "unchanged, refused, received_at, owner_node FROM work_import_keys"
+                ):
+                    import_keys.append(tuple(row))
+                sync_cursors = []
+                for row in connection.execute(
+                    "SELECT adapter_id, source_type, owner_node, cursor, last_success_at, "
+                    "last_error_code, updated_at FROM work_sync_cursors"
+                ):
+                    sync_cursors.append(tuple(row))
                 snapshots.append(
                     {
                         "items": sorted(items, key=lambda row: tuple(str(v) for v in row)),
@@ -3610,6 +3656,12 @@ class MutationPair:
                         ),
                         "campaign_members": sorted(
                             campaign_members, key=lambda row: tuple(str(v) for v in row)
+                        ),
+                        "import_keys": sorted(
+                            import_keys, key=lambda row: tuple(str(v) for v in row)
+                        ),
+                        "sync_cursors": sorted(
+                            sync_cursors, key=lambda row: tuple(str(v) for v in row)
                         ),
                     }
                 )
@@ -3815,6 +3867,7 @@ class WorkloreMutationParity(unittest.TestCase):
                     ("POST", "/work/items/wl-01-ready/required-checks", {}),
                     ("POST", "/work/items/wl-01-ready/required-checks/compare", {}),
                     ("POST", "/work/unknown", {}),
+                    ("POST", "/work/imports/extra", {}),
                     ("PUT", "/work/items/wl-01-ready", {}),
                 ]
                 for method, path, body in unported:
@@ -5888,6 +5941,14 @@ class WorklorePhase3Parity(unittest.TestCase):
                     ("wl-67-v4-global", 200),
                     ("wl-67-v6-global", 200),
                     ("wl-67-secret-benign", 200),
+                    ("wl-67-port-leading-zero", 200),
+                    ("wl-67-port-many-zero", 200),
+                    ("wl-67-port-empty", 200),
+                    ("wl-67-port-explicit", 200),
+                    ("wl-68-port-65535", 500),
+                    ("wl-68-port-65536", 500),
+                    ("wl-68-port-overflow", 500),
+                    ("wl-68-port-alpha", 500),
                     ("wl-68-v4-0008", 500),
                     ("wl-68-v4-0011", 500),
                     ("wl-68-v4-doc", 500),
@@ -7268,6 +7329,18 @@ class WorklorePhase5OwnershipParity(unittest.TestCase):
                         "private-data",
                     ),
                     (
+                        {
+                            **self.OFFER,
+                            "exclusions": [{"nested": [self.NONCE_A]}],
+                        },
+                        {
+                            "If-Match": "0",
+                            "Idempotency-Key": "nested-echo",
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                        "private-data",
+                    ),
+                    (
                         self.OFFER,
                         {
                             "If-Match": "0",
@@ -7479,6 +7552,21 @@ class WorklorePhase5OwnershipParity(unittest.TestCase):
                         {"field-bound", "unknown-field", "private-data"},
                         patch,
                     )
+                response, parsed = compare(
+                    {
+                        **self.checkpoint(["src/module.py"]),
+                        "write_scope": ["src", "src", "../x"],
+                    },
+                    "node-a",
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "bad-cp-order",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["code"], "field-bound")
+                self.assertEqual(parsed["error"], "ownership path must be canonical and relative")
                 self.assertEqual(pair.snapshot(), owned_before)
 
                 # Checkpoint happy path and immutable historical replay.
@@ -8462,6 +8550,1374 @@ class WorklorePhase5OwnershipParity(unittest.TestCase):
                 self.assertEqual(parsed["code"], "path-scope-unavailable")
                 self.assertNotIn("conflicts", parsed)
                 pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+
+    def test_ownership_corrupt_stored_replay_and_report_history_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+
+            def seed_corrupt(template: Path):
+                tokens = seed_phase5(template)
+                conn = sqlite3.connect(template)
+                try:
+                    seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+
+                    def raw_event(
+                        work_id,
+                        event_id,
+                        event_type,
+                        detail,
+                        *,
+                        actor_type="node",
+                        actor_id="node-a",
+                        node_id="node-a",
+                    ):
+                        nonlocal seq
+                        stamp = iso(0)
+                        conn.execute(
+                            "INSERT INTO work_events (work_id, event_id, event_type, "
+                            "from_status, to_status, actor_type, actor_id, node_id, run_id, "
+                            "detail_json, occurred_at, received_at, seq) "
+                            "VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                            (
+                                work_id,
+                                event_id,
+                                event_type,
+                                actor_type,
+                                actor_id,
+                                node_id,
+                                detail,
+                                stamp,
+                                stamp,
+                                seq,
+                            ),
+                        )
+                        seq += 1
+                        return seq - 1
+
+                    # Replay lookup finds deterministic own-<digest> event row and
+                    # parses malformed stored JSON -> Python 400 field-bound.
+                    insert_item(
+                        conn,
+                        "wl-corrupt-replay",
+                        title="Corrupt replay",
+                        status="ready",
+                        acceptance_json='["x"]',
+                        created_at=iso(5),
+                        updated_at=iso(5),
+                    )
+                    replay_key = "corrupt-replay"
+                    event_id = "own-" + hashlib.sha256(f"admin\0admin\0{replay_key}".encode()).hexdigest()[:32]
+                    raw_event(
+                        "wl-corrupt-replay",
+                        event_id,
+                        "ownership-offered",
+                        "{broken",
+                        actor_type="admin",
+                        actor_id="admin",
+                        node_id=None,
+                    )
+
+                    # Malformed historical report row is not the latest ownership
+                    # snapshot, so _current succeeds and validate_report_history
+                    # fails while decoding the report history.
+                    insert_item(
+                        conn,
+                        "wl-corrupt-report",
+                        title="Corrupt report",
+                        status="ready",
+                        acceptance_json='["x"]',
+                        created_at=iso(5),
+                        updated_at=iso(5),
+                    )
+                    raw_event(
+                        "wl-corrupt-report",
+                        "corrupt-report-history",
+                        "ownership-reported",
+                        "{broken",
+                    )
+                    snapshot = ownership_snapshot(
+                        state="owned",
+                        generation=1,
+                        revision=1,
+                        owner_node="node-a",
+                        holder_hash=PHASE2_HOLDER_HASH,
+                        repo_identity="example/project",
+                        write_scope=["src"],
+                        source_revision="a" * 40,
+                        next_action={"kind": "verify", "resume_condition": ""},
+                        evidence_refs=[],
+                        conflict_check="not-performed",
+                        last_seq=seq,
+                        updated_at=iso(5),
+                    )
+                    insert_event(
+                        conn,
+                        "wl-corrupt-report",
+                        "own-corrupt-report-accept",
+                        "ownership-accepted",
+                        seq,
+                        occurred_at=iso(0),
+                        detail={
+                            "action": "accept",
+                            "authority": {},
+                            "ownership": snapshot,
+                        },
+                    )
+                    seq += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+                return tokens
+
+            tokens, hubs, _ = self.run_fixture(work, seed=seed_corrupt)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-corrupt-replay/ownership",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "0", "Idempotency-Key": "corrupt-replay"},
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(
+                    parsed,
+                    {
+                        "error": "request field is out of bounds",
+                        "code": "field-bound",
+                    },
+                )
+                report = {
+                    "version": 1,
+                    "provider": "dot",
+                    "agent_label": "worker-a",
+                    "sequence": 1,
+                    "observed_at": "2026-01-01T00:00:00Z",
+                    "source": "explicit-metadata",
+                    "source_scope": "explicit-session",
+                    "coverage": "explicitly-reported-sessions",
+                    "repo_identity": "github.com/example/project",
+                    "session_id": "session-a",
+                    "progress": "Checking",
+                    "blocker": "none",
+                    "result": "pending",
+                    "task": "task",
+                    "evidence_refs": ["receipt-a"],
+                }
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-corrupt-report/ownership",
+                    "node-a",
+                    {
+                        "action": "report",
+                        "generation": 1,
+                        "report": report,
+                    },
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "corrupt-report-action",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(
+                    parsed,
+                    {
+                        "error": "request field is out of bounds",
+                        "code": "field-bound",
+                    },
+                )
+                # Missing item ownership actions map to 404 not-found.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/missing/ownership",
+                    "admin",
+                    {"action": "withdraw"},
+                    {"If-Match": "0", "Idempotency-Key": "missing-item"},
+                )
+                self.assertEqual(response.status, 404)
+                self.assertEqual(parsed["code"], "not-found")
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_campaign_member_ineligibility_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs, _ = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+
+                def update(sql, params=()):
+                    for hub in hubs:
+                        conn = sqlite3.connect(Path(hub.state_dir) / "hub.db")
+                        try:
+                            conn.execute(sql, params)
+                            conn.commit()
+                        finally:
+                            conn.close()
+
+                def take(key):
+                    return pair.compare(
+                        "POST",
+                        "/work/items/wl-5-m1/ownership",
+                        "node-a",
+                        {"action": "take", "generation": 0},
+                        {
+                            "If-Match": "0",
+                            "Idempotency-Key": key,
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                    )
+
+                spec = worklore_campaigns.spec_fingerprint("camp spec", ["x"])
+                member_fingerprint = worklore_campaigns.member_fingerprint(spec, "")
+                cases = (
+                    (
+                        "status-blocked",
+                        "UPDATE work_items SET status='blocked' WHERE work_id='wl-5-m1'",
+                        "UPDATE work_items SET status='ready' WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "status-deferred",
+                        "UPDATE work_items SET status='deferred' WHERE work_id='wl-5-m1'",
+                        "UPDATE work_items SET status='ready' WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "status-defining",
+                        "UPDATE work_items SET status='defining' WHERE work_id='wl-5-m1'",
+                        "UPDATE work_items SET status='ready' WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "status-completed",
+                        "UPDATE work_items SET status='completed' WHERE work_id='wl-5-m1'",
+                        "UPDATE work_items SET status='ready' WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "blocker",
+                        "UPDATE work_items SET blocker='waiting' WHERE work_id='wl-5-m1'",
+                        "UPDATE work_items SET blocker=NULL WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "attempt-budget",
+                        "UPDATE work_items SET attempt_count=2 WHERE work_id='wl-5-m1'",
+                        "UPDATE work_items SET attempt_count=0 WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "item-drift",
+                        "UPDATE work_items SET description='drifted' WHERE work_id='wl-5-m1'",
+                        "UPDATE work_items SET description='' WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "member-drift",
+                        "UPDATE work_campaign_members SET spec_fingerprint='" + "0" * 64 + "' WHERE work_id='wl-5-m1'",
+                        "UPDATE work_campaign_members SET spec_fingerprint='"
+                        + member_fingerprint
+                        + "' WHERE work_id='wl-5-m1'",
+                    ),
+                    (
+                        "campaign-blocked",
+                        "UPDATE work_items SET status='blocked' WHERE work_id='wl-5-camp'",
+                        "UPDATE work_items SET status='ready' WHERE work_id='wl-5-camp'",
+                    ),
+                    (
+                        "campaign-deferred",
+                        "UPDATE work_items SET status='deferred' WHERE work_id='wl-5-camp'",
+                        "UPDATE work_items SET status='ready' WHERE work_id='wl-5-camp'",
+                    ),
+                    (
+                        "campaign-blocker",
+                        "UPDATE work_items SET blocker='blocked' WHERE work_id='wl-5-camp'",
+                        "UPDATE work_items SET blocker=NULL WHERE work_id='wl-5-camp'",
+                    ),
+                )
+                for key, mutate, restore in cases:
+                    update(mutate)
+                    try:
+                        response, parsed = take(key)
+                        self.assertEqual(response.status, 409, key)
+                        self.assertEqual(parsed["code"], "campaign-ineligible", key)
+                    finally:
+                        update(restore)
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_scope_external_reservation_truncation_and_capacity_parity(self):
+        external_holder = "11" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+
+            def seed_external_limits(template: Path):
+                tokens = seed_phase5(template)
+                conn = sqlite3.connect(template)
+                try:
+                    seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+                    # A valid typed external-peer registration with a held path.
+                    insert_item(
+                        conn,
+                        "wl-5-external",
+                        title="External reservation",
+                        status="ready",
+                        acceptance_json='["x"]',
+                        created_at=iso(5),
+                        updated_at=iso(5),
+                    )
+                    admission = {
+                        "protocol_version": 1,
+                        "admission_ref": "admission-1",
+                        "work_id": "wl-5-external",
+                        "generation": 1,
+                        "principal": {"kind": "agent", "id": "agent:worker"},
+                        "enrollment_id": "enroll-1",
+                        "authorization_enrollment_epoch": "epoch-0123456789ab",
+                        "repo_identity": "example/project",
+                        "allowed_paths": ["external"],
+                        "max_lease_seconds": 3600,
+                        "actions": ["register", "report"],
+                        "authorization_ref": "authorization-1",
+                        "approval_ref": None,
+                        "campaign_member": False,
+                    }
+                    binding = {
+                        "protocol_version": 1,
+                        "admission_ref": "admission-1",
+                        "work_id": "wl-5-external",
+                        "generation": 1,
+                        "provider": "dot",
+                        "task_id": "task-1",
+                        "thread_id": "thread-1",
+                        "repo_identity": "example/project",
+                        "write_scope": ["external/held"],
+                        "source_revision": "a" * 40,
+                    }
+                    snapshot = {
+                        "state": "active",
+                        "generation": 1,
+                        "revision": 1,
+                        "owner_node": None,
+                        "owner_principal": {"kind": "agent", "id": "agent:worker"},
+                        "admission": admission,
+                        "binding": binding,
+                        "holder_hash": external_holder,
+                        "heartbeat": iso(0),
+                        "expires_at": iso(300),
+                        "last_report": None,
+                        "last_seq": seq,
+                        "updated_at": iso(0),
+                    }
+                    conn.execute(
+                        "INSERT INTO work_events (work_id, event_id, event_type, "
+                        "from_status, to_status, actor_type, actor_id, node_id, run_id, "
+                        "detail_json, occurred_at, received_at, seq) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            "wl-5-external",
+                            "ext-own-register-1",
+                            "external-ownership-registered",
+                            None,
+                            None,
+                            "agent",
+                            "agent:worker",
+                            None,
+                            None,
+                            json.dumps(
+                                {
+                                    "external_ownership_version": 1,
+                                    "action": "register",
+                                    "fingerprint": "22" * 32,
+                                    "ownership": snapshot,
+                                }
+                            ),
+                            iso(0),
+                            iso(0),
+                            seq,
+                        ),
+                    )
+                    seq += 1
+
+                    def add_scope_item(work_id, paths):
+                        nonlocal seq
+                        insert_item(
+                            conn,
+                            work_id,
+                            title=f"Scope {work_id}",
+                            status="ready",
+                            acceptance_json='["x"]',
+                            created_at=iso(5),
+                            updated_at=iso(5),
+                        )
+                        reservation = ownership_snapshot(
+                            state="owned",
+                            generation=1,
+                            revision=1,
+                            owner_node="node-b",
+                            holder_hash=PHASE3_HOLDER_HASH,
+                            repo_identity="example/project",
+                            write_scope=paths,
+                            conflict_check="path-admission",
+                            last_seq=seq,
+                            updated_at=iso(5),
+                        )
+                        insert_event(
+                            conn,
+                            work_id,
+                            f"own-{work_id}",
+                            "ownership-accepted",
+                            seq,
+                            occurred_at=iso(0),
+                            actor_type="node",
+                            actor_id="node-b",
+                            node_id="node-b",
+                            detail={
+                                "action": "accept",
+                                "authority": {},
+                                "ownership": reservation,
+                            },
+                        )
+                        seq += 1
+
+                    for index in range(9):
+                        add_scope_item(
+                            f"wl-5-conf-{index}",
+                            [f"conflict/{index}"],
+                        )
+                    long_prefix = "a" * 200
+                    for index in range(8):
+                        add_scope_item(
+                            f"wl-5-long-{index}",
+                            [f"{long_prefix}/{index}"],
+                        )
+                    unicode_prefix = "é" * 240
+                    for index in range(4):
+                        add_scope_item(
+                            f"wl-5-wide-{index}",
+                            [f"{unicode_prefix}/{'b' * 14}{index}"],
+                        )
+                    conn.commit()
+                finally:
+                    conn.close()
+                return tokens
+
+            tokens, hubs, _ = self.run_fixture(work, seed=seed_external_limits)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+
+                def checkpoint(scope, key):
+                    return pair.compare(
+                        "POST",
+                        "/work/items/wl-5-scope-a/ownership",
+                        "node-a",
+                        self.checkpoint(scope),
+                        {
+                            "If-Match": "2",
+                            "Idempotency-Key": key,
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                    )
+
+                response, parsed = checkpoint(["external/held"], "external-overlap")
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "path-scope-conflict")
+                self.assertEqual(parsed["truncated"], False)
+                external_conflict = next(
+                    record for record in parsed["conflicts"] if record["work_id"] == "wl-5-external"
+                )
+                self.assertIsNone(external_conflict["owner_node"])
+                self.assertEqual(
+                    external_conflict["owner_principal"],
+                    {"kind": "agent", "id": "agent:worker"},
+                )
+                response, parsed = checkpoint(["conflict"], "conflict-many")
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "path-scope-conflict")
+                self.assertEqual(len(parsed["conflicts"]), 8)
+                self.assertIs(parsed["truncated"], True)
+                response, parsed = checkpoint(["a" * 200], "conflict-bytes")
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "path-scope-conflict")
+                response, parsed = checkpoint(["é" * 240], "conflict-wide-bytes")
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "path-scope-conflict")
+                self.assertIs(parsed["truncated"], True)
+                self.assertLess(len(parsed["conflicts"]), 8)
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+        # 1025 retained snapshots trip the 1024-row scan bound.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+
+            def seed_capacity(template: Path):
+                tokens = seed_phase5(template)
+                conn = sqlite3.connect(template)
+                try:
+                    seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+                    items = []
+                    for index in range(1025):
+                        work_id = f"wl-5-cap-{index:04d}"
+                        items.append(
+                            (
+                                work_id,
+                                work_id,
+                                "desc",
+                                "repo",
+                                None,
+                                "ready",
+                                "normal",
+                                0,
+                                1000,
+                                "medium",
+                                "agent",
+                                '["x"]',
+                                None,
+                                None,
+                                None,
+                                None,
+                                0,
+                                1,
+                                iso(5),
+                                iso(5),
+                                None,
+                            )
+                        )
+                        reservation = ownership_snapshot(
+                            state="owned",
+                            generation=1,
+                            revision=1,
+                            owner_node="node-b",
+                            holder_hash=PHASE3_HOLDER_HASH,
+                            repo_identity="unrelated/repo",
+                            write_scope=[f"other/{index % 7}"],
+                            conflict_check="path-admission",
+                            last_seq=seq,
+                            updated_at=iso(5),
+                        )
+                        insert_event(
+                            conn,
+                            work_id,
+                            f"own-cap-{index:04d}",
+                            "ownership-accepted",
+                            seq,
+                            occurred_at=iso(0),
+                            actor_type="node",
+                            actor_id="node-b",
+                            node_id="node-b",
+                            detail={
+                                "action": "accept",
+                                "authority": {},
+                                "ownership": reservation,
+                            },
+                        )
+                        seq += 1
+                    conn.executemany(
+                        "INSERT INTO work_items (work_id, title, description, kind, scope, "
+                        "status, priority, burn_eligible, burn_rank, token_appetite, "
+                        "execution_mode, acceptance_json, blocker, review_after, spend_by, "
+                        "ready_at, attempt_count, version, created_at, updated_at, archived_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        items,
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                return tokens
+
+            tokens, hubs, _ = self.run_fixture(work, seed=seed_capacity)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-5-scope-a/ownership",
+                    "node-a",
+                    self.checkpoint(["src/scan"]),
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "capacity-1024",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "path-scope-capacity-exhausted")
+                self.assertEqual(
+                    parsed["resolution"],
+                    "reduce-snapshot-set-or-retry-after-scope-review",
+                )
+            finally:
+                self.stop(hubs)
+
+    def test_ownership_event_capacity_boundaries_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+
+            def seed_capacity(template: Path):
+                tokens = seed_phase5(template)
+                conn = sqlite3.connect(template)
+                try:
+                    seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+
+                    def fill(work_id, count, snapshot, event_type="ownership-offered"):
+                        nonlocal seq
+                        insert_item(
+                            conn,
+                            work_id,
+                            title=f"Capacity {work_id}",
+                            status="ready",
+                            acceptance_json='["x"]',
+                            created_at=iso(5),
+                            updated_at=iso(5),
+                        )
+                        for index in range(count):
+                            insert_event(
+                                conn,
+                                work_id,
+                                f"cap-{work_id}-{index:04d}",
+                                event_type,
+                                seq,
+                                occurred_at=iso(0),
+                                detail={
+                                    "action": "offer",
+                                    "authority": {},
+                                    "ownership": snapshot,
+                                },
+                            )
+                            snapshot = {
+                                **snapshot,
+                                "last_seq": seq,
+                            }
+                            seq += 1
+
+                    unowned = ownership_snapshot(
+                        state="unowned",
+                        updated_at=iso(5),
+                    )
+                    fill("wl-cap-offer-ok", 197, dict(unowned))
+                    fill("wl-cap-offer-full", 198, dict(unowned))
+                    digest_a = hashlib.sha256(base64.urlsafe_b64decode(PHASE2_NONCE + "=")).hexdigest()
+                    owned = ownership_snapshot(
+                        state="owned",
+                        generation=1,
+                        revision=1,
+                        owner_node="node-a",
+                        holder_hash=digest_a,
+                        updated_at=iso(5),
+                    )
+                    fill("wl-cap-release-ok", 200, dict(owned), "ownership-checkpoint")
+                    fill("wl-cap-release-full", 201, dict(owned), "ownership-checkpoint")
+                    conn.commit()
+                finally:
+                    conn.close()
+                return tokens
+
+            tokens, hubs, _ = self.run_fixture(work, seed=seed_capacity)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-cap-offer-ok/ownership",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "0", "Idempotency-Key": "cap-offer-ok"},
+                )
+                self.assertEqual(response.status, 200, parsed)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-cap-offer-full/ownership",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "0", "Idempotency-Key": "cap-offer-full"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "ownership-capacity-exhausted")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-cap-release-ok/ownership",
+                    "node-a",
+                    {"action": "release", "generation": 1},
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "cap-release-ok",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 200, parsed)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-cap-release-full/ownership",
+                    "node-a",
+                    {"action": "release", "generation": 1},
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "cap-release-full",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "ownership-capacity-exhausted")
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+
+
+class WorkloreImportParity(unittest.TestCase):
+    maxDiff = None
+    UPDATED = "2026-01-01T00:00:00+00:00"
+
+    def run_fixture(self, work: Path, seed=seed_writable):
+        work.mkdir(parents=True, exist_ok=True)
+        clock = work / "clock"
+        clock.write_text(str(START), encoding="utf-8")
+        template = work / "template.db"
+        tokens = seed(template)
+        hubs, _ = launch_pair(
+            work,
+            template,
+            clock,
+            env_overrides={
+                "BRIGADE_WORKLORE_ENABLED": "1",
+                "BRIGADE_WORKLORE_OPERATOR_NODES": "node-a",
+            },
+        )
+        return tokens, hubs
+
+    def stop(self, hubs):
+        for hub in hubs:
+            hc.stop_hub(hub)
+
+    @staticmethod
+    def observation(**overrides):
+        value = {
+            "external_key": "owner/repo#1",
+            "link_type": "github",
+            "title": "Imported item",
+            "source_policy": "eligible",
+            "external_updated_at": WorkloreImportParity.UPDATED,
+        }
+        value.update(overrides)
+        return value
+
+    @staticmethod
+    def batch(observations, **overrides):
+        value = {
+            "adapter_id": "github:team",
+            "source_type": "github",
+            "idempotency_key": "key-1",
+            "observations": observations,
+        }
+        value.update(overrides)
+        return value
+
+    def test_import_auth_validation_bounds_and_plain_node_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                # Auth ladder with one adapter per accepted caller: operator
+                # and admin import, plain node skips the body and gets 403,
+                # revoked/bogus/missing get 401 and the reserved id gets 403.
+                for who, expected in (
+                    ("admin", 200),
+                    ("node-a", 200),
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    body = self.batch(
+                        [
+                            self.observation(
+                                external_key=f"owner/repo#{who}",
+                                title=f"Auth {who}",
+                            )
+                        ],
+                        adapter_id=f"github:auth-{who}",
+                        idempotency_key=f"auth-{who}",
+                    )
+                    response, _ = pair.compare("POST", "/work/imports", who, body)
+                    self.assertEqual(response.status, expected, who)
+                # Plain node/body-skip behavior holds even for malformed JSON
+                # and bodies over the normal 256 KiB bound; operator/admin
+                # still parse their bodies. Reserved/bogus/missing auth checks
+                # happen before any body handling.
+                for who, expected in (
+                    ("node-b", 403),
+                    ("reserved", 403),
+                    ("revoked", 401),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare("POST", "/work/imports", who, raw=b"x" * 262145)
+                    self.assertEqual(response.status, expected, who)
+                for who in ("admin", "node-a"):
+                    response, _ = pair.compare("POST", "/work/imports", who, raw=b"x" * 262145)
+                    self.assertEqual(response.status, 400, who)
+                # Queries are ignored by imports (token is still refused by
+                # the front), and both normalized import tails keep native
+                # parity with Python's raw-path body bound.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/imports?ignored=1",
+                    "admin",
+                    self.batch([], adapter_id="github:query"),
+                )
+                self.assertEqual(response.status, 200)
+                for path in ("/work/imports/", "/work//imports"):
+                    response, _ = pair.compare(
+                        "POST",
+                        path,
+                        "admin",
+                        self.batch([], adapter_id="github:tail"),
+                    )
+                    self.assertEqual(response.status, 200, path)
+                    padded = json.dumps(self.batch([], adapter_id="github:tail-pad")).encode()
+                    padded += b" " * (262145 - len(padded))
+                    response, _ = pair.compare("POST", path, "admin", raw=padded)
+                    self.assertEqual(response.status, 413, path)
+
+                before = pair.snapshot()
+                valid_obs = self.observation()
+                invalid_bodies = [
+                    {},
+                    {"adapter_id": "github:team"},
+                    self.batch([], extra=1),
+                    self.batch([], adapter_id="bad"),
+                    self.batch([], adapter_id="github:"),
+                    self.batch([], adapter_id="brigade:team"),
+                    self.batch([], adapter_id="github:bad space"),
+                    self.batch([], adapter_id="github:" + "a" * 241),
+                    self.batch([], adapter_id="github:" + "a" * 249),
+                    self.batch([], adapter_id=0),
+                    self.batch([], adapter_id=True),
+                    self.batch([], adapter_id="/home/alice/adapter"),  # content-guard: allow home-path
+                    self.batch([], source_type="gitlab"),
+                    self.batch([], source_type=None),
+                    self.batch([], idempotency_key=""),
+                    self.batch([], idempotency_key="k" * 257),
+                    self.batch([], idempotency_key="/home/alice/key"),  # content-guard: allow home-path
+                    self.batch(None),
+                    self.batch("x"),
+                    self.batch([valid_obs] * 501),
+                    self.batch([1]),
+                    self.batch([{"external_key": "k"}]),
+                    self.batch([self.observation(extra=1)]),
+                    self.batch([self.observation(title=1)]),
+                    self.batch([self.observation(title="t" * 241)]),
+                    self.batch([self.observation(title="line\nbreak")]),
+                    self.batch([self.observation(description="")]),
+                    self.batch([self.observation(description="d" * 8001)]),
+                    self.batch([self.observation(description=1)]),
+                    self.batch([self.observation(description="token: " + "a" * 16)]),
+                    self.batch([self.observation(external_key="")]),
+                    self.batch([self.observation(external_key="k" * 257)]),
+                    self.batch([self.observation(external_key="/home/alice/x")]),  # content-guard: allow home-path
+                    self.batch([self.observation(link_type="url")]),
+                    self.batch([self.observation(link_type=1)]),
+                    self.batch(
+                        [
+                            self.observation(
+                                link_type="brigade",
+                                source_policy="label-removed",
+                            )
+                        ]
+                    ),
+                    self.batch([self.observation(source_policy="stale")]),
+                    self.batch([self.observation(source_policy=1)]),
+                    self.batch([self.observation(acceptance="x")]),
+                    self.batch([self.observation(acceptance=["x"] * 21)]),
+                    self.batch([self.observation(acceptance=[""])]),
+                    self.batch([self.observation(acceptance=[1])]),
+                    self.batch([self.observation(acceptance=["a\nb"])]),
+                    self.batch([self.observation(stale="no")]),
+                    self.batch([self.observation(stale=1)]),
+                    self.batch([self.observation(proposed_status="open")]),
+                    self.batch([self.observation(proposed_status=True)]),
+                    self.batch([self.observation(priority="")]),
+                    self.batch([self.observation(priority="p" * 65)]),
+                    self.batch([self.observation(priority="/home/alice/p")]),  # content-guard: allow home-path
+                    self.batch([self.observation(external_state="s" * 65)]),
+                    self.batch([self.observation(external_updated_at="")]),
+                    self.batch([self.observation(external_updated_at="t" * 65)]),
+                    self.batch([self.observation(url="http://example.com/x")]),
+                    self.batch([self.observation(url="https://")]),
+                    self.batch([self.observation(url="https://user@example.com/x")]),
+                    self.batch([self.observation(url="https://example.com:65536/x")]),
+                    self.batch([self.observation(url="https://example.com/" + "a" * 2048)]),
+                    self.batch([self.observation(url=1)]),
+                    self.batch([self.observation(display_ref="")]),
+                    self.batch([self.observation(display_ref="r" * 257)]),
+                    self.batch([self.observation(dependencies="x")]),
+                    self.batch(
+                        [self.observation(dependencies=[{"type": "blocks", "id": f"x{index}"} for index in range(51)])]
+                    ),
+                    self.batch([self.observation(dependencies=[1])]),
+                    self.batch([self.observation(dependencies=[{"type": "blocks"}])]),
+                    self.batch([self.observation(dependencies=[{"type": "t" * 129, "id": "x"}])]),
+                    self.batch([self.observation(dependencies=[{"type": "x", "id": ""}])]),
+                    self.batch([self.observation(evidence_refs="x")]),
+                    self.batch([self.observation(evidence_refs=["ref"] * 21)]),
+                    self.batch([self.observation(evidence_refs=["bad ref"])]),
+                    self.batch([self.observation(evidence_refs=[""])]),
+                    self.batch([self.observation(evidence_refs=[1])]),
+                ]
+                for body in invalid_bodies:
+                    pair.compare("POST", "/work/imports", "admin", body)
+                self.assertEqual(pair.snapshot(), before)
+
+                raw_cases = [
+                    b"{",
+                    b"[]",
+                    b"null",
+                    b'"x"',
+                    b"1",
+                    b"true",
+                    b"",
+                    b"[" * 33 + b"]" * 33,
+                    b'{"observations": [' + b"0," * 1000 + b"0]}",
+                    b'{"observations": [' + b"0," * 1001 + b"0]}",
+                ]
+                for raw in raw_cases:
+                    pair.compare("POST", "/work/imports", "admin", raw=raw)
+                for method, path, headers, raw_body, expected_status in (
+                    (
+                        "POST",
+                        "/work/imports",
+                        None,
+                        b"",
+                        400,
+                    ),
+                    (
+                        "POST",
+                        "/work/imports",
+                        ["Transfer-Encoding: chunked"],
+                        b"2\r\n{}\r\n0\r\n\r\n",
+                        400,
+                    ),
+                ):
+                    responses = [
+                        send_raw(
+                            hub,
+                            method,
+                            path,
+                            hub.admin_token,
+                            headers=headers,
+                            body=raw_body,
+                        )
+                        for hub in hubs
+                    ]
+                    for response in responses:
+                        self.assertEqual(response.status, expected_status)
+                    self.assertEqual(responses[0].body, responses[1].body)
+                    for header in ("content-type", "cache-control", "referrer-policy"):
+                        self.assertEqual(
+                            responses[0].headers.get(header),
+                            responses[1].headers.get(header),
+                        )
+
+                # Imports accept bodies between 256 KiB and 5 MiB, and the
+                # 5 MiB body bound is exact for the canonical path.
+                base = json.dumps(self.batch([], adapter_id="github:padding")).encode()
+                for size, expected in (
+                    (300000, 200),
+                    (5242880, 200),
+                    (5242881, 413),
+                ):
+                    raw = base + b" " * (size - len(base))
+                    response, _ = pair.compare("POST", "/work/imports", "admin", raw=raw)
+                    self.assertEqual(response.status, expected, size)
+                pair.compare(
+                    "POST",
+                    "/work/imports",
+                    "node-b",
+                    raw=base + b" " * (5242881 - len(base)),
+                )
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_import_lifecycle_revisions_refusals_and_receipts_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                # Operator-owned adapter: admin cannot claim it once node-a
+                # owns it, and node-b plain gets the operator refusal.
+                owner_batch = self.batch(
+                    [
+                        self.observation(
+                            external_key="owner/repo#10",
+                            title="Operator import",
+                            description="from operator",
+                            acceptance=["done", "café"],
+                            external_state="open",
+                            url="https://github.com/owner/repo/pull/10",
+                            display_ref="#10",
+                            proposed_status="completed",
+                            priority="high",
+                            dependencies=[
+                                {"type": "blocks", "id": "owner/repo#11"},
+                            ],
+                            evidence_refs=["ref-1", "ref-2"],
+                        ),
+                        self.observation(
+                            external_key="owner/repo#12",
+                            title="Refused missing revision",
+                            external_updated_at=None,
+                        ),
+                        self.observation(
+                            external_key="owner/repo#8",
+                            title="Operator-managed",
+                        ),
+                    ],
+                    adapter_id="github:node-a-team",
+                    idempotency_key="life-1",
+                )
+                # Remove the missing-revision key entirely rather than JSON null.
+                del owner_batch["observations"][1]["external_updated_at"]
+                response, first = pair.compare("POST", "/work/imports", "node-a", owner_batch)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(first["created"], 1)
+                self.assertEqual(first["refused"], 2)
+                self.assertEqual(
+                    [detail["reason"] for detail in first["refused_details"]],
+                    [
+                        "source-revision-missing",
+                        "operator-managed-identity",
+                    ],
+                )
+                # wl-02-imported's github link has no adapter owner, so its
+                # observation is refused as operator-managed. A missing-revision
+                # sibling is refused per identity and valid siblings still import.
+                snap_one = pair.snapshot()
+                # Replay same key and payload returns stored counts, clears
+                # refused_details, and marks receipt-eligible items.
+                response, replay = pair.compare("POST", "/work/imports", "node-a", owner_batch)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(replay["created"], 1)
+                self.assertEqual(replay["updated"], 0)
+                self.assertEqual(replay["unchanged"], 0)
+                self.assertEqual(replay["refused"], 2)
+                self.assertEqual(replay["refused_details"], [])
+                self.assertEqual(replay["items"], first["items"])
+                self.assertTrue(first["items"][0]["eligible"])
+                self.assertFalse(first["items"][1]["eligible"])
+                self.assertEqual(pair.snapshot(), snap_one)
+                # Same key with changed payload conflicts and writes nothing.
+                changed_payload = {
+                    **owner_batch,
+                    "observations": [
+                        {**owner_batch["observations"][0], "title": "Other title"},
+                    ],
+                }
+                response, parsed = pair.compare("POST", "/work/imports", "node-a", changed_payload)
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "import-conflict")
+                self.assertEqual(pair.snapshot(), snap_one)
+
+                # The cursor owner fences the adapter namespace.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/imports",
+                    "admin",
+                    self.batch(
+                        [self.observation(external_key="owner/repo#99")],
+                        adapter_id="github:node-a-team",
+                        idempotency_key="admin-cross",
+                    ),
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "adapter-owner-mismatch")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/imports",
+                    "node-a",
+                    self.batch(
+                        [self.observation(external_key="owner/repo#100")],
+                        adapter_id="github:node-a-team",
+                        idempotency_key="owner-cross",
+                    ),
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["created"], 1)
+
+                # Revision gating: unchanged observations touch synced_at only;
+                # newer revisions update links and titles; equal-revision stale
+                # tombstones move live links to stale; same-revision changed
+                # payloads are refused while preserving sibling imports.
+                unchanged_batch = self.batch(
+                    [
+                        self.observation(
+                            external_key="owner/repo#10",
+                            title="Operator import",
+                            description="from operator",
+                            acceptance=["done", "café"],
+                            external_state="open",
+                            url="https://github.com/owner/repo/pull/10",
+                            display_ref="#10",
+                            proposed_status="completed",
+                            priority="high",
+                            dependencies=[
+                                {"type": "blocks", "id": "owner/repo#11"},
+                            ],
+                            evidence_refs=["ref-1", "ref-2"],
+                        )
+                    ],
+                    adapter_id="github:node-a-team",
+                    idempotency_key="life-unchanged",
+                )
+                response, parsed = pair.compare("POST", "/work/imports", "node-a", unchanged_batch)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["unchanged"], 1)
+                self.assertEqual(parsed["created"], 0)
+                self.assertEqual(parsed["updated"], 0)
+
+                update_batch = self.batch(
+                    [
+                        self.observation(
+                            external_key="owner/repo#10",
+                            title="Updated title",
+                            description="new description",
+                            acceptance=["done"],
+                            external_state="closed",
+                            url="https://github.com/owner/repo/pull/10",
+                            display_ref="#10-new",
+                            external_updated_at="2026-01-01T00:00:01+00:00",
+                            priority="low",
+                        ),
+                        self.observation(
+                            external_key="owner/repo#10",
+                            title="Equal revision changed",
+                            description="not applied",
+                            external_updated_at="2026-01-01T00:00:01+00:00",
+                        ),
+                        self.observation(
+                            external_key="owner/repo#10",
+                            title="Older revision",
+                            external_updated_at="2025-12-31T23:59:59+00:00",
+                        ),
+                    ],
+                    adapter_id="github:node-a-team",
+                    idempotency_key="life-update",
+                )
+                response, parsed = pair.compare("POST", "/work/imports", "node-a", update_batch)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["updated"], 1)
+                self.assertEqual(parsed["refused"], 2)
+                self.assertEqual(
+                    [detail["reason"] for detail in parsed["refused_details"]],
+                    [
+                        "source-revision-not-advanced",
+                        "source-revision-stale",
+                    ],
+                )
+                snap_update = pair.snapshot()
+                # Stale tombstone at the same revision succeeds when it is the
+                # only one-way change and preserves external_state.
+                stale_batch = self.batch(
+                    [
+                        self.observation(
+                            external_key="owner/repo#10",
+                            title="Updated title",
+                            description="new description",
+                            acceptance=["done"],
+                            external_state=None,
+                            url="https://github.com/owner/repo/pull/10",
+                            display_ref="#10-new",
+                            external_updated_at="2026-01-01T00:00:01+00:00",
+                            priority="low",
+                            stale=True,
+                        )
+                    ],
+                    adapter_id="github:node-a-team",
+                    idempotency_key="life-stale",
+                )
+                response, parsed = pair.compare("POST", "/work/imports", "node-a", stale_batch)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["updated"], 1)
+                self.assertNotEqual(pair.snapshot(), snap_update)
+
+                # Refusal details cap at 20 while the refused count is exact.
+                many_refused = self.batch(
+                    [
+                        self.observation(
+                            external_key=f"owner/repo#9{index:02d}",
+                            title=f"Missing {index}",
+                        )
+                        for index in range(25)
+                    ],
+                    adapter_id="github:node-a-team",
+                    idempotency_key="many-refused",
+                )
+                for observation in many_refused["observations"]:
+                    observation.pop("external_updated_at")
+                response, parsed = pair.compare("POST", "/work/imports", "node-a", many_refused)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["refused"], 25)
+                self.assertEqual(len(parsed["refused_details"]), 20)
+                self.assertEqual(parsed["created"], 0)
+
+                # Identity conflict with another adapter refuses only that
+                # identity; sibling imports continue.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/imports",
+                    "admin",
+                    self.batch(
+                        [self.observation(external_key="owner/repo#200", title="Original")],
+                        adapter_id="github:other",
+                        idempotency_key="other-1",
+                    ),
+                )
+                self.assertEqual(response.status, 200)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/imports",
+                    "node-a",
+                    self.batch(
+                        [
+                            self.observation(
+                                external_key="owner/repo#200",
+                                title="Cross adapter",
+                                external_updated_at="2026-01-01T00:00:02+00:00",
+                            ),
+                            self.observation(
+                                external_key="owner/repo#201",
+                                title="Fresh sibling",
+                            ),
+                        ],
+                        adapter_id="github:node-a-team",
+                        idempotency_key="cross-identity",
+                    ),
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["created"], 1)
+                self.assertEqual(parsed["refused"], 1)
+                self.assertEqual(
+                    parsed["refused_details"][0]["reason"],
+                    "adapter-identity-conflict",
+                )
+                # A link whose owner node differs from the cursor owner is
+                # refused per identity while sibling observations still import.
+                for hub in hubs:
+                    conn = sqlite3.connect(Path(hub.state_dir) / "hub.db")
+                    try:
+                        conn.execute(
+                            "UPDATE work_links SET owner_node='node-b' "
+                            "WHERE link_type='github' AND external_key='owner/repo#201'"
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/imports",
+                    "node-a",
+                    self.batch(
+                        [
+                            self.observation(
+                                external_key="owner/repo#201",
+                                title="Wrong owner node",
+                                external_updated_at="2026-01-01T00:00:03+00:00",
+                            ),
+                            self.observation(
+                                external_key="owner/repo#202",
+                                title="Sibling after owner mismatch",
+                            ),
+                        ],
+                        adapter_id="github:node-a-team",
+                        idempotency_key="owner-node-mismatch",
+                    ),
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["created"], 1)
+                self.assertEqual(parsed["refused"], 1)
+                self.assertEqual(parsed["refused_details"][0]["reason"], "owner-node-mismatch")
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_import_brigade_receipts_and_corrupt_stored_links_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                brigade_batch = self.batch(
+                    [
+                        self.observation(
+                            link_type="brigade",
+                            external_key="brigade-1",
+                            title="Brigade import",
+                        )
+                    ],
+                    adapter_id="brigade:team",
+                    source_type="brigade",
+                    idempotency_key="brigade-key",
+                )
+                response, parsed = pair.compare("POST", "/work/imports", "admin", brigade_batch)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["created"], 1)
+                # Legacy raw-hash receipt rows decode as ineligible, while
+                # malformed receipts fall back to the raw fingerprint string.
+                stored_receipt = None
+                for hub in hubs:
+                    conn = sqlite3.connect(Path(hub.state_dir) / "hub.db")
+                    try:
+                        stored = conn.execute(
+                            "SELECT fingerprint FROM work_import_keys WHERE adapter_id='brigade:team' "
+                            "AND idempotency_key='brigade-key'"
+                        ).fetchone()[0]
+                        stored_receipt = json.loads(stored)
+                        conn.execute(
+                            "UPDATE work_import_keys SET fingerprint=? WHERE adapter_id='brigade:team' "
+                            "AND idempotency_key='brigade-key'",
+                            (stored_receipt["fingerprint"],),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                response, replay = pair.compare("POST", "/work/imports", "admin", brigade_batch)
+                self.assertEqual(response.status, 200)
+                self.assertFalse(replay["items"][0]["eligible"])
+                # Corrupt stored source acceptance JSON maps to Python's
+                # field-bound ValueError path rather than a 500.
+                for hub in hubs:
+                    conn = sqlite3.connect(Path(hub.state_dir) / "hub.db")
+                    try:
+                        conn.execute(
+                            "UPDATE work_links SET source_acceptance_json='[' "
+                            "WHERE link_type='brigade' AND external_key='brigade-1'"
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/imports",
+                    "admin",
+                    self.batch(
+                        [
+                            self.observation(
+                                link_type="brigade",
+                                external_key="brigade-1",
+                                title="Brigade import",
+                            )
+                        ],
+                        adapter_id="brigade:team",
+                        source_type="brigade",
+                        idempotency_key="brigade-corrupt",
+                    ),
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["code"], "field-bound")
+                self.assertEqual(parsed["error"], "request field is out of bounds")
             finally:
                 self.stop(hubs)
 
