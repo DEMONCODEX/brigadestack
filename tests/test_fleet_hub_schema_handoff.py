@@ -198,9 +198,7 @@ def test_managed_handoff_migrates_legacy_database_via_init_db_fallback(
 def test_managed_handoff_accepts_rust_created_lazy_optional_families(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    lockstep = runpy.run_path(
-        str(Path(__file__).resolve().parents[1] / "engines/hub/schema/lockstep.py")
-    )
+    lockstep = runpy.run_path(str(Path(__file__).resolve().parents[1] / "engines/hub/schema/lockstep.py"))
     recorded = json.loads(lockstep["LAZY_CONTRACT"].read_text(encoding="utf-8"))
     path = _canonical(tmp_path / "hub.db")
     with closing(sqlite3.connect(path)) as conn:
@@ -225,12 +223,7 @@ def test_managed_handoff_accepts_rust_created_lazy_optional_families(
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("PRAGMA schema_version").fetchone()[0] == before_schema_version
         assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
-        names = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type IN ('table', 'trigger')"
-            )
-        }
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type IN ('table', 'trigger')")}
         assert {
             "work_edges",
             "fleet_mcp_reports",
