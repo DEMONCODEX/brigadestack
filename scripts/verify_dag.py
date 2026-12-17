@@ -576,13 +576,13 @@ def run_dag(
     prev_term: Any = None
 
     def _on_signal(signum: int, _frame: Any) -> None:
+        # Never acquire state_lock/state_cv here: the signal may interrupt the
+        # main thread while it already holds state_lock, which would deadlock.
+        # Setting cancel_event is safe; the scheduler loop and worker threads
+        # wake within <= 50ms and stop all active process groups.
         if not cancelled_signum:
             cancelled_signum.append(signum)
         cancel_event.set()
-        with state_cv:
-            for proc in list(active_procs):
-                stop_process_group(proc)
-            state_cv.notify_all()
 
     if hook_signals:
         prev_int = signal.getsignal(signal.SIGINT)
