@@ -852,6 +852,8 @@ jobs:
           python -m pip install -e ".[dev,connector]"
       - name: Pytest shard
         if: matrix.python != '3.12'
+        env:
+          BRIGADE_CI_SHARD_PLAN: ${{ hashFiles('scripts/ci_shard_plan.json') != '' && 'scripts/ci_shard_plan.json' || '' }}
         run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
       - name: Pytest shard with coverage
         if: matrix.python == '3.12'
@@ -861,6 +863,7 @@ jobs:
           # Shadow test selection records per-test results on pull requests only.
           # An argument, not PYTEST_ADDOPTS, so tests that spawn pytest cannot overwrite it.
           SHADOW_JUNIT: ${{ github.event_name == 'pull_request' && format('--junitxml=shadow-junit-{0}.xml -o junit_family=xunit1', matrix.shard) || '' }}
+          BRIGADE_CI_SHARD_PLAN: ${{ hashFiles('scripts/ci_shard_plan.json') != '' && 'scripts/ci_shard_plan.json' || '' }}
         run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal $SHADOW_JUNIT --cov="$PWD/src/brigade" --cov-report=
       - name: Assert connector MCP tests run without skips
         if: matrix.python == '3.12' && matrix.shard == 0

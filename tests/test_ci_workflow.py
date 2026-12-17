@@ -753,6 +753,13 @@ def test_ci_workflow_runs_six_shards_on_every_supported_python():
     assert '--shard-index "${{ matrix.shard }}" --shard-count 6' in shards
     # Each 4-vCPU shard runs its selection across four xdist workers.
     assert shards.count("--shard-count 6 -- -q -n 4 --dist=worksteal") == 2
+    # Both Python shard steps consume the optional duration-weighted plan when present.
+    assert (
+        shards.count(
+            "BRIGADE_CI_SHARD_PLAN: ${{ hashFiles('scripts/ci_shard_plan.json') != '' && 'scripts/ci_shard_plan.json' || '' }}"
+        )
+        == 2
+    )
 
 
 def test_ci_workflow_combines_python312_coverage_and_preserves_required_checks():
