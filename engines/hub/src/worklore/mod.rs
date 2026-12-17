@@ -13,10 +13,13 @@ use std::path::{Path, PathBuf};
 
 mod campaigns;
 mod graph;
+mod liveness;
 mod ownership;
+mod prepared_handoff;
 mod query;
 mod stamp;
 mod store;
+mod verification;
 pub mod write;
 
 pub use query::{Cursor, Query};
@@ -228,7 +231,7 @@ pub fn py_text(value: &PyValue) -> Option<&str> {
 /// Parse stored JSON text the way `json.loads` does, deduplicating object keys
 /// in place and preserving insertion order.
 pub fn parse_stored(raw: &str) -> WResult<PyValue> {
-    let mut value: PyValue = serde_json::from_str(raw)
+    let mut value = crate::policy_write::parse_stored_json(raw)
         .map_err(|_| WErr::field_bound("request field is out of bounds"))?;
     dedup_pyvalue(&mut value);
     Ok(value)
@@ -487,7 +490,18 @@ pub fn handle_get(
     node_id: Option<&str>,
     clock: Option<&str>,
 ) -> Outcome {
-    match dispatch(c, path, query, node_id, clock) {
+    handle_get_with_holder(c, path, query, node_id, clock, None)
+}
+
+pub fn handle_get_with_holder(
+    c: &Connection,
+    path: &str,
+    query: Option<&str>,
+    node_id: Option<&str>,
+    clock: Option<&str>,
+    holder: Option<&str>,
+) -> Outcome {
+    match dispatch(c, path, query, node_id, clock, holder) {
         Ok(outcome) => outcome,
         Err(error) => error.outcome(),
     }
@@ -499,6 +513,7 @@ fn dispatch(
     query: Option<&str>,
     node_id: Option<&str>,
     clock: Option<&str>,
+    holder: Option<&str>,
 ) -> WResult<Outcome> {
     let is_admin = node_id.is_none();
     if !is_admin && node_id.is_some_and(str::is_empty) {
@@ -571,9 +586,42 @@ fn dispatch(
             } else if tail == ["events"] {
                 q.validate(&["limit", "cursor"])?;
                 Ok(Outcome::Json(200, store::list_events_page(c, work_id, &q)?))
+            } else if tail == ["merge-completion"] {
+                q.validate(&[])?;
+                Ok(Outcome::Json(
+                    200,
+                    verification::merge_completion_read(c, work_id, clock)?,
+                ))
+            } else if tail == ["required-checks"] {
+                q.validate(&[])?;
+                Ok(Outcome::Json(
+                    200,
+                    verification::required_checks_read(c, work_id, clock)?,
+                ))
+            } else if tail == ["prepared-handoff"] {
+                q.validate(&[])?;
+                Ok(Outcome::Json(
+                    200,
+                    py_object(vec![(
+                        "prepared_handoff",
+                        prepared_handoff::prepared_handoff(c, work_id, clock)?,
+                    )]),
+                ))
+            } else if tail == ["ownership"] {
+                if !q.is_empty() {
+                    return Err(WErr::new("unknown-field", "unknown ownership query field"));
+                }
+                let is_admin = node_id.is_none();
+                let actor_id = node_id.unwrap_or("admin");
+                Ok(Outcome::Json(
+                    200,
+                    py_object(vec![(
+                        "ownership",
+                        ownership::get_ownership(c, work_id, actor_id, is_admin, holder, clock)?,
+                    )]),
+                ))
             } else {
-                // Unported item subroutes (merge-completion, required-checks,
-                // prepared-handoff, ownership, and unknown tails) stay on Python.
+                // Unknown item subroutes stay on Python.
                 Ok(Outcome::Proxy)
             }
         }
@@ -721,12 +769,20 @@ mod tests {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         let outcome = handle_get(
             &connection,
-            "/work/items/wl-1/prepared-handoff",
+            "/work/items/wl-1/unknown-tail",
             None,
             None,
             None,
         );
         assert!(matches!(outcome, Outcome::Proxy));
+        let outcome = handle_get(
+            &connection,
+            "/work/items/wl-1/prepared-handoff",
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(outcome, Outcome::Json(500, _)));
         let outcome = handle_get(&connection, "/work/unknown", None, None, None);
         assert!(matches!(outcome, Outcome::Proxy));
         let outcome = handle_get(&connection, "/work/items", None, Some(""), None);

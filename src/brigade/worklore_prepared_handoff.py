@@ -126,8 +126,19 @@ def validate_prepared_handoff(raw: object, work_id: str) -> dict[str, Any]:
             {key: checkpoint[key] for key in _CHECKPOINT_FIELDS}
             | {"action": "checkpoint", "generation": current["generation"]}
         )
+        # Emit checkpoint fields in a stable declaration order so the wire bytes
+        # do not depend on Python's randomized set iteration.
         view["checkpoint"] = {
-            **{key: parsed[key] for key in _CHECKPOINT_FIELDS},
+            **{
+                key: parsed[key]
+                for key in (
+                    "repo_identity",
+                    "write_scope",
+                    "source_revision",
+                    "next_action",
+                    "evidence_refs",
+                )
+            },
             **_CHECKPOINT_LABELS,
             "conflict_check": _choice(checkpoint["conflict_check"], {"not-performed", "path-admission"}),
         }

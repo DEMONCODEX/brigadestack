@@ -115,7 +115,7 @@ fn integer_field(value: &PyValue, minimum: i64, maximum: i64) -> WResult<i64> {
     Ok(parsed)
 }
 
-fn safe_text_value(
+pub(super) fn safe_text_value(
     value: &PyValue,
     field: &str,
     max_len: usize,
@@ -141,7 +141,7 @@ fn safe_text_value(
 
 /// `worklore_ownership._text`: `safe_text` followed by the absolute-path,
 /// single-line and blank checks in that order.
-fn ownership_text(value: &PyValue, field: &str, max_len: usize) -> WResult<String> {
+pub(super) fn ownership_text(value: &PyValue, field: &str, max_len: usize) -> WResult<String> {
     let text = safe_text_value(value, field, max_len, 1)?;
     if contains_absolute_path(&text) {
         return Err(WErr::new(
@@ -158,7 +158,7 @@ fn ownership_text(value: &PyValue, field: &str, max_len: usize) -> WResult<Strin
     Ok(text)
 }
 
-fn ownership_node(value: &PyValue) -> WResult<String> {
+pub(super) fn ownership_node(value: &PyValue) -> WResult<String> {
     let text = ownership_text(value, "node", 128)?;
     let bytes = text.as_bytes();
     if text == "admin"
@@ -175,7 +175,7 @@ fn ownership_node(value: &PyValue) -> WResult<String> {
     Ok(text)
 }
 
-fn ownership_reference(value: &PyValue) -> WResult<String> {
+pub(super) fn ownership_reference(value: &PyValue) -> WResult<String> {
     let text = ownership_text(value, "reference", 128)?;
     let valid = !text.is_empty()
         && text.len() <= 128

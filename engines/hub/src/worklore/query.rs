@@ -40,6 +40,9 @@ impl Query {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     /// `_validate_query`: the first unknown key in insertion order refuses.
     pub fn validate(&self, allowed: &[&str]) -> WResult<()> {
         for (key, _) in &self.0 {
@@ -457,26 +460,30 @@ fn contains_private_path(value: &str) -> bool {
         }
     }
     let bytes = value.as_bytes();
-    for (index, _) in value.match_indices(['/', '\\']) {
-        let base_start =
-            if index >= 2 && bytes[index - 1] == b':' && bytes[index - 2].is_ascii_alphabetic() {
-                index - 2
-            } else {
-                index
-            };
-        if base_start > 0 {
+    let lookbehind_allows = |base_start: usize| {
+        base_start == 0 || {
             let before = bytes[base_start - 1];
-            if before.is_ascii_alphanumeric() || before == b'_' || before == b'-' {
-                continue;
-            }
+            !(before.is_ascii_alphanumeric() || before == b'_' || before == b'-')
         }
-        let rest = &bytes[index + 1..];
-        for keyword in [b"home".as_slice(), b"users", b"root"] {
-            if rest.len() >= keyword.len() && rest[..keyword.len()].eq_ignore_ascii_case(keyword) {
-                let after = rest.get(keyword.len()).copied();
-                if after.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')) {
-                    return true;
-                }
+    };
+    for (index, _) in value.match_indices(['/', '\\']) {
+        // The regex `(?:[A-Za-z]:)?[\\/]...`: the optional drive prefix only
+        // participates when its own lookbehind passes. If it does not (as in
+        // `ab:/home/alice`), the slash is still tried without the prefix. // <!-- content-guard: allow home-path -->
+        let has_drive =
+            index >= 2 && bytes[index - 1] == b':' && bytes[index - 2].is_ascii_alphabetic();
+        let allowed = (has_drive && lookbehind_allows(index - 2)) || lookbehind_allows(index);
+        if !allowed {
+            continue;
+        }
+        let rest = &value[index + 1..];
+        for keyword in ["home", "users", "root"] {
+            let Some(consumed) = py_ci_prefix_len(rest, keyword) else {
+                continue;
+            };
+            let after = rest[consumed..].chars().next();
+            if after.is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')) {
+                return true;
             }
         }
     }
@@ -896,6 +903,33 @@ fn assignment_tail(tail: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_path_matches_python_optional_drive_prefix() {
+        for value in [
+            "ab:/home/alice",  // <!-- content-guard: allow home-path -->
+            "/home/alice",     // <!-- content-guard: allow home-path -->
+            "a:/home/alice",   // <!-- content-guard: allow home-path -->
+            "ab:/home",        // <!-- content-guard: allow home-path -->
+            "a:/users/x",      // <!-- content-guard: allow home-path -->
+            "ab:/root/x",      // <!-- content-guard: allow home-path -->
+            "C:\\Users\\x",    // <!-- content-guard: allow windows-home-path -->
+            "ab:\\home\\x",    // <!-- content-guard: allow home-path -->
+            "/u\u{017f}ers/x", // <!-- content-guard: allow home-path -->
+        ] {
+            assert!(contains_private_path(value), "{value:?}");
+        }
+        for value in [
+            "/workspace/home",
+            "/homelab",
+            "/home-x",
+            "ab:/home-x",
+            "a_/home",
+            "http://example.com/home",
+        ] {
+            assert!(!contains_private_path(value), "{value:?}");
+        }
+    }
 
     fn burn_cursor() -> String {
         encode_cursor(

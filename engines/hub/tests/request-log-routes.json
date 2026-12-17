@@ -94,8 +94,11 @@
       "/work/items/fixture/execution",
       "/work/items/fixture/links",
       "/work/items/fixture/links/fixture",
+      "/work/items/fixture/merge-completion",
       "/work/items/fixture/ownership",
       "/work/items/fixture/prepared-handoff",
+      "/work/items/fixture/required-checks",
+      "/work/items/fixture/required-checks/compare",
       "/work/items/fixture/transitions",
       "/work/queue/burn",
       "/work/queue/ready"

@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -22,7 +23,7 @@ sys.path.insert(0, str(ROOT / "registry/skills/verify-brigade"))
 sys.path.insert(0, str(ROOT / "src"))
 import hub_contract as hc  # noqa: E402
 
-from brigade import fleet_hub, worklore_campaigns, worklore_edges  # noqa: E402
+from brigade import fleet_hub, worklore_campaigns, worklore_edges, worklore_required_checks  # noqa: E402
 
 BINARY = Path(os.environ.get("BRIGADE_HUB_BINARY", ROOT / "engines/hub/target/debug/brigade-hub"))
 START = 1767225600  # 2026-01-01T00:00:00+00:00
@@ -1585,6 +1586,841 @@ def seed_phase2(path: Path):
         conn.close()
 
 
+
+PHASE3_NONCE = base64.urlsafe_b64encode(b"c" * 32).decode().rstrip("=")
+PHASE3_HOLDER_HASH = hashlib.sha256(
+    base64.urlsafe_b64decode(PHASE3_NONCE + "=")
+).hexdigest()
+
+
+def seed_phase3(path: Path):
+    """Phase-3 verification fixture: liveness facts, ownership checkpoints and
+    reports, prepared handoff context, PR links/graphs and required-check
+    observation events."""
+    tokens = seed_phase2(path)
+    conn = sqlite3.connect(path)
+    try:
+        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+
+        def next_seq():
+            nonlocal seq
+            value = seq
+            seq += 1
+            return value
+
+        def ownership_event(work_id, event_id, event_type, snapshot):
+            insert_event(
+                conn,
+                work_id,
+                event_id,
+                event_type,
+                next_seq(),
+                occurred_at=iso(0),
+                detail={"action": "accept", "authority": {}, "ownership": snapshot},
+            )
+
+        def owned_snapshot(work_id, **overrides):
+            snapshot = ownership_snapshot(
+                state="owned",
+                generation=1,
+                revision=2,
+                owner_node="node-a",
+                holder_hash=PHASE3_HOLDER_HASH,
+                last_seq=seq,
+                updated_at=iso(-600),
+            )
+            snapshot.update(overrides)
+            return snapshot
+
+        def add_session(
+            node,
+            session_id,
+            repo,
+            *,
+            state="active",
+            heartbeat=None,
+            ended_at=None,
+            expires_at=START + 900,
+            cloud=None,
+        ):
+            heartbeat = iso(0) if heartbeat is None else heartbeat
+            conn.execute(
+                "INSERT INTO interactive_sessions (node_id, harness, session_id, repo_identity, "
+                "identity_scope, repo_label, checkout_path, branch, dirty_paths_json, "
+                "dirty_truncated, state, started_at, heartbeat_at, ended_at, ttl_seconds, "
+                "expires_at, cloud_context_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    node,
+                    "claude",
+                    session_id,
+                    repo,
+                    "node",
+                    repo.rsplit("/", 1)[-1],
+                    "/tmp/work",
+                    None,
+                    "[]",
+                    0,
+                    state,
+                    heartbeat,
+                    heartbeat,
+                    ended_at,
+                    900,
+                    expires_at,
+                    json.dumps(cloud) if cloud is not None else None,
+                ),
+            )
+
+        def add_claim(node, target, *, renewed=None, acquired=None, expires_at=START + 900):
+            renewed = iso(-5) if renewed is None else renewed
+            acquired = iso(-5) if acquired is None else acquired
+            conn.execute(
+                "INSERT INTO claim_fences (target, generation) VALUES (?, 1)", (target,)
+            )
+            conn.execute(
+                "INSERT INTO claims (target, owner_node, holder_token, acquired_at, renewed_at, "
+                "ttl_seconds, expires_at) VALUES (?,?,?,?,?,?,?)",
+                (target, node, "fixture-holder-token", acquired, renewed, 900, expires_at),
+            )
+
+        def add_run(node, run, state="run.completed", ts=None):
+            ts = iso(-5) if ts is None else ts
+            conn.execute(
+                "INSERT INTO events (node_id, run_id, sequence, digest, state, ts, received_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (node, run, 1, f"digest-{node}-{run}", state, ts, ts),
+            )
+
+        # Effective acceptance source link for prepared handoff tests.
+        insert_item(
+            conn,
+            "wl-50-live",
+            title="Prepared live owner",
+            description="checkpointed work",
+            status="ready",
+            acceptance_json='["own done"]',
+            ready_at=iso(0),
+            version=4,
+            created_at=iso(50),
+            updated_at=iso(50),
+        )
+        insert_link(
+            conn,
+            "ln-50-source",
+            "wl-50-live",
+            "brigade",
+            external_key="brigade-50",
+            display_ref="brigade 50",
+            source_policy="eligible",
+            source_acceptance=["source criterion"],
+            synced_at=iso(0),
+            stale_at=None,
+        )
+        # Shape produced by fleet_dot.validate_ownership_report for the report
+        # envelope, with the stored reporter attribution appended.
+        stored_report = {
+            "version": 1,
+            "provider": "dot",
+            "agent_label": "worker-a",
+            "sequence": 91,
+            "source": "explicit-metadata",
+            "source_scope": "explicit-session",
+            "coverage": "explicitly-reported-sessions",
+            "observed_at": iso(0),
+            "session_id": "session-a",
+            "repo_identity": "github.com/example/project",
+            "progress": "Checking fixture café 🎉",
+            "evidence_refs": ["receipt-a", "https://example.com/check/1"],
+            "evidence_verification": "reported-unverified",
+            "provider_lifecycle": "unobserved",
+            "reporter_node": "node-a",
+        }
+        live_snapshot = owned_snapshot(
+            "wl-50-live",
+            revision=3,
+            repo_identity="example/project",
+            write_scope=["src"],
+            source_revision="a" * 40,
+            next_action={"kind": "verify", "resume_condition": ""},
+            evidence_refs=[],
+            conflict_check="path-admission",
+            last_report=stored_report,
+        )
+        live_snapshot["last_seq"] = seq
+        ownership_event("wl-50-live", "own-live-50", "ownership-accepted", live_snapshot)
+        add_session("node-a", "sess-live", "Example/Project", heartbeat=iso(0))
+        add_claim("node-a", "example/project@worktree", renewed=iso(-5), acquired=iso(-5))
+        for run, stamp in (("run-50", iso(-10)), ("run-51", iso(-10))):
+            insert_event(
+                conn,
+                "wl-50-live",
+                f"exec-{run}",
+                "execution-linked",
+                next_seq(),
+                occurred_at=stamp,
+                detail={"external_key": f"node-a/{run}"},
+                node_id="node-a",
+                run_id=run,
+            )
+        insert_event(
+            conn,
+            "wl-50-live",
+            "exec-run-50-repeat",
+            "execution-linked",
+            next_seq(),
+            occurred_at=iso(-10),
+            detail={"external_key": "node-a/run-50"},
+            node_id="node-a",
+            run_id="run-50",
+        )
+        add_run("node-a", "run-50", state="run.failed", ts=iso(-10))
+
+        # Idle owner: counted ended session after ownership update.
+        insert_item(
+            conn,
+            "wl-51-idle",
+            title="Idle owner",
+            status="ready",
+            acceptance_json='["x"]',
+            created_at=iso(51),
+            updated_at=iso(51),
+        )
+        idle_snapshot = owned_snapshot(
+            "wl-51-idle",
+            repo_identity="example/idle",
+            updated_at=iso(-600),
+        )
+        idle_snapshot["last_seq"] = seq
+        ownership_event("wl-51-idle", "own-idle-51", "ownership-accepted", idle_snapshot)
+        add_session(
+            "node-a",
+            "sess-idle",
+            "example/idle",
+            state="ended",
+            heartbeat=iso(-10),
+            ended_at=iso(0),
+        )
+
+        # Terminal execution: linked run after generation start ended.
+        insert_item(
+            conn,
+            "wl-52-terminal",
+            title="Terminal execution",
+            status="ready",
+            acceptance_json='["x"]',
+            created_at=iso(52),
+            updated_at=iso(52),
+        )
+        terminal_snapshot = owned_snapshot(
+            "wl-52-terminal",
+            owner_node="node-b",
+            repo_identity="example/terminal",
+        )
+        terminal_snapshot["last_seq"] = seq
+        ownership_event("wl-52-terminal", "own-term-52", "ownership-accepted", terminal_snapshot)
+        insert_event(
+            conn,
+            "wl-52-terminal",
+            "exec-term-52",
+            "execution-linked",
+            next_seq(),
+            occurred_at=iso(-5),
+            detail={"external_key": "node-b/run-term"},
+            node_id="node-b",
+            run_id="run-term",
+        )
+        add_run("node-b", "run-term", state="run.completed", ts=iso(-5))
+
+        # Lapsed campaign lease: expires wins even over a live session.
+        insert_item(
+            conn,
+            "wl-53-lease",
+            title="Lapsed lease",
+            status="ready",
+            acceptance_json='["x"]',
+            created_at=iso(53),
+            updated_at=iso(53),
+        )
+        lease_snapshot = owned_snapshot(
+            "wl-53-lease",
+            repo_identity="example/lease",
+            expires_at="2025-12-31T23:00:00+00:00",
+        )
+        lease_snapshot["last_seq"] = seq
+        ownership_event("wl-53-lease", "own-lease-53", "ownership-accepted", lease_snapshot)
+        add_session("node-a", "sess-lease", "example/lease", heartbeat=iso(-10))
+
+        # No repository identity: no session/claim/run facts are scoped.
+        insert_item(
+            conn,
+            "wl-54-unknown",
+            title="Unknown liveness",
+            status="ready",
+            acceptance_json='["x"]',
+            created_at=iso(54),
+            updated_at=iso(54),
+        )
+        unknown_snapshot = owned_snapshot("wl-54-unknown")
+        unknown_snapshot["last_seq"] = seq
+        ownership_event("wl-54-unknown", "own-unknown-54", "ownership-accepted", unknown_snapshot)
+
+        # Finished v2 cloud report is not a live session; heartbeat still freshness.
+        insert_item(
+            conn,
+            "wl-59-cloud",
+            title="Finished cloud session",
+            status="ready",
+            acceptance_json='["x"]',
+            created_at=iso(59),
+            updated_at=iso(59),
+        )
+        cloud_snapshot = owned_snapshot("wl-59-cloud", repo_identity="example/cloud")
+        cloud_snapshot["last_seq"] = seq
+        ownership_event("wl-59-cloud", "own-cloud-59", "ownership-accepted", cloud_snapshot)
+        add_session(
+            "node-a",
+            "sess-cloud",
+            "example/cloud",
+            heartbeat=iso(-10),
+            cloud={"version": 2, "reported_state": "completed"},
+        )
+
+        # External ownership history refuses the whole item family.
+        insert_item(
+            conn,
+            "wl-56-external",
+            title="External history",
+            created_at=iso(56),
+            updated_at=iso(56),
+        )
+        insert_event(
+            conn,
+            "wl-56-external",
+            "ext-56",
+            "external-ownership-admitted",
+            next_seq(),
+            occurred_at=iso(0),
+            detail={"external_ownership_version": 1},
+        )
+
+        # Terminal item with an owner reads unknown liveness.
+        insert_item(
+            conn,
+            "wl-57-done",
+            title="Terminal owned item",
+            status="completed",
+            acceptance_json='["x"]',
+            created_at=iso(57),
+            updated_at=iso(57),
+        )
+        done_snapshot = owned_snapshot("wl-57-done", repo_identity="example/project")
+        done_snapshot["last_seq"] = seq
+        ownership_event("wl-57-done", "own-done-57", "ownership-accepted", done_snapshot)
+
+        # Prepared-handoff invalid stored states.
+        insert_item(
+            conn,
+            "wl-60-bad-title",
+            title="x" * 241,
+            created_at=iso(60),
+            updated_at=iso(60),
+        )
+        insert_item(
+            conn,
+            "wl-61-bad-snapshot",
+            title="Bad snapshot",
+            created_at=iso(61),
+            updated_at=iso(61),
+        )
+        ownership_event(
+            "wl-61-bad-snapshot", "own-bad-61", "ownership-accepted", {"state": "owned"}
+        )
+        insert_item(
+            conn,
+            "wl-62-bad-report",
+            title="Bad report",
+            created_at=iso(62),
+            updated_at=iso(62),
+        )
+        bad_report_snapshot = owned_snapshot("wl-62-bad-report", last_report={"provider": "invalid"})
+        bad_report_snapshot["last_seq"] = seq
+        ownership_event(
+            "wl-62-bad-report", "own-bad-report-62", "ownership-accepted", bad_report_snapshot
+        )
+        insert_item(
+            conn,
+            "wl-63-bad-checkpoint",
+            title="Bad checkpoint",
+            created_at=iso(63),
+            updated_at=iso(63),
+        )
+        bad_checkpoint_snapshot = owned_snapshot(
+            "wl-63-bad-checkpoint",
+            repo_identity="example/project",
+            write_scope=["src", "src"],
+            source_revision="a" * 40,
+            next_action={"kind": "verify", "resume_condition": ""},
+            evidence_refs=[],
+            conflict_check="path-admission",
+        )
+        bad_checkpoint_snapshot["last_seq"] = seq
+        ownership_event(
+            "wl-63-bad-checkpoint", "own-bad-checkpoint-63", "ownership-accepted", bad_checkpoint_snapshot
+        )
+        insert_item(
+            conn,
+            "wl-64-bad-time",
+            title="Bad timestamp",
+            created_at=iso(64),
+            updated_at=iso(64),
+        )
+        bad_time_snapshot = owned_snapshot("wl-64-bad-time", updated_at="not-a-timestamp")
+        bad_time_snapshot["last_seq"] = seq
+        ownership_event("wl-64-bad-time", "own-bad-time-64", "ownership-accepted", bad_time_snapshot)
+        insert_item(
+            conn,
+            "wl-65-bad-runref",
+            title="Bad run ref",
+            created_at=iso(65),
+            updated_at=iso(65),
+        )
+        insert_event(
+            conn,
+            "wl-65-bad-runref",
+            "exec-bad-65",
+            "execution-linked",
+            next_seq(),
+            occurred_at=iso(0),
+            detail={},
+            node_id="admin",
+            run_id="run-bad",
+        )
+
+        # Prepared-handoff fleet_dot / private-path parity edges.
+        def handoff_edge_item(work_id, *, title=None, progress="edge", evidence_refs=()):
+            insert_item(
+                conn,
+                work_id,
+                title=title or work_id,
+                status="ready",
+                acceptance_json='["x"]',
+                created_at=iso(67),
+                updated_at=iso(67),
+            )
+            report = {
+                **stored_report,
+                "progress": progress,
+                "evidence_refs": list(evidence_refs),
+            }
+            snapshot = owned_snapshot(
+                work_id,
+                repo_identity="example/project",
+                write_scope=["src"],
+                source_revision="a" * 40,
+                next_action={"kind": "verify", "resume_condition": ""},
+                evidence_refs=[],
+                conflict_check="path-admission",
+                last_report=report,
+            )
+            snapshot["last_seq"] = seq
+            ownership_event(
+                work_id,
+                f"own-{work_id}",
+                "ownership-accepted",
+                snapshot,
+            )
+
+        handoff_edge_item(
+            "wl-67-v4-global",
+            progress="public v4 evidence",
+            evidence_refs=[
+                "https://192.0.0.9/x",
+                "https://192.0.0.10/x",
+                "https://192.88.99.0/x",
+                "https://192.88.99.1/x",
+                "https://192.88.99.255/x",
+            ],
+        )
+        handoff_edge_item(
+            "wl-67-v6-global",
+            progress="public v6 evidence",
+            evidence_refs=[
+                "https://[::ffff:8.8.8.8]/x",
+                "https://[2001:4860:4860::8888]/x",
+                "https://[64:ff9b::1]/x",
+                "https://[2001:3::1]/x",
+            ],
+        )
+        # Python 3.12.4+ (CVE-2024-4032 follow-up) delegates IPv4-mapped IPv6
+        # to the IPv4 policy and adds 3fff::/20 to private networks. Only
+        # include these fixtures where the running oracle has that patched
+        # semantics (CI's 3.12.16 does; older 3.12.3 dev hosts do not).
+        modern_v6_policy = not ipaddress.ip_address("::ffff:100.64.0.1").is_global
+        if modern_v6_policy:
+            handoff_edge_item(
+                "wl-67-v6-mapped-shared",
+                progress="mapped shared",
+                evidence_refs=["https://[::ffff:100.64.0.1]/x"],
+            )
+            handoff_edge_item(
+                "wl-67-v6-mapped-mcast",
+                progress="mapped multicast",
+                evidence_refs=["https://[::ffff:224.0.0.1]/x"],
+            )
+            handoff_edge_item(
+                "wl-69-v6-rfc9637",
+                progress="rfc9637 documentation range",
+                evidence_refs=["https://[3fff::1]/x"],
+            )
+        handoff_edge_item("wl-67-secret-benign", progress="tokenizer ready")
+        for work_id, url, ip_rule in (
+            ("wl-68-v4-0008", "https://192.0.0.8/x", "private-ipv4"),
+            ("wl-68-v4-0011", "https://192.0.0.11/x", "private-ipv4"),
+            ("wl-68-v4-doc", "https://192.0.2.1/x", "private-ipv4"),
+            ("wl-68-v4-multicast", "https://224.0.0.1/x", "private-ipv4"),
+            ("wl-68-v4-broadcast", "https://255.255.255.255/x", "private-ipv4"),
+            ("wl-69-v6-mapped-loop", "https://[::ffff:127.0.0.1]/x", None),  # content-guard: allow loopback-ipv4
+            ("wl-69-v6-mapped-10", "https://[::ffff:10.0.0.1]/x", None),  # content-guard: allow private-ipv4
+            ("wl-69-v6-mapped-192", "https://[::ffff:192.168.1.1]/x", None),  # content-guard: allow private-ipv4
+            ("wl-69-v6-mapped-08", "https://[::ffff:192.0.0.8]/x", None),
+            ("wl-69-v6-discard", "https://[100::1]/x", None),
+            ("wl-69-v6-teredo", "https://[2001::1]/x", None),
+            ("wl-69-v6-bench", "https://[2001:2::1]/x", None),
+            ("wl-69-v6-6to4", "https://[2002:7f00:1::]/x", None),
+            ("wl-69-v6-doc", "https://[2001:db8::1]/x", None),
+            ("wl-69-v6-ula", "https://[fc00::1]/x", None),
+            ("wl-69-v6-link", "https://[fe80::1]/x", None),
+            ("wl-69-v6-mcast", "https://[ff02::1]/x", None),
+            ("wl-69-v6-translate1", "https://[64:ff9b:1::1]/x", None),
+            ("wl-69-v6-loop", "https://[::1]/x", None),
+            ("wl-69-v6-unspec", "https://[::]/x", None),
+        ):
+            # content-guard allow-marker is attached for the IPv4 literal rows.
+            if ip_rule:
+                # content-guard: allow private-ipv4
+                handoff_edge_item(
+                    work_id, progress=f"reject {work_id}", evidence_refs=[url]
+                )
+            else:
+                handoff_edge_item(
+                    work_id, progress=f"reject {work_id}", evidence_refs=[url]
+                )
+        for work_id, progress in (
+            ("wl-67-secret-mysecret", "mysecret=abc"),
+            ("wl-67-secret-token", "my token: short"),
+            ("wl-67-secret-xsecret", "xsecret=abc"),
+            ("wl-67-secret-dotless", "ap\u0131_key: x"),
+            ("wl-67-secret-dotted", "ap\u0130_key: x"),
+            ("wl-67-secret-dotlesskey", "ap\u0131key=x"),
+            ("wl-67-secret-longs", "\u017fecret=x"),
+            ("wl-67-secret-kelvin", "api_\u212aey=x"),
+            ("wl-67-secret-bearer", "Bearer abc"),
+            ("wl-67-secret-cookie", "cookie: x"),
+            ("wl-67-secret-authz", "author\u0131zation: x"),
+            ("wl-67-secret-nbsp", "token\u00a0: x"),
+        ):
+            handoff_edge_item(work_id, progress=progress)
+        handoff_edge_item(
+            "wl-67-private-title",
+            title="ab:/home/alice",  # content-guard: allow home-path
+        )
+        handoff_edge_item(
+            "wl-67-private-progress",
+            progress="ab:/home/alice",  # content-guard: allow home-path
+        )
+
+        insert_item(
+            conn,
+            "wl-66-many-runs",
+            title="Many runs",
+            created_at=iso(66),
+            updated_at=iso(66),
+        )
+        for index in range(51):
+            insert_event(
+                conn,
+                "wl-66-many-runs",
+                f"exec-many-66-{index:02d}",
+                "execution-linked",
+                next_seq(),
+                occurred_at=iso(0),
+                detail={"index": index},
+                node_id="node-a",
+                run_id=f"run-many-{index:02d}",
+            )
+
+        # Verification graph and observation fixtures.
+        def checks_item(work_id, *, owner="node-a", status="ready", links=None, owned=True):
+            insert_item(
+                conn,
+                work_id,
+                title=work_id,
+                status=status,
+                acceptance_json='["x"]',
+                version=1,
+                created_at=iso(70),
+                updated_at=iso(70),
+            )
+            if links is None:
+                links = []
+            for index, link in enumerate(links):
+                if isinstance(link, str):
+                    link = {"url": link}
+                insert_link(
+                    conn,
+                    link.get("link_id") or f"ln-{work_id}-{index}",
+                    work_id,
+                    link.get("link_type", "url"),
+                    external_key=link.get("url") or f"key-{work_id}-{index}",
+                    display_ref=f"ref-{work_id}-{index}",
+                    url=link.get("url"),
+                    source_policy=link.get("source_policy", "eligible"),
+                    source_acceptance=link.get("source_acceptance", []),
+                    synced_at=iso(0),
+                    stale_at=link.get("stale_at"),
+                )
+            if owned:
+                snapshot = owned_snapshot(
+                    work_id,
+                    repo_identity="example/checks",
+                    updated_at=iso(-10),
+                )
+                snapshot["last_seq"] = seq
+                ownership_event(work_id, f"own-{work_id}", "ownership-accepted", snapshot)
+
+        checks_item("wl-70-checks", links=["https://github.com/Owner/Repo/pull/70"])
+        checks_item("wl-71-pred", links=["https://github.com/Owner/Repo/pull/71"], owned=False)
+        conn.execute(
+            "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("wle-p3-70", "wl-71-pred", "wl-70-checks", "blocks", iso(0)),
+        )
+
+        def insert_observation(work_id, event_id, detail):
+            insert_event(
+                conn,
+                work_id,
+                event_id,
+                "required-checks-observed",
+                next_seq(),
+                occurred_at=detail.get("observed_at", iso(0)),
+                detail=detail,
+                actor_type="operator",
+                actor_id="admin",
+                node_id=None,
+            )
+
+        proof = {
+            "app_id": 1,
+            "workflow_id": 2,
+            "check_run_id": 3,
+            "run_id": 4,
+            "run_attempt": 1,
+            "job_id": 5,
+            "context": "ci",
+            "workflow_path": ".github/workflows/ci.yml",
+            "workflow_blob": "1" * 40,
+            "actions_commit_sha": "2" * 40,
+            "actions_tree_sha": "3" * 40,
+        }
+        preview_state, preview_active, preview_binding = worklore_required_checks._snapshot(
+            conn, "wl-70-checks", iso(0)
+        )
+        assert preview_active
+        subject70 = {
+            "repository": "owner/repo",
+            "pr_number": 70,
+            "target_branch": "main",
+            "target_base_sha": "b" * 40,
+            "head_sha": "c" * 40,
+            "pr_head_tree_sha": "d" * 40,
+            "predecessors": [
+                {
+                    "work_id": "wl-71-pred",
+                    "repository": "owner/repo",
+                    "pr_number": 71,
+                    "merge_sha": "e" * 40,
+                }
+            ],
+        }
+        body70 = {
+            "binding": worklore_required_checks._digest([preview_state, None]),
+            "observed_at": iso(0),
+            "subject": subject70,
+            "checks": [proof],
+            "waiting_reason": None,
+        }
+        fingerprint70 = worklore_required_checks._digest(body70)
+        insert_observation(
+            "wl-70-checks",
+            "checks-p3-70",
+            {
+                **body70,
+                "state": preview_state,
+                "fingerprint": fingerprint70,
+                "item_version": preview_binding["version"],
+                "ownership_revision": preview_binding["ownership_revision"],
+                "ownership_generation": preview_binding["ownership_generation"],
+            },
+        )
+
+        checks_item("wl-80-wait", links=["https://github.com/Owner/Repo/pull/80"])
+        state80, _, _ = worklore_required_checks._snapshot(conn, "wl-80-wait", iso(0))
+        insert_observation(
+            "wl-80-wait",
+            "checks-p3-80",
+            {
+                "binding": worklore_required_checks._digest([state80, None]),
+                "observed_at": iso(0),
+                "subject": None,
+                "checks": [],
+                "waiting_reason": "candidate-changed",
+                "state": state80,
+                "fingerprint": "a" * 64,
+            },
+        )
+
+        checks_item("wl-81-stale", links=["https://github.com/Owner/Repo/pull/81"])
+        state81, _, _ = worklore_required_checks._snapshot(conn, "wl-81-stale", iso(0))
+        insert_observation(
+            "wl-81-stale",
+            "checks-p3-81",
+            {
+                "binding": worklore_required_checks._digest([state81, None]),
+                "observed_at": iso(-400),
+                "subject": None,
+                "checks": [],
+                "waiting_reason": None,
+                "state": state81,
+                "fingerprint": "b" * 64,
+            },
+        )
+
+        checks_item("wl-82-mismatch", links=["https://github.com/Owner/Repo/pull/82"])
+        insert_observation(
+            "wl-82-mismatch",
+            "checks-p3-82",
+            {
+                "binding": "c" * 64,
+                "observed_at": iso(0),
+                "subject": None,
+                "checks": [],
+                "waiting_reason": None,
+                "state": "d" * 64,
+                "fingerprint": "e" * 64,
+            },
+        )
+
+        checks_item("wl-83-current", links=["https://github.com/Owner/Repo/pull/83"])
+        state83, _, _ = worklore_required_checks._snapshot(conn, "wl-83-current", iso(0))
+        subject83 = {
+            "repository": "owner/repo",
+            "pr_number": 83,
+            "target_branch": "main",
+            "target_base_sha": "b" * 40,
+            "head_sha": "c" * 40,
+            "pr_head_tree_sha": "d" * 40,
+            "predecessors": [],
+        }
+        insert_observation(
+            "wl-83-current",
+            "checks-p3-83",
+            {
+                "binding": worklore_required_checks._digest([state83, None]),
+                "observed_at": iso(0),
+                "subject": subject83,
+                "checks": [proof],
+                "waiting_reason": None,
+                "state": state83,
+                "fingerprint": "f" * 64,
+            },
+        )
+
+        checks_item("wl-84-not-linked", links=[])
+        checks_item(
+            "wl-85-terminal",
+            status="completed",
+            links=["https://github.com/Owner/Repo/pull/85"],
+        )
+        checks_item(
+            "wl-86-unowned",
+            links=["https://github.com/Owner/Repo/pull/86"],
+            owned=False,
+        )
+        checks_item(
+            "wl-87-stale-link",
+            links=[
+                {
+                    "url": "https://github.com/Owner/Repo/pull/87",
+                    "stale_at": iso(0),
+                }
+            ],
+        )
+        checks_item(
+            "wl-88-multi",
+            links=[
+                "https://github.com/Owner/Repo/pull/88",
+                "https://github.com/Owner/Repo/pull/881",
+            ],
+        )
+        checks_item(
+            "wl-89-bad-url",
+            links=[
+                {
+                    "url": "https://github.com/Owner/Repo/pull/0",
+                    "link_id": "ln-89-zero",
+                },
+                {
+                    "url": None,
+                    "link_id": "ln-89-none",
+                },
+            ],
+        )
+
+        checks_item("wl-90-parent", links=["https://github.com/Owner/Repo/pull/90"], owned=False)
+        checks_item("wl-91-mid", links=["https://github.com/Owner/Repo/pull/91"], owned=False)
+        checks_item("wl-92-target", links=["https://github.com/Owner/Repo/pull/92"])
+        conn.execute(
+            "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("wle-p3-90b", "wl-91-mid", "wl-92-target", "parent-child", iso(0)),
+        )
+        conn.execute(
+            "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("wle-p3-90a", "wl-90-parent", "wl-91-mid", "blocks", iso(0)),
+        )
+        checks_item("wl-93-bad-edge", links=["https://github.com/Owner/Repo/pull/93"])
+        conn.execute(
+            "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("wle-p3-93", "wl-90-parent", "wl-93-bad-edge", "weird", iso(0)),
+        )
+        checks_item("wl-96-nopr", links=[], owned=False)
+        checks_item("wl-95-missing-pred", links=["https://github.com/Owner/Repo/pull/95"])
+        conn.execute(
+            "INSERT INTO work_edges (edge_id, source_work_id, target_work_id, edge_type, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("wle-p3-95", "wl-96-nopr", "wl-95-missing-pred", "blocks", iso(0)),
+        )
+        checks_item("wl-97-big-owner", links=[], owned=False)
+        big_owner_snapshot = owned_snapshot(
+            "wl-97-big-owner",
+            owner_node=10**20,
+            repo_identity="example/checks",
+            updated_at=iso(-10),
+        )
+        big_owner_snapshot["last_seq"] = seq
+        ownership_event(
+            "wl-97-big-owner",
+            "own-big-owner-97",
+            "ownership-accepted",
+            big_owner_snapshot,
+        )
+        conn.commit()
+        return tokens
+    finally:
+        conn.close()
+
 def send(hub, method, path, token=None, body=None, headers=None, raw=None):
     origin = urlsplit(hub.url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=30)
@@ -3084,7 +3920,7 @@ class WorkloreMutationParity(unittest.TestCase):
                     {"source": "wl-01-ready", "target": "wl-05-manual", "type": "blocks"},
                 )
                 self.assertEqual(first.status, 201)
-                edge_ids = [list(pair.ids[i].maps["wle"].keys())[0] for i in range(2)]
+                edge_ids = [next(iter(pair.ids[i].maps["wle"].keys())) for i in range(2)]
                 duplicate, _ = pair.compare(
                     "POST",
                     "/work/edges",
@@ -4635,6 +5471,324 @@ class WorkloreMutationParity(unittest.TestCase):
                         ("POST", "/work/items/:id/execution"),
                     ):
                         self.assertIn((method, route), seen, (route, seen))
+            finally:
+                self.stop(hubs)
+
+
+
+class WorklorePhase3Parity(unittest.TestCase):
+    maxDiff = None
+
+    def compare(self, hubs, tokens, method, path, who="admin", body=None, headers=None):
+        responses = []
+        for hub in hubs:
+            responses.append(send(hub, method, path, token_for(hub, tokens, who), body, headers))
+        case = (method, path, who, body, headers)
+        self.assertEqual(
+            responses[0].status,
+            responses[1].status,
+            (case, responses[0].body, responses[1].body),
+        )
+        self.assertEqual(responses[0].body, responses[1].body, case)
+        for header in ("content-type", "cache-control", "referrer-policy"):
+            self.assertEqual(
+                responses[0].headers.get(header),
+                responses[1].headers.get(header),
+                (case, header),
+            )
+        return responses[1]
+
+    def run_fixture(self, work: Path, seed, *, env_overrides=None, gate=True):
+        work.mkdir(parents=True, exist_ok=True)
+        clock = work / "clock"
+        clock.write_text(str(START), encoding="utf-8")
+        template = work / "template.db"
+        tokens = seed(template)
+        overrides = dict(env_overrides or {})
+        if gate:
+            overrides.setdefault("BRIGADE_WORKLORE_ENABLED", "1")
+        hubs, _ = launch_pair(
+            work, template, clock, env_overrides=overrides
+        )
+        return tokens, hubs
+
+    def stop(self, hubs):
+        for hub in hubs:
+            hc.stop_hub(hub)
+
+    def db_snapshot(self, path):
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            tables = {}
+            for table in (
+                "work_items",
+                "work_events",
+                "work_links",
+                "work_edges",
+                "work_campaigns",
+                "work_campaign_members",
+            ):
+                rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+                tables[table] = sorted(json.dumps(list(row), default=str) for row in rows)
+            return tables
+        finally:
+            conn.close()
+
+    def test_phase3_reads_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work,
+                seed_phase3,
+                env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"},
+            )
+            try:
+                def compare(*args, **kw):
+                    return self.compare(hubs, tokens, *args, **kw)
+
+                before = self.db_snapshot(work / "template.db")
+
+                read_routes = []
+                for work_id in (
+                    "wl-50-live",
+                    "wl-51-idle",
+                    "wl-52-terminal",
+                    "wl-53-lease",
+                    "wl-54-unknown",
+                    "wl-59-cloud",
+                    "wl-10-offered",
+                    "wl-57-done",
+                    "wl-56-external",
+                    "missing",
+                ):
+                    read_routes.append(f"/work/items/{work_id}/ownership")
+                for work_id in (
+                    "wl-50-live",
+                    "wl-51-idle",
+                    "wl-52-terminal",
+                    "wl-53-lease",
+                    "wl-54-unknown",
+                    "wl-59-cloud",
+                    "wl-66-many-runs",
+                    "wl-01-ready",
+                    "wl-56-external",
+                    "missing",
+                    "wl-60-bad-title",
+                    "wl-61-bad-snapshot",
+                    "wl-62-bad-report",
+                    "wl-63-bad-checkpoint",
+                    "wl-64-bad-time",
+                    "wl-65-bad-runref",
+                ):
+                    read_routes.append(f"/work/items/{work_id}/prepared-handoff")
+                verification_items = (
+                    "wl-70-checks",
+                    "wl-80-wait",
+                    "wl-81-stale",
+                    "wl-82-mismatch",
+                    "wl-83-current",
+                    "wl-84-not-linked",
+                    "wl-85-terminal",
+                    "wl-86-unowned",
+                    "wl-87-stale-link",
+                    "wl-88-multi",
+                    "wl-89-bad-url",
+                    "wl-90-parent",
+                    "wl-91-mid",
+                    "wl-92-target",
+                    "wl-93-bad-edge",
+                    "wl-95-missing-pred",
+                    "wl-56-external",
+                    "missing",
+                    "wl-01-ready",
+                )
+                for work_id in verification_items:
+                    read_routes.append(f"/work/items/{work_id}/required-checks")
+                    read_routes.append(f"/work/items/{work_id}/merge-completion")
+
+                # Auth ladder on every new read route.
+                for route in read_routes:
+                    for who in (
+                        "admin",
+                        "node-a",
+                        "node-b",
+                        "revoked",
+                        "reserved",
+                        "bogus",
+                        "none",
+                    ):
+                        compare("GET", route, who)
+
+                # Prepared-handoff fleet_dot/private-path and owner-binding
+                # edges (Python oracle: valid v4 exceptions and public v6 are
+                # 200; non-public hosts, secret assignments and ambiguous
+                # private paths are 500 internal-error; oversized owner ids
+                # are 400 field-bound).
+                edge_cases = [
+                    ("wl-67-v4-global", 200),
+                    ("wl-67-v6-global", 200),
+                    ("wl-67-secret-benign", 200),
+                    ("wl-68-v4-0008", 500),
+                    ("wl-68-v4-0011", 500),
+                    ("wl-68-v4-doc", 500),
+                    ("wl-68-v4-multicast", 500),
+                    ("wl-68-v4-broadcast", 500),
+                    ("wl-69-v6-mapped-loop", 500),
+                    ("wl-69-v6-mapped-10", 500),
+                    ("wl-69-v6-mapped-192", 500),
+                    ("wl-69-v6-mapped-08", 500),
+                    ("wl-69-v6-discard", 500),
+                    ("wl-69-v6-teredo", 500),
+                    ("wl-69-v6-bench", 500),
+                    ("wl-69-v6-6to4", 500),
+                    ("wl-69-v6-doc", 500),
+                    ("wl-69-v6-ula", 500),
+                    ("wl-69-v6-link", 500),
+                    ("wl-69-v6-mcast", 500),
+                    ("wl-69-v6-translate1", 500),
+                    ("wl-69-v6-loop", 500),
+                    ("wl-69-v6-unspec", 500),
+                    ("wl-67-secret-mysecret", 500),
+                    ("wl-67-secret-token", 500),
+                    ("wl-67-secret-xsecret", 500),
+                    ("wl-67-secret-dotless", 500),
+                    ("wl-67-secret-dotted", 500),
+                    ("wl-67-secret-dotlesskey", 500),
+                    ("wl-67-secret-longs", 500),
+                    ("wl-67-secret-kelvin", 500),
+                    ("wl-67-secret-bearer", 500),
+                    ("wl-67-secret-cookie", 500),
+                    ("wl-67-secret-authz", 500),
+                    ("wl-67-secret-nbsp", 500),
+                    ("wl-67-private-title", 500),
+                    ("wl-67-private-progress", 500),
+                ]
+                if not ipaddress.ip_address("::ffff:100.64.0.1").is_global:
+                    edge_cases.extend(
+                        [
+                            ("wl-67-v6-mapped-shared", 500),
+                            ("wl-67-v6-mapped-mcast", 500),
+                            ("wl-69-v6-rfc9637", 500),
+                        ]
+                    )
+                for work_id, expected in edge_cases:
+                    response = compare(
+                        "GET", f"/work/items/{work_id}/prepared-handoff", "admin"
+                    )
+                    self.assertEqual(response.status, expected, work_id)
+                for suffix in ("required-checks", "merge-completion"):
+                    response = compare(
+                        "GET", f"/work/items/wl-97-big-owner/{suffix}", "admin"
+                    )
+                    self.assertEqual(response.status, 400, suffix)
+
+                # Query validation and path-segment handling.
+                for route in (
+                    "/work/items/wl-50-live/ownership",
+                    "/work/items/wl-50-live/ownership?x=1",
+                    "/work/items/wl-50-live/ownership?x=",
+                    "/work/items/wl-50-live/ownership?",
+                    "/work/items/wl-50-live/prepared-handoff?x=1",
+                    "/work/items/wl-50-live/prepared-handoff?x=",
+                    "/work/items/wl-70-checks/required-checks?x=1",
+                    "/work/items/wl-70-checks/merge-completion?x=1",
+                    "/work/items/wl-50-live%20/ownership",
+                    "/work/items/missing%2Fid/prepared-handoff",
+                ):
+                    compare("GET", route, "admin")
+
+                # Holder capability header on ownership GET.
+                for work_id in (
+                    "wl-50-live",
+                    "wl-51-idle",
+                    "wl-52-terminal",
+                    "wl-53-lease",
+                    "wl-54-unknown",
+                    "wl-10-offered",
+                    "wl-57-done",
+                    "missing",
+                ):
+                    path = f"/work/items/{work_id}/ownership"
+                    for who in ("admin", "node-a", "node-b"):
+                        compare(
+                            "GET",
+                            path,
+                            who,
+                            headers={"X-Worklore-Holder": PHASE3_NONCE},
+                        )
+                        compare(
+                            "GET",
+                            path,
+                            who,
+                            headers={"x-worklore-holder": PHASE3_NONCE},
+                        )
+                    for holder in (
+                        "",
+                        "short",
+                        "A" * 43,
+                        PHASE3_NONCE + "x",
+                        "é" * 43,
+                    ):
+                        compare(
+                            "GET",
+                            path,
+                            "node-a",
+                            headers={"X-Worklore-Holder": holder},
+                        )
+                # Holder header is ignored on the other item reads.
+                for suffix in ("required-checks", "merge-completion", "prepared-handoff"):
+                    compare(
+                        "GET",
+                        f"/work/items/wl-50-live/{suffix}",
+                        "node-a",
+                        headers={"X-Worklore-Holder": PHASE3_NONCE},
+                    )
+
+                # Unported writes remain proxied and write-free.
+                for method, path, who, body in (
+                    ("POST", "/work/items/wl-10-offered/ownership", "admin", {"action": "nope"}),
+                    (
+                        "POST",
+                        "/work/items/wl-10-offered/ownership",
+                        "node-a",
+                        {"action": "withdraw"},
+                    ),
+                    ("POST", "/work/imports", "admin", {"adapter_id": "bad"}),
+                    ("POST", "/work/items/wl-70-checks/merge-completion", "admin", {}),
+                    ("POST", "/work/items/wl-70-checks/required-checks", "admin", {}),
+                    (
+                        "POST",
+                        "/work/items/wl-70-checks/required-checks/compare",
+                        "admin",
+                        {},
+                    ),
+                ):
+                    compare(method, path, who, body)
+
+                # Request log family and route labels.
+                for hub in hubs:
+                    lines = [
+                        json.loads(line)
+                        for line in hub.log.read_text().splitlines()
+                        if line.startswith("{") and '"event":"request"' in line
+                    ]
+                    work_lines = [line for line in lines if line.get("route", "").startswith("/work")]
+                    self.assertTrue(work_lines)
+                    self.assertTrue(all(line["family"] == "work" for line in work_lines))
+                    seen = {(line["method"], line["route"]) for line in work_lines}
+                    for method, route in (
+                        ("GET", "/work/items/:id/ownership"),
+                        ("GET", "/work/items/:id/prepared-handoff"),
+                        ("GET", "/work/items/:id/required-checks"),
+                        ("GET", "/work/items/:id/merge-completion"),
+                        ("POST", "/work/items/:id/ownership"),
+                        ("POST", "/work/items/:id/merge-completion"),
+                        ("POST", "/work/items/:id/required-checks"),
+                        ("POST", "/work/items/:id/required-checks/compare"),
+                        ("POST", "/work/imports"),
+                    ):
+                        self.assertIn((method, route), seen, (route, seen))
+                    self.assertEqual(self.db_snapshot(Path(hub.state_dir) / "hub.db"), before)
             finally:
                 self.stop(hubs)
 
