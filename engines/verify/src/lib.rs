@@ -1,6 +1,6 @@
 //! Brigade Verify Engine, Phase 1A-1E, Phase 2A hermetic substrate,
 //! Phase 2B Verifier Principal custody, Phase 2C TIA canary guardrails,
-//! and Phase 3A local CAS core.
+//! Phase 3A local CAS core, and the Phase 3B changed-line coverage signal.
 //!
 //! Shadow-mode only: this crate computes an incremental test plan from the
 //! union of dynamic coverage edges, static code-graph edges, explicit path
@@ -13,6 +13,7 @@
 //! `docs/proposals/verify-engine-architecture.md` section 6, Phase 1/2.
 
 pub mod cas;
+pub mod changed_lines;
 pub mod custody;
 pub mod evaluate;
 pub mod hermetic;
@@ -29,6 +30,11 @@ pub use cas::{
     CasKey, CasKeyInput, CasOutcome, CasPutRequest, CasResult, CasStats, CasStore, ClosureFile,
     ControlProof, HermeticProof, LogDigest, cas_key, compute_closure, prepare_entry,
     test_file_for_nodeid, validate_custody_stamp, validate_entry_custody, validate_entry_integrity,
+};
+pub use changed_lines::{
+    CHANGED_LINES_POLICY_SCHEMA, CHANGED_LINES_SCHEMA, ChangedLinesPolicy, ChangedLinesReport,
+    ChangedLinesStatus, CoveredUnion, DEFAULT_THRESHOLD_BPS, ParsedDiff, changed_line_coverage,
+    parse_policy, parse_unified_diff,
 };
 pub use custody::{
     CustodyLedger, KeyMaterial, PrincipalSideAttestation, SignedReceipt, VerificationStatus,

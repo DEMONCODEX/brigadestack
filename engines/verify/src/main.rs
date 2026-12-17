@@ -23,6 +23,10 @@
 //!   shadow/opt-in; executes nothing).
 //! - `scrubbed-env`: print the allowlist environment a hermetic runner
 //!   would use, with its deterministic fingerprint (Phase 2A).
+//! - `cas`: inspect and write the local per-nodeid CAS (Phase 3A).
+//! - `changed-lines`: report changed-line coverage from a
+//!   `git diff --unified=0` and RFC 3.3 `covered` ranges (Phase 3B,
+//!   shadow signal only; never a gate).
 //!
 //! This binary never runs tests. Its evaluate verdict is computed in
 //! shadow mode and not obeyed: legacy selectors keep deciding until the
@@ -109,6 +113,40 @@ enum Command {
     /// Inspect and write the local per-nodeid content-addressed cache
     /// (Phase 3A, shadow/opt-in only; never serves a hit to a gate).
     Cas(CasArgs),
+    /// Report changed-line coverage (Phase 3B, RFC 3.6; shadow signal
+    /// only, never a gate): added/modified lines from a
+    /// `git diff --unified=0 <base> <head>` intersected with the union of
+    /// RFC 3.3 `covered` ranges, with per-file uncovered line numbers and
+    /// optional per-path waivers. Exit codes: 0 pass, 6 below_threshold,
+    /// 7 no gated changed lines (no_changed_lines or all_waived), 1 on
+    /// invalid input.
+    ChangedLines(ChangedLinesArgs),
+}
+
+#[derive(Debug, Args)]
+struct ChangedLinesArgs {
+    /// Unified diff text from `git diff --unified=0 <base> <head>` with
+    /// default a/ b/ prefixes. `-` reads stdin.
+    #[arg(long)]
+    diff: PathBuf,
+    /// Per-nodeid JSONL event file whose `covered` ranges count.
+    /// Repeatable; ranges union across files, shards, and retries.
+    #[arg(long)]
+    events: Vec<PathBuf>,
+    /// Waiver/threshold policy JSON
+    /// (schema brigade.verify-changed-lines-policy.v1).
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Threshold override in basis points (0-10000). Precedence: this
+    /// flag, then the policy, then the default 8000 (80%).
+    #[arg(long)]
+    threshold_bps: Option<u32>,
+    /// Base revision label recorded in the report (not resolved here).
+    #[arg(long)]
+    base: Option<String>,
+    /// Head revision label recorded in the report (not resolved here).
+    #[arg(long)]
+    head: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -622,6 +660,70 @@ fn receipt_action(db: &PathBuf, action: &ReceiptAction) -> Result<()> {
     Ok(())
 }
 
+fn changed_lines(args: &ChangedLinesArgs) -> Result<()> {
+    use brigade_verify_engine::changed_lines::{
+        ChangedLinesStatus, CoveredUnion, DiffProvenance, PolicyProvenance,
+    };
+    // Validate every input before printing anything, so an invalid
+    // invocation never leaves a readable report on stdout.
+    if let Some(t) = args.threshold_bps {
+        brigade_verify_engine::changed_lines::validate_threshold(t).context("--threshold-bps")?;
+    }
+    let diff_bytes = if args.diff.as_os_str() == "-" {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf).context("reading stdin")?;
+        buf
+    } else {
+        std::fs::read(&args.diff).with_context(|| format!("reading {}", args.diff.display()))?
+    };
+    let diff = brigade_verify_engine::parse_unified_diff(&String::from_utf8_lossy(&diff_bytes))
+        .with_context(|| format!("parsing diff {}", args.diff.display()))?;
+    let mut coverage = CoveredUnion::new();
+    for path in &args.events {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        coverage.add_batch(&parse_batch(&text, &path.display().to_string())?);
+    }
+    let policy = match &args.policy {
+        Some(path) => {
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let text = std::str::from_utf8(&bytes)
+                .with_context(|| format!("{}: policy is not valid UTF-8", path.display()))?;
+            let parsed = brigade_verify_engine::parse_policy(text, &path.display().to_string())?;
+            let provenance = PolicyProvenance {
+                path: path.display().to_string(),
+                sha256: brigade_verify_engine::sha256_hex(&bytes),
+                authority: "caller_supplied",
+                waivers: parsed.waivers.len(),
+            };
+            Some((parsed, provenance))
+        }
+        None => None,
+    };
+    let mut report = brigade_verify_engine::changed_line_coverage(
+        &diff,
+        &coverage,
+        policy.as_ref().map(|(p, _)| p),
+        args.threshold_bps,
+    )?;
+    report.diff = Some(DiffProvenance {
+        sha256: brigade_verify_engine::sha256_hex(&diff_bytes),
+        base: args.base.clone(),
+        head: args.head.clone(),
+    });
+    report.policy = policy.map(|(_, prov)| prov);
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    // Distinct from clap usage errors (2), shadow escapes (3), and
+    // evaluate fail/indeterminate (4/5). Reported as data; no gate reads it.
+    match report.status {
+        ChangedLinesStatus::Pass => {}
+        ChangedLinesStatus::BelowThreshold => std::process::exit(6),
+        ChangedLinesStatus::NoChangedLines | ChangedLinesStatus::AllWaived => std::process::exit(7),
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
@@ -1087,6 +1189,7 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             }
         },
+        Command::ChangedLines(args) => changed_lines(args)?,
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {
                 (Some(json), None) => json.clone(),

@@ -1,6 +1,6 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1E, Phase 2A, Phase 2B, Phase 2C, and Phase 3A of epic #3569: a shadow-mode
+Phase 1A-1E, Phase 2A, Phase 2B, Phase 2C, Phase 3A, and Phase 3B of epic #3569: a shadow-mode
 incremental test planner, SQLite receipt index, structured per-nodeid JSONL
 protocol ingestion, shared shadow verdict core in Rust, the Python pytest plugin
 that emits the protocol with dynamic `touched`/`covered` edges, the
@@ -8,8 +8,9 @@ that emits the protocol with dynamic `touched`/`covered` edges, the
 snapshot substrate (read-only snapshot materialization, base-pinned control
 directory, scrubbed environment), Verifier Principal custody with Ed25519
 receipt signing and generation-bound policy publication, deterministic TIA
-canary guardrails with shadow cutover-readiness metrics, and the Phase 3A
-local per-nodeid content-addressed cache core, alongside `engines/hub/` and
+canary guardrails with shadow cutover-readiness metrics, the Phase 3A
+local per-nodeid content-addressed cache core, and the Phase 3B changed-line
+coverage signal, alongside `engines/hub/` and
 `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
 the threat model in section 4, and the Phase 1/2 gates in section 6).
@@ -22,8 +23,9 @@ snapshot materialization and a scrubbed-environment builder, still
 without executing checks. Phase 2C adds deterministic canary sampling and
 canary-aware escape and selection-rate accounting, still shadow/opt-in
 only. Phase 3A adds a local per-nodeid CAS store and pure key computation,
-still shadow/opt-in only and never serving a cache hit to a gate. It does
-not run tests and
+still shadow/opt-in only and never serving a cache hit to a gate. Phase 3B
+adds a changed-line coverage report that is data only and enforced by no
+gate. It does not run tests and
 does not replace any legacy selector. The Python gate keeps deciding until
 the RFC Phase 1/2 exit gates pass on measured data. Retiring the five
 legacy selectors is later work, gated on the escape-rate measurements this
@@ -544,6 +546,107 @@ crate exists to produce.
   scrubbed-env fingerprint wiring) plus `engines/verify/tests/phase3a.rs`
   driving the real CLI on Windows and Linux.
 
+## What Phase 3B adds
+
+- **Unified diff parser (`src/changed_lines.rs`)**: `parse_unified_diff`
+  reads `git diff --unified=0 <base> <head>` output (default `a/` and `b/`
+  prefixes) and collects added/modified line numbers on the new-file side
+  from hunk headers and `+` lines. It handles multiple hunks, zero-context
+  hunks, context lines, renames and copies (reported with `old_path`),
+  quoted C-escaped paths, mode changes, binary markers (`Binary files ...
+  differ` and `GIT binary patch`, listed under `binary_files`), `\ No
+  newline at end of file`, CRLF line endings, and a UTF-8 BOM. Deleted
+  files are listed under `deleted_files` and removed lines are ignored.
+  Pure renames/copies without hunks contribute no changed lines. Hunk
+  counts are checked exactly: a hunk that ends early, runs long, overlaps
+  or precedes the previous hunk on either the old or new side, has a
+  malformed or empty header, or is truncated at end of input is refused, as
+  is a file section with `---`/`+++` headers but no hunk. Combined (`diff --cc`) diffs,
+  unknown headers, preamble text, duplicate file sections, `--no-prefix`
+  output, and absolute or escaping paths are also refused. An empty diff is
+  valid and has no changed lines.
+- **Covered-range union**: `CoveredUnion` accepts RFC 3.3
+  `NodeEvent.covered` ranges from any number of parsed event streams
+  (shards, retries, reruns), normalizes paths, deduplicates, and merges
+  overlapping or adjacent ranges per path. The result does not depend on
+  input order.
+- **Executable-line rule (`v1`)**: only `.py`, `.rs`, and `.go` files are
+  measured; every other changed text file is listed under
+  `unmeasured_files` with its changed line numbers and never counts. In a
+  measured file a changed line is non-executable when, after trimming
+  whitespace, it is empty, is a line comment (`#` for Python, `//` for Rust
+  and Go, including doc comments), or consists only of the characters
+  `{}()[],;:`. Every other changed line is executable, including block
+  comments, docstrings, decorators, attributes, and keyword-only lines such
+  as `else:`. The rule can therefore under-report coverage for lines no
+  tracer marks as executed, but it never counts an uncovered line as
+  covered. The rule identifier is echoed as `executable_rule` in every
+  report.
+- **Report**: per file, `changed_lines`, `executable_lines`,
+  `covered_lines`, `rate_bps`, `coverage_observed` (whether any covered
+  range exists for the path), sorted `uncovered_lines`, sorted
+  `non_executable_lines`, and the matching `waiver`. Overall `gated`
+  totals (non-waived measured files) drive the status and `all_measured`
+  totals include waived files. Rates are integer basis points rounded down,
+  `null` when there are no executable lines. `unused_waivers` lists policy
+  patterns that matched no changed file, and `coverage` counts the event
+  streams and ranges consumed. The CLI adds `diff.sha256` over the raw diff
+  bytes plus optional caller-supplied `--base`/`--head` labels, and
+  `policy.path`, `policy.sha256`, and `policy.authority` when a policy is
+  given. Output is pretty JSON with a fixed field order and sorted lists.
+- **Policy and waivers**: an optional policy JSON file
+  (`{"schema": "brigade.verify-changed-lines-policy.v1", "threshold_bps":
+  8000, "waivers": [{"path": "src/x.py", "reason": "..."}, {"prefix":
+  "engines/gen/", "reason": "..."}]}`) is validated strictly: unknown or
+  duplicate fields, a wrong schema, a threshold outside 0-10000, a waiver
+  without exactly one of `path`/`prefix`, an empty reason, glob characters,
+  a prefix without a trailing `/`, a non-canonical, absolute, or escaping
+  path, and duplicate patterns are all refused. An exact `path` beats a
+  `prefix`, and the longest prefix wins. A waiver only removes the file
+  from the `gated` totals; its changed and uncovered lines stay in `files`
+  and `all_measured`. The engine records the policy digest with
+  `authority: "caller_supplied"` and does not resolve or trust any policy
+  location itself; a caller that wants base-pinned provenance passes the
+  policy file materialized from the Phase 2A base-pinned control
+  directory.
+- **Threshold and statuses**: the floor defaults to the RFC 3.6 proposal
+  of 8000 bps (80%). Precedence is `--threshold-bps`, then the policy
+  `threshold_bps`, then the default, echoed as `threshold_source`
+  (`cli`, `policy`, `default`). A rate equal to the threshold passes.
+
+  | Status | Meaning | Exit |
+  | --- | --- | --- |
+  | `pass` | gated rate is at or above the threshold | 0 |
+  | `below_threshold` | gated rate is below the threshold | 6 |
+  | `no_changed_lines` | no executable changed lines in measured files | 7 |
+  | `all_waived` | every executable changed line is in a waived file | 7 |
+  | (error) | invalid diff, events, policy, or threshold; no report printed | 1 |
+  | (usage) | clap argument error | 2 |
+
+  Exit codes 3, 4, and 5 stay reserved for `shadow` and `evaluate`.
+- **Opt-in CLI (`brigade-verify changed-lines`)**: `--diff PATH` (`-` for
+  stdin), repeatable `--events PATH`, optional `--policy PATH`,
+  `--threshold-bps N`, and `--base`/`--head` labels. All inputs are
+  validated before anything is printed. No existing command, the Python
+  gate, `verify/required-check.json`, selectors, or workflows change, and
+  nothing reads the status as a gate.
+- **Limitations**: the diff must already be computed between a resolved
+  base and head (the engine does not run git). Line attribution is only as
+  good as the tracer's `covered` ranges, which the Python plugin emits for
+  Python files; Rust and Go changed lines stay uncovered until a runner
+  emits ranges for them. Languages outside the measured set are reported
+  but not scored. The rule does not parse multi-line strings or block
+  comments. Mutation scoring, flake quarantine, and held-out checks from
+  RFC 3.6 remain later Phase 3 slices.
+- **Coverage**: Rust unit tests in `src/changed_lines.rs` (multi-hunk and
+  zero-context parsing, CRLF/BOM equivalence, renames, copies, deletions,
+  binary markers, quoted paths, malformed diff refusal, range union across
+  shards and retries, the executable-line rule, threshold boundaries,
+  waiver precedence and preserved reporting, invalid policy refusal, empty
+  input, and deterministic JSON) plus `engines/verify/tests/phase3b.rs`
+  driving the real CLI on Windows and Linux (file and stdin input, exit
+  codes, waivers, threshold override, and refusal without output).
+
 ## CLI
 
 ```text
@@ -647,6 +750,13 @@ brigade-verify cas --db .brigade/verify/cas.db get --key-hex <sha256>
 brigade-verify cas --db .brigade/verify/cas.db lookup --input-file cas-key-input.json
 brigade-verify cas --db .brigade/verify/cas.db stats
   # read commands open read-only and print null/zero stats if absent
+
+git diff --unified=0 <base> <head> | brigade-verify changed-lines --diff - \
+  --events shard0.jsonl --events shard1.jsonl \
+  --policy changed-lines-policy.json --threshold-bps 8000 \
+  --base <base-sha> --head <head-sha>
+  # shadow signal only; exit 0 pass, 6 below_threshold,
+  # 7 no_changed_lines/all_waived, 1 invalid input
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
@@ -686,8 +796,9 @@ absolute by normalization and will not match repo-relative edges.
 - Phase 3A ships the local per-nodeid CAS core, pure key computation, and
   hermetic-only local store in shadow/opt-in mode; it never serves a hit
   to a gate. Signed Hub-side CAS entries, cache-hit serving and escape
-  audits, and changed-line/mutation/quarantine signals remain later Phase 3
-  slices (RFC Phase 3).
+  audits, and mutation/quarantine signals remain later Phase 3 slices (RFC
+  Phase 3). Phase 3B ships the changed-line coverage signal as a report
+  only; wiring it into any gate is later work.
 - Retiring the five legacy selectors after the escape-rate gate passes
   (post-gate Phase 1F). This slice adds path-filtered `verify-engine-*` CI
   jobs (MSRV check, build/test on Linux, test on Windows) to `.github/workflows/ci.yml`
