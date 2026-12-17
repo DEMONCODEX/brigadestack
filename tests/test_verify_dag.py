@@ -189,6 +189,35 @@ def test_dag_timeout_kills_node_and_skips_dependents(tmp_path: Path) -> None:
     assert by_id["downstream"].skipped_due_to == ("slow",)
 
 
+def test_dag_fail_fast_returns_failure_exit_code_not_cancelled_sibling(tmp_path: Path) -> None:
+    Node = verify_dag.CheckNode
+    nodes = [
+        Node(
+            node_id="slow_sibling",
+            label="slow sibling",
+            command=(sys.executable, "-c", "import time; time.sleep(30)"),
+        ),
+        Node(
+            node_id="fast_fail",
+            label="fast fail",
+            command=(sys.executable, "-c", "import sys, time; time.sleep(0.05); sys.exit(9)"),
+        ),
+    ]
+    report = verify_dag.run_dag(
+        nodes,
+        repo_root=tmp_path,
+        use_cache=False,
+        fail_fast=True,
+        replay_output=False,
+        install_signal_handlers=False,
+    )
+    assert report.status == "fail"
+    assert report.exit_code == 9
+    by_id = {n.node_id: n for n in report.nodes}
+    assert by_id["fast_fail"].status == "fail"
+    assert by_id["slow_sibling"].status == "cancelled"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signal cancellation test")
 def test_dag_cancellation_stops_children_cleanly(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"

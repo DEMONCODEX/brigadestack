@@ -894,13 +894,17 @@ def run_dag(
         )
 
     overall_exit = 0
+    # Prefer actual check failures/errors/timeouts over nodes cancelled by fail-fast
+    # or skipped due to upstream failures.
     for res in ordered_results:
-        if res.status != "pass":
-            if res.exit_code is not None and res.exit_code != 0:
-                overall_exit = res.exit_code
+        if res.status in ("fail", "error", "timeout"):
+            overall_exit = res.exit_code if (res.exit_code is not None and res.exit_code != 0) else 1
+            break
+    if overall_exit == 0:
+        for res in ordered_results:
+            if res.status != "pass":
+                overall_exit = res.exit_code if (res.exit_code is not None and res.exit_code != 0) else 1
                 break
-            if overall_exit == 0:
-                overall_exit = 1
 
     return DagReport(
         status="pass" if overall_exit == 0 else "fail",
