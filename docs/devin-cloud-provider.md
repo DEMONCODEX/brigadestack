@@ -3,7 +3,8 @@
 `devin-cloud` is an optional cloud worker provider. Brigade launches Devin
 sessions through the organization-scoped Devin API v3, tracks them in the
 cloud registry beside `cursor-cloud` and `claude-cloud`, and holds a fleet
-cloud lease for each launch. Nothing changes for other providers when Devin is
+cloud lease for each launch. The default fleet deck admits up to two `devin`
+leases (`cloud.providers.devin`). Nothing changes for other providers when Devin is
 not configured.
 
 ## Configuration
@@ -26,15 +27,15 @@ brigade run cloud doctor --provider devin-cloud --json
 brigade run cloud launch --provider devin-cloud --repo owner/repo \
   --label fix-flaky-test --prompt-file ./prompt.txt \
   [--devin-title "Fix flaky test"] [--devin-tag team-a] [--max-acu-limit 10] --json
-brigade run cloud register --provider devin-cloud --task-id devin-<id> --label adopted [--repo owner/repo]
+brigade run cloud register --provider devin-cloud --session-id devin-<id> --label adopted [--repo owner/repo]
 brigade run cloud adopt --provider devin-cloud --session-id https://app.devin.ai/sessions/<id>
 brigade run cloud status --json
 brigade run cloud sync --json
 ```
 
 - `doctor` calls `GET /v3/self` and checks that the key belongs to
-  `DEVIN_ORG_ID`. `canary` reads registered sessions only. Neither creates a
-  session.
+  `DEVIN_ORG_ID`; it does not read session inventory. `canary` reads
+  registered sessions only. Neither creates a session.
 - `launch` reads the private prompt file (owner-only, bounded, UTF-8), admits a
   fleet cloud lease, then calls `POST /v3/organizations/{org_id}/sessions` with
   `prompt`, `repos`, optional `title`, `tags` and `max_acu_limit`. The prompt
@@ -42,7 +43,8 @@ brigade run cloud sync --json
   carry only its `sha256` hash.
 - `--devin-title`, `--devin-tag` and `--max-acu-limit` apply only to
   `devin-cloud`; `--auto-create-pr` and `--branch` are refused for it.
-- `register` and `adopt` accept `devin-<id>`, the bare id or an
+- `register` and `adopt` take the session as `--session-id` or `--task-id`,
+  and accept `devin-<id>`, the bare id or an
   `https://app.devin.ai/sessions/<id>` URL. Re-registering the same session is
   a no-op.
 
@@ -91,5 +93,8 @@ released.
   from the GitHub PR head once a trusted PR URL appears.
 - `send_message` and `archive_session` exist in the adapter for later
   conductor use and are not exposed as CLI commands.
-- Status reads only registered sessions (at most 100 per pass) and does not
-  list the whole organization.
+- Status reads only registered sessions (at most 100 per pass, newest
+  first) and does not list the whole organization. Older sessions past that
+  cap are not polled.
+- PR landing is read from the workspace repository's GitHub inventory; a
+  Devin PR in another repository is not followed.
