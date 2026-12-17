@@ -925,38 +925,44 @@ fn migrate_messages(conn: &Connection, m: &MessagesContract, now_us: i64) -> Res
     )
     .map_err(|e| format!("backfill fleet_messages.received_at: {e}"))?;
 
-    // Backfill payload_hash matching Python json.dumps([...], ensure_ascii=False)
-    let missing_hashes: Vec<(i64, Vec<Value>)> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, recipient, subject, body, reference, priority, reply_to \
-                 FROM fleet_messages WHERE payload_hash IS NULL",
+    // Backfill payload_hash in bounded 1,000-row batches matching Python fetchmany(1000)
+    // and json.dumps([...], ensure_ascii=False).
+    loop {
+        let missing_hashes: Vec<(i64, Vec<Value>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, recipient, subject, body, reference, priority, reply_to \
+                     FROM fleet_messages WHERE payload_hash IS NULL LIMIT 1000",
+                )
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    vec![
+                        row.get::<_, Value>(1)?,
+                        row.get::<_, Value>(2)?,
+                        row.get::<_, Value>(3)?,
+                        row.get::<_, Value>(4)?,
+                        row.get::<_, Value>(5)?,
+                        row.get::<_, Value>(6)?,
+                    ],
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())?
+        };
+        if missing_hashes.is_empty() {
+            break;
+        }
+        for (id, fields) in missing_hashes {
+            let digest = payload_digest(&fields);
+            conn.execute(
+                "UPDATE fleet_messages SET payload_hash = ? WHERE id = ?",
+                params![digest, id],
             )
-            .map_err(|e| e.to_string())?;
-        stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                vec![
-                    row.get::<_, Value>(1)?,
-                    row.get::<_, Value>(2)?,
-                    row.get::<_, Value>(3)?,
-                    row.get::<_, Value>(4)?,
-                    row.get::<_, Value>(5)?,
-                    row.get::<_, Value>(6)?,
-                ],
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| e.to_string())?
-    };
-    for (id, fields) in missing_hashes {
-        let digest = payload_digest(&fields);
-        conn.execute(
-            "UPDATE fleet_messages SET payload_hash = ? WHERE id = ?",
-            params![digest, id],
-        )
-        .map_err(|e| format!("backfill fleet_messages.payload_hash: {e}"))?;
+            .map_err(|e| format!("backfill fleet_messages.payload_hash: {e}"))?;
+        }
     }
 
     // Principals
