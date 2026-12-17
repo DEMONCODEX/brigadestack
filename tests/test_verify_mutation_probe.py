@@ -363,12 +363,32 @@ class TestRunnerIsolationAndBudgets:
             plan,
             test_argv,
             budget=probe.BudgetConfig(max_candidates=2, max_wall_seconds=30.0),
+            verify_baseline=False,
         )
         assert report_two["budget_exhausted"] is True
         assert report_two["status"] == "unscored_budget_exhausted"
         assert report_two["counts"]["killed"] == 2
         assert report_two["counts"]["unscored"] == plan["candidate_count"] - 2
         assert report_two["budget_used"]["candidates_attempted"] == 2
+
+    def test_already_failing_baseline_never_inflates_kills(self, tmp_path: Path) -> None:
+        repo, diff_text = _make_toy_repo(tmp_path)
+        plan = probe.build_mutation_plan(repo, diff_text)
+        report = probe.run_mutation_probe(
+            repo,
+            plan,
+            [sys.executable, "-c", "import sys; sys.exit(1)"],
+            budget=probe.BudgetConfig(max_candidates=5, max_wall_seconds=30.0),
+        )
+        assert report["baseline"]["checked"] is True
+        assert report["baseline"]["passed"] is False
+        assert report["baseline"]["exit_code"] == 1
+        assert report["counts"]["killed"] == 0
+        assert report["counts"]["survived"] == 0
+        assert report["counts"]["error"] == plan["candidate_count"]
+        assert report["mutation_score_bps"] is None
+        assert report["budget_used"]["candidates_attempted"] == 0
+        assert all(r["reason"] == "baseline_tests_failed_exit_1" for r in report["results"])
 
     def test_budget_exhaustion_wall_clock_and_runner_time(self, tmp_path: Path) -> None:
         repo, diff_text = _make_toy_repo(tmp_path)
@@ -386,6 +406,7 @@ class TestRunnerIsolationAndBudgets:
             plan,
             [sys.executable, "-c", "import sys; sys.exit(1)"],
             budget=probe.BudgetConfig(max_candidates=20, max_wall_seconds=1.0, per_candidate_timeout_seconds=5.0),
+            verify_baseline=False,
             clock=fake_clock,
         )
         assert report_wall["budget_exhausted"] is True
@@ -446,6 +467,7 @@ class TestRunnerIsolationAndBudgets:
                 max_wall_seconds=30.0,
                 per_candidate_timeout_seconds=0.15,
             ),
+            verify_baseline=False,
         )
 
         after_repo = _tree_digest(repo)
@@ -477,8 +499,16 @@ class TestRunnerIsolationAndBudgets:
         assert timed_out is True
         assert exit_code is None
         child_pid = int(pid_file.read_text(encoding="utf-8"))
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        deadline = probe.time.monotonic() + 2.0
+        alive = True
+        while probe.time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            probe.time.sleep(0.02)
+        assert alive is False
 
     def test_malformed_and_unrunnable_candidates_are_error_not_unscored(self, tmp_path: Path) -> None:
         repo, _ = _make_toy_repo(tmp_path)

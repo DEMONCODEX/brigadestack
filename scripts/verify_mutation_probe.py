@@ -1072,6 +1072,7 @@ def run_mutation_probe(
     *,
     budget: BudgetConfig | None = None,
     pytest_mode: bool = False,
+    verify_baseline: bool = True,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Execute mutation candidates in an isolated snapshot under ``budget``."""
@@ -1098,6 +1099,13 @@ def run_mutation_probe(
     runner_seconds_used = 0.0
     budget_exhausted = False
     exhaustion_reason: str | None = None
+    baseline_info: dict[str, Any] = {
+        "checked": False,
+        "duration_seconds": 0.0,
+        "exit_code": None,
+        "passed": None,
+        "reason": "not_checked",
+    }
     results: list[dict[str, Any]] = []
 
     def make_result(
@@ -1155,6 +1163,96 @@ def run_mutation_probe(
             _copy_repo_snapshot(repo_root, snapshot_dir)
             original_cache: dict[str, bytes] = {}
 
+            baseline_abort_outcome: str | None = None
+            baseline_abort_reason: str | None = None
+            if verify_baseline:
+                base_timeout = cfg.per_candidate_timeout_seconds
+                base_budget_reason: str | None = None
+                if cfg.max_wall_seconds is not None:
+                    rem_wall = cfg.max_wall_seconds - (clock() - run_started)
+                    if rem_wall <= 0:
+                        budget_exhausted = True
+                        exhaustion_reason = "budget_exhausted_wall_clock"
+                        baseline_abort_outcome = "unscored"
+                        baseline_abort_reason = exhaustion_reason
+                    elif rem_wall < base_timeout:
+                        base_timeout = rem_wall
+                        base_budget_reason = "budget_exhausted_wall_clock"
+                if baseline_abort_outcome is None and cfg.max_runner_seconds is not None:
+                    rem_runner = cfg.max_runner_seconds - runner_seconds_used
+                    if rem_runner <= 0:
+                        budget_exhausted = True
+                        exhaustion_reason = "budget_exhausted_runner_time"
+                        baseline_abort_outcome = "unscored"
+                        baseline_abort_reason = exhaustion_reason
+                    elif rem_runner < base_timeout:
+                        base_timeout = rem_runner
+                        base_budget_reason = "budget_exhausted_runner_time"
+
+                if baseline_abort_outcome is None:
+                    b_exit, b_dur, b_timed_out, b_spawn_err = _run_test_subprocess(
+                        test_argv,
+                        snapshot_dir,
+                        base_timeout,
+                        clock,
+                    )
+                    runner_seconds_used += b_dur
+                    if b_spawn_err is not None:
+                        baseline_info = {
+                            "checked": True,
+                            "duration_seconds": round(b_dur, 6),
+                            "exit_code": None,
+                            "passed": False,
+                            "reason": b_spawn_err,
+                        }
+                        baseline_abort_outcome = "error"
+                        baseline_abort_reason = b_spawn_err
+                    elif b_timed_out:
+                        if base_budget_reason is not None:
+                            budget_exhausted = True
+                            exhaustion_reason = base_budget_reason
+                            baseline_info = {
+                                "checked": True,
+                                "duration_seconds": round(b_dur, 6),
+                                "exit_code": None,
+                                "passed": False,
+                                "reason": base_budget_reason,
+                            }
+                            baseline_abort_outcome = "unscored"
+                            baseline_abort_reason = base_budget_reason
+                        else:
+                            baseline_info = {
+                                "checked": True,
+                                "duration_seconds": round(b_dur, 6),
+                                "exit_code": None,
+                                "passed": False,
+                                "reason": "baseline_timeout",
+                            }
+                            baseline_abort_outcome = "error"
+                            baseline_abort_reason = "baseline_timeout"
+                    elif b_exit == 0:
+                        baseline_info = {
+                            "checked": True,
+                            "duration_seconds": round(b_dur, 6),
+                            "exit_code": 0,
+                            "passed": True,
+                            "reason": "baseline_passed",
+                        }
+                    else:
+                        if pytest_mode and b_exit in (2, 3, 4, 5):
+                            fail_reason = f"pytest_runner_error_exit_{b_exit}"
+                        else:
+                            fail_reason = f"baseline_tests_failed_exit_{b_exit}"
+                        baseline_info = {
+                            "checked": True,
+                            "duration_seconds": round(b_dur, 6),
+                            "exit_code": b_exit,
+                            "passed": False,
+                            "reason": fail_reason,
+                        }
+                        baseline_abort_outcome = "error"
+                        baseline_abort_reason = fail_reason
+
             for cand in raw_candidates:
                 if not isinstance(cand, dict):
                     results.append(
@@ -1163,6 +1261,18 @@ def run_mutation_probe(
                             "error",
                             "malformed_candidate: entry is not a JSON object",
                             None,
+                            0.0,
+                        )
+                    )
+                    continue
+
+                if baseline_abort_outcome is not None:
+                    results.append(
+                        make_result(
+                            cand,
+                            baseline_abort_outcome,
+                            baseline_abort_reason or "baseline_failed",
+                            baseline_info["exit_code"],
                             0.0,
                         )
                     )
@@ -1301,6 +1411,7 @@ def run_mutation_probe(
         status = "all_killed"
 
     return {
+        "baseline": baseline_info,
         "budget": cfg.to_dict(),
         "budget_exhausted": budget_exhausted or counts["unscored"] > 0,
         "budget_used": {
@@ -1435,6 +1546,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_PER_CANDIDATE_TIMEOUT_SECONDS,
         help=f"Per-candidate subprocess timeout in seconds (default: {DEFAULT_PER_CANDIDATE_TIMEOUT_SECONDS}).",
     )
+    run_cmd.add_argument(
+        "--skip-baseline-check",
+        action="store_true",
+        help="Skip verifying that the unmutated snapshot passes tests before mutating.",
+    )
     run_cmd.add_argument("--output", help="Write JSON report to PATH instead of stdout.")
 
     return parser
@@ -1471,6 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
                 test_argv,
                 budget=budget,
                 pytest_mode=pytest_mode,
+                verify_baseline=not args.skip_baseline_check,
             )
             _write_json_output(report, args.output)
             return 0
