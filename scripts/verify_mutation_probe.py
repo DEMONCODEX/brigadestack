@@ -991,6 +991,21 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def _build_subprocess_env(cwd: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    prepend: list[str] = []
+    src_dir = cwd / "src"
+    if src_dir.is_dir():
+        prepend.append(str(src_dir))
+    prepend.append(str(cwd))
+    existing = env.get("PYTHONPATH", "")
+    if existing:
+        prepend.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(prepend)
+    return env
+
+
 def _run_test_subprocess(
     test_argv: list[str],
     cwd: Path,
@@ -998,8 +1013,7 @@ def _run_test_subprocess(
     clock: Callable[[], float],
 ) -> tuple[int | None, float, bool, str | None]:
     """Run ``test_argv`` in ``cwd``. Returns ``(exit_code, duration_s, timed_out, spawn_error)``."""
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env = _build_subprocess_env(cwd)
     started = clock()
     try:
         proc = subprocess.Popen(

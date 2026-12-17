@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -322,6 +323,15 @@ class TestRunnerIsolationAndBudgets:
         assert report["mutation_score_bps"] is not None
         assert 0 < report["mutation_score_bps"] < 10000
         assert report["budget_used"]["candidates_attempted"] == plan["candidate_count"]
+
+    def test_subprocess_env_prepends_snapshot_src_and_root_to_pythonpath(self, tmp_path: Path) -> None:
+        snap = tmp_path / "snap"
+        (snap / "src").mkdir(parents=True)
+        env = probe._build_subprocess_env(snap)
+        parts = env["PYTHONPATH"].split(os.pathsep)
+        assert parts[0] == str(snap / "src")
+        assert parts[1] == str(snap)
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
 
     def test_budget_exhaustion_max_candidates_all_unscored_never_passed(self, tmp_path: Path) -> None:
         repo, diff_text = _make_toy_repo(tmp_path)
