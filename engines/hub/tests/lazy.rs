@@ -219,13 +219,12 @@ fn lazy_ensure_rolls_back_partial_ddl_on_validation_failure() {
     let after = {
         let conn = Connection::open(&path).unwrap();
         assert!(
-            !conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='work_edges_target'",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .is_ok(),
+            conn.query_row(
+                "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='work_edges_target'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .is_err(),
             "failed lazy ensure left the created index behind"
         );
         schema::cookie(&conn).unwrap()

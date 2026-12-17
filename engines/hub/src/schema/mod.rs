@@ -164,7 +164,7 @@ fn sqlite_value(value: rusqlite::types::Value) -> rusqlite::Result<Value> {
     })
 }
 
-fn rows_tx(tx: &dyn crate::writer::ReadTx, sql: &str) -> rusqlite::Result<Vec<Value>> {
+fn rows_tx<R: crate::writer::ReadTx + ?Sized>(tx: &R, sql: &str) -> rusqlite::Result<Vec<Value>> {
     tx.query(sql, &[])?
         .into_iter()
         .map(|row| {
@@ -239,7 +239,7 @@ pub fn snapshot(c: &Connection) -> rusqlite::Result<Value> {
     snapshot_rows(|sql| rows(c, sql))
 }
 
-pub(crate) fn snapshot_tx(tx: &dyn crate::writer::ReadTx) -> rusqlite::Result<Value> {
+pub(crate) fn snapshot_tx<R: crate::writer::ReadTx + ?Sized>(tx: &R) -> rusqlite::Result<Value> {
     snapshot_rows(|sql| rows_tx(tx, sql))
 }
 pub fn check(c: &Connection) -> Result<(), String> {

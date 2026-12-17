@@ -118,7 +118,7 @@ pub fn known(family: &str) -> bool {
     contract().families.contains_key(family)
 }
 
-fn current_version(tx: &dyn ReadTx) -> rusqlite::Result<i64> {
+fn current_version<R: ReadTx + ?Sized>(tx: &R) -> rusqlite::Result<i64> {
     let rows = tx.query("PRAGMA user_version", &[])?;
     Ok(rows
         .first()
@@ -130,7 +130,7 @@ fn current_version(tx: &dyn ReadTx) -> rusqlite::Result<i64> {
         .unwrap_or(0))
 }
 
-fn existing_objects(tx: &dyn ReadTx) -> rusqlite::Result<HashSet<(String, String)>> {
+fn existing_objects<R: ReadTx + ?Sized>(tx: &R) -> rusqlite::Result<HashSet<(String, String)>> {
     let rows = tx.query(
         "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
         &[],
@@ -146,7 +146,7 @@ fn existing_objects(tx: &dyn ReadTx) -> rusqlite::Result<HashSet<(String, String
         .collect())
 }
 
-fn table_exists(tx: &dyn ReadTx, table: &str) -> rusqlite::Result<bool> {
+fn table_exists<R: ReadTx + ?Sized>(tx: &R, table: &str) -> rusqlite::Result<bool> {
     let rows = tx.query(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
         &[SqlValue::Text(table.to_string())],
@@ -154,7 +154,7 @@ fn table_exists(tx: &dyn ReadTx, table: &str) -> rusqlite::Result<bool> {
     Ok(!rows.is_empty())
 }
 
-fn table_columns(tx: &dyn ReadTx, table: &str) -> rusqlite::Result<HashSet<String>> {
+fn table_columns<R: ReadTx + ?Sized>(tx: &R, table: &str) -> rusqlite::Result<HashSet<String>> {
     let escaped = table.replace('"', "\"\"");
     let rows = tx.query(&format!("PRAGMA table_info(\"{escaped}\")"), &[])?;
     Ok(rows
@@ -166,8 +166,8 @@ fn table_columns(tx: &dyn ReadTx, table: &str) -> rusqlite::Result<HashSet<Strin
         .collect())
 }
 
-fn missing_columns<'a>(
-    tx: &dyn ReadTx,
+fn missing_columns<'a, R: ReadTx + ?Sized>(
+    tx: &R,
     spec: &'a Family,
 ) -> Result<Vec<&'a ColumnUpgrade>, EnsureError> {
     let mut missing = Vec::new();
