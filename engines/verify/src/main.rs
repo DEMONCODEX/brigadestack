@@ -1373,8 +1373,40 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
                 .with_context(|| format!("reading {}", input_file.display()))?;
             let input: brigade_verify_engine::HeldOutRunInput = serde_json::from_str(&text)
                 .with_context(|| format!("parsing held-out input {}", input_file.display()))?;
+            let staged_out = if let Some(path) = out_file {
+                if path.is_dir() {
+                    anyhow::bail!("--out-file {} is a directory", path.display());
+                }
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                if !parent.is_dir() {
+                    anyhow::bail!(
+                        "--out-file parent directory {} does not exist",
+                        parent.display()
+                    );
+                }
+                let file_name = path.file_name().ok_or_else(|| {
+                    anyhow::anyhow!("--out-file {} has no file name", path.display())
+                })?;
+                let tmp_path = parent.join(format!(
+                    ".{}.tmp-{}",
+                    file_name.to_string_lossy(),
+                    std::process::id()
+                ));
+                let tmp_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp_path)
+                    .with_context(|| format!("preparing output {}", path.display()))?;
+                Some((path, tmp_path, tmp_file))
+            } else {
+                None
+            };
             let index = ReceiptIndex::open(db)?;
-            let recorded = brigade_verify_engine::record_held_out_result(
+            let recorded = match brigade_verify_engine::record_held_out_result(
                 &brigade_verify_engine::RecordOptions {
                     index: &index,
                     custody_dir: &custody_dir,
@@ -1384,13 +1416,31 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
                     store_in_index: *store,
                 },
                 &input,
-            )?;
-            if let Some(path) = out_file {
-                std::fs::write(
-                    path,
-                    serde_json::to_string_pretty(&recorded.signed_receipt)?,
-                )
-                .with_context(|| format!("writing {}", path.display()))?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some((_, tmp_path, tmp_file)) = staged_out {
+                        drop(tmp_file);
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some((path, tmp_path, mut tmp_file)) = staged_out {
+                use std::io::Write;
+                let json = serde_json::to_string_pretty(&recorded.signed_receipt)?;
+                let write_res = tmp_file
+                    .write_all(json.as_bytes())
+                    .and_then(|_| tmp_file.flush());
+                drop(tmp_file);
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e).with_context(|| format!("writing {}", path.display()));
+                }
+                if let Err(e) = std::fs::rename(&tmp_path, path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e).with_context(|| format!("writing {}", path.display()));
+                }
             }
             println!("{}", serde_json::to_string_pretty(&recorded)?);
         }
