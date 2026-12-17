@@ -644,7 +644,9 @@ def _plan_file_mutations(
                     end_bound = _ast_pos_to_char_pos(lines, comp.lineno, comp.col_offset)
                     span = _find_operator_span(tokens, start_bound, end_bound, spec[1])
                     if span is not None:
-                        try_add_candidate(span[0], span[1], spec[0], spec[1], spec[2])
+                        orig_start = _char_pos_to_offset(line_starts, span[0][0], span[0][1])
+                        orig_end = _char_pos_to_offset(line_starts, span[1][0], span[1][1])
+                        try_add_candidate(span[0], span[1], spec[0], source[orig_start:orig_end], spec[2])
                 prev_expr = comp
 
         elif isinstance(node, ast.BinOp):

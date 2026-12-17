@@ -260,6 +260,28 @@ class TestCandidateGeneration:
         assert skipped_map[("notes.py", 3)] == "non_executable_line"
         assert skipped_map[("notes.py", 5)] == "no_supported_mutation_site"
 
+    def test_multi_space_comparison_operators_apply_cleanly(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        src = "def f(a, b):\n    return (a is   not None) and (a not   in b)\n"
+        (repo / "mod.py").write_text(src, encoding="utf-8")
+        diff = (
+            "diff --git a/mod.py b/mod.py\n"
+            "--- a/mod.py\n"
+            "+++ b/mod.py\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-    return False\n"
+            "+    return (a is   not None) and (a not   in b)\n"
+        )
+        plan = probe.build_mutation_plan(repo, diff)
+        originals = {c["original"] for c in plan["candidates"]}
+        assert "is   not" in originals
+        assert "not   in" in originals
+        for cand in plan["candidates"]:
+            mutated, err = probe._apply_candidate_to_source(src, cand)
+            assert err is None
+            assert mutated is not None
+
 
 class TestRunnerIsolationAndBudgets:
     def test_killed_vs_survived_and_no_writes_to_source_tree(self, tmp_path: Path) -> None:
