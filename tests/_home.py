@@ -19,22 +19,27 @@ def _split(home: str) -> tuple[str, str, str]:
 
 
 def set_home(monkeypatch, home: Path | str) -> Path:
-    """Point HOME, USERPROFILE, HOMEDRIVE and HOMEPATH at ``home``."""
+    """Point HOME, USERPROFILE, HOMEDRIVE, HOMEPATH and APPDATA at ``home``."""
     path = Path(home)
     home_str, drive, homepath = _split(str(path))
     monkeypatch.setenv("HOME", home_str)
     monkeypatch.setenv("USERPROFILE", home_str)
     monkeypatch.setenv("HOMEDRIVE", drive)
     monkeypatch.setenv("HOMEPATH", homepath)
+    # Devin resolves its user profile under %APPDATA%/devin on Windows. Keep
+    # that lookup inside the synthetic test home and aligned with the .config
+    # layout tests assert on other platforms.
+    monkeypatch.setenv("APPDATA", str(path / ".config"))
     return path
 
 
 def home_env(home: Path | str) -> dict[str, str]:
-    """Return a HOME/USERPROFILE/HOMEDRIVE/HOMEPATH env mapping for ``home``."""
+    """Return a HOME/USERPROFILE/HOMEDRIVE/HOMEPATH/APPDATA env mapping for ``home``."""
     home_str, drive, homepath = _split(str(home))
     return {
         "HOME": home_str,
         "USERPROFILE": home_str,
         "HOMEDRIVE": drive,
         "HOMEPATH": homepath,
+        "APPDATA": str(Path(home) / ".config"),
     }
