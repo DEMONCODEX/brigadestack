@@ -355,10 +355,10 @@ fn finish_section(sec: Section, out: &mut ParsedDiff, seen: &mut BTreeSet<String
         return Ok(());
     }
     let to = sec.rename_to.clone().or(sec.copy_to.clone());
-    if let (Some(plus), Some(to)) = (&sec.new_path, &to)
-        && plus != to
-    {
-        bail!("diff line {at}: \"+++\" path {plus:?} disagrees with rename/copy target {to:?}");
+    if let (Some(plus), Some(to)) = (&sec.new_path, &to) {
+        if plus != to {
+            bail!("diff line {at}: \"+++\" path {plus:?} disagrees with rename/copy target {to:?}");
+        }
     }
     let path = sec
         .new_path
