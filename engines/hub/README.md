@@ -277,10 +277,10 @@ Python's optional `fleet_model_inventory_*` tables exist (the reader cannot
 create them). `GET /policy/status` still reports the empty/unknown queue shape
 when `work_items` is empty, including pending autotick rows and route denials.
 
-### Native Worklore reads and phase-1 mutations (opt-in)
+### Native Worklore reads, phase-1 and phase-2 mutations (opt-in)
 
-The opt-in `work` family serves Worklore reads and phase-1 mutations with
-`--route-mode work=native`. The default stays `proxy`; naming `work=proxy` is
+The opt-in `work` family serves Worklore reads and phase-1/phase-2 mutations
+with `--route-mode work=native`. The default stays `proxy`; naming `work=proxy` is
 the rollback override, and `work=shadow` is refused. The native read routes are
 `GET /work/items`, `GET /work/events`, `GET /work/campaigns`,
 `GET /work/campaigns/:key`, `GET /work/queue/burn`, `GET /work/queue/ready`,
@@ -315,6 +315,27 @@ native write returns the shared writer's `503 {"error": "hub busy", ...}`
 envelope rather than Python's `500 internal-error`; the stored rows still roll
 back atomically.
 
+The native phase-2 mutation routes cover the remaining core item lifecycle:
+`POST /work/items/:id/attempts`, `POST /work/items/:id/completions`,
+`POST /work/items/:id/links`, `DELETE /work/items/:id/links/:link_id` and
+`POST /work/items/:id/execution`. They run on the same shared writer and match
+Python for the ported contract: attempt started/failed/reset actions with the
+100-event ceiling, run-id validation, idempotent run/action retries, fleet-run
+ownership for node tokens, reset operator rules and claimability on `started`;
+multi-step completions with the shortest legal path, evidence-token bounds,
+`If-Match` CAS and the campaign `done` precondition; operator link add/delete
+including global identity uniqueness, the 200-link ceiling, adapter-owned link
+protection, source-policy/became-native details and link projection bytes;
+execution links including own-run enforcement, hub-run lookup, cross-item and
+historical campaign relink conflicts, fleet-run retention trimming, campaign
+holder/generation capability checks and nonce-echo rejection. Campaign holder
+capability, `X-Worklore-Generation` and `X-Worklore-Holder` follow Python's
+`require_campaign_write` and nonce rules. Known residual: a non-string JSON
+array/object `link_type` makes Python's set-membership check raise `TypeError`
+(proxy `502 upstream-outcome-unknown`) while the native route answers
+`403 link-forbidden`; this is a Python-side crash and stays a follow-up rather
+than changing Python semantics here.
+
 The feature gate matches `worklore_http.enabled()` and runs before auth:
 `BRIGADE_WORKLORE_ENABLED` when recognized (`1`/`true`/`yes`/`on` or
 `0`/`false`/`no`/`off`), otherwise `[fleet.worklore] enabled = true` in
@@ -322,13 +343,21 @@ The feature gate matches `worklore_http.enabled()` and runs before auth:
 answers `404 {"error": "not found"}` for every `/work` request. A missing or
 unknown bearer gets the generic `401 {"error": "unauthorized"}`, a revoked
 node `401 {"error": "unauthorized: node token revoked"}`, and a node token
-whose id is the reserved `admin` actor `403 forbidden`. Mutations require the
-admin token or a node named by `BRIGADE_WORKLORE_OPERATOR_NODES` or
-`[fleet.worklore] operator_nodes` in `fleet.toml` (the env override wins even
-when empty, entries are trimmed, deduplicated, and capped at 32, invalid ids
-and `admin`/`unknown` are ignored); a plain node gets `403 forbidden`
-`operator token required`. Operator configuration is resolved once per
-request, and the writer command rechecks the bearer under its transaction.
+whose id is the reserved `admin` actor `403 forbidden`. Operator-gated
+mutations (item create/patch/transition, edges, campaigns, completions and
+links) require the admin token or a node named by
+`BRIGADE_WORKLORE_OPERATOR_NODES` or `[fleet.worklore] operator_nodes` in
+`fleet.toml` (the env override wins even when empty, entries are trimmed,
+deduplicated, and capped at 32, invalid ids and `admin`/`unknown` are
+ignored); a plain node gets `403 forbidden` `operator token required`.
+`POST /work/items/:id/attempts` and `POST /work/items/:id/execution` are
+node-addressable like Python: they still reject revoked, bogus, missing
+bearers and the reserved `admin` node id, and each mutation applies its own
+store-level rules (reset requires admin/operator, attempt `started`/`failed`
+for a node token requires an owned fleet-run link, execution requires the node
+to name its own run, and campaign members require the current holder
+capability). Operator configuration is resolved once per request, and the
+writer command rechecks the bearer under its transaction.
 Query parsing, allowed-key validation, bounded limits and cursors, and error
 payloads match Python, including Python 3.12 `datetime.fromisoformat`
 timestamp acceptance for burn/campaign eligibility, credential-shaped value
@@ -343,13 +372,12 @@ matching Python's lazy Worklore edge schema, and a native edge write creates it
 on first insert.
 
 Unported mutations stay on the Python upstream and return `Proxy` before body
-parsing or any write: `POST /work/imports`, item attempts, completions, links,
-link deletion, execution and ownership actions, item `merge-completion` and
-`required-checks` writes, and unknown mutation tails or methods. All unported
-GET item subroutes (`merge-completion`, `required-checks`, `prepared-handoff`,
-`ownership`) and unknown `/work` paths also stay on Python. `POST /work/imports`
-keeps Python's 5 MiB ceiling and connection-close refusal behavior for a plain
-node. A `token` query parameter is refused by the front's existing rule before
+parsing or any write: `POST /work/imports`, item ownership actions, item
+`merge-completion` and `required-checks` writes and unknown mutation tails or
+methods. All unported GET item subroutes (`merge-completion`,
+`required-checks`, `prepared-handoff`, `ownership`) and unknown `/work` paths
+also stay on Python. `POST /work/imports` keeps Python's 5 MiB ceiling and
+connection-close refusal behavior for a plain node. A `token` query parameter is refused by the front's existing rule before
 routing. A disabled gate answers 404 as in Python. With the managed upstream
 down, a native `work` family keeps serving the ported routes while proxied
 routes answer 502 and the front restarts the upstream like the other native
