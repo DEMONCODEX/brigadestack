@@ -75,6 +75,7 @@ HARNESS_ADAPTERS: dict[str, dict[str, Any]] = {
     "crush": {"status": "built-in", "format": "crush-skill", "install_path": ".crush/skills/{skill_id}"},
     "openclaw": {"status": "built-in", "format": "openclaw-skill", "install_path": ".openclaw/skills/{skill_id}"},
     "hermes": {"status": "built-in", "format": "hermes-skill", "install_path": ".hermes/skills/{skill_id}"},
+    "devin": {"status": "built-in", "format": "devin-skill", "install_path": ".devin/skills/{skill_id}"},
     "mcp": {"status": "built-in", "format": "mcp-resource", "install_path": ".brigade/skills/mcp-resources/{skill_id}"},
 }
 HARNESS_TARGETS = tuple(key for key, value in HARNESS_ADAPTERS.items() if value["status"] == "built-in")

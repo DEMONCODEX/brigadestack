@@ -824,6 +824,7 @@ def _write_skill_candidate_source(target: Path, candidate: dict[str, Any], *, fo
             "crush",
             "openclaw",
             "hermes",
+            "devin",
             "mcp",
         ],
         "tests": [],

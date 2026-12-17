@@ -92,7 +92,7 @@ OpenClaw bootstrap files often include `SOUL.md`, `TOOLS.md`, `AGENTS.md`, `IDEN
 ### Multiple harnesses
 
 ```bash
-brigade operator quickstart --target . --harnesses codex,claude,opencode,antigravity,pi,cursor,aider,goose,continue,copilot,qwen,kimi,adal,openhands,grok,amp,crush
+brigade operator quickstart --target . --harnesses codex,claude,opencode,antigravity,pi,cursor,aider,goose,continue,copilot,qwen,kimi,adal,openhands,grok,amp,crush,devin
 ```
 
 ### Cursor GUI work loop at user scope
@@ -113,6 +113,18 @@ Uninstall is ownership-aware:
 brigade harness uninstall cursor --scope user --dry-run
 brigade harness uninstall cursor --scope user --write
 ```
+
+### Devin CLI at user scope
+
+Devin CLI reads global rules from `~/.config/devin/AGENTS.md` (`%APPDATA%\devin\AGENTS.md` on Windows). Preview, then apply the user profile:
+
+```bash
+brigade harness sync --target devin --scope user --dry-run
+brigade harness sync --target devin --scope user --write
+brigade harness doctor --target devin --scope user
+```
+
+This writes the managed rules block to Devin's global `AGENTS.md`, installs reviewed skills under the Devin skills directory, and merges user MCP servers into `mcp_config.json` (with `${env:VAR}` references). Stdio MCP servers require `--allow-global-stdio` after review. Uninstall with `brigade harness uninstall --target devin --scope user --write`; it removes only Brigade-owned files and entries.
 
 ### Claude Code user-scope work hooks
 
@@ -143,7 +155,7 @@ Do not claim tests passed without a real exit code. Prefer BrigadeStack-wrapped 
 Before changing files, inventory what is already there:
 
 - `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `TOOLS.md`, `SOUL.md`, `IDENTITY.md` (OpenClaw and friends)
-- harness dirs: `.codex/`, `.claude/`, `.cursor/`, `.openclaw/`, `.hermes/`, and the rest listed in the previous inventory
+- harness dirs: `.codex/`, `.claude/`, `.cursor/`, `.openclaw/`, `.hermes/`, `.devin/`, and the rest listed in the previous inventory
 
 Preserve the user's memory owner, conventions, repo layout, and tool-specific docs when possible. Prefer adding compatibility wiring (handoff inboxes, shared instructions, portable tool sources, scanner config).
 

@@ -139,6 +139,7 @@ def test_sync_write_creates_all_repo_scoped_targets(tmp_path):
     assert (tmp_path / ".grok/config.toml").is_file()
     assert (tmp_path / ".vscode/mcp.json").is_file()
     assert (tmp_path / "opencode.json").is_file()
+    assert (tmp_path / ".devin/mcp_config.json").is_file()
     # user-scoped antigravity is NOT written without --user-scope
     assert "antigravity" not in json.loads((tmp_path / ".brigade/mcp/state.json").read_text())["ownership"]
 

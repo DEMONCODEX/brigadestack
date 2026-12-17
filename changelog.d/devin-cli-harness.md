@@ -1,0 +1,3 @@
+- Add Devin CLI as a supported local harness with a `.devin/memory-handoffs/` inbox and template.
+- Add the Devin user-scope profile (`brigade harness sync --target devin --scope user`), which writes global rules to `~/.config/devin/AGENTS.md` (or `%APPDATA%\devin\AGENTS.md` on Windows), installs skills under the Devin config root, and projects user MCP servers to `mcp_config.json`.
+- Add Devin MCP adapters for project `.devin/mcp_config.json` and user `~/.config/devin/mcp_config.json`, with `${env:VAR}` references, `transport`-based remote entries, strict malformed-config refusal, and preservation of unrelated keys and servers.

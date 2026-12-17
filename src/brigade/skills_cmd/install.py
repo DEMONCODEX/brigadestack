@@ -1305,7 +1305,7 @@ class UserProfileSkillPackage:
 
 _USER_PROFILE_MAX_FILES = 512
 _USER_PROFILE_MAX_BYTES = 8 * 1024 * 1024
-_USER_PROFILE_HARNESSES = {"claude", "codex", "openclaw", "kimi", "grok", "cursor", "opencode"}
+_USER_PROFILE_HARNESSES = {"claude", "codex", "openclaw", "kimi", "grok", "cursor", "opencode", "devin"}
 
 
 def _snapshot_package_files(snapshot_files: dict[tuple[str, ...], bytes]) -> dict[str, bytes] | None:

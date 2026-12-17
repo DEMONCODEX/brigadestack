@@ -19,11 +19,13 @@ def _stdio():
 
 
 def test_user_scope_adapters_registered():
-    for name in ("codex-user", "claude-user", "cursor-user", "openclaw", "grok-user", "hermes"):
+    for name in ("codex-user", "claude-user", "cursor-user", "openclaw", "grok-user", "hermes", "devin-user"):
         a = A.ADAPTERS[name]
         assert a.user_scope is True
         assert a.path.startswith("~")
-    assert {"codex-user", "claude-user", "cursor-user", "openclaw", "grok-user", "hermes"} <= set(A.MCP_TARGETS)
+    assert {"codex-user", "claude-user", "cursor-user", "openclaw", "grok-user", "hermes", "devin-user"} <= set(
+        A.MCP_TARGETS
+    )
 
 
 def test_codex_user_is_toml_codex_shape():

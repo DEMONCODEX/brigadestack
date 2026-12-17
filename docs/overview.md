@@ -109,7 +109,7 @@ brigade operator quickstart --target ~/agent-workspace --depth workspace --harne
 brigade operator doctor --target ~/agent-workspace --profile local-operator
 ```
 
-Use `--dry-run` first if you want to preview the local files BrigadeStack will write. To wire more than one agent surface, pass a comma-separated list such as `--harnesses codex,claude,opencode,antigravity,pi,cursor,aider,goose,continue,copilot,qwen,kimi,adal,openhands,grok,amp,crush`.
+Use `--dry-run` first if you want to preview the local files BrigadeStack will write. To wire more than one agent surface, pass a comma-separated list such as `--harnesses codex,claude,opencode,antigravity,pi,cursor,aider,goose,continue,copilot,qwen,kimi,adal,openhands,grok,amp,crush,devin`.
 
 If you already have a homegrown setup with scripts, handoff folders, crons, or process managers, use the adoption loop before changing it:
 
@@ -172,6 +172,7 @@ Each writer harness gets its own local inbox. Use `brigade handoff draft --inbox
 | Amp | `amp` | `.amp/memory-handoffs/` | handoff template, ingest source, dogfood adapter, instructions, skills |
 | Crush | `crush` | `.crush/memory-handoffs/` | handoff template, ingest source, dogfood adapter, instructions, skills |
 | Hermes | `hermes` | `.hermes/memory-handoffs/` | handoff template, ingest source, owner adapter fragments |
+| Devin CLI | `devin` | `.devin/memory-handoffs/` | handoff template, ingest source, global rules profile, instructions, skills, MCP sync |
 
 OpenClaw is usually the canonical memory owner rather than a writer inbox. Add it with `--harnesses openclaw,...` when the workspace should own durable memory.
 
@@ -198,6 +199,7 @@ flowchart LR
         AM[".amp/memory-handoffs/"]
         CR[".crush/memory-handoffs/"]
         H[".hermes/memory-handoffs/"]
+        DV[".devin/memory-handoffs/"]
     end
 
     DRAFT["BrigadeStack handoff draft<br/>lint · guard · classify"]
@@ -205,14 +207,14 @@ flowchart LR
     MEM["durable memory<br/>cards · docs · learnings"]
     INBOX["review inbox<br/>ambiguous · risky"]
 
-    C & CL & O & A & P & CU & AI & G & CO & GH & Q & K & AD & OH & GR & AM & CR & H --> DRAFT --> OWNER
+    C & CL & O & A & P & CU & AI & G & CO & GH & Q & K & AD & OH & GR & AM & CR & H & DV --> DRAFT --> OWNER
     OWNER -->|safe targeted, auto-filed| MEM
     OWNER -.->|needs judgment| INBOX
 
     classDef local fill:#eff6ff,stroke:#2563eb,color:#1e3a8a;
     classDef review fill:#fff7ed,stroke:#ea580c,color:#7c2d12;
     classDef memory fill:#ecfdf5,stroke:#059669,color:#064e3b;
-    class C,CL,O,A,P,CU,AI,G,CO,GH,Q,K,AD,OH,GR,AM,CR,H,DRAFT local;
+    class C,CL,O,A,P,CU,AI,G,CO,GH,Q,K,AD,OH,GR,AM,CR,H,DV,DRAFT local;
     class INBOX review;
     class OWNER,MEM memory;
 ```

@@ -52,11 +52,19 @@ SURFACES = {
         "mcp_config": ".config/opencode/opencode.json",
         "mcp_target": "opencode",
     },
+    "devin": {
+        "instruction": ".config/devin/AGENTS.md",
+        "skills": ".config/devin/skills",
+        "state": ".config/devin/brigade/install-state.json",
+        "receipt": ".config/devin/brigade/profile-receipt.json",
+        "mcp_config": ".config/devin/mcp_config.json",
+        "mcp_target": "devin",
+    },
 }
 
 SLICE2_HARNESSES = tuple(SURFACES)
 # Harnesses whose instruction surface is a marked block inside a user-owned AGENTS.md.
-MARKED_BLOCK_HARNESSES = ("openclaw", "kimi", "grok", "opencode")
+MARKED_BLOCK_HARNESSES = ("openclaw", "kimi", "grok", "opencode", "devin")
 
 
 def _use_home(monkeypatch, tmp_path: Path) -> Path:
@@ -64,6 +72,9 @@ def _use_home(monkeypatch, tmp_path: Path) -> Path:
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     set_home(monkeypatch, str(home))
+    # Keep Devin's Windows %APPDATA%/devin surface under the temporary home and aligned
+    # with the .config-based fixture paths used across platforms.
+    monkeypatch.setenv("APPDATA", str(home / ".config"))
     # Harness CLI calls must not spawn the detached update-notify cache writer.
     monkeypatch.setenv("BRIGADE_NO_UPDATE_CHECK", "1")
     return home
@@ -129,7 +140,7 @@ def _workspace_with_stdio_server(tmp_path: Path, capsys, targets: list[str]) -> 
     return workspace
 
 
-def test_target_all_resolves_all_seven_user_scope_harnesses(tmp_path):
+def test_target_all_resolves_all_eight_user_scope_harnesses(tmp_path):
     home, workspace = tmp_path / "home", tmp_path / "workspace"
     workspace.mkdir()
     profiles = harness_profiles.resolve_user_profiles(harness="all", home=home, workspace=workspace)
@@ -141,6 +152,7 @@ def test_target_all_resolves_all_seven_user_scope_harnesses(tmp_path):
         "grok",
         "cursor",
         "opencode",
+        "devin",
     )
 
 
@@ -501,4 +513,4 @@ def test_target_all_dry_run_reports_seven_results(tmp_path, monkeypatch, capsys)
     assert cli.main(_sync_base(workspace, "all") + ["--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert [result["harness"] for result in payload["results"]] == list(harness_profiles.USER_SCOPE_HARNESS_IDS)
-    assert len(payload["results"]) == 7
+    assert len(payload["results"]) == 8
