@@ -1300,6 +1300,18 @@ def _write_json_output(payload: dict[str, Any], output_path: str | None) -> None
         sys.stdout.write(rendered)
 
 
+def _is_pytest_command(test_argv: list[str]) -> bool:
+    if not test_argv:
+        return False
+    exe_name = Path(test_argv[0]).name.lower()
+    if exe_name in ("pytest", "pytest.exe", "py.test", "py.test.exe"):
+        return True
+    for idx, token in enumerate(test_argv[:-1]):
+        if token == "-m" and test_argv[idx + 1] == "pytest":
+            return True
+    return False
+
+
 def _resolve_test_argv(args: argparse.Namespace) -> tuple[list[str], bool]:
     sources = sum(bool(x) for x in (args.test_argv_json, args.test_cmd, args.nodeid))
     if sources != 1:
@@ -1308,12 +1320,12 @@ def _resolve_test_argv(args: argparse.Namespace) -> tuple[list[str], bool]:
         parsed = json.loads(args.test_argv_json)
         if not isinstance(parsed, list) or not parsed or not all(isinstance(x, str) for x in parsed):
             raise ValueError("--test-argv-json must be a non-empty JSON list of strings")
-        return (parsed, False)
+        return (parsed, _is_pytest_command(parsed))
     if args.test_cmd:
         parsed_cmd = shlex.split(args.test_cmd)
         if not parsed_cmd:
             raise ValueError("--test-cmd must not be empty")
-        return (parsed_cmd, False)
+        return (parsed_cmd, _is_pytest_command(parsed_cmd))
     return ([sys.executable, "-m", "pytest", "-q", *args.nodeid], True)
 
 

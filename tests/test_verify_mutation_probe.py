@@ -718,6 +718,40 @@ class TestCliEndToEnd:
         assert report["counts"]["survived"] == 0
         assert report["mutation_score_bps"] == 10000
 
+    def test_cli_pytest_usage_error_via_test_argv_json_is_error_not_killed(self, tmp_path: Path) -> None:
+        repo, _ = _make_toy_repo(tmp_path)
+        diff_one_line = (
+            "diff --git a/calc.py b/calc.py\n"
+            "--- a/calc.py\n"
+            "+++ b/calc.py\n"
+            "@@ -7,1 +7,1 @@\n"
+            "-    return age > 18\n"
+            "+    return age >= 18\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "verify_mutation_probe.py"),
+                "run",
+                "--repo-root",
+                str(repo),
+                "--diff-stdin",
+                "--test-argv-json",
+                json.dumps([sys.executable, "-m", "pytest", "-q", "tests/does_not_exist.py"]),
+                "--max-candidates",
+                "2",
+            ],
+            input=diff_one_line,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        report = json.loads(proc.stdout)
+        assert report["counts"]["killed"] == 0
+        assert report["counts"]["error"] == report["counts"]["total"]
+        assert all(r["reason"].startswith("pytest_runner_error_exit_") for r in report["results"])
+
     def test_cli_returns_exit_2_on_path_escape(self, tmp_path: Path) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()
