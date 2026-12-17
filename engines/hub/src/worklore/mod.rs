@@ -20,9 +20,11 @@ mod query;
 mod stamp;
 mod store;
 mod verification;
+mod verification_write;
 pub mod write;
 
 pub use query::{Cursor, Query};
+pub use verification_write::compare as verification_compare;
 pub use write::{Caller as WorkloreCaller, MutationRoute};
 
 /// Outcome of one native Worklore read attempt.

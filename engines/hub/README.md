@@ -277,11 +277,12 @@ Python's optional `fleet_model_inventory_*` tables exist (the reader cannot
 create them). `GET /policy/status` still reports the empty/unknown queue shape
 when `work_items` is empty, including pending autotick rows and route denials.
 
-### Native Worklore reads, phase-1/phase-2 mutations and phase-3 reads (opt-in)
+### Native Worklore reads and mutations (opt-in)
 
-The opt-in `work` family serves Worklore reads and phase-1/phase-2 mutations
-with `--route-mode work=native`. The default stays `proxy`; naming `work=proxy` is
-the rollback override, and `work=shadow` is refused. The native read routes are
+The opt-in `work` family serves Worklore reads, phase-1/phase-2 lifecycle
+mutations and phase-4 verification mutations with `--route-mode work=native`.
+The default stays `proxy`; naming `work=proxy` is the rollback override, and
+`work=shadow` is refused. The native read routes are
 `GET /work/items`, `GET /work/events`, `GET /work/campaigns`,
 `GET /work/campaigns/:key`, `GET /work/queue/burn`, `GET /work/queue/ready`,
 `GET /work/items/:id`, `GET /work/items/:id/events`,
@@ -360,6 +361,30 @@ array/object `link_type` makes Python's set-membership check raise `TypeError`
 `403 link-forbidden`; this is a Python-side crash and stays a follow-up rather
 than changing Python semantics here.
 
+The native phase-4 verification mutation routes are
+`POST /work/items/:id/required-checks`,
+`POST /work/items/:id/required-checks/compare` and
+`POST /work/items/:id/merge-completion`. Observation accept validates and
+normalizes the trusted report like Python (64-hex binding/evidence digests,
+strict UTC `Z` timestamps, bounded subject/proof allowlists, credential/private
+path checks, duplicate provenance and waiting-reason rules), requires
+`Idempotency-Key` and replays the deterministic `checks-<digest>` event with
+`idempotency-conflict` on changed payloads, enforces the 200-observation
+capacity and subject-to-link binding, checks enrollment and the shared operator
+gate, and runs on the shared hub writer with the same event rows, detail JSON
+order and view bytes. Compare runs read-only on the handler reader pool,
+preserving Python's validation order (including reporting invalid timestamps
+after subject validation), fresh lock-fenced snapshot/evidence binding,
+`green`/`waiting` bytes and operator/query gating. Merge completion validates
+the bounded merge envelope, requires a reference-shaped `Idempotency-Key`,
+replays the deterministic `merge-<digest>` event, checks the current
+required-check subject, freshness, parents/merge-tree/overlap and terminal
+predecessors, then walks `completion_path` and records the transition,
+`completion-recorded` and `github-merge-observed` events in one writer
+transaction, returning the completed item. All three routes validate the empty
+query after the base caller guard and before the operator gate, and malformed
+or unported bodies are never partially applied.
+
 The feature gate matches `worklore_http.enabled()` and runs before auth:
 `BRIGADE_WORKLORE_ENABLED` when recognized (`1`/`true`/`yes`/`on` or
 `0`/`false`/`no`/`off`), otherwise `[fleet.worklore] enabled = true` in
@@ -396,12 +421,14 @@ matching Python's lazy Worklore edge schema, and a native edge write creates it
 on first insert.
 
 Unported mutations stay on the Python upstream and return `Proxy` before body
-parsing or any write: `POST /work/imports`, item ownership actions,
-`POST /work/items/:id/merge-completion`, `POST /work/items/:id/required-checks`,
-`POST /work/items/:id/required-checks/compare`, and unknown mutation tails or
-methods. Unknown `/work` and item subpaths also stay on Python.
+parsing or any write: `POST /work/imports`, item ownership actions
+(`POST /work/items/:id/ownership`), and unknown mutation tails or methods.
+Unknown `/work` and item subpaths also stay on Python.
 `POST /work/imports` keeps Python's 5 MiB ceiling and
-connection-close refusal behavior for a plain node. A `token` query parameter is refused by the front's existing rule before
+connection-close refusal behavior for a plain node. Ownership action writes
+(path-scope admission, campaign take authority and report/event CAS) and batch
+imports remain follow-up increments; all Worklore GET reads and the
+verification writes above are native. A `token` query parameter is refused by the front's existing rule before
 routing. A disabled gate answers 404 as in Python. With the managed upstream
 down, a native `work` family keeps serving the ported routes while proxied
 routes answer 502 and the front restarts the upstream like the other native

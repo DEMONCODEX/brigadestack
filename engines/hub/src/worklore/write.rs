@@ -92,6 +92,9 @@ pub enum MutationRoute {
     AddLink(String),
     DeleteLink(String, String),
     LinkExecution(String),
+    RequiredChecksAccept(String),
+    RequiredChecksCompare(String),
+    MergeCompletionAccept(String),
 }
 
 impl MutationRoute {
@@ -104,6 +107,18 @@ impl MutationRoute {
                 | MutationRoute::RecordAttempt(_)
                 | MutationRoute::LinkExecution(_)
         )
+    }
+    /// Python `_validate_query` for the routes that require an empty query.
+    pub fn validate_query(&self, query: Option<&str>) -> Result<(), WErr> {
+        match self {
+            MutationRoute::RequiredChecksAccept(_)
+            | MutationRoute::RequiredChecksCompare(_)
+            | MutationRoute::MergeCompletionAccept(_) => {
+                let parsed = super::Query::parse(query);
+                parsed.validate(&[])
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -123,6 +138,14 @@ pub fn classify(method: &str, path: &str) -> MutationRoute {
         "POST" if rest == ["items"] => MutationRoute::CreateItem,
         "POST" if rest == ["campaigns"] => MutationRoute::CreateCampaign,
         "POST" if rest == ["edges"] => MutationRoute::EdgesPost,
+        "POST"
+            if rest.len() == 4
+                && rest[0] == "items"
+                && rest[2] == "required-checks"
+                && rest[3] == "compare" =>
+        {
+            MutationRoute::RequiredChecksCompare(rest[1].to_string())
+        }
         "POST" if rest.len() >= 2 && rest[0] == "items" => {
             if rest.len() == 3 {
                 match rest[2] {
@@ -131,6 +154,8 @@ pub fn classify(method: &str, path: &str) -> MutationRoute {
                     "completions" => MutationRoute::CompleteItem(rest[1].to_string()),
                     "links" => MutationRoute::AddLink(rest[1].to_string()),
                     "execution" => MutationRoute::LinkExecution(rest[1].to_string()),
+                    "required-checks" => MutationRoute::RequiredChecksAccept(rest[1].to_string()),
+                    "merge-completion" => MutationRoute::MergeCompletionAccept(rest[1].to_string()),
                     _ => MutationRoute::Proxy,
                 }
             } else {
@@ -246,10 +271,10 @@ pub struct WriteCommand {
     pub seeds: Box<dyn Seeds>,
 }
 
-type TResult<T> = Result<T, WriteErr>;
+pub(super) type TResult<T> = Result<T, WriteErr>;
 
 #[derive(Debug)]
-enum WriteErr {
+pub(super) enum WriteErr {
     Domain(WErr),
     Sql(rusqlite::Error),
 }
@@ -269,7 +294,11 @@ fn field_bound<T>(message: impl Into<String>) -> TResult<T> {
     Err(WErr::field_bound(&message.into()).into())
 }
 
-fn query_rows<T: ReadTx + ?Sized>(tx: &T, sql: &str, params: &[Sql]) -> rusqlite::Result<Vec<Row>> {
+pub(super) fn query_rows<T: ReadTx + ?Sized>(
+    tx: &T,
+    sql: &str,
+    params: &[Sql],
+) -> rusqlite::Result<Vec<Row>> {
     let rows = tx.query(sql, params)?;
     Ok(rows
         .into_iter()
@@ -277,7 +306,7 @@ fn query_rows<T: ReadTx + ?Sized>(tx: &T, sql: &str, params: &[Sql]) -> rusqlite
         .collect())
 }
 
-fn table_exists<T: ReadTx + ?Sized>(tx: &T, name: &str) -> rusqlite::Result<bool> {
+pub(super) fn table_exists<T: ReadTx + ?Sized>(tx: &T, name: &str) -> rusqlite::Result<bool> {
     let rows = query_rows(
         tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
@@ -370,13 +399,13 @@ fn item_row<T: ReadTx + ?Sized>(tx: &T, work_id: &str) -> TResult<Option<Row>> {
     Ok(rows.into_iter().next())
 }
 
-fn loaded_item<T: ReadTx + ?Sized>(tx: &T, work_id: &str) -> TResult<PyValue> {
+pub(super) fn loaded_item<T: ReadTx + ?Sized>(tx: &T, work_id: &str) -> TResult<PyValue> {
     let row = item_row(tx, work_id)?.ok_or_else(|| WErr::not_found("work item not found"))?;
     let summary = link_summary(tx, work_id)?;
     Ok(row_to_item(&row, &summary)?)
 }
 
-fn opt_sql(value: Option<&str>) -> Sql {
+pub(super) fn opt_sql(value: Option<&str>) -> Sql {
     value.map_or(Sql::Null, |text| Sql::Text(text.to_string()))
 }
 
@@ -862,7 +891,7 @@ fn parse_if_match(raw: Option<&str>) -> TResult<i64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_event_run<T: WriteTx + ?Sized>(
+pub(super) fn append_event_run<T: WriteTx + ?Sized>(
     tx: &T,
     seeds: &dyn Seeds,
     work_id: &str,
@@ -898,7 +927,7 @@ fn append_event_run<T: WriteTx + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_event<T: WriteTx + ?Sized>(
+pub(super) fn append_event<T: WriteTx + ?Sized>(
     tx: &T,
     seeds: &dyn Seeds,
     work_id: &str,
@@ -1886,7 +1915,7 @@ fn ownership_initial_full() -> PyValue {
     ])
 }
 
-fn ownership_current_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<PyValue> {
+pub(super) fn ownership_current_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<PyValue> {
     let external = query_rows(
         tx,
         "SELECT 1 FROM work_events WHERE work_id=? AND typeof(event_type)='text' AND event_type COLLATE BINARY >= 'external-ownership-' AND event_type COLLATE BINARY < 'external-ownership.' UNION ALL SELECT 1 FROM work_events WHERE work_id=? AND typeof(event_type)='blob' AND event_type >= X'65787465726e616c2d6f776e6572736869702d' AND event_type < X'65787465726e616c2d6f776e6572736869702e' LIMIT 1",
@@ -2822,7 +2851,7 @@ fn insert_link_row(
     )
 }
 
-fn enrolled_tx(tx: &dyn WriteTx, node_id: &str) -> TResult<()> {
+pub(super) fn enrolled_tx(tx: &dyn WriteTx, node_id: &str) -> TResult<()> {
     let rows = query_rows(
         tx,
         "SELECT 1 FROM nodes WHERE node_id=? AND revoked_at IS NULL",
@@ -3013,7 +3042,7 @@ fn require_campaign_write_tx(
     ])))
 }
 
-fn completion_evidence(raw: Option<&PyValue>) -> TResult<Vec<String>> {
+pub(super) fn completion_evidence(raw: Option<&PyValue>) -> TResult<Vec<String>> {
     let Some(value) = raw else {
         return Ok(Vec::new());
     };
@@ -3068,7 +3097,7 @@ fn transition_steps(status: &str) -> &'static [&'static str] {
     }
 }
 
-fn completion_path(current: &str) -> Option<Vec<String>> {
+pub(super) fn completion_path(current: &str) -> Option<Vec<String>> {
     if TERMINAL_STATUSES.contains(&current) {
         return None;
     }
@@ -3098,7 +3127,7 @@ fn completion_path(current: &str) -> Option<Vec<String>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn transition_locked_tx(
+pub(super) fn transition_locked_tx(
     tx: &dyn WriteTx,
     seeds: &dyn Seeds,
     work_id: &str,
@@ -3854,6 +3883,35 @@ impl WriteCommand {
                 is_operator,
                 self.clock.as_deref(),
             ),
+            MutationRoute::RequiredChecksAccept(work_id) => {
+                super::verification_write::accept_required_checks(
+                    tx,
+                    &*self.seeds,
+                    work_id,
+                    &self.body,
+                    &self.headers,
+                    actor_id,
+                    is_admin,
+                    is_operator,
+                    self.clock.as_deref(),
+                )
+            }
+            MutationRoute::RequiredChecksCompare(_) => {
+                unreachable!("compare is served on the read-only reader pool")
+            }
+            MutationRoute::MergeCompletionAccept(work_id) => {
+                super::verification_write::accept_merge_completion(
+                    tx,
+                    &*self.seeds,
+                    work_id,
+                    &self.body,
+                    &self.headers,
+                    actor_id,
+                    is_admin,
+                    is_operator,
+                    self.clock.as_deref(),
+                )
+            }
         }
     }
 }
@@ -3953,7 +4011,28 @@ mod tests {
             classify("POST", "/work/items/wl-1/execution"),
             MutationRoute::LinkExecution("wl-1".into())
         );
-        assert_eq!(classify("POST", "/work/edges"), MutationRoute::EdgesPost);
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/required-checks"),
+            MutationRoute::RequiredChecksAccept("wl-1".into())
+        );
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/required-checks/compare"),
+            MutationRoute::RequiredChecksCompare("wl-1".into())
+        );
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/merge-completion"),
+            MutationRoute::MergeCompletionAccept("wl-1".into())
+        );
+        assert!(MutationRoute::RequiredChecksAccept("wl-1".into()).requires_operator());
+        assert!(MutationRoute::RequiredChecksCompare("wl-1".into()).requires_operator());
+        assert!(MutationRoute::MergeCompletionAccept("wl-1".into()).requires_operator());
+        let accept = MutationRoute::RequiredChecksAccept("wl-1".into());
+        assert!(accept.validate_query(None).is_ok());
+        assert!(accept.validate_query(Some("")).is_ok());
+        let error = accept.validate_query(Some("x=1")).unwrap_err();
+        assert_eq!(error.code, "unknown-field");
+        assert_eq!(error.message, "unknown field: x");
+        assert!(classify("POST", "/work/edges") == MutationRoute::EdgesPost);
         assert_eq!(
             classify("POST", "/work/campaigns"),
             MutationRoute::CreateCampaign
@@ -3964,9 +4043,8 @@ mod tests {
         );
         for (method, path) in [
             ("POST", "/work/items/wl-1/ownership"),
-            ("POST", "/work/items/wl-1/merge-completion"),
-            ("POST", "/work/items/wl-1/required-checks"),
-            ("POST", "/work/items/wl-1/required-checks/compare"),
+            ("POST", "/work/items/wl-1/required-checks/compare/extra"),
+            ("POST", "/work/items/wl-1/merge-completion/extra"),
             ("POST", "/work/imports"),
             ("DELETE", "/work/edges"),
             ("DELETE", "/work/items/wl-1/links"),
@@ -4846,5 +4924,240 @@ mod tests {
         let (status, body) = run(&conn, &terminal);
         assert_eq!(status, 400);
         assert_eq!(body["error"], "cannot complete from completed");
+    }
+
+    #[test]
+    fn verification_writes_and_compare_commands_match_store_semantics() {
+        let conn = setup();
+        let create = command(
+            MutationRoute::CreateItem,
+            r#"{"title":"Verify","kind":"repo","acceptance":["x"]}"#,
+            None,
+            None,
+        );
+        let (status, body) = run(&conn, &create);
+        assert_eq!(status, 201);
+        let id = body["item"]["work_id"].as_str().unwrap().to_string();
+        let link = command(
+            MutationRoute::AddLink(id.clone()),
+            r#"{"link_type":"url","external_key":"https://github.com/Owner/Repo/pull/1"}"#,
+            None,
+            None,
+        );
+        assert_eq!(run(&conn, &link).0, 201);
+        conn.execute(
+            "INSERT INTO nodes (node_id, token_sha256, label, created_at, revoked_at) VALUES ('node-a','h','a','t',NULL)",
+            [],
+        )
+        .unwrap();
+        let now = crate::wire::now(None);
+        let ownership_detail = r#"{"action":"accept","authority":{},"ownership":{"state":"owned","generation":1,"revision":2,"owner_node":"node-a","holder_hash":null,"expires_at":null}}"#;
+        conn.execute(
+            "INSERT INTO work_events (work_id,event_id,event_type,from_status,to_status,actor_type,actor_id,node_id,run_id,detail_json,occurred_at,received_at,seq) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rusqlite::params![
+                id,
+                "own-check-1",
+                "ownership-accepted",
+                Option::<String>::None,
+                Option::<String>::None,
+                "operator",
+                "node-a",
+                Option::<String>::None,
+                Option::<String>::None,
+                ownership_detail,
+                now,
+                now,
+                count(&conn, "work_events") + 1,
+            ],
+        )
+        .unwrap();
+        let snapshot = super::super::verification::snapshot(&conn, &id, &now).unwrap();
+        let state = snapshot.state;
+        assert!(snapshot.active);
+        let binding = super::super::verification::digest(&PyValue::Array(vec![
+            PyValue::s(&state),
+            PyValue::Null,
+        ]));
+        let subject = r#"{"repository":"owner/repo","pr_number":1,"target_branch":"main","target_base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pr_head_tree_sha":"cccccccccccccccccccccccccccccccccccccccc","predecessors":[]}"#;
+        let proof = r#"{"app_id":1,"workflow_id":2,"check_run_id":3,"run_id":4,"run_attempt":1,"job_id":5,"context":"ci","workflow_path":".github/workflows/ci.yml","workflow_blob":"1111111111111111111111111111111111111111","actions_commit_sha":"2222222222222222222222222222222222222222","actions_tree_sha":"3333333333333333333333333333333333333333"}"#;
+        let observation = format!(
+            r#"{{"binding":"{}","observed_at":"{}","subject":{},"checks":[{}],"waiting_reason":null}}"#,
+            binding, now, subject, proof
+        );
+        let accept = command(
+            MutationRoute::RequiredChecksAccept(id.clone()),
+            &observation,
+            None,
+            Some("checks-key-1"),
+        );
+        let before_events = count(&conn, "work_events");
+        let (status, accepted) = run(&conn, &accept);
+        assert_eq!(status, 200, "{accepted}");
+        assert_eq!(accepted["state"], "waiting");
+        assert_eq!(accepted["waiting_reason"], "current-comparison-required");
+        assert_eq!(accepted["observed_at"], now.replace("+00:00", "Z"));
+        assert_eq!(count(&conn, "work_events"), before_events + 1);
+        let event_id: String = conn
+            .query_row(
+                "SELECT event_id FROM work_events WHERE event_type='required-checks-observed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(event_id.starts_with("checks-"));
+        let detail: String = conn
+            .query_row(
+                "SELECT detail_json FROM work_events WHERE event_id=?",
+                [&event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(detail.contains(r#""state": ""#));
+        assert!(detail.contains(r#""ownership_generation": 1"#));
+
+        let (replay_status, replayed) = run(&conn, &accept);
+        assert_eq!(replay_status, 200);
+        assert_eq!(replayed, accepted);
+        assert_eq!(count(&conn, "work_events"), before_events + 1);
+        let changed = observation
+            .replace(r#""check_run_id":3"#, r#""check_run_id":9"#)
+            .replace(r#""context":"ci""#, r#""context":"ci-9""#);
+        let conflict = command(
+            MutationRoute::RequiredChecksAccept(id.clone()),
+            &changed,
+            None,
+            Some("checks-key-1"),
+        );
+        let (status, body) = run(&conn, &conflict);
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "idempotency-conflict");
+        assert_eq!(count(&conn, "work_events"), before_events + 1);
+        let stale = observation.replace(&binding, &"0".repeat(64));
+        let stale_cmd = command(
+            MutationRoute::RequiredChecksAccept(id.clone()),
+            &stale,
+            None,
+            Some("checks-key-2"),
+        );
+        let (status, body) = run(&conn, &stale_cmd);
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "version-conflict");
+        assert_eq!(count(&conn, "work_events"), before_events + 1);
+
+        let compare_body = crate::policy_write::parse_body(
+            format!(
+                r#"{{"evidence_binding":"{}","observed_at":"{}","subject":{}}}"#,
+                accepted["evidence_binding"].as_str().unwrap(),
+                now,
+                subject
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let verdict =
+            super::super::verification_compare(&conn, &id, &compare_body, "admin", true, None)
+                .unwrap();
+        assert_eq!(
+            verdict.get("state").and_then(PyValue::as_str),
+            Some("green")
+        );
+        assert!(matches!(verdict.get("waiting_reason"), Some(PyValue::Null)));
+        let waiting_body = crate::policy_write::parse_body(
+            format!(
+                r#"{{"evidence_binding":"{}","observed_at":"{}","subject":{}}}"#,
+                "0".repeat(64),
+                now,
+                subject
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let waiting =
+            super::super::verification_compare(&conn, &id, &waiting_body, "admin", true, None)
+                .unwrap();
+        assert_eq!(
+            waiting.get("state").and_then(PyValue::as_str),
+            Some("waiting")
+        );
+        assert_eq!(
+            waiting.get("waiting_reason").and_then(PyValue::as_str),
+            Some("current-comparison-mismatch")
+        );
+
+        let merge_read =
+            super::super::verification::merge_completion_read(&conn, &id, None).unwrap();
+        let token = merge_read
+            .get("binding")
+            .and_then(|binding| binding.get("token"))
+            .and_then(PyValue::as_str)
+            .unwrap()
+            .to_string();
+        let merge = format!(
+            r#"{{"repository":"owner/repo","pr_number":1,"target_branch":"main","target_base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pr_head_tree_sha":"cccccccccccccccccccccccccccccccccccccccc","predecessors":[],"merge_sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","merge_tree_sha":"cccccccccccccccccccccccccccccccccccccccc","merged_at":"{}","target_tip_sha":"ffffffffffffffffffffffffffffffffffffffff","parents":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}}"#,
+            now
+        );
+        let merge_body = format!(
+            r#"{{"binding":"{}","observed_at":"{}","merge":{},"waiting_reason":null}}"#,
+            token, now, merge
+        );
+        let merge_cmd = command(
+            MutationRoute::MergeCompletionAccept(id.clone()),
+            &merge_body,
+            None,
+            Some("merge-key-1"),
+        );
+        let events_before_merge = count(&conn, "work_events");
+        let (status, completed) = run(&conn, &merge_cmd);
+        assert_eq!(status, 200, "{completed}");
+        assert_eq!(completed["item"]["status"], "completed");
+        assert_eq!(completed["item"]["version"], 6);
+        assert_eq!(count(&conn, "work_events"), events_before_merge + 7);
+        let merge_event_id: String = conn
+            .query_row(
+                "SELECT event_id FROM work_events WHERE event_type='github-merge-observed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(merge_event_id.starts_with("merge-"));
+        let merge_detail: String = conn
+            .query_row(
+                "SELECT detail_json FROM work_events WHERE event_id=?",
+                [&merge_event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(merge_detail.starts_with(r#"{"fingerprint": ""#));
+        let (replay_status, replayed_item) = run(&conn, &merge_cmd);
+        assert_eq!(replay_status, 200);
+        assert_eq!(replayed_item, completed);
+        assert_eq!(count(&conn, "work_events"), events_before_merge + 7);
+        let changed_merge = format!(
+            r#"{{"binding":"{}","observed_at":"{}","merge":{},"waiting_reason":null}}"#,
+            token,
+            now,
+            merge.replace(
+                "ffffffffffffffffffffffffffffffffffffffff",
+                "9999999999999999999999999999999999999999"
+            )
+        );
+        let conflict = command(
+            MutationRoute::MergeCompletionAccept(id.clone()),
+            &changed_merge,
+            None,
+            Some("merge-key-1"),
+        );
+        let (status, body) = run(&conn, &conflict);
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "idempotency-conflict");
+        let fresh_key = command(
+            MutationRoute::MergeCompletionAccept(id.clone()),
+            &merge_body,
+            None,
+            Some("merge-key-2"),
+        );
+        let (status, body) = run(&conn, &fresh_key);
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "version-conflict");
     }
 }
