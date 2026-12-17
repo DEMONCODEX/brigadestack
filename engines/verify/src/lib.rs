@@ -13,8 +13,10 @@
 //! `docs/proposals/verify-engine-architecture.md` section 6, Phase 1/2.
 
 pub mod cas;
+pub mod cas_bundle;
 pub mod changed_lines;
 pub mod custody;
+pub mod escape_audit;
 pub mod evaluate;
 pub mod hermetic;
 pub mod planner;
@@ -28,8 +30,16 @@ pub mod snapshot;
 pub use cas::{
     CAS_ENGINE_VERSION, CAS_PLUGIN_PROTOCOL_VERSION, CAS_SCHEMA_VERSION, CasCustodyStamp, CasEntry,
     CasKey, CasKeyInput, CasOutcome, CasPutRequest, CasResult, CasStats, CasStore, ClosureFile,
-    ControlProof, HermeticProof, LogDigest, cas_key, compute_closure, prepare_entry,
-    test_file_for_nodeid, validate_custody_stamp, validate_entry_custody, validate_entry_integrity,
+    ControlProof, HermeticProof, LogDigest, PurgedEntry, VolatileNodeid, cas_key, compute_closure,
+    entry_integrity_digest, prepare_entry, test_file_for_nodeid, validate_custody_stamp,
+    validate_entry_custody, validate_entry_integrity,
+};
+pub use cas_bundle::{
+    CAS_SIGNING_DOMAIN, CasImportReport, SIGNED_CAS_BUNDLE_SCHEMA, SIGNED_CAS_ENTRY_SCHEMA,
+    SignedCasBundle, SignedCasEntry, TrustedVerifier, canonical_cas_signing_payload,
+    export_cas_bundle, import_cas_bundle, import_cas_bundle_with_keyring, sign_cas_entry,
+    verify_signed_cas_bundle, verify_signed_cas_bundle_with_keyring, verify_signed_cas_entry,
+    verify_signed_cas_entry_with_key,
 };
 pub use changed_lines::{
     CHANGED_LINES_POLICY_SCHEMA, CHANGED_LINES_SCHEMA, ChangedLinesPolicy, ChangedLinesReport,
@@ -41,6 +51,11 @@ pub use custody::{
     default_custody_dir, enroll_principal, load_ledger, load_signing_key, publish_policy,
     resolve_repo_root, resync_ledger_from_store, revoke_principal, sign_receipt,
     validate_custody_dir, verify_signed_receipt, verify_with_public_key,
+};
+pub use escape_audit::{
+    AuditEvent, CasHitRecord, ESCAPE_AUDIT_SCHEMA, EscapeAuditReport, EscapeAuditStatus,
+    EscapeMismatch, MissingEvidence, NonEscapeDiscrepancy, RERUN_REPORT_SCHEMA, RerunOutcome,
+    RerunReport, rerun_outcomes_from_batch, rerun_outcomes_from_report, run_escape_audit,
 };
 pub use evaluate::{Verdict, VerdictKind, evaluate};
 pub use hermetic::{

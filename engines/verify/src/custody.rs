@@ -138,6 +138,13 @@ pub struct KeyMaterial {
     secret: [u8; 32],
 }
 
+impl KeyMaterial {
+    pub(crate) fn sign_bytes(&self, payload: &[u8]) -> [u8; 64] {
+        let signing = SigningKey::from_bytes(&self.secret);
+        signing.sign(payload).to_bytes()
+    }
+}
+
 impl Drop for KeyMaterial {
     fn drop(&mut self) {
         for b in &mut self.secret {
@@ -490,7 +497,7 @@ fn save_ledger(dir: &Path, ledger: &CustodyLedger) -> Result<()> {
     Ok(())
 }
 
-fn records_equal(a: &PrincipalRecord, b: &PrincipalRecord) -> bool {
+pub(crate) fn records_equal(a: &PrincipalRecord, b: &PrincipalRecord) -> bool {
     a.principal_id == b.principal_id
         && a.key_id == b.key_id
         && a.public_key_hex == b.public_key_hex
@@ -565,11 +572,11 @@ pub fn key_id_for_public_key(public_key: &[u8]) -> String {
     format!("ed25519-{}", &sha256_hex(public_key)[..32])
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hex_decode(s: &str, what: &str) -> Result<Vec<u8>> {
+pub(crate) fn hex_decode(s: &str, what: &str) -> Result<Vec<u8>> {
     let s = s.trim();
     if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{what} is not valid hex");

@@ -183,6 +183,76 @@ enum CasAction {
     },
     /// Print aggregate CAS store statistics as JSON.
     Stats,
+    /// Export local CAS entries as a signed portable bundle (JSON) using a
+    /// Phase 2B Verifier Principal key.
+    ExportBundle {
+        #[arg(long, default_value = ".brigade/verify/receipts.db")]
+        custody_db: PathBuf,
+        #[arg(long)]
+        custody_dir: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        worktree: PathBuf,
+        #[arg(long)]
+        principal_id: String,
+        #[arg(long)]
+        out_file: Option<PathBuf>,
+        /// Optional list of key hexes to export (exports all entries when omitted).
+        #[arg(long = "key-hex")]
+        key_hexes: Vec<String>,
+    },
+    /// Verify and import a signed portable CAS bundle into the local CAS store.
+    /// Fails closed before writing any entry if any signature, generation,
+    /// hermetic proof, or integrity check fails.
+    ImportBundle {
+        #[arg(long)]
+        bundle_file: PathBuf,
+        #[arg(long, default_value = ".brigade/verify/receipts.db")]
+        custody_db: PathBuf,
+        #[arg(long)]
+        custody_dir: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        worktree: PathBuf,
+    },
+    /// Verify a signed portable CAS bundle without modifying the local store.
+    VerifyBundle {
+        #[arg(long)]
+        bundle_file: PathBuf,
+        #[arg(long, default_value = ".brigade/verify/receipts.db")]
+        custody_db: PathBuf,
+        #[arg(long)]
+        custody_dir: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        worktree: PathBuf,
+    },
+    /// Run the offline/nightly cache escape audit against fresh full-run ground
+    /// truth (RFC 3.3 JSONL or a caller-provided rerun report JSON).
+    /// Fails closed with non-zero exit when escapes are detected or evidence
+    /// is incomplete.
+    AuditEscapes {
+        /// Path to JSON array of CasHitRecord objects.
+        #[arg(long)]
+        hits_file: PathBuf,
+        /// Path to RFC 3.3 JSONL runner events from a fresh full run.
+        #[arg(long)]
+        rerun_jsonl: Option<PathBuf>,
+        /// Path to a caller-provided RerunReport JSON file.
+        #[arg(long)]
+        rerun_report: Option<PathBuf>,
+        /// When set, purge escaped entries and closure siblings and mark
+        /// escaped nodeids volatile in --db.
+        #[arg(long)]
+        apply_purge: bool,
+        /// Optional file path to write the deterministic JSON audit report.
+        #[arg(long)]
+        out_file: Option<PathBuf>,
+    },
+    /// List volatile nodeids currently excluded from CAS reads/writes.
+    VolatileList,
+    /// Clear the volatile flag for a nodeid after root-cause remediation.
+    VolatileClear {
+        #[arg(long)]
+        nodeid: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1187,6 +1257,203 @@ fn main() -> Result<()> {
                     }
                 };
                 println!("{}", serde_json::to_string_pretty(&stats)?);
+            }
+            CasAction::ExportBundle {
+                custody_db,
+                custody_dir,
+                worktree,
+                principal_id,
+                out_file,
+                key_hexes,
+            } => {
+                let store = brigade_verify_engine::CasStore::open_read_only(&args.db)?;
+                let index = ReceiptIndex::open_read_only(custody_db)?;
+                let cdir = match custody_dir {
+                    Some(d) => d.clone(),
+                    None => brigade_verify_engine::default_custody_dir()?,
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let filter = if key_hexes.is_empty() {
+                    None
+                } else {
+                    Some(key_hexes.as_slice())
+                };
+                let bundle = brigade_verify_engine::export_cas_bundle(
+                    &store,
+                    &index,
+                    &cdir,
+                    Some(worktree),
+                    principal_id,
+                    filter,
+                    now,
+                )?;
+                let rendered = serde_json::to_string_pretty(&bundle)?;
+                if let Some(path) = out_file {
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(path, format!("{rendered}\n"))?;
+                } else {
+                    println!("{rendered}");
+                }
+            }
+            CasAction::ImportBundle {
+                bundle_file,
+                custody_db,
+                custody_dir,
+                worktree,
+            } => {
+                let text = std::fs::read_to_string(bundle_file)
+                    .with_context(|| format!("reading {}", bundle_file.display()))?;
+                let bundle: brigade_verify_engine::SignedCasBundle = serde_json::from_str(&text)
+                    .with_context(|| format!("parsing CAS bundle {}", bundle_file.display()))?;
+                let index = ReceiptIndex::open_read_only(custody_db)?;
+                let cdir = match custody_dir {
+                    Some(d) => Some(d.clone()),
+                    None => brigade_verify_engine::default_custody_dir().ok(),
+                };
+                brigade_verify_engine::verify_signed_cas_bundle(
+                    &index,
+                    cdir.as_deref(),
+                    Some(worktree),
+                    &bundle,
+                )?;
+                let store = brigade_verify_engine::CasStore::open(&args.db)?;
+                let report = brigade_verify_engine::import_cas_bundle(
+                    &store,
+                    &index,
+                    cdir.as_deref(),
+                    Some(worktree),
+                    &bundle,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            CasAction::VerifyBundle {
+                bundle_file,
+                custody_db,
+                custody_dir,
+                worktree,
+            } => {
+                let text = std::fs::read_to_string(bundle_file)
+                    .with_context(|| format!("reading {}", bundle_file.display()))?;
+                let bundle: brigade_verify_engine::SignedCasBundle = serde_json::from_str(&text)
+                    .with_context(|| format!("parsing CAS bundle {}", bundle_file.display()))?;
+                let index = ReceiptIndex::open_read_only(custody_db)?;
+                let cdir = match custody_dir {
+                    Some(d) => Some(d.clone()),
+                    None => brigade_verify_engine::default_custody_dir().ok(),
+                };
+                brigade_verify_engine::verify_signed_cas_bundle(
+                    &index,
+                    cdir.as_deref(),
+                    Some(worktree),
+                    &bundle,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verified": true,
+                        "schema": bundle.schema,
+                        "entries": bundle.entries.len(),
+                        "exported_at_unix": bundle.exported_at_unix,
+                    }))?
+                );
+            }
+            CasAction::AuditEscapes {
+                hits_file,
+                rerun_jsonl,
+                rerun_report,
+                apply_purge,
+                out_file,
+            } => {
+                let hits_text = std::fs::read_to_string(hits_file)
+                    .with_context(|| format!("reading {}", hits_file.display()))?;
+                let hits: Vec<brigade_verify_engine::CasHitRecord> =
+                    serde_json::from_str(&hits_text)
+                        .with_context(|| format!("parsing CAS hits {}", hits_file.display()))?;
+                let ground_truth = match (rerun_jsonl, rerun_report) {
+                    (Some(jsonl_path), None) => {
+                        let text = std::fs::read_to_string(jsonl_path)
+                            .with_context(|| format!("reading {}", jsonl_path.display()))?;
+                        let batch = parse_batch(&text, &jsonl_path.display().to_string())
+                            .with_context(|| format!("parsing JSONL {}", jsonl_path.display()))?;
+                        brigade_verify_engine::rerun_outcomes_from_batch(&batch)
+                    }
+                    (None, Some(report_path)) => {
+                        let text = std::fs::read_to_string(report_path)
+                            .with_context(|| format!("reading {}", report_path.display()))?;
+                        let parsed: brigade_verify_engine::RerunReport =
+                            serde_json::from_str(&text).with_context(|| {
+                                format!("parsing rerun report {}", report_path.display())
+                            })?;
+                        brigade_verify_engine::rerun_outcomes_from_report(&parsed)?
+                    }
+                    (Some(_), Some(_)) => {
+                        anyhow::bail!("pass only one of --rerun-jsonl and --rerun-report")
+                    }
+                    (None, None) => {
+                        anyhow::bail!("pass --rerun-jsonl or --rerun-report")
+                    }
+                };
+                let store = if *apply_purge {
+                    Some(brigade_verify_engine::CasStore::open(&args.db)?)
+                } else {
+                    None
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let report = brigade_verify_engine::run_escape_audit(
+                    &hits,
+                    &ground_truth,
+                    store.as_ref(),
+                    now,
+                )?;
+                let rendered = serde_json::to_string_pretty(&report)?;
+                if let Some(path) = out_file {
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(path, format!("{rendered}\n"))?;
+                } else {
+                    println!("{rendered}");
+                }
+                if report.status != brigade_verify_engine::EscapeAuditStatus::Clean {
+                    anyhow::bail!(
+                        "CAS escape audit finished with status {:?} ({} escape(s), {} missing evidence)",
+                        report.status,
+                        report.escapes.len(),
+                        report.missing_evidence.len(),
+                    );
+                }
+            }
+            CasAction::VolatileList => {
+                let list = if args.db.exists() {
+                    let store = brigade_verify_engine::CasStore::open_read_only(&args.db)?;
+                    store.list_volatile()?
+                } else {
+                    Vec::new()
+                };
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            }
+            CasAction::VolatileClear { nodeid } => {
+                let store = brigade_verify_engine::CasStore::open(&args.db)?;
+                let cleared = store.clear_volatile(nodeid)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "nodeid": nodeid,
+                        "cleared": cleared,
+                    }))?
+                );
             }
         },
         Command::ChangedLines(args) => changed_lines(args)?,

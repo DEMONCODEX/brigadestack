@@ -693,3 +693,26 @@ The S6 load procedure and deployment observation are in
 cumulative histogram buckets for every COMMIT attempt, failed commits included.
 Subtract the buckets at the run boundaries to bound commit p99. The existing
 last-batch gauges keep their meaning and cannot measure every commit.
+
+### Opt-in shadow verify CAS (`/verify-cas`, RFC 3.5 Phase 3)
+
+Passing `--verify-cas-config PATH` (or setting `BRIGADE_VERIFY_CAS_CONFIG`)
+enables an additive, self-contained SQLite store and authenticated `POST
+/verify-cas` route for signed per-nodeid verify CAS entries and bundles
+(`brigade.hub-verify-cas-config.v1`). Absent this flag, default Hub behavior
+and existing Hub schema ownership are unchanged.
+
+- Authentication happens before reading body bytes via `Authorization: Bearer`
+  compared in constant time against SHA-256 token digests; query tokens are
+  refused.
+- Only `VerifierPrincipal` tokens may write entries/bundles (`put_entry`,
+  `put_bundle`), purge escape siblings (`purge_escape`), or clear volatile
+  flags (`volatile_clear`). `Reader` tokens are read-only (`get`,
+  `export_bundle`, `stats`, `volatile_list`, `audit_log`).
+- Every write and every read verifies the Ed25519 signature, signer principal,
+  key id, active generation, optional policy digest, hermetic proof, and row
+  integrity digest; unsigned, tampered, wrong-generation, or volatile entries
+  are refused.
+- All writes, purges, and volatile state changes append structured rows to
+  `hub_cas_audit_log`. No gate or selector cutover is enabled.
+

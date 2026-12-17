@@ -751,6 +751,20 @@ brigade-verify cas --db .brigade/verify/cas.db lookup --input-file cas-key-input
 brigade-verify cas --db .brigade/verify/cas.db stats
   # read commands open read-only and print null/zero stats if absent
 
+brigade-verify cas --db .brigade/verify/cas.db export-bundle \
+  --custody-db .brigade/verify/receipts.db --principal-id verifier-1 \
+  --out-file cas-bundle.json
+brigade-verify cas --db .brigade/verify/cas.db verify-bundle \
+  --bundle-file cas-bundle.json --custody-db .brigade/verify/receipts.db
+brigade-verify cas --db .brigade/verify/cas.db import-bundle \
+  --bundle-file cas-bundle.json --custody-db .brigade/verify/receipts.db
+brigade-verify cas --db .brigade/verify/cas.db audit-escapes \
+  --hits-file cas-hits.json --rerun-jsonl fresh-outcomes.jsonl \
+  --apply-purge --out-file escape-audit.json
+brigade-verify cas --db .brigade/verify/cas.db volatile-list
+brigade-verify cas --db .brigade/verify/cas.db volatile-clear --nodeid tests/test_a.py::test_one
+  # opt-in shadow only; escape audit exits non-zero on escapes or incomplete evidence
+
 git diff --unified=0 <base> <head> | brigade-verify changed-lines --diff - \
   --events shard0.jsonl --events shard1.jsonl \
   --policy changed-lines-policy.json --threshold-bps 8000 \

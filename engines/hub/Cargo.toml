@@ -12,6 +12,7 @@ memory-scan = ["dep:brigade-guard", "dep:unicode-normalization"]
 
 [dependencies]
 brigade-guard = { path = "../brigade-guard", optional = true }
+brigade-verify-engine = { path = "../verify" }
 base64 = "=0.22.1"
 axum = "0.8"
 clap = { version = "=4.5.60", features = ["derive"] }
