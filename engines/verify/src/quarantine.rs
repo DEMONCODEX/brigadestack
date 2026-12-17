@@ -486,8 +486,12 @@ pub fn validate_nodeid(nodeid: &str) -> Result<()> {
     if nodeid.chars().any(|c| c.is_control()) {
         bail!("nodeid contains a control character: {nodeid:?}");
     }
-    if nodeid.contains('\\') {
-        bail!("nodeid contains a backslash: {nodeid:?}");
+    // Reject backslashes in the file-path portion before `::` (repo paths use
+    // forward slashes), while permitting escaped parameter IDs after `::`
+    // (for example `tests/t.py::test_fn[a\nb]`).
+    let file_part = nodeid.split_once("::").map_or(nodeid, |(f, _)| f);
+    if file_part.contains('\\') {
+        bail!("nodeid file path contains a backslash: {nodeid:?}");
     }
     Ok(())
 }
@@ -1582,6 +1586,11 @@ mod tests {
             classified["tests/t.py::test_clean"].outcome,
             ObservationOutcome::CleanPass
         );
+
+        // Pytest escaped parameter IDs containing backslashes after `::` are valid;
+        // backslashes in the file path prefix before `::` are still rejected.
+        assert!(validate_nodeid(r"tests/t.py::test_param[a\nb]").is_ok());
+        assert!(validate_nodeid(r"tests\t.py::test_param").is_err());
     }
 
     #[test]
