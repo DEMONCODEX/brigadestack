@@ -166,6 +166,15 @@ def test_cloud_provider_aliases_are_stored_and_compared_canonically(conn, raw_pr
         assert fleet_hub.cloud_snapshot(conn, config)["leases"][0]["provider"] == "cursor"
 
 
+def test_default_deck_admits_devin_cloud_leases(conn):
+    config = deck.DeckConfig()
+    status, admitted = fleet_hub.handle_cloud(
+        conn, _admit("devin-cloud", lease_id="devin-lease"), caller_node=NODE_A, config=config
+    )
+    assert status == 200 and admitted["admitted"] is True
+    assert admitted["lease"]["provider"] == "devin"
+
+
 def test_node_cannot_mutate_policy_or_another_nodes_lease(conn):
     config = deck.DeckConfig()
     with pytest.raises(fleet_hub.FleetHubForbidden):
