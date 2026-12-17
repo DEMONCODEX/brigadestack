@@ -455,8 +455,14 @@ def dispatch(args) -> int:
         return _dispatch_launch(args, target)
 
     if command == "register":
-        if not args.task_id and not (args.provider == "claude-cloud" and args.repo and args.session_id):
-            print("error: register requires --task-id (or Claude --session-id and --repo)", file=sys.stderr)
+        session_only = args.session_id and (
+            args.provider == "devin-cloud" or (args.provider == "claude-cloud" and args.repo)
+        )
+        if not args.task_id and not session_only:
+            print(
+                "error: register requires --task-id (or Claude --session-id and --repo, or Devin --session-id)",
+                file=sys.stderr,
+            )
             return 2
         try:
             entry = cloud_tracker.register(

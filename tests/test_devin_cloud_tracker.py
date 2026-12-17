@@ -438,3 +438,11 @@ def test_doctor_ignores_registered_inventory(tmp_path: Path, capsys, monkeypatch
     rc = cli.main(["run", "cloud", "doctor", "--target", str(tmp_path), "--provider", "devin-cloud", "--json"])
     assert rc == 0 and json.loads(capsys.readouterr().out)["ok"] is True
     assert probes == [([], {"check_credentials": True})]
+
+
+def test_register_devin_with_session_id_only(tmp_path: Path, capsys):
+    argv = ["run", "cloud", "register", "--target", str(tmp_path), "--provider", "devin-cloud"]
+    assert cli.main([*argv, "--session-id", f"https://app.devin.ai/sessions/{_BARE}", "--label", "x", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["task_id"] == _SID
+    cursor = ["run", "cloud", "register", "--target", str(tmp_path), "--provider", "cursor-cloud"]
+    assert cli.main([*cursor, "--session-id", "s-1", "--label", "x"]) == 2
