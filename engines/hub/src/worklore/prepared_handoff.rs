@@ -525,11 +525,12 @@ fn is_public_v6(segments: [u16; 8], multicast: bool) -> bool {
         return false;
     }
     if (value >> 32) == 0xffff {
-        // `IPv6Address.is_private` delegates to `ipv4_mapped.is_private`;
-        // `is_global` is its inverse, so the 100.64.0.0/10 shared-address
-        // exception is *accepted* here, matching Python 3.12.
+        // Python 3.12.4+ (CVE-2024-4032 follow-up): IPv4-mapped IPv6
+        // delegates is_global/is_multicast/is_unspecified to the IPv4
+        // address, so shared 100.64.0.0/10 and multicast 224.0.0.0/4 are
+        // rejected here while 192.0.0.9/.10 stay global.
         let octets = (value as u32).to_be_bytes();
-        return !is_private_v4(octets);
+        return is_global_v4(octets) && !cidr_v4(v4_u32(octets), v4_u32([224, 0, 0, 0]), 4);
     }
     let private = cidr_v6(value, v6_u128([0, 0, 0, 0, 0, 0, 0, 1]), 128)
         || cidr_v6(value, v6_u128([0, 0, 0, 0, 0, 0, 0, 0]), 128)
@@ -539,6 +540,7 @@ fn is_public_v6(segments: [u16; 8], multicast: bool) -> bool {
         || cidr_v6(value, v6_u128([0x2001, 0, 0, 0, 0, 0, 0, 0]), 23)
         || cidr_v6(value, v6_u128([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0]), 32)
         || cidr_v6(value, v6_u128([0x2002, 0, 0, 0, 0, 0, 0, 0]), 16)
+        || cidr_v6(value, v6_u128([0x3fff, 0, 0, 0, 0, 0, 0, 0]), 20)
         || cidr_v6(value, v6_u128([0xfc00, 0, 0, 0, 0, 0, 0, 0]), 7)
         || cidr_v6(value, v6_u128([0xfe80, 0, 0, 0, 0, 0, 0, 0]), 10);
     let exception = cidr_v6(value, v6_u128([0x2001, 1, 0, 0, 0, 0, 0, 1]), 128)
@@ -1512,7 +1514,6 @@ mod tests {
             "8.8.8.8",
             "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
-            "::ffff:100.64.0.1",
             "2001:3::1",
             "2001:4:112::1",
             "2001:20::1",
@@ -1541,11 +1542,14 @@ mod tests {
             "::ffff:192.168.1.1", // <!-- content-guard: allow private-ipv4 -->
             "::ffff:192.0.0.8",
             "::ffff:240.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:224.0.0.1",
             "100::1",
             "2001::1",
             "2001:2::1",
             "2002:7f00:1::",
             "2001:db8::1",
+            "3fff::1",
             "fc00::1",
             "fd00::1",
             "fe80::1",
@@ -1555,6 +1559,8 @@ mod tests {
         ] {
             assert!(public_evidence_host(host).is_err(), "{host}");
         }
+        assert!(public_evidence_host("3fff:ffff::1").is_ok());
+        assert!(valid_https_reference("https://[::ffff:192.0.0.9]/x").is_ok());
         assert!(public_evidence_host("example.123").is_err());
         assert!(valid_https_reference("https://example.com/check/1").is_ok());
         assert!(valid_https_reference("https://192.0.0.9/x").is_ok());

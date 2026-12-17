@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -2044,12 +2045,32 @@ def seed_phase3(path: Path):
             progress="public v6 evidence",
             evidence_refs=[
                 "https://[::ffff:8.8.8.8]/x",
-                "https://[::ffff:100.64.0.1]/x",
                 "https://[2001:4860:4860::8888]/x",
                 "https://[64:ff9b::1]/x",
                 "https://[2001:3::1]/x",
             ],
         )
+        # Python 3.12.4+ (CVE-2024-4032 follow-up) delegates IPv4-mapped IPv6
+        # to the IPv4 policy and adds 3fff::/20 to private networks. Only
+        # include these fixtures where the running oracle has that patched
+        # semantics (CI's 3.12.16 does; older 3.12.3 dev hosts do not).
+        modern_v6_policy = not ipaddress.ip_address("::ffff:100.64.0.1").is_global
+        if modern_v6_policy:
+            handoff_edge_item(
+                "wl-67-v6-mapped-shared",
+                progress="mapped shared",
+                evidence_refs=["https://[::ffff:100.64.0.1]/x"],
+            )
+            handoff_edge_item(
+                "wl-67-v6-mapped-mcast",
+                progress="mapped multicast",
+                evidence_refs=["https://[::ffff:224.0.0.1]/x"],
+            )
+            handoff_edge_item(
+                "wl-69-v6-rfc9637",
+                progress="rfc9637 documentation range",
+                evidence_refs=["https://[3fff::1]/x"],
+            )
         handoff_edge_item("wl-67-secret-benign", progress="tokenizer ready")
         for work_id, url, ip_rule in (
             ("wl-68-v4-0008", "https://192.0.0.8/x", "private-ipv4"),
@@ -5642,6 +5663,14 @@ class WorklorePhase3Parity(unittest.TestCase):
                     ("wl-67-private-title", 500),
                     ("wl-67-private-progress", 500),
                 ]
+                if not ipaddress.ip_address("::ffff:100.64.0.1").is_global:
+                    edge_cases.extend(
+                        [
+                            ("wl-67-v6-mapped-shared", 500),
+                            ("wl-67-v6-mapped-mcast", 500),
+                            ("wl-69-v6-rfc9637", 500),
+                        ]
+                    )
                 for work_id, expected in edge_cases:
                     response = compare(
                         "GET", f"/work/items/{work_id}/prepared-handoff", "admin"
