@@ -1373,7 +1373,7 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
                 .with_context(|| format!("reading {}", input_file.display()))?;
             let input: brigade_verify_engine::HeldOutRunInput = serde_json::from_str(&text)
                 .with_context(|| format!("parsing held-out input {}", input_file.display()))?;
-            let staged_out = if let Some(path) = out_file {
+            let prepared_out = if let Some(path) = out_file {
                 if path.is_dir() {
                     anyhow::bail!("--out-file {} is a directory", path.display());
                 }
@@ -1387,21 +1387,25 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
                         parent.display()
                     );
                 }
-                let file_name = path.file_name().ok_or_else(|| {
-                    anyhow::anyhow!("--out-file {} has no file name", path.display())
-                })?;
-                let tmp_path = parent.join(format!(
-                    ".{}.tmp-{}",
-                    file_name.to_string_lossy(),
-                    std::process::id()
-                ));
-                let tmp_file = std::fs::OpenOptions::new()
+                let (file, created_new) = match std::fs::OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&tmp_path)
-                    .with_context(|| format!("preparing output {}", path.display()))?;
-                Some((path, tmp_path, tmp_file))
+                    .create_new(true)
+                    .open(path)
+                {
+                    Ok(f) => (f, true),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(path)
+                            .with_context(|| format!("opening output {}", path.display()))?;
+                        (f, false)
+                    }
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("preparing output {}", path.display()));
+                    }
+                };
+                Some((path, file, created_new))
             } else {
                 None
             };
@@ -1419,28 +1423,22 @@ fn run_held_out(args: &HeldOutArgs) -> Result<()> {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    if let Some((_, tmp_path, tmp_file)) = staged_out {
-                        drop(tmp_file);
-                        let _ = std::fs::remove_file(&tmp_path);
+                    if let Some((path, file, created_new)) = prepared_out {
+                        drop(file);
+                        if created_new {
+                            let _ = std::fs::remove_file(path);
+                        }
                     }
                     return Err(e);
                 }
             };
-            if let Some((path, tmp_path, mut tmp_file)) = staged_out {
+            if let Some((path, mut file, _)) = prepared_out {
                 use std::io::Write;
                 let json = serde_json::to_string_pretty(&recorded.signed_receipt)?;
-                let write_res = tmp_file
-                    .write_all(json.as_bytes())
-                    .and_then(|_| tmp_file.flush());
-                drop(tmp_file);
-                if let Err(e) = write_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(e).with_context(|| format!("writing {}", path.display()));
-                }
-                if let Err(e) = std::fs::rename(&tmp_path, path) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(e).with_context(|| format!("writing {}", path.display()));
-                }
+                file.set_len(0)
+                    .and_then(|_| file.write_all(json.as_bytes()))
+                    .and_then(|_| file.flush())
+                    .with_context(|| format!("writing {}", path.display()))?;
             }
             println!("{}", serde_json::to_string_pretty(&recorded)?);
         }
