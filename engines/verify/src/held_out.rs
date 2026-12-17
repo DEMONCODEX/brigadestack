@@ -1089,13 +1089,19 @@ fn symlink_target_inside(link_dir: &str, target: &str) -> bool {
 
 fn validate_manifest_link(link: &ManifestLink, tree_dir: &Path) -> Result<String> {
     let rel = validate_repo_path(&link.path)?;
-    let expected_sha = sha256_hex(link.target.as_bytes());
-    if link.target_sha256 != expected_sha {
-        bail!(
-            "source snapshot symlink {:?} target_sha256 mismatch: manifest {} != {expected_sha}",
-            link.path,
-            link.target_sha256
-        );
+    validate_hex_sha256(&link.target_sha256, "source snapshot symlink target_sha256")?;
+    // Phase 2A hashes the raw symlink blob bytes while storing `from_utf8_lossy`
+    // in `link.target`, so only compare `sha256(link.target)` when no lossy
+    // replacement occurred. `manifest.snapshot_digest` already binds `target_sha256`.
+    if !link.target.contains('\u{FFFD}') {
+        let expected_sha = sha256_hex(link.target.as_bytes());
+        if link.target_sha256 != expected_sha {
+            bail!(
+                "source snapshot symlink {:?} target_sha256 mismatch: manifest {} != {expected_sha}",
+                link.path,
+                link.target_sha256
+            );
+        }
     }
     let link_dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     if !symlink_target_inside(link_dir, &link.target) {
