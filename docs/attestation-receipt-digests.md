@@ -139,3 +139,116 @@ authorized for their role then, and whether the two people were independent.
 Record the supporting evidence alongside the verification result. If the records
 cannot establish custody or authorization, record it as unknown. A
 `COMPLETE-OK` result alone cannot establish independent human approval.
+
+### Worked example: evidence-packet sampling and rejection
+
+During a change-control review, an assessor samples completed, failed, and
+interrupted runs from a target period rather than filtering the population down
+to passing runs. Sample size, selection method, and any audit conclusion are
+the assessor's decision; Brigade produces per-run audit observations and does
+not dictate sampling rules or certify compliance.
+
+Each evidence packet joins six synthetic records on a common run and tree
+identity:
+
+1. **Request:** the signed `agent-request` reference (`nonce`, `taskSha256`,
+   and `subjectBaseline`) recorded in `agent-change.json`.
+2. **Exact changes:** the index subject `git:tree` (`tree_fingerprint`),
+   `baseline.gitCommit`, `patch.sha256`, and any commit-linkage statement
+   comparing `attestedTree` to `commitTree` (`equivalence`).
+3. **Actual checks run:** each `test-result` reference (`result: PASSED` or
+   `FAILED`, `rederivation`, and `binding`) verified against the exact subject
+   tree.
+4. **Approval:** each `human-approval` reference evaluated for
+   `approval_state` (`current`, `historical`, or `unavailable`) and
+   `policy_outcome` (`pass`, `fail`, or `unevaluated`).
+5. **Review:** the external review record from the organization's code-review
+   system, linked by commit SHA and reviewer identity (outside the Brigade
+   envelope, which records `forgeEvidence: {"status": "not-included"}` in
+   commit linkage).
+6. **Release:** the external release tag or deployment record mapping the
+   reviewed commit to the released artifact, matched against organizational
+   identity and custody records.
+
+#### Synthetic sample (failed and interrupted runs retained)
+
+Suppose an assessor samples four synthetic runs (`run-sample-01` through
+`run-sample-04`) from a release window targeting `v0.9.0-synthetic`, using
+synthetic principals (`synthetic-requester`, `synthetic-approver`,
+`synthetic-reviewer`) and keeping failed and interrupted runs in the sample:
+
+| Synthetic run | Joined records | `verify-agent-change` status | Packet outcome |
+| --- | --- | --- | --- |
+| `run-sample-01` | Request, exact tree/patch, `test-result` (`PASSED`, `reproduced`, `bound`), `current` allow (`pass`), external review and release record | `COMPLETE-OK` | Accepted for further organizational custody review |
+| `run-sample-02` | Request, exact tree/patch, `test-result` (`PASSED`, `reproduced`, `bound`), `historical` allow (`unevaluated`) followed by `current` deny (`fail`); not released | `POLICY-FAIL` | **Rejected** — clean policy refusal; retained in sample |
+| `run-sample-03` | Request, `current` allow, external review, but `test-result` fails digest re-derivation (`rederivation: failed`) or binds to a prior tree (`binding: conflicted`) | `INVALID` | **Rejected** — integrity/binding failure takes precedence; retained in sample |
+| `run-sample-04` | Interrupted run: request present, incomplete or unverified check, no `human-approval` reference (`required_set` status `missing`); not released | `INCOMPLETE` | **Rejected** — missing required evidence; retained in sample |
+
+#### Where a packet gets rejected
+
+Run `brigade receipts verify-agent-change <run-dir> --target . --json` on each
+sampled packet. Any overall status other than `COMPLETE-OK` exits non-zero and
+rejects the packet as complete evidence:
+
+- **`POLICY-FAIL` (`run-sample-02`):** integrity checks pass, but a verified
+  reference fails policy — for example, a `current` signed `deny` or `hold`
+  while an earlier allow remains `approval_state: historical` and
+  `policy_outcome: unevaluated`, or a verified `test-result` with
+  `result: FAILED`.
+- **`INVALID` (`run-sample-03`):** integrity, trust, binding, re-derivation,
+  project-scope, or policy-digest checks fail. For example, a valid
+  `test-result` from an earlier tree reports `binding: conflicted`, or a
+  tampered receipt reports `rederivation: failed`. Integrity failures always
+  take precedence over `POLICY-FAIL`.
+- **`INCOMPLETE` (`run-sample-04`):** the run was interrupted or stopped before
+  all `required_references` were produced, leaving one or more required kinds
+  with `status: missing` or `availability: missing` (or leaving an allow
+  `unevaluated` when requester evidence is missing).
+- **`UNVERIFIABLE`:** the index envelope itself is malformed, its signature is
+  unverifiable, or the evaluating policy is unavailable.
+
+Excerpt of the rejected `run-sample-03` observation (fields omitted for
+brevity):
+
+```json
+{
+  "references": [
+    {
+      "kind": "agent-request",
+      "binding": "bound",
+      "policy_outcome": "pass"
+    },
+    {
+      "kind": "test-result",
+      "cryptographic": "valid",
+      "trust": "trusted",
+      "binding": "conflicted",
+      "rederivation": "reproduced",
+      "policy_outcome": "fail"
+    },
+    {
+      "kind": "human-approval",
+      "cryptographic": "valid",
+      "trust": "trusted",
+      "approval_state": "current",
+      "policy_outcome": "pass"
+    }
+  ],
+  "required_set": [
+    {
+      "kind": "test-result",
+      "status": "missing",
+      "count": 0
+    }
+  ],
+  "status": "INVALID"
+}
+```
+
+Even though the `human-approval` reference is `current` and `pass`, the
+conflicted `test-result` binding fails integrity checks and cannot satisfy the
+required `test-result` set, so the packet is rejected as `INVALID`. Keeping
+`run-sample-02`, `run-sample-03`, and `run-sample-04` in the sample preserves
+visibility into policy refusals, broken evidence bindings, and interrupted runs
+instead of masking them. What sample size is sufficient and what conclusion to
+draw from accepted and rejected packets remain the assessor's decision.
