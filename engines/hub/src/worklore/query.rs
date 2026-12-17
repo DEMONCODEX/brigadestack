@@ -644,7 +644,7 @@ const PY_WORD_RANGES: &[(u32, u32)] = &[
     (0x2F800, 0x2FA1D), (0x30000, 0x3134A), (0x31350, 0x323AF),
 ];
 
-fn py_word_char(ch: char) -> bool {
+pub(super) fn py_word_char(ch: char) -> bool {
     let code = ch as u32;
     PY_WORD_RANGES
         .binary_search_by(|&(low, high)| {

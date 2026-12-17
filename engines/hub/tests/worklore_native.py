@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from urllib.parse import quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -2563,6 +2564,122 @@ def seed_phase4(path: Path):
         conn.close()
 
 
+def seed_phase5(path: Path):
+    """Phase-5 ownership fixture: clean ownership history with deterministic scope
+    reservations and a campaign grant so native actions and path admission have
+    fixed identities to match against the Python upstream."""
+    tokens = seed_writable(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "DELETE FROM work_events WHERE event_type LIKE 'ownership-%' "
+            "OR event_type LIKE 'external-ownership-%'"
+        )
+        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+        nonce_b = PHASE2_OTHER_NONCE
+        digest_a = hashlib.sha256(base64.urlsafe_b64decode(PHASE2_NONCE + "=")).hexdigest()
+        digest_b = hashlib.sha256(base64.urlsafe_b64decode(nonce_b + "=")).hexdigest()
+        for work_id, owner, digest, scope in (
+            ("wl-5-scope-a", "node-a", digest_a, ["src/held"]),
+            ("wl-5-scope-b", "node-b", digest_b, [f"docs/{nonce_b}/x"]),
+        ):
+            insert_item(
+                conn,
+                work_id,
+                title=f"Scope fixture {work_id}",
+                status="ready",
+                created_at=iso(5),
+                updated_at=iso(5),
+            )
+            snapshot = ownership_snapshot(
+                state="owned",
+                generation=1,
+                revision=2,
+                owner_node=owner,
+                holder_hash=digest,
+                repo_identity="example/project",
+                write_scope=scope,
+                last_seq=seq,
+                updated_at=iso(5),
+            )
+            insert_event(
+                conn,
+                work_id,
+                f"own-5-{work_id}",
+                "ownership-checkpoint",
+                seq,
+                occurred_at=iso(5),
+                node_id=owner,
+                detail={"action": "checkpoint", "authority": {}, "ownership": snapshot},
+            )
+            seq += 1
+        spec = worklore_campaigns.spec_fingerprint("camp spec", ["x"])
+        insert_item(
+            conn,
+            "wl-5-camp",
+            title="Camp Five",
+            description="camp spec",
+            kind="fleet",
+            status="ready",
+            acceptance_json='["x"]',
+            created_at=iso(5),
+            updated_at=iso(5),
+        )
+        conn.execute(
+            "INSERT INTO work_campaigns (campaign_key, work_id, created_at, created_by) "
+            "VALUES (?,?,?,?)",
+            ("camp-5", "wl-5-camp", iso(5), "admin"),
+        )
+        offer = {
+            "allowed_nodes": ["node-a", "node-b"],
+            "per_node_concurrency": 1,
+            "attempt_budget": {"cap": 2, "source_ref": "budget-1"},
+            "authorization_ref": "grant-1",
+            "exclusions": ["acme/excluded"],
+            "lease_seconds": 60,
+        }
+        insert_event(
+            conn,
+            "wl-5-camp",
+            "evt-5-offer",
+            "campaign-offered",
+            seq,
+            occurred_at=iso(5),
+            detail={"offer": offer},
+        )
+        seq += 1
+        for index, repo in enumerate(("acme/one", "acme/two", "acme/excluded"), 1):
+            work_id = f"wl-5-m{index}"
+            insert_item(
+                conn,
+                work_id,
+                title=f"Camp Member {repo}",
+                description="",
+                kind="repo",
+                status="ready",
+                execution_mode="agent",
+                acceptance_json='["x"]',
+                created_at=iso(5),
+                updated_at=iso(5),
+            )
+            conn.execute(
+                "INSERT INTO work_campaign_members (campaign_key, repo, work_id, override, "
+                "spec_fingerprint, created_at) VALUES (?,?,?,?,?,?)",
+                (
+                    "camp-5",
+                    repo,
+                    work_id,
+                    "",
+                    worklore_campaigns.member_fingerprint(spec, ""),
+                    iso(5),
+                ),
+            )
+        conn.commit()
+        return tokens
+    finally:
+        conn.close()
+
+
 def send(hub, method, path, token=None, body=None, headers=None, raw=None):
     origin = urlsplit(hub.url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=30)
@@ -3688,8 +3805,9 @@ class WorkloreMutationParity(unittest.TestCase):
                     "POST", "/work/items", "node-a", same, {"Idempotency-Key": "key-1"}
                 )
 
-                # Unported mutations stay on Python with identical bytes and no
-                # partial native handling.
+                # Unported imports stay on Python with identical bytes and no
+                # partial native handling; ported ownership/verification
+                # refusals remain byte-identical to the Python upstream.
                 unported = [
                     ("POST", "/work/imports", {"adapter_id": "bad"}),
                     ("POST", "/work/items/wl-01-ready/ownership", {"action": "nope"}),
@@ -5886,7 +6004,8 @@ class WorklorePhase3Parity(unittest.TestCase):
                         headers={"X-Worklore-Holder": PHASE3_NONCE},
                     )
 
-                # Unported writes remain proxied and write-free.
+                # Cross-route refusal probes stay byte-identical and write-free;
+                # only imports remains unported and proxied.
                 for method, path, who, body in (
                     ("POST", "/work/items/wl-10-offered/ownership", "admin", {"action": "nope"}),
                     (
@@ -6547,7 +6666,8 @@ class WorklorePhase4MutationParity(unittest.TestCase):
                     finally:
                         conn.close()
 
-                # Unported ownership mutations and imports stay on Python.
+                # Ported ownership refusals and unported imports stay
+                # byte-identical; imports remains proxied.
                 for method, path, body in (
                     ("POST", "/work/items/wl-70-checks/ownership", {"action": "nope"}),
                     ("POST", "/work/imports", {"adapter_id": "bad"}),
@@ -6942,6 +7062,1406 @@ class WorklorePhase4MutationParity(unittest.TestCase):
                         for line in lines
                         if line.get("route", "").startswith("/work")
                     ))
+            finally:
+                self.stop(hubs)
+
+
+class WorklorePhase5OwnershipParity(unittest.TestCase):
+    maxDiff = None
+
+    NONCE_A = PHASE2_NONCE
+    NONCE_B = PHASE2_OTHER_NONCE
+    REVISION = "a" * 40
+    OFFER: ClassVar[dict] = {
+        "action": "offer",
+        "target_node": "node-a",
+        "exclusions": ["do not publish"],
+        "authorization_ref": "grant-1",
+        "attempt_budget": {"cap": 2, "source_ref": "budget-1"},
+    }
+
+    def run_fixture(self, work: Path, seed=seed_phase5):
+        work.mkdir(parents=True, exist_ok=True)
+        clock = work / "clock"
+        clock.write_text(str(START), encoding="utf-8")
+        template = work / "template.db"
+        tokens = seed(template)
+        hubs, _ = launch_pair(
+            work,
+            template,
+            clock,
+            env_overrides={
+                "BRIGADE_WORKLORE_ENABLED": "1",
+                "BRIGADE_WORKLORE_OPERATOR_NODES": "node-a",
+            },
+        )
+        return tokens, hubs, clock
+
+    def stop(self, hubs):
+        for hub in hubs:
+            hc.stop_hub(hub)
+
+    def checkpoint(self, scope, *, generation=1, repo="example/project"):
+        return {
+            "action": "checkpoint",
+            "generation": generation,
+            "repo_identity": repo,
+            "write_scope": scope,
+            "source_revision": self.REVISION,
+            "next_action": {"kind": "await-merge", "resume_condition": "checks complete"},
+            "evidence_refs": [
+                {"kind": "receipt", "ref": "receipt-1", "source_revision": self.REVISION}
+            ],
+        }
+
+    @staticmethod
+    def created_path(pair, work_id):
+        def path_for(index):
+            actual = next(
+                actual
+                for actual, label in pair.ids[index].maps["wl"].items()
+                if label == work_id
+            )
+            return f"/work/items/{actual}/ownership"
+
+        return path_for
+
+    def test_ownership_lifecycle_auth_headers_replay_and_events_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs, _ = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                _, created = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Own draft", "kind": "repo"}
+                )
+                draft_id = created["item"]["work_id"]
+                draft_path = self.created_path(pair, draft_id)
+
+                def compare(
+                    body, who="admin", headers=None, method="POST", path_for=None, raw=None
+                ):
+                    return pair.compare(
+                        method,
+                        "",
+                        who,
+                        body,
+                        headers,
+                        raw=raw,
+                        path_for=path_for or draft_path,
+                    )
+
+                # Auth ladder: valid body, no write for the operator refusal.
+                for who, expected in (
+                    ("admin", 409),
+                    ("node-a", 409),
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = compare(
+                        {"action": "withdraw"},
+                        who,
+                        {"If-Match": "0", "Idempotency-Key": "auth"},
+                    )
+                    self.assertEqual(response.status, expected, who)
+
+                # Query validation before the route handler, but after base auth.
+                for query in ("?x=1", "?x=", "?", "?__proto__=1"):
+                    compare(
+                        {"action": "withdraw"},
+                        "admin",
+                        {"If-Match": "0", "Idempotency-Key": "query"},
+                        path_for=lambda i, q=query: draft_path(i) + q,
+                    )
+                    compare(
+                        {"action": "withdraw"},
+                        "node-b",
+                        {"If-Match": "0", "Idempotency-Key": "query"},
+                        path_for=lambda i, q=query: draft_path(i) + q,
+                    )
+                    compare(
+                        {"action": "withdraw"},
+                        "reserved",
+                        {"If-Match": "0", "Idempotency-Key": "query"},
+                        path_for=lambda i, q=query: draft_path(i) + q,
+                    )
+
+                # Malformed bodies, framing and the 256 KiB ownership body bound.
+                for raw in (b"{", b"[]", b"null", b"", b"x" * 262145, b"1"):
+                    compare(
+                        None,
+                        "admin",
+                        {"If-Match": "0", "Idempotency-Key": "raw"},
+                        raw=raw,
+                    )
+                for extra_headers, raw_body in (
+                    ([], b""),
+                    (["Transfer-Encoding: chunked"], b"2\r\n{}\r\n0\r\n\r\n"),
+                ):
+                    responses = [
+                        send_raw(
+                            hub,
+                            "POST",
+                            draft_path(i),
+                            hub.admin_token,
+                            headers=["Idempotency-Key: raw", *extra_headers],
+                            body=raw_body,
+                        )
+                        for i, hub in enumerate(hubs)
+                    ]
+                    self.assertEqual(responses[0].status, 400, extra_headers)
+                    self.assertEqual(responses[0].body, responses[1].body, extra_headers)
+
+                # Header validation order and secrets are never reflected.
+                before = pair.snapshot()
+                for body, headers, expected in (
+                    (
+                        self.OFFER,
+                        {"Idempotency-Key": "k", "X-Worklore-Holder": "bad"},
+                        "if-match-required",
+                    ),
+                    (
+                        self.OFFER,
+                        {"If-Match": " ", "Idempotency-Key": "k"},
+                        "if-match-required",
+                    ),
+                    (
+                        self.OFFER,
+                        {"If-Match": "0"},
+                        "idempotency-key-required",
+                    ),
+                    (
+                        self.OFFER,
+                        {"If-Match": "0", "Idempotency-Key": ""},
+                        "idempotency-key-required",
+                    ),
+                    (
+                        self.OFFER,
+                        {"If-Match": "0", "Idempotency-Key": " "},
+                        "idempotency-key-required",
+                    ),
+                    (
+                        self.OFFER,
+                        {"If-Match": "0", "Idempotency-Key": "x" * 129},
+                        "field-bound",
+                    ),
+                    (
+                        self.OFFER,
+                        {"If-Match": "0", "Idempotency-Key": "/home/alice/key"},  # content-guard: allow home-path
+                        "private-data",
+                    ),
+                    (
+                        {"action": "accept", "generation": 0},
+                        {"If-Match": "0", "Idempotency-Key": "k", "X-Worklore-Holder": "bad"},
+                        "field-bound",
+                    ),
+                    (
+                        {"action": "nope", "secret": self.NONCE_A},
+                        {
+                            "If-Match": "0",
+                            "Idempotency-Key": "k",
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                        "private-data",
+                    ),
+                    (
+                        self.OFFER,
+                        {
+                            "If-Match": "0",
+                            "Idempotency-Key": self.NONCE_A,
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                        "private-data",
+                    ),
+                    (
+                        {**self.OFFER, "generation": True},
+                        {"If-Match": "0", "Idempotency-Key": "k"},
+                        "unknown-field",
+                    ),
+                ):
+                    response, parsed = compare(body, "admin", headers)
+                    self.assertIn(response.status, (400, 403), (body, headers))
+                    if expected in ("if-match-required", "idempotency-key-required", "field-bound", "private-data", "unknown-field"):
+                        self.assertEqual(parsed["code"], expected, (body, headers))
+                    self.assertNotIn(self.NONCE_A, response.body.decode())
+                self.assertEqual(pair.snapshot(), before)
+
+                # Offer metadata bounds and structural refusals write nothing.
+                offer_patches = (
+                    {"action": "nope"},
+                    {"action": "a" * 129},
+                    {"target_node": "admin"},
+                    {"target_node": "node-revoked"},
+                    {"target_node": "unknown"},
+                    {"exclusions": ["x"] * 33},
+                    {"exclusions": ["x" * 257]},
+                    {"exclusions": ["line\u2028break"]},
+                    {"authorization_ref": "bad/ref"},
+                    {"authorization_ref": "x" * 129},
+                    {"attempt_budget": {"cap": 0, "source_ref": "budget-1"}},
+                    {"attempt_budget": {"cap": 100001, "source_ref": "budget-1"}},
+                    {"attempt_budget": {"cap": True, "source_ref": "budget-1"}},
+                    {"attempt_budget": {"cap": 1, "source_ref": "x" * 129}},
+                    {"attempt_budget": {"cap": 1, "source_ref": "budget-1", "extra": 1}},
+                )
+                for index, patch in enumerate(offer_patches):
+                    compare(
+                        {**self.OFFER, **patch},
+                        "admin",
+                        {"If-Match": "0", "Idempotency-Key": f"bad-offer-{index}"},
+                    )
+                compare(
+                    {k: v for k, v in self.OFFER.items() if k != "authorization_ref"},
+                    "admin",
+                    {"If-Match": "0", "Idempotency-Key": "missing-field"},
+                )
+                self.assertEqual(pair.snapshot(), before)
+
+                # Happy offer, deterministic replay, and idempotency conflicts.
+                headers_offer = {"If-Match": "0", "Idempotency-Key": "offer"}
+                response, offered = compare(self.OFFER, "admin", headers_offer)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(offered["ownership"]["state"], "offered")
+                self.assertEqual(offered["ownership"]["revision"], 1)
+                replay, parsed_replay = compare(self.OFFER, "admin", headers_offer)
+                self.assertEqual(replay.status, 200)
+                self.assertEqual(parsed_replay, offered)
+                changed_offer, refusal = compare(
+                    {**self.OFFER, "authorization_ref": "grant-2"},
+                    "admin",
+                    headers_offer,
+                )
+                self.assertEqual(changed_offer.status, 409)
+                self.assertEqual(refusal["code"], "idempotency-conflict")
+                wrong_action, refusal = compare(
+                    {"action": "withdraw"},
+                    "admin",
+                    {"If-Match": "1", "Idempotency-Key": "offer"},
+                )
+                self.assertEqual(wrong_action.status, 409)
+                self.assertEqual(refusal["code"], "idempotency-conflict")
+
+                # Accept gates: nonce, node, generation, CAS, replay and fresh nonce.
+                accept_body = {"action": "accept", "generation": 0}
+                for who, nonce in (("node-b", self.NONCE_B), ("admin", None)):
+                    response, parsed = compare(
+                        accept_body,
+                        who,
+                        {
+                            "If-Match": "1",
+                            "Idempotency-Key": f"wrong-{who}",
+                            "X-Worklore-Holder": nonce or self.NONCE_A,
+                        },
+                    )
+                    self.assertEqual(response.status, 403, who)
+                    self.assertEqual(parsed["code"], "holder-mismatch")
+                for body, headers, expected in (
+                    (accept_body, {"If-Match": "1", "Idempotency-Key": "acc"}, "field-bound"),
+                    (
+                        accept_body,
+                        {
+                            "If-Match": "1",
+                            "Idempotency-Key": "acc",
+                            "X-Worklore-Holder": "bad",
+                        },
+                        "field-bound",
+                    ),
+                    (
+                        {**accept_body, "generation": True},
+                        {"If-Match": "1", "Idempotency-Key": "acc", "X-Worklore-Holder": self.NONCE_A},
+                        "field-bound",
+                    ),
+                    (
+                        {**accept_body, "generation": 9},
+                        {"If-Match": "1", "Idempotency-Key": "acc", "X-Worklore-Holder": self.NONCE_A},
+                        "stale-generation",
+                    ),
+                    (
+                        accept_body,
+                        {"If-Match": "0", "Idempotency-Key": "acc", "X-Worklore-Holder": self.NONCE_A},
+                        "version-conflict",
+                    ),
+                    (
+                        accept_body,
+                        {"If-Match": "1", "Idempotency-Key": "acc", "X-Worklore-Holder": self.NONCE_A},
+                        None,
+                    ),
+                ):
+                    response, parsed = compare(body, "node-a", headers)
+                    if expected is None:
+                        self.assertEqual(response.status, 200)
+                        accepted = parsed
+                    else:
+                        self.assertEqual(response.status, 400 if expected in {"field-bound"} else 409, expected)
+                        self.assertEqual(parsed["code"], expected)
+                replay, parsed_replay = compare(
+                    accept_body,
+                    "node-a",
+                    {"If-Match": "1", "Idempotency-Key": "acc", "X-Worklore-Holder": self.NONCE_A},
+                )
+                self.assertEqual(parsed_replay, accepted)
+                wrong_nonce_replay, parsed = compare(
+                    accept_body,
+                    "node-a",
+                    {"If-Match": "1", "Idempotency-Key": "acc", "X-Worklore-Holder": self.NONCE_B},
+                )
+                self.assertEqual(wrong_nonce_replay.status, 403)
+                self.assertEqual(parsed["code"], "holder-mismatch")
+                stale_replay, parsed = compare(
+                    {**accept_body, "generation": 9},
+                    "node-a",
+                    {"If-Match": "1", "Idempotency-Key": "acc", "X-Worklore-Holder": self.NONCE_A},
+                )
+                self.assertEqual(stale_replay.status, 409)
+                self.assertEqual(parsed["code"], "stale-generation")
+
+                # Checkpoint strict metadata bounds before any write.
+                owned_before = pair.snapshot()
+                checkpoint_patches = (
+                    {"repo_identity": "x" * 256},
+                    {"repo_identity": "example/../other"},
+                    {"write_scope": ["x"] * 33},
+                    {"write_scope": ["x" * 257]},
+                    {"write_scope": ["src", "src"]},
+                    {"source_revision": "A" * 40},
+                    {"source_revision": "a" * 39},
+                    {"next_action": {"kind": "merge", "resume_condition": ""}},
+                    {"next_action": {"kind": "verify", "resume_condition": "x" * 513}},
+                    {
+                        "evidence_refs": [
+                            {
+                                "kind": "receipt",
+                                "ref": "x",
+                                "source_revision": self.REVISION,
+                                "outcome": "passed",
+                            }
+                        ]
+                    },
+                    {
+                        "evidence_refs": [
+                            {"kind": "raw-result", "ref": "x", "source_revision": self.REVISION}
+                        ]
+                    },
+                    {"evidence_refs": self.checkpoint(["src"])["evidence_refs"] * 21},
+                )
+                for scope in (
+                    "/absolute",
+                    "../file",
+                    "src/../file",
+                    "./file",
+                    "src//file",
+                    "src/",
+                    "C:/file",
+                    "\\share\\file",
+                    "src/*.py",
+                    "src/?",
+                    "src/[ab]",
+                    "src\\file",
+                    "src/\x00file",
+                ):
+                    checkpoint_patches += ({"write_scope": [scope]},)
+                for index, patch in enumerate(checkpoint_patches):
+                    response, parsed = compare(
+                        {**self.checkpoint(["src/module.py"]), **patch},
+                        "node-a",
+                        {
+                            "If-Match": "2",
+                            "Idempotency-Key": f"bad-cp-{index}",
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                    )
+                    self.assertEqual(response.status, 400, patch)
+                    self.assertIn(
+                        parsed["code"],
+                        {"field-bound", "unknown-field", "private-data"},
+                        patch,
+                    )
+                self.assertEqual(pair.snapshot(), owned_before)
+
+                # Checkpoint happy path and immutable historical replay.
+                checkpoint_body = self.checkpoint(["src/module.py"])
+                response, checkpointed = compare(
+                    checkpoint_body,
+                    "node-a",
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "checkpoint",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(checkpointed["ownership"]["revision"], 3)
+                self.assertEqual(checkpointed["ownership"]["conflict_check"], "path-admission")
+
+                # Handoff gates and target enrollment.
+                handoff = {"action": "handoff", "generation": 1, "target_node": "node-b"}
+                for body, expected in (
+                    ({**handoff, "target_node": "admin"}, 400),
+                    ({**handoff, "target_node": "unknown"}, 400),
+                    ({**handoff, "target_node": "node-revoked"}, 403),
+                    ({**handoff, "target_node": "missing"}, 403),
+                ):
+                    response, _ = compare(
+                        body,
+                        "node-a",
+                        {
+                            "If-Match": "3",
+                            "Idempotency-Key": f"hand-{body['target_node']}",
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                    )
+                    self.assertEqual(response.status, expected, body)
+                response, handoff_view = compare(
+                    handoff,
+                    "node-a",
+                    {
+                        "If-Match": "3",
+                        "Idempotency-Key": "handoff",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(handoff_view["ownership"]["state"], "handoff-pending")
+                old_holder, parsed = compare(
+                    checkpoint_body,
+                    "node-a",
+                    {
+                        "If-Match": "4",
+                        "Idempotency-Key": "old-holder",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(old_holder.status, 409)
+                self.assertEqual(parsed["code"], "ownership-conflict")
+                accepted_2, second_owner = compare(
+                    {"action": "accept", "generation": 1},
+                    "node-b",
+                    {
+                        "If-Match": "4",
+                        "Idempotency-Key": "accept-2",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(accepted_2.status, 200)
+                self.assertEqual(second_owner["ownership"]["generation"], 2)
+                self.assertEqual(second_owner["ownership"]["owner_node"], "node-b")
+                stale_release, parsed = compare(
+                    {"action": "release", "generation": 1},
+                    "node-b",
+                    {
+                        "If-Match": "5",
+                        "Idempotency-Key": "stale-release",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(stale_release.status, 409)
+                self.assertEqual(parsed["code"], "stale-generation")
+                wrong_holder, parsed = compare(
+                    {"action": "release", "generation": 2},
+                    "node-b",
+                    {
+                        "If-Match": "5",
+                        "Idempotency-Key": "wrong-holder",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(wrong_holder.status, 403)
+                self.assertEqual(parsed["code"], "holder-mismatch")
+                released, released_view = compare(
+                    {"action": "release", "generation": 2},
+                    "node-b",
+                    {
+                        "If-Match": "5",
+                        "Idempotency-Key": "release",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(released.status, 200)
+                self.assertEqual(released_view["ownership"]["state"], "unowned")
+                self.assertEqual(released_view["ownership"]["generation"], 2)
+
+                # Replaying an older action returns the original recorded bytes
+                # and never restores authority or adds events.
+                events_before = pair.snapshot()
+                replay, replayed_accept = compare(
+                    accept_body,
+                    "node-a",
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "acc",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(replay.status, 200)
+                self.assertEqual(replayed_accept, accepted)
+                _replay_checkpoint, replayed_checkpoint = compare(
+                    checkpoint_body,
+                    "node-a",
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "checkpoint",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(replayed_checkpoint, checkpointed)
+                self.assertEqual(pair.snapshot(), events_before)
+
+                # Re-offer/accept with a previously-used holder nonce refuses,
+                # while a fresh nonce succeeds.
+                response, _ = compare(
+                    self.OFFER,
+                    "admin",
+                    {"If-Match": "6", "Idempotency-Key": "reoffer"},
+                )
+                self.assertEqual(response.status, 200)
+                reused, parsed = compare(
+                    {"action": "accept", "generation": 2},
+                    "node-a",
+                    {
+                        "If-Match": "7",
+                        "Idempotency-Key": "reuse-nonce",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(reused.status, 409)
+                self.assertEqual(parsed["code"], "ownership-conflict")
+                fresh = base64.urlsafe_b64encode(b"c" * 32).decode().rstrip("=")
+                fresh_accept, fresh_view = compare(
+                    {"action": "accept", "generation": 2},
+                    "node-a",
+                    {
+                        "If-Match": "7",
+                        "Idempotency-Key": "fresh-nonce",
+                        "X-Worklore-Holder": fresh,
+                    },
+                )
+                self.assertEqual(fresh_accept.status, 200)
+                self.assertEqual(fresh_view["ownership"]["generation"], 3)
+                response, withdrawn = compare(
+                    {"action": "withdraw"},
+                    "admin",
+                    {"If-Match": "8", "Idempotency-Key": "withdraw-after-release"},
+                )
+                # withdraw only applies to offered state; after accept it refuses.
+                self.assertEqual(response.status, 409)
+                self.assertEqual(withdrawn["code"], "ownership-conflict")
+
+                # Operator offer attribution and release/withdraw safety exits.
+                _, created_2 = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Withdraw item", "kind": "repo"}
+                )
+                draft2_id = created_2["item"]["work_id"]
+                draft2_path = self.created_path(pair, draft2_id)
+                response, operator_offer = compare(
+                    {**self.OFFER, "target_node": "node-b"},
+                    "node-a",
+                    {"If-Match": "0", "Idempotency-Key": "operator-offer"},
+                    path_for=draft2_path,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(
+                    operator_offer["ownership"]["granted_by"],
+                    {"actor_id": "node-a", "actor_type": "operator"},
+                )
+                response, withdrawn = compare(
+                    {"action": "withdraw"},
+                    "admin",
+                    {"If-Match": "1", "Idempotency-Key": "withdraw"},
+                    path_for=draft2_path,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(withdrawn["ownership"]["state"], "unowned")
+                # Event rows carry native attribution and no holder secrets.
+                snapshot = pair.snapshot()
+                for index, hub in enumerate(hubs):
+                    actual_second = next(
+                        actual
+                        for actual, label in pair.ids[index].maps["wl"].items()
+                        if label == draft2_id
+                    )
+                    conn = sqlite3.connect(
+                        f"file:{Path(hub.state_dir) / 'hub.db'}?mode=ro", uri=True
+                    )
+                    try:
+                        rows = conn.execute(
+                            "SELECT event_type, actor_type, actor_id, node_id, detail_json "
+                            "FROM work_events WHERE work_id=? ORDER BY seq",
+                            (actual_second,),
+                        ).fetchall()
+                        self.assertEqual(
+                            [(row[0], row[1], row[2], row[3]) for row in rows],
+                            [
+                                ("created", "operator", "admin", None),
+                                ("ownership-offered", "node", "node-a", "node-a"),
+                                ("ownership-offer-withdrawn", "admin", "admin", None),
+                            ],
+                        )
+                        self.assertFalse(any(self.NONCE_A in r[4] for r in rows))
+                    finally:
+                        conn.close()
+                self.assertIsNotNone(snapshot)
+
+                # Imports remain proxied before body parsing or any write; its
+                # refusal bytes, snapshot and request-log family match.
+                imports_before = pair.snapshot()
+                for who, expected in (
+                    ("admin", 400),
+                    ("node-a", 400),
+                    ("node-b", 403),
+                    ("reserved", 403),
+                ):
+                    response, _ = pair.compare(
+                        "POST", "/work/imports", who, {"adapter_id": "bad"}
+                    )
+                    self.assertEqual(response.status, expected, who)
+                self.assertEqual(pair.snapshot(), imports_before)
+                for hub in hubs:
+                    lines = [
+                        json.loads(line)
+                        for line in hub.log.read_text().splitlines()
+                        if line.startswith("{") and '"event":"request"' in line
+                    ]
+                    work_lines = [
+                        line for line in lines if line.get("route", "").startswith("/work")
+                    ]
+                    self.assertTrue(work_lines)
+                    self.assertTrue(all(line["family"] == "work" for line in work_lines))
+                    seen = {(line["method"], line["route"]) for line in work_lines}
+                    self.assertIn(("POST", "/work/items/:id/ownership"), seen)
+                    self.assertIn(("POST", "/work/imports"), seen)
+            finally:
+                self.stop(hubs)
+
+    def test_campaign_take_recover_lease_and_terminal_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs, clock = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+
+                def post(work_id, body, who="admin", headers=None):
+                    return pair.compare(
+                        "POST", f"/work/items/{work_id}/ownership", who, body, headers
+                    )
+
+                # A non-member cannot take; admin and non-operators are refused;
+                # campaign members reject legacy offer assignment.
+                _, created = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Non member", "kind": "repo"}
+                )
+                nonmember = created["item"]["work_id"]
+                nonmember_path = self.created_path(pair, nonmember)
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    {"action": "take", "generation": 0},
+                    {"If-Match": "0", "Idempotency-Key": "take-x", "X-Worklore-Holder": self.NONCE_A},
+                    path_for=nonmember_path,
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "campaign-not-authorized")
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    {"action": "take", "generation": 0},
+                    {
+                        "If-Match": "0",
+                        "Idempotency-Key": "take-admin",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=nonmember_path,
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "holder-mismatch")
+                response, parsed = post(
+                    "wl-5-m1",
+                    self.OFFER,
+                    "admin",
+                    {"If-Match": "0", "Idempotency-Key": "offer-member"},
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "campaign-not-authorized")
+
+                # Campaign take grants, replays, binds take keys per item and enforces
+                # per-node concurrency and exclusions.
+                take_body = {"action": "take", "generation": 0}
+                take_headers = {
+                    "If-Match": "0",
+                    "Idempotency-Key": "take-1",
+                    "X-Worklore-Holder": self.NONCE_A,
+                }
+                response, first_take = post("wl-5-m1", take_body, "node-a", take_headers)
+                self.assertEqual(response.status, 200)
+                ownership = first_take["ownership"]
+                self.assertEqual(ownership["generation"], 1)
+                self.assertEqual(ownership["owner_node"], "node-a")
+                self.assertEqual(ownership["campaign_key"], "camp-5")
+                self.assertEqual(ownership["campaign_repo"], "acme/one")
+                self.assertEqual(ownership["campaign_offer_event"], "evt-5-offer")
+                self.assertEqual(ownership["authorization_ref"], "grant-1")
+                self.assertEqual(ownership["expires_at"], "2026-01-01T00:01:00+00:00")
+                response, replay = post("wl-5-m1", take_body, "node-a", take_headers)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(replay, first_take)
+                response, parsed = post(
+                    "wl-5-m2", take_body, "node-a", take_headers
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "idempotency-conflict")
+                response, parsed = post(
+                    "wl-5-m2",
+                    take_body,
+                    "node-a",
+                    {
+                        "If-Match": "0",
+                        "Idempotency-Key": "take-2",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "campaign-concurrency-limit")
+                response, second_take = post(
+                    "wl-5-m2",
+                    take_body,
+                    "node-b",
+                    {
+                        "If-Match": "0",
+                        "Idempotency-Key": "take-b",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(second_take["ownership"]["owner_node"], "node-b")
+                response, parsed = post(
+                    "wl-5-m3",
+                    take_body,
+                    "node-b",
+                    {
+                        "If-Match": "0",
+                        "Idempotency-Key": "take-excluded",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "campaign-ineligible")
+
+                # Campaign checkpoint is fenced to its member repository.
+                wrong_repo = self.checkpoint(["lib"], repo="other/repo")
+                response, parsed = post(
+                    "wl-5-m1",
+                    wrong_repo,
+                    "node-a",
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "cp-wrong-repo",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "campaign-not-authorized")
+                response, checkpointed = post(
+                    "wl-5-m1",
+                    self.checkpoint(["lib"], repo="acme/one"),
+                    "node-a",
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "cp-member",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(checkpointed["ownership"]["repo_identity"], "acme/one")
+
+                # Recover requires campaign membership, operator authority,
+                # quiescence acknowledgement and matching generation.
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    {
+                        "action": "recover",
+                        "generation": 0,
+                        "holder_quiesced": True,
+                        "evidence_ref": "evidence-1",
+                    },
+                    {"If-Match": "1", "Idempotency-Key": "recover-nonmember"},
+                    path_for=nonmember_path,
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "campaign-not-authorized")
+                recover_body = {
+                    "action": "recover",
+                    "generation": 1,
+                    "holder_quiesced": True,
+                    "evidence_ref": "evidence-1",
+                }
+                for who, body, headers, expected in (
+                    (
+                        "node-b",
+                        recover_body,
+                        {"If-Match": "2", "Idempotency-Key": "recover-node", "X-Worklore-Holder": self.NONCE_B},
+                        403,
+                    ),
+                    (
+                        "node-a",
+                        {**recover_body, "holder_quiesced": False},
+                        {"If-Match": "2", "Idempotency-Key": "recover-quiesce", "X-Worklore-Holder": self.NONCE_A},
+                        400,
+                    ),
+                    (
+                        "node-a",
+                        {**recover_body, "generation": 9},
+                        {"If-Match": "2", "Idempotency-Key": "recover-gen", "X-Worklore-Holder": self.NONCE_A},
+                        409,
+                    ),
+                    (
+                        "node-a",
+                        recover_body,
+                        {"If-Match": "2", "Idempotency-Key": "recover-ok", "X-Worklore-Holder": self.NONCE_A},
+                        200,
+                    ),
+                ):
+                    response, parsed = post("wl-5-m1", body, who, headers)
+                    self.assertEqual(response.status, expected, (who, body))
+                    if expected != 200:
+                        self.assertIn(parsed["code"], {"forbidden", "field-bound", "stale-generation"}, parsed)
+                    else:
+                        self.assertEqual(parsed["ownership"]["state"], "unowned")
+                        self.assertEqual(parsed["ownership"]["generation"], 2)
+                        self.assertEqual(parsed["ownership"]["revision"], 3)
+                response, replay = post(
+                    "wl-5-m1",
+                    recover_body,
+                    "node-a",
+                    {"If-Match": "2", "Idempotency-Key": "recover-ok", "X-Worklore-Holder": self.NONCE_A},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(replay["ownership"]["state"], "unowned")
+
+                # Expired campaign lease refuses progress until an explicit release;
+                # a new holder then reclaims with a fresh generation.
+                clock.write_text(str(START + 61), encoding="utf-8")
+                response, parsed = post(
+                    "wl-5-m2",
+                    self.checkpoint(["lib"], repo="acme/two"),
+                    "node-b",
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "expired-cp",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "stale-generation")
+                response, released = post(
+                    "wl-5-m2",
+                    {"action": "release", "generation": 1},
+                    "node-b",
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "release-expired",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(released["ownership"]["state"], "unowned")
+                response, reclaimed = post(
+                    "wl-5-m2",
+                    {"action": "take", "generation": 1},
+                    "node-a",
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "reclaim",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                )
+                # node-a is already holding wl-5-m1? m1 recovered to unowned, so allowed.
+                self.assertEqual(response.status, 200, reclaimed)
+                self.assertEqual(reclaimed["ownership"]["generation"], 2)
+                self.assertEqual(reclaimed["ownership"]["owner_node"], "node-a")
+                response, replayed_take = post(
+                    "wl-5-m2",
+                    take_body,
+                    "node-b",
+                    {
+                        "If-Match": "0",
+                        "Idempotency-Key": "take-b",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(replayed_take["ownership"]["owner_node"], "node-b")
+
+                # Terminal items refuse new ownership progress but allow release.
+                _, created_terminal = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Terminal item", "kind": "repo"}
+                )
+                terminal_id = created_terminal["item"]["work_id"]
+                terminal_path = self.created_path(pair, terminal_id)
+                response, _ = pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "0", "Idempotency-Key": "terminal-offer"},
+                    path_for=terminal_path,
+                )
+                self.assertEqual(response.status, 200)
+                response, _ = pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    {"action": "accept", "generation": 0},
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "terminal-accept",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=terminal_path,
+                )
+                self.assertEqual(response.status, 200)
+                for index, hub in enumerate(hubs):
+                    conn = sqlite3.connect(Path(hub.state_dir) / "hub.db")
+                    try:
+                        actual_terminal = next(
+                            actual
+                            for actual, label in pair.ids[index].maps["wl"].items()
+                            if label == terminal_id
+                        )
+                        conn.execute(
+                            "UPDATE work_items SET status='completed' WHERE work_id=?",
+                            (actual_terminal,),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                for body, expected in (
+                    (self.checkpoint(["lib"]), 409),
+                    ({"action": "handoff", "generation": 1, "target_node": "node-b"}, 409),
+                ):
+                    response, parsed = pair.compare(
+                        "POST",
+                        "",
+                        "node-a",
+                        body,
+                        {
+                            "If-Match": "2",
+                            "Idempotency-Key": f"terminal-{body['action']}",
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                        path_for=terminal_path,
+                    )
+                    self.assertEqual(response.status, expected, body)
+                    self.assertEqual(parsed["code"], "ownership-conflict")
+                response, released_terminal = pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    {"action": "release", "generation": 1},
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "terminal-release",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=terminal_path,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(released_terminal["ownership"]["state"], "unowned")
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "3", "Idempotency-Key": "terminal-reoffer"},
+                    path_for=terminal_path,
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "ownership-conflict")
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_ownership_report_validation_and_history_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs, _ = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                _, created = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Report item", "kind": "repo"}
+                )
+                work_id = created["item"]["work_id"]
+                path = self.created_path(pair, work_id)
+                pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "0", "Idempotency-Key": "offer"},
+                    path_for=path,
+                )
+                pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    {"action": "accept", "generation": 0},
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "accept",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=path,
+                )
+
+                def report(body, revision=2, key="report", generation=1):
+                    return pair.compare(
+                        "POST",
+                        "",
+                        "node-a",
+                        {
+                            "action": "report",
+                            "generation": generation,
+                            "report": body,
+                        },
+                        {
+                            "If-Match": str(revision),
+                            "Idempotency-Key": key,
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                        path_for=path,
+                    )
+
+                base = {
+                    "version": 1,
+                    "provider": "dot",
+                    "session_id": "session-1",
+                    "agent_label": "agent-1",
+                    "sequence": 1,
+                    "observed_at": "2026-01-01T00:00:00Z",
+                    "repo_identity": "github.com/example/repo",
+                    "source": "explicit-metadata",
+                    "source_scope": "explicit-session",
+                    "coverage": "explicitly-reported-sessions",
+                    "task": "task summary",
+                    "progress": "half",
+                    "blocker": "none",
+                    "result": "pending",
+                    "evidence_refs": [
+                        "https://example.com/evidence",
+                        "https://8.8.8.8/x",
+                        "https://[2001:4860:4860::8888]/x",
+                        "receipt-1",
+                    ],
+                }
+                response, valid = report(base, key="report-1")
+                self.assertEqual(response.status, 200)
+                stored = valid["ownership"]["last_report"]
+                self.assertEqual(stored["observed_at"], "2026-01-01T00:00:00+00:00")
+                self.assertEqual(stored["session_id"], "session-1")
+                self.assertEqual(stored["reporter_node"], "node-a")
+                self.assertEqual(stored["evidence_verification"], "reported-unverified")
+                self.assertEqual(stored["provider_lifecycle"], "unobserved")
+                response, replay = report(base, key="report-1")
+                self.assertEqual(response.status, 200)
+                self.assertEqual(replay, valid)
+
+                invalid_reports = (
+                    {**base, "version": 2},
+                    {**base, "version": True},
+                    {**base, "provider": "other"},
+                    {**base, "sequence": -1},
+                    {**base, "sequence": True},
+                    {**base, "sequence": 2**53},
+                    {**base, "agent_label": "bad label"},
+                    {**base, "agent_label": ""},
+                    {**base, "session_id": "self", "parent_session_id": "self"},
+                    {**base, "work_id": "wl-1"},
+                    {**base, "ownership_revision": 2, "generation": 1},
+                    {**base, "observed_at": "2026-01-01T00:00:00"},
+                    {**base, "observed_at": "2026-01-01T00:00:00z"},
+                    {**base, "repo_identity": "Example/Repo/Project"},
+                    {**base, "repo_identity": "example/repo"},
+                    {**base, "repo_identity": "example/../repo"},
+                    {**base, "source": "bad"},
+                    {**base, "source_scope": "bad"},
+                    {**base, "coverage": "other"},
+                    {**base, "task": "x" * 401},
+                    {**base, "task": "token: abcdefghijklmnop"},
+                    {**base, "task": "line\u2028break"},
+                    {**base, "evidence_refs": ["http://example.com/x"]},
+                    {**base, "evidence_refs": ["https://localhost/x"]},
+                    {**base, "evidence_refs": ["https://127.0.0.1/x"]},
+                    {**base, "evidence_refs": ["https://[2001:db8::1]/x"]},
+                    {**base, "evidence_refs": ["bad ref"]},
+                    {**base, "evidence_refs": ["receipt-1"] * 9},
+                    {**base, "extra": 1},
+                )
+                for index, body in enumerate(invalid_reports):
+                    response, parsed = report(body, revision=3, key=f"bad-report-{index}")
+                    self.assertEqual(response.status, 400, body)
+                    self.assertEqual(parsed["code"], "field-bound", body)
+                    self.assertEqual(parsed["error"], "invalid bounded ownership report")
+
+                # Multiple reports with advancing revisions; history conflicts.
+                response, second = report(
+                    {
+                        **base,
+                        "sequence": 2,
+                        "observed_at": "2026-01-01T00:00:01+00:00",
+                    },
+                    revision=3,
+                    key="report-2",
+                )
+                self.assertEqual(response.status, 200)
+                revision = second["ownership"]["revision"]
+                for index, body in enumerate(
+                    (
+                        {**base, "sequence": 2, "observed_at": "2026-01-01T00:00:02Z"},
+                        {**base, "sequence": 3, "observed_at": "2026-01-01T00:00:00Z"},
+                        {**base, "sequence": 3, "observed_at": "2026-01-01T00:00:03Z", "agent_label": "other"},
+                    )
+                ):
+                    response, parsed = report(body, revision=revision, key=f"conflict-{index}")
+                    self.assertEqual(response.status, 409, body)
+                    self.assertEqual(parsed["code"], "ownership-conflict")
+                response, other_session = report(
+                    {
+                        **base,
+                        "session_id": "session-2",
+                        "sequence": 1,
+                        "source": "cloud_threads",
+                        "source_scope": "caller-created-tasks",
+                    },
+                    revision=revision,
+                    key="other-session",
+                )
+                self.assertEqual(response.status, 200)
+                revision = other_session["ownership"]["revision"]
+                response, _advanced = report(
+                    {
+                        **base,
+                        "sequence": 4,
+                        "observed_at": "2026-01-01T00:00:05Z",
+                    },
+                    revision=revision,
+                    key="report-advance",
+                )
+                self.assertEqual(response.status, 200)
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_ownership_path_scope_conflict_and_reflection_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs, _ = self.run_fixture(work)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                _, created = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Scope item", "kind": "repo"}
+                )
+                work_id = created["item"]["work_id"]
+                path = self.created_path(pair, work_id)
+                pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "0", "Idempotency-Key": "offer"},
+                    path_for=path,
+                )
+                pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    {"action": "accept", "generation": 0},
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "accept",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=path,
+                )
+                before = pair.snapshot()
+                for index, scope in enumerate(
+                    (
+                        ["src"],
+                        ["src/held"],
+                        ["src/held/module.py"],
+                        ["src/held/module.py", "other"],
+                    )
+                ):
+                    response, parsed = pair.compare(
+                        "POST",
+                        "",
+                        "node-a",
+                        self.checkpoint(scope),
+                        {
+                            "If-Match": "2",
+                            "Idempotency-Key": f"scope-conflict-{index}",
+                            "X-Worklore-Holder": self.NONCE_A,
+                        },
+                        path_for=path,
+                    )
+                    self.assertEqual(response.status, 409, scope)
+                    self.assertEqual(parsed["code"], "path-scope-conflict")
+                    self.assertEqual(
+                        parsed["resolution"], "replace-scope-or-release-holder"
+                    )
+                    self.assertEqual(parsed["conflicts"][0]["work_id"], "wl-5-scope-a")
+                    self.assertEqual(parsed["conflicts"][0]["owner_node"], "node-a")
+                    self.assertIn("held_path", parsed["conflicts"][0])
+                    self.assertIs(parsed["truncated"], False)
+                self.assertEqual(pair.snapshot(), before)
+                # A disjoint path segment succeeds.
+                response, disjoint = pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    self.checkpoint(["src/hel"]),
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "disjoint",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=path,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(disjoint["ownership"]["write_scope"], ["src/hel"])
+                # Another repository avoids the reservation.
+                response, _other_repo = pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    self.checkpoint(["docs"], repo="example/other"),
+                    {
+                        "If-Match": "3",
+                        "Idempotency-Key": "other-repo",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=path,
+                )
+                self.assertEqual(response.status, 200)
+
+                # A stored holder capability in the conflict output is refused
+                # without reflecting the secret (reflection fence).
+                _, created_b = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Reflect item", "kind": "repo"}
+                )
+                reflect_id = created_b["item"]["work_id"]
+                reflect_path = self.created_path(pair, reflect_id)
+                pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    {**self.OFFER, "target_node": "node-b"},
+                    {"If-Match": "0", "Idempotency-Key": "reflect-offer"},
+                    path_for=reflect_path,
+                )
+                pair.compare(
+                    "POST",
+                    "",
+                    "node-b",
+                    {"action": "accept", "generation": 0},
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "reflect-accept",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                    path_for=reflect_path,
+                )
+                before_reflect = pair.snapshot()
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "node-b",
+                    self.checkpoint(["docs"]),
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "reflect",
+                        "X-Worklore-Holder": self.NONCE_B,
+                    },
+                    path_for=reflect_path,
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "path-scope-unavailable")
+                self.assertEqual(
+                    parsed["resolution"], "review-stored-scope-declarations"
+                )
+                self.assertNotIn("conflicts", parsed)
+                self.assertNotIn("truncated", parsed)
+                self.assertNotIn(self.NONCE_B, response.body.decode())
+                self.assertEqual(pair.snapshot(), before_reflect)
+            finally:
+                self.stop(hubs)
+
+        # Malformed stored reservations fail closed as path-scope-unavailable.
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+
+            def bad_seed(template: Path):
+                tokens = seed_phase5(template)
+                conn = sqlite3.connect(template)
+                try:
+                    conn.execute(
+                        "UPDATE work_events SET detail_json=? WHERE work_id='wl-5-scope-a' "
+                        "AND event_type='ownership-checkpoint'",
+                        ('{"broken": ',),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                return tokens
+
+            tokens, hubs, _ = self.run_fixture(work, seed=bad_seed)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                _, created = pair.compare(
+                    "POST", "/work/items", "admin", {"title": "Bad scope", "kind": "repo"}
+                )
+                work_id = created["item"]["work_id"]
+                path = self.created_path(pair, work_id)
+                pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    self.OFFER,
+                    {"If-Match": "0", "Idempotency-Key": "offer"},
+                    path_for=path,
+                )
+                pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    {"action": "accept", "generation": 0},
+                    {
+                        "If-Match": "1",
+                        "Idempotency-Key": "accept",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=path,
+                )
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "node-a",
+                    self.checkpoint(["src"]),
+                    {
+                        "If-Match": "2",
+                        "Idempotency-Key": "bad-reservation",
+                        "X-Worklore-Holder": self.NONCE_A,
+                    },
+                    path_for=path,
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "path-scope-unavailable")
+                self.assertNotIn("conflicts", parsed)
+                pair.snapshot()
             finally:
                 self.stop(hubs)
 

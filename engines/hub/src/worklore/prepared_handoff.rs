@@ -861,7 +861,7 @@ fn valid_report_repo(raw: &PyValue) -> V<String> {
 
 /// `fleet_dot.validate_ownership_report`: validate and normalize one stored
 /// ownership report envelope, keeping the envelope's fixed field order.
-fn ownership_report(raw: &PyValue) -> V<PyValue> {
+pub(super) fn ownership_report(raw: &PyValue) -> Result<PyValue, ()> {
     let fields = raw.as_object().ok_or(())?;
     if fields
         .iter()

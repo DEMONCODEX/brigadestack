@@ -95,6 +95,7 @@ pub enum MutationRoute {
     RequiredChecksAccept(String),
     RequiredChecksCompare(String),
     MergeCompletionAccept(String),
+    OwnershipAction(String),
 }
 
 impl MutationRoute {
@@ -106,11 +107,19 @@ impl MutationRoute {
             MutationRoute::Proxy
                 | MutationRoute::RecordAttempt(_)
                 | MutationRoute::LinkExecution(_)
+                | MutationRoute::OwnershipAction(_)
         )
     }
     /// Python `_validate_query` for the routes that require an empty query.
     pub fn validate_query(&self, query: Option<&str>) -> Result<(), WErr> {
         match self {
+            MutationRoute::OwnershipAction(_) => {
+                let parsed = super::Query::parse(query);
+                if !parsed.is_empty() {
+                    return Err(WErr::new("unknown-field", "unknown ownership query field"));
+                }
+                Ok(())
+            }
             MutationRoute::RequiredChecksAccept(_)
             | MutationRoute::RequiredChecksCompare(_)
             | MutationRoute::MergeCompletionAccept(_) => {
@@ -156,6 +165,7 @@ pub fn classify(method: &str, path: &str) -> MutationRoute {
                     "execution" => MutationRoute::LinkExecution(rest[1].to_string()),
                     "required-checks" => MutationRoute::RequiredChecksAccept(rest[1].to_string()),
                     "merge-completion" => MutationRoute::MergeCompletionAccept(rest[1].to_string()),
+                    "ownership" => MutationRoute::OwnershipAction(rest[1].to_string()),
                     _ => MutationRoute::Proxy,
                 }
             } else {
@@ -873,7 +883,7 @@ fn can_transition(current: &str, target: &str) -> bool {
     allowed.contains(&target)
 }
 
-fn parse_if_match(raw: Option<&str>) -> TResult<i64> {
+pub(super) fn parse_if_match(raw: Option<&str>) -> TResult<i64> {
     let Some(raw) = raw else {
         return Err(WErr::new("if-match-required", "If-Match is required").into());
     };
@@ -1202,7 +1212,7 @@ fn load_dependency_tasks(tx: &dyn WriteTx) -> TResult<HashMap<String, Task>> {
     Ok(tasks)
 }
 
-fn assert_claimable(tx: &dyn WriteTx, work_id: &str) -> TResult<()> {
+pub(super) fn assert_claimable(tx: &dyn WriteTx, work_id: &str) -> TResult<()> {
     if !table_exists(tx, "work_edges")? || !has_incident_edge(tx, work_id)? {
         return Ok(());
     }
@@ -1830,7 +1840,7 @@ fn campaign_offer_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<Option<Offer>> 
     Ok(campaign_offer_full_tx(tx, work_id)?.map(|(_, offer)| offer))
 }
 
-fn member_campaign_ref_tx(
+pub(super) fn member_campaign_ref_tx(
     tx: &dyn WriteTx,
     work_id: &str,
 ) -> TResult<Option<campaigns::CampaignMemberRef>> {
@@ -1858,7 +1868,7 @@ fn campaign_for_work_id_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<Option<St
     Ok(rows.into_iter().next().map(|row| py_str(&row[0])))
 }
 
-fn eligible_campaign_tx(
+pub(super) fn eligible_campaign_tx(
     tx: &dyn WriteTx,
     member: &campaigns::CampaignMemberRef,
 ) -> TResult<CampaignGrantTx> {
@@ -1885,12 +1895,12 @@ fn eligible_campaign_tx(
     Ok(CampaignGrantTx { event_id, offer })
 }
 
-struct CampaignGrantTx {
-    event_id: PyValue,
-    offer: Offer,
+pub(super) struct CampaignGrantTx {
+    pub(super) event_id: PyValue,
+    pub(super) offer: Offer,
 }
 
-fn ownership_initial_full() -> PyValue {
+pub(super) fn ownership_initial_full() -> PyValue {
     py_object(vec![
         ("state", PyValue::s("unowned")),
         ("generation", PyValue::Int(0)),
@@ -2436,7 +2446,7 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
     output
 }
 
-fn nonce_hash(raw: &str) -> TResult<String> {
+pub(super) fn nonce_hash(raw: &str) -> TResult<String> {
     let bytes = raw.as_bytes();
     let syntax_ok = bytes.len() == 43
         && bytes
@@ -2457,7 +2467,7 @@ fn nonce_hash(raw: &str) -> TResult<String> {
     Ok(sha256_bytes_hex(&decoded))
 }
 
-fn reject_nonce_echo(raw: &PyValue, key: Option<&PyValue>, nonce: &str) -> TResult<()> {
+pub(super) fn reject_nonce_echo(raw: &PyValue, key: Option<&PyValue>, nonce: &str) -> TResult<()> {
     let decoded = URL_SAFE_NO_PAD
         .decode(nonce)
         .map_err(|_| WErr::field_bound("holder header is invalid"))?;
@@ -2878,7 +2888,7 @@ fn py_numeric(value: &PyValue) -> Option<f64> {
     }
 }
 
-fn py_values_equal(a: &PyValue, b: &PyValue) -> bool {
+pub(super) fn py_values_equal(a: &PyValue, b: &PyValue) -> bool {
     if let (Some(left), Some(right)) = (py_numeric(a), py_numeric(b)) {
         return left == right;
     }
@@ -3899,6 +3909,16 @@ impl WriteCommand {
             MutationRoute::RequiredChecksCompare(_) => {
                 unreachable!("compare is served on the read-only reader pool")
             }
+            MutationRoute::OwnershipAction(work_id) => super::ownership_write::ownership_action(
+                tx,
+                work_id,
+                &self.body,
+                &self.headers,
+                actor_id,
+                is_admin,
+                is_operator,
+                self.clock.as_deref(),
+            ),
             MutationRoute::MergeCompletionAccept(work_id) => {
                 super::verification_write::accept_merge_completion(
                     tx,
@@ -4041,8 +4061,19 @@ mod tests {
             classify("DELETE", "/work/edges/wle%2D1"),
             MutationRoute::EdgeDelete("wle-1".into())
         );
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/ownership"),
+            MutationRoute::OwnershipAction("wl-1".into())
+        );
+        assert!(!MutationRoute::OwnershipAction("wl-1".into()).requires_operator());
+        let ownership = MutationRoute::OwnershipAction("wl-1".into());
+        assert!(ownership.validate_query(None).is_ok());
+        assert!(ownership.validate_query(Some("")).is_ok());
+        let refused = ownership.validate_query(Some("x=1")).unwrap_err();
+        assert_eq!(refused.code, "unknown-field");
+        assert_eq!(refused.message, "unknown ownership query field");
         for (method, path) in [
-            ("POST", "/work/items/wl-1/ownership"),
+            ("POST", "/work/items/wl-1/ownership/extra"),
             ("POST", "/work/items/wl-1/required-checks/compare/extra"),
             ("POST", "/work/items/wl-1/merge-completion/extra"),
             ("POST", "/work/imports"),
