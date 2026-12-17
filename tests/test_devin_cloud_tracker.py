@@ -408,3 +408,17 @@ class TestCli:
         rc = cli.main(["run", "cloud", "canary", "--target", str(tmp_path), "--provider", "devin-cloud", "--json"])
         payload = json.loads(capsys.readouterr().out)
         assert rc == 0 and payload["task_count"] == 1 and payload["apply"] is False
+
+
+def test_same_branch_pr_in_other_repo_does_not_land_bound_session(tmp_path: Path):
+    cloud_tracker.register(
+        tmp_path, provider="devin-cloud", task_id=_SID, label="x", repo="owner/repo", branch="devin/1-fix"
+    )
+    payload = cloud_tracker.status_payload(
+        tmp_path,
+        now=NOW,
+        github=_github_pr("MERGED", url="https://github.com/other/repo/pull/42", head="devin/1-fix"),
+        provider_observations=_observed("finished"),
+    )
+    row = next(r for r in payload["entries"] if r.get("task_id") == _SID)
+    assert row["classification"] != "landed" and row["pr"] is None

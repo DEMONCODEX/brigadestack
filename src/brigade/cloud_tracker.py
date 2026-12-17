@@ -594,6 +594,9 @@ def _classify_entry(
     devin_pr_urls: list[str] = []
     if provider == "devin-cloud":
         devin_pr_urls = devin_cloud.provider_pr_urls(entry, provider_info)
+        if entry.get("repo"):
+            # A bound session only owns PRs in its own repository, even on a matching branch name.
+            prs = [pr for pr in prs if devin_cloud.safe_pr_url(pr.get("url"), repo=entry["repo"])]
         raw_prs = github.get("prs")
         github_prs: list[Any] = raw_prs if isinstance(raw_prs, list) else []
         extra = [pr for pr in github_prs if isinstance(pr, dict) and pr.get("url") in devin_pr_urls and pr not in prs]
