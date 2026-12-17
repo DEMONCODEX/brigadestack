@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use crate::hermetic::{
     BaseSourceKind, ControlSource, CustodyClass, HermeticManifest, ScrubbedEnv, validate_repo_path,
 };
-use crate::protocol::TerminalOutcome;
+use crate::protocol::{TerminalOutcome, parse_batch};
 use crate::receipt_index::{PrincipalStatus, ReceiptIndex};
 use crate::sha256::sha256_hex;
 
@@ -73,7 +73,8 @@ const CAS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS cas_meta (
                  log_digests_json TEXT NOT NULL,
                  hermetic_json TEXT NOT NULL,
                  custody_json TEXT,
-                 created_at_unix INTEGER NOT NULL
+                 created_at_unix INTEGER NOT NULL,
+                 entry_digest TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS cas_entries_nodeid_idx
                  ON cas_entries (nodeid, created_at_unix, key_hex);";
@@ -233,17 +234,55 @@ pub fn compute_closure(
             content_hash: hash.clone(),
         });
     }
+    Ok((closure_hash_for_files(&closure)?, closure))
+}
+
+fn closure_hash_for_files(files: &[ClosureFile]) -> Result<String> {
+    let mut sorted: BTreeMap<String, String> = BTreeMap::new();
+    for file in files {
+        let path = validate_repo_path(&file.path)
+            .with_context(|| format!("normalizing closure path {:?}", file.path))?;
+        let hash = validate_hex_digest(&file.content_hash, &format!("content hash for {path}"))?;
+        if let Some(previous) = sorted.get(&path) {
+            if previous != &hash {
+                bail!("conflicting content hashes for closure path {path:?}");
+            }
+        } else {
+            sorted.insert(path, hash);
+        }
+    }
     let mut canonical = String::from("brigade-verify-closure-v1\n");
-    for file in &closure {
+    for (path, hash) in &sorted {
         canonical.push_str(&format!(
             "path={}:\n{}\ncontent_hash={}:\n{}\n",
-            file.path.len(),
-            file.path,
-            file.content_hash.len(),
-            file.content_hash
+            path.len(),
+            path,
+            hash.len(),
+            hash
         ));
     }
-    Ok((sha256_hex(canonical.as_bytes()), closure))
+    Ok(sha256_hex(canonical.as_bytes()))
+}
+
+fn key_hex_for(
+    nodeid: &str,
+    closure_hash: &str,
+    env_fingerprint: &str,
+    engine_version: &str,
+    plugin_version: &str,
+) -> String {
+    let mut canonical = String::from("brigade-verify-cas-key-v1\n");
+    let fields: [(&str, &str); 5] = [
+        ("nodeid", nodeid),
+        ("closure_hash", closure_hash),
+        ("env_fingerprint", env_fingerprint),
+        ("engine_version", engine_version),
+        ("plugin_version", plugin_version),
+    ];
+    for (name, value) in &fields {
+        canonical.push_str(&format!("{name}={}:\n{}\n", value.len(), value));
+    }
+    sha256_hex(canonical.as_bytes())
 }
 
 /// Pure per-nodeid CAS key computation. Deterministic and total over
@@ -255,18 +294,13 @@ pub fn cas_key(input: &CasKeyInput) -> Result<CasKey> {
     let env_fingerprint = validate_hex_digest(&input.env_fingerprint, "env fingerprint")?;
     let (closure_hash, closure_files) =
         compute_closure(&input.nodeid, &input.observed_files, &input.file_hashes)?;
-    let mut canonical = String::from("brigade-verify-cas-key-v1\n");
-    let fields: [(&str, &str); 5] = [
-        ("nodeid", &input.nodeid),
-        ("closure_hash", &closure_hash),
-        ("env_fingerprint", &env_fingerprint),
-        ("engine_version", &input.engine_version),
-        ("plugin_version", &input.plugin_version),
-    ];
-    for (name, value) in &fields {
-        canonical.push_str(&format!("{name}={}:\n{}\n", value.len(), value));
-    }
-    let key_hex = sha256_hex(canonical.as_bytes());
+    let key_hex = key_hex_for(
+        &input.nodeid,
+        &closure_hash,
+        &env_fingerprint,
+        &input.engine_version,
+        &input.plugin_version,
+    );
     Ok(CasKey {
         key_hex,
         nodeid: input.nodeid.clone(),
@@ -350,6 +384,22 @@ impl CasResult {
         if event_count == 0 {
             bail!("cas result events_jsonl has no event records");
         }
+        let batch = parse_batch(&self.events_jsonl, "cas-result")?;
+        let aggregated = batch.aggregate();
+        let Some(outcome) = aggregated.get(nodeid) else {
+            bail!("cas result events_jsonl has no terminal outcome for nodeid {nodeid:?}");
+        };
+        if outcome.conflict {
+            bail!("cas result events_jsonl has conflicting outcomes for nodeid {nodeid:?}");
+        }
+        let expected = CasOutcome::from(outcome.outcome);
+        if expected != self.outcome {
+            bail!(
+                "cas result outcome {:?} disagrees with the event stream outcome {:?}",
+                self.outcome,
+                expected
+            );
+        }
         for digest in &self.log_digests {
             if digest.label.trim().is_empty() {
                 bail!("cas log digest label must not be empty");
@@ -405,10 +455,29 @@ impl HermeticProof {
         let snapshot_digest = validate_hex_digest(&manifest.snapshot_digest, "snapshot digest")?;
         let env_fingerprint =
             validate_hex_digest(&manifest.env_fingerprint, "manifest env fingerprint")?;
+        // The scrubbed-env digest is part of the Phase 2A manifest
+        // contract; recompute it from the manifest's own env fields so a
+        // self-asserted fingerprint is refused instead of trusted.
+        let recomputed_env = sha256_hex(
+            serde_json::json!({
+                "vars": manifest.env,
+                "path_pins": manifest.path_pins,
+                "interpreter_pin": manifest.interpreter_pin,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        if recomputed_env != env_fingerprint {
+            bail!(
+                "non-hermetic CAS write refused: manifest env fingerprint {} does not recompute from its env fields ({})",
+                manifest.env_fingerprint,
+                recomputed_env
+            );
+        }
         if manifest.control_files.is_empty() {
             bail!("non-hermetic CAS write refused: manifest has no control files");
         }
-        let mut control_files = Vec::with_capacity(manifest.control_files.len());
+        let mut control_by_path: BTreeMap<String, String> = BTreeMap::new();
         for control in &manifest.control_files {
             if control.source != ControlSource::Base {
                 bail!(
@@ -425,10 +494,20 @@ impl HermeticProof {
                 )
             })?;
             let sha256 = validate_hex_digest(sha256, &format!("control digest for {path}"))?;
-            control_files.push(ControlProof { path, sha256 });
+            if let Some(previous) = control_by_path.get(&path) {
+                if previous != &sha256 {
+                    bail!(
+                        "non-hermetic CAS write refused: conflicting digests for control file {path}"
+                    );
+                }
+            } else {
+                control_by_path.insert(path, sha256);
+            }
         }
-        control_files.sort_by(|a, b| a.path.cmp(&b.path));
-        control_files.dedup_by(|a, b| a.path == b.path && a.sha256 == b.sha256);
+        let control_files = control_by_path
+            .into_iter()
+            .map(|(path, sha256)| ControlProof { path, sha256 })
+            .collect();
         Ok(Self {
             tree_kind: manifest.tree_kind.clone(),
             custody_class: manifest.custody_class,
@@ -597,57 +676,48 @@ impl CasStore {
     }
 
     pub fn schema_version(&self) -> Result<i64> {
-        let v: String = self.conn.query_row(
-            "SELECT value FROM cas_meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get(0),
-        )?;
+        let v: String = self
+            .conn
+            .query_row(
+                "SELECT value FROM cas_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .context("reading cas_meta schema_version (not a CAS store?)")?;
         v.parse()
             .with_context(|| format!("cas schema_version {v:?} is not an integer"))
     }
 
-    /// Compute the entry without storing it. Useful for callers that only
-    /// want to validate a request or inspect the derived key/proof.
+    /// Validate `request` and construct the entry it would store without
+    /// touching the store. Useful for callers that only want to validate a
+    /// request or inspect the derived key/proof.
     pub fn prepare_entry(&self, request: &CasPutRequest) -> Result<CasEntry> {
-        let key = cas_key(&request.key_input)?;
-        let hermetic = HermeticProof::from_manifest(&request.manifest)?;
-        if hermetic.env_fingerprint != key.env_fingerprint {
-            bail!(
-                "CAS key env fingerprint {} does not match hermetic manifest env fingerprint {}; refusing",
-                key.env_fingerprint,
-                hermetic.env_fingerprint
-            );
-        }
-        request
-            .result
-            .validate(&request.key_input.nodeid)
-            .map_err(|e| e.context("non-hermetic or malformed CAS write refused"))?;
-        if let Some(stamp) = &request.custody {
-            stamp.validate_basic()?;
-        }
-        Ok(CasEntry {
-            key,
-            result: request.result.clone(),
-            hermetic,
-            custody: request.custody.clone(),
-            created_at_unix: request.created_at_unix.unwrap_or_else(now_unix),
-        })
+        prepare_entry(request)
     }
 
     /// Store one cache entry, enforcing hermetic-only writes. A refused
     /// request leaves the store unchanged. Re-putting the same key
-    /// replaces the row with the newest result.
+    /// replaces the row with the newest result, except that an unsigned
+    /// request can never strip an existing custody stamp. A stamp on the
+    /// request requires custody validation, so plain `put` refuses it;
+    /// use `put_with_custody`.
     pub fn put(&self, request: &CasPutRequest) -> Result<CasEntry> {
-        let entry = self.prepare_entry(request)?;
-        self.store_entry(&entry)?;
+        if request.custody.is_some() {
+            bail!(
+                "CAS custody stamp requires validation: use put_with_custody or the CLI --custody-db option"
+            );
+        }
+        let entry = prepare_entry(request)?;
+        self.replace_entry(&entry)?;
         Ok(entry)
     }
 
     /// Store one cache entry under custody validation: the request must
-    /// carry a `CasCustodyStamp` naming an active Verifier Principal under
-    /// the current generation and policy digest in `receipt_index`. A
-    /// missing stamp, revoked principal, key mismatch, stale or future
-    /// generation, or policy mismatch refuses the write and stores nothing.
+    /// carry a `CasCustodyStamp` naming an active Verifier Principal in
+    /// the published active set, under the current generation and policy
+    /// digest in `receipt_index`. A missing stamp, revoked principal, key
+    /// mismatch, stale or future generation, inactive principal, or policy
+    /// mismatch refuses the write and stores nothing.
     pub fn put_with_custody(
         &self,
         request: &CasPutRequest,
@@ -659,7 +729,38 @@ impl CasStore {
             )
         })?;
         validate_custody_stamp(receipt_index, stamp)?;
-        self.put(request)
+        let entry = prepare_entry(request)?;
+        self.replace_entry(&entry)?;
+        Ok(entry)
+    }
+
+    fn replace_entry(&self, entry: &CasEntry) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            let existing_custody: Option<Option<String>> = match self.conn.query_row(
+                "SELECT custody_json FROM cas_entries WHERE key_hex = ?1",
+                params![entry.key.key_hex],
+                |r| r.get(0),
+            ) {
+                Ok(value) => Some(value),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+            if matches!(existing_custody, Some(Some(_))) && entry.custody.is_none() {
+                bail!("refusing to replace a custody-stamped CAS entry with an unsigned write");
+            }
+            self.store_entry(entry)
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     fn store_entry(&self, entry: &CasEntry) -> Result<()> {
@@ -674,12 +775,13 @@ impl CasStore {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        let entry_digest = entry_integrity_digest(entry)?;
         self.conn.execute(
             "INSERT INTO cas_entries (
                  key_hex, nodeid, closure_hash, env_fingerprint, engine_version, plugin_version,
                  closure_files_json, outcome, events_jsonl, log_digests_json, hermetic_json,
-                 custody_json, created_at_unix
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 custody_json, created_at_unix, entry_digest
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(key_hex) DO UPDATE SET
                  nodeid = excluded.nodeid,
                  closure_hash = excluded.closure_hash,
@@ -692,7 +794,8 @@ impl CasStore {
                  log_digests_json = excluded.log_digests_json,
                  hermetic_json = excluded.hermetic_json,
                  custody_json = excluded.custody_json,
-                 created_at_unix = excluded.created_at_unix",
+                 created_at_unix = excluded.created_at_unix,
+                 entry_digest = excluded.entry_digest",
             params![
                 entry.key.key_hex,
                 entry.key.nodeid,
@@ -706,13 +809,14 @@ impl CasStore {
                 log_digests_json,
                 hermetic_json,
                 custody_json,
-                entry.created_at_unix
+                entry.created_at_unix,
+                entry_digest
             ],
         )?;
         Ok(())
     }
 
-    fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CasEntry> {
+    fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<(CasEntry, String)> {
         let key_hex: String = row.get(0)?;
         let nodeid: String = row.get(1)?;
         let closure_hash: String = row.get(2)?;
@@ -726,6 +830,7 @@ impl CasStore {
         let hermetic_json: String = row.get(10)?;
         let custody_json: Option<String> = row.get(11)?;
         let created_at_unix: i64 = row.get(12)?;
+        let entry_digest: String = row.get(13)?;
         let closure_files: Vec<ClosureFile> =
             serde_json::from_str(&closure_files_json).map_err(|e| {
                 rusqlite::Error::InvalidColumnType(
@@ -766,38 +871,55 @@ impl CasStore {
                     rusqlite::types::Type::Text,
                 )
             })?;
-        Ok(CasEntry {
-            key: CasKey {
-                key_hex,
-                nodeid,
-                closure_hash,
-                env_fingerprint,
-                engine_version,
-                plugin_version,
-                closure_files,
+        Ok((
+            CasEntry {
+                key: CasKey {
+                    key_hex,
+                    nodeid,
+                    closure_hash,
+                    env_fingerprint,
+                    engine_version,
+                    plugin_version,
+                    closure_files,
+                },
+                result: CasResult {
+                    events_jsonl,
+                    outcome,
+                    log_digests,
+                },
+                hermetic,
+                custody,
+                created_at_unix,
             },
-            result: CasResult {
-                events_jsonl,
-                outcome,
-                log_digests,
-            },
-            hermetic,
-            custody,
-            created_at_unix,
-        })
+            entry_digest,
+        ))
     }
 
-    /// Fetch one stored entry by key hex (null/None if absent).
+    /// Fetch one stored entry by key hex (null/None if absent). The entry
+    /// is checked for stored integrity before being returned: the key
+    /// must recompute from its fields and closure, the hermetic proof and
+    /// event stream must still validate, and the row's integrity digest
+    /// must match. A corrupted or edited row is an error, not a hit.
     pub fn get(&self, key_hex: &str) -> Result<Option<CasEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT key_hex, nodeid, closure_hash, env_fingerprint, engine_version, plugin_version,
                     closure_files_json, outcome, events_jsonl, log_digests_json, hermetic_json,
-                    custody_json, created_at_unix
+                    custody_json, created_at_unix, entry_digest
              FROM cas_entries WHERE key_hex = ?1",
         )?;
         let mut rows = stmt.query(params![key_hex])?;
         match rows.next()? {
-            Some(row) => Ok(Some(Self::row_to_entry(row)?)),
+            Some(row) => {
+                let (entry, stored_digest) = Self::row_to_entry(row)?;
+                validate_entry_integrity(&entry)?;
+                if entry_integrity_digest(&entry)? != stored_digest {
+                    bail!(
+                        "stored CAS entry integrity digest mismatch for key {}; refusing corrupted or edited row",
+                        entry.key.key_hex
+                    );
+                }
+                Ok(Some(entry))
+            }
             None => Ok(None),
         }
     }
@@ -843,10 +965,118 @@ impl CasStore {
     }
 }
 
+fn entry_integrity_digest(entry: &CasEntry) -> Result<String> {
+    Ok(sha256_hex(serde_json::to_string(entry)?.as_bytes()))
+}
+
+/// Validate a put request and construct the entry it would store without
+/// touching any store. Enforces the hermetic proof and cross-checks every
+/// closure file's content hash against the manifest's own file digests.
+pub fn prepare_entry(request: &CasPutRequest) -> Result<CasEntry> {
+    let key = cas_key(&request.key_input)?;
+    let hermetic = HermeticProof::from_manifest(&request.manifest)?;
+    if hermetic.env_fingerprint != key.env_fingerprint {
+        bail!(
+            "CAS key env fingerprint {} does not match hermetic manifest env fingerprint {}; refusing",
+            key.env_fingerprint,
+            hermetic.env_fingerprint
+        );
+    }
+    let mut manifest_hashes: BTreeMap<String, String> = BTreeMap::new();
+    for file in &request.manifest.files {
+        let path = validate_repo_path(&file.path)
+            .with_context(|| format!("normalizing manifest file path {:?}", file.path))?;
+        let sha = validate_hex_digest(&file.sha256, &format!("manifest file digest for {path}"))?;
+        if let Some(previous) = manifest_hashes.get(&path) {
+            if previous != &sha {
+                bail!("manifest has conflicting digests for file {path}");
+            }
+        } else {
+            manifest_hashes.insert(path, sha);
+        }
+    }
+    for closure in &key.closure_files {
+        let manifest_sha = manifest_hashes.get(&closure.path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "non-hermetic CAS write refused: closure file {} is not in the hermetic snapshot manifest",
+                closure.path
+            )
+        })?;
+        if manifest_sha != &closure.content_hash {
+            bail!(
+                "non-hermetic CAS write refused: closure file {} content hash {} does not match manifest hash {}",
+                closure.path,
+                closure.content_hash,
+                manifest_sha
+            );
+        }
+    }
+    request
+        .result
+        .validate(&request.key_input.nodeid)
+        .map_err(|e| e.context("non-hermetic or malformed CAS write refused"))?;
+    if let Some(stamp) = &request.custody {
+        stamp.validate_basic()?;
+    }
+    Ok(CasEntry {
+        key,
+        result: request.result.clone(),
+        hermetic,
+        custody: request.custody.clone(),
+        created_at_unix: request.created_at_unix.unwrap_or_else(now_unix),
+    })
+}
+
+/// Check a stored entry's internal consistency: key hex recomputes from
+/// its fields and closure set, the hermetic proof is base-pinned and env
+/// matching, the result event stream still folds to the stored outcome,
+/// and any custody stamp is structurally valid. This catches corrupted
+/// or edited rows on read; cryptographic authenticity still needs the
+/// later signed-entry work.
+pub fn validate_entry_integrity(entry: &CasEntry) -> Result<()> {
+    validate_nodeid(&entry.key.nodeid)?;
+    validate_version(&entry.key.engine_version, "stored engine version")?;
+    validate_version(&entry.key.plugin_version, "stored plugin version")?;
+    let env_fingerprint =
+        validate_hex_digest(&entry.key.env_fingerprint, "stored env fingerprint")?;
+    let closure_hash = closure_hash_for_files(&entry.key.closure_files)?;
+    if closure_hash != entry.key.closure_hash {
+        bail!(
+            "stored CAS entry closure hash {} does not recompute from its closure files ({})",
+            entry.key.closure_hash,
+            closure_hash
+        );
+    }
+    let recomputed_key = key_hex_for(
+        &entry.key.nodeid,
+        &closure_hash,
+        &env_fingerprint,
+        &entry.key.engine_version,
+        &entry.key.plugin_version,
+    );
+    if recomputed_key != entry.key.key_hex {
+        bail!(
+            "stored CAS entry key {} does not recompute from its metadata ({})",
+            entry.key.key_hex,
+            recomputed_key
+        );
+    }
+    entry.hermetic.validate_stored()?;
+    if entry.hermetic.env_fingerprint != entry.key.env_fingerprint {
+        bail!("stored CAS entry env fingerprint does not match its hermetic proof");
+    }
+    entry.result.validate(&entry.key.nodeid)?;
+    if let Some(stamp) = &entry.custody {
+        stamp.validate_basic()?;
+    }
+    Ok(())
+}
+
 /// Validate a custody stamp against the Phase 2B receipt index: active
-/// principal, matching signing key id, current published generation, and
-/// matching policy digest. Refuses revoked principals, key mismatch,
-/// stale/future generations, and missing policy.
+/// principal in the published active set, matching signing key id,
+/// current published generation, and matching policy digest. Refuses
+/// revoked or unlisted principals, key mismatch, stale/future
+/// generations, and missing policy.
 pub fn validate_custody_stamp(receipt_index: &ReceiptIndex, stamp: &CasCustodyStamp) -> Result<()> {
     stamp.validate_basic()?;
     let record = receipt_index
@@ -882,16 +1112,28 @@ pub fn validate_custody_stamp(receipt_index: &ReceiptIndex, stamp: &CasCustodySt
             policy.policy_digest
         );
     }
+    let listed = policy.active_principals.iter().any(|active| {
+        active.principal_id == stamp.principal_id
+            && active.key_id == stamp.key_id
+            && active.public_key_hex == record.public_key_hex
+    });
+    if !listed {
+        bail!(
+            "CAS custody principal {} key {} is not in the published active verifier set at generation {}; entry refused",
+            stamp.principal_id,
+            stamp.key_id,
+            policy.generation
+        );
+    }
     Ok(())
 }
 
-/// Validate a stored entry's custody stamp, hermetic proof, and key
-/// consistency. A missing stamp or tampered metadata is refused.
+/// Validate a stored entry's internal integrity and custody stamp: key
+/// and closure consistency, hermetic proof, event/outcome fold, and a
+/// custody stamp matching the active published principal. A missing stamp
+/// or tampered metadata is refused.
 pub fn validate_entry_custody(receipt_index: &ReceiptIndex, entry: &CasEntry) -> Result<()> {
-    entry.hermetic.validate_stored()?;
-    if entry.hermetic.env_fingerprint != entry.key.env_fingerprint {
-        bail!("stored CAS entry env fingerprint does not match its hermetic proof");
-    }
+    validate_entry_integrity(entry)?;
     let stamp = entry
         .custody
         .as_ref()
@@ -910,6 +1152,18 @@ mod tests {
         format!("{byte:02x}").repeat(32)
     }
 
+    fn empty_env_digest() -> String {
+        sha256_hex(
+            serde_json::json!({
+                "vars": BTreeMap::<String, String>::new(),
+                "path_pins": Vec::<crate::hermetic::PathPin>::new(),
+                "interpreter_pin": Option::<crate::hermetic::PathPin>::None,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+    }
+
     fn test_hashes() -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         map.insert("tests/test_a.py".into(), hex(1));
@@ -923,7 +1177,7 @@ mod tests {
             nodeid: nodeid.into(),
             observed_files: vec!["src/a.py".into()],
             file_hashes: test_hashes(),
-            env_fingerprint: hex(0xaa),
+            env_fingerprint: empty_env_digest(),
             engine_version: "engine-1".into(),
             plugin_version: "plugin-1".into(),
         }
@@ -958,16 +1212,24 @@ mod tests {
                 bytes: Some(12),
                 mode: Some("100644".into()),
             }],
-            files: vec![ManifestFile {
-                path: "tests/test_a.py".into(),
-                sha256: hex(1),
-                bytes: 1,
-                mode: "100644".into(),
-            }],
+            files: vec![
+                ManifestFile {
+                    path: "tests/test_a.py".into(),
+                    sha256: hex(1),
+                    bytes: 1,
+                    mode: "100644".into(),
+                },
+                ManifestFile {
+                    path: "src/a.py".into(),
+                    sha256: hex(2),
+                    bytes: 1,
+                    mode: "100644".into(),
+                },
+            ],
             links: Vec::new(),
             skipped: Vec::new(),
             snapshot_digest: hex(0x66),
-            env_fingerprint: hex(0xaa),
+            env_fingerprint: empty_env_digest(),
             env: BTreeMap::new(),
             interpreter_pin: None,
             path_pins: Vec::new(),
@@ -1177,6 +1439,131 @@ mod tests {
             .replace_range(.., "{\"event\":\"pass\",\"nodeid\":\"tests/other.py::test_x\",\"duration_s\":1,\"retry\":0}\n");
         assert!(store.put(&req).is_err());
         assert_eq!(store.stats().unwrap().entries, 0);
+    }
+
+    #[test]
+    fn closure_files_must_match_the_manifest_and_env_must_recompute() {
+        let store = CasStore::open_in_memory().unwrap();
+        // Closure hash differs from the manifest's own file digest.
+        let mut req = request();
+        req.key_input.file_hashes.insert("src/a.py".into(), hex(8));
+        let err = store.put(&req).unwrap_err().to_string();
+        assert!(err.contains("does not match manifest hash"), "{err}");
+        assert_eq!(store.stats().unwrap().entries, 0);
+        // Closure file absent from the manifest.
+        let mut req = request();
+        req.key_input.observed_files = vec!["src/a.py".into(), "src/absent.py".into()];
+        req.key_input
+            .file_hashes
+            .insert("src/absent.py".into(), hex(4));
+        let err = store.put(&req).unwrap_err().to_string();
+        assert!(
+            err.contains("not in the hermetic snapshot manifest"),
+            "{err}"
+        );
+        assert_eq!(store.stats().unwrap().entries, 0);
+        // Manifest env fields changed without changing the asserted digest.
+        let mut req = request();
+        req.manifest
+            .env
+            .insert("PYTHONHASHSEED".into(), "123".into());
+        let err = store.put(&req).unwrap_err().to_string();
+        assert!(err.contains("does not recompute"), "{err}");
+        assert_eq!(store.stats().unwrap().entries, 0);
+        // Duplicate control path with conflicting digests refuses.
+        let mut req = request();
+        let mut conflicting = req.manifest.control_files[0].clone();
+        conflicting.sha256 = Some(hex(0x56));
+        req.manifest.control_files.push(conflicting);
+        let err = store.put(&req).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting digests for control file"),
+            "{err}"
+        );
+        assert_eq!(store.stats().unwrap().entries, 0);
+    }
+
+    #[test]
+    fn custody_stamp_requires_validation_and_unsigned_cannot_downgrade() {
+        let store = CasStore::open_in_memory().unwrap();
+        let (idx, key_id, custody_dir) = receipt_index_with_principal(21);
+        let mut req = request();
+        req.custody = Some(CasCustodyStamp {
+            principal_id: "verifier-cas".into(),
+            key_id: key_id.clone(),
+            generation: 1,
+            policy_digest: "policy-cas".into(),
+        });
+        // Plain put must not store an unvalidated stamp.
+        assert!(store.put(&req).is_err());
+        assert_eq!(store.stats().unwrap().entries, 0);
+        // Validated stamp is accepted.
+        let stamped = store.put_with_custody(&req, &idx).unwrap();
+        assert_eq!(store.stats().unwrap().with_custody_stamp, 1);
+        // An unsigned re-put of the same key refuses and preserves the stamp.
+        let unsigned = request();
+        let err = store.put(&unsigned).unwrap_err().to_string();
+        assert!(err.contains("custody-stamped"), "{err}");
+        assert_eq!(store.get(&stamped.key.key_hex).unwrap().unwrap(), stamped);
+        // A fresh stamped put may replace the stamped entry.
+        let mut restamped = req.clone();
+        restamped.created_at_unix = Some(43);
+        let replaced = store.put_with_custody(&restamped, &idx).unwrap();
+        assert_eq!(replaced.created_at_unix, 43);
+        assert_eq!(store.stats().unwrap().entries, 1);
+        let _ = custody_dir;
+    }
+
+    #[test]
+    fn tampered_rows_and_inconsistent_results_are_refused() {
+        let store = CasStore::open_in_memory().unwrap();
+        // Outcome disagreeing with the event stream is refused at put.
+        let mut bad_req = request();
+        bad_req.result.outcome = CasOutcome::Fail;
+        let err = format!("{:#}", store.put(&bad_req).unwrap_err());
+        assert!(err.contains("disagrees with the event stream"), "{err}");
+        assert_eq!(store.stats().unwrap().entries, 0);
+        // Conflicting events for the same nodeid are refused.
+        let mut conflict_req = request();
+        conflict_req.result.events_jsonl = "{\"event\":\"pass\",\"nodeid\":\"tests/test_a.py::test_one\",\"duration_s\":0.1,\"retry\":0}\n{\"event\":\"fail\",\"nodeid\":\"tests/test_a.py::test_one\",\"duration_s\":0.1,\"retry\":0}\n".into();
+        assert!(store.put(&conflict_req).is_err());
+        assert_eq!(store.stats().unwrap().entries, 0);
+
+        let entry = store.put(&request()).unwrap();
+        // Tampered in-memory metadata fails integrity validation.
+        let mut tampered = entry.clone();
+        tampered.key.key_hex = hex(0xee);
+        assert!(validate_entry_integrity(&tampered).is_err());
+        let mut tampered = entry.clone();
+        tampered.key.closure_hash = hex(0xef);
+        assert!(validate_entry_integrity(&tampered).is_err());
+        let mut tampered = entry.clone();
+        tampered.result.outcome = CasOutcome::Fail;
+        assert!(validate_entry_integrity(&tampered).is_err());
+        let mut tampered = entry.clone();
+        tampered.hermetic.tree_kind = "worktree".into();
+        assert!(validate_entry_integrity(&tampered).is_err());
+        // Directly edited SQLite rows fail the integrity checks on read.
+        store
+            .conn
+            .execute(
+                "UPDATE cas_entries SET outcome = 'fail' WHERE key_hex = ?1",
+                params![entry.key.key_hex],
+            )
+            .unwrap();
+        let err = store.get(&entry.key.key_hex).unwrap_err().to_string();
+        assert!(
+            err.contains("outcome") || err.contains("integrity digest"),
+            "{err}"
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE cas_entries SET closure_hash = ?2 WHERE key_hex = ?1",
+                params![entry.key.key_hex, hex(0xee)],
+            )
+            .unwrap();
+        assert!(store.get(&entry.key.key_hex).is_err());
     }
 
     #[test]

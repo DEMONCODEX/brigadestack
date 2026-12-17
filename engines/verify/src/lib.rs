@@ -27,8 +27,8 @@ pub mod snapshot;
 pub use cas::{
     CAS_ENGINE_VERSION, CAS_PLUGIN_PROTOCOL_VERSION, CAS_SCHEMA_VERSION, CasCustodyStamp, CasEntry,
     CasKey, CasKeyInput, CasOutcome, CasPutRequest, CasResult, CasStats, CasStore, ClosureFile,
-    ControlProof, HermeticProof, LogDigest, cas_key, compute_closure, test_file_for_nodeid,
-    validate_custody_stamp, validate_entry_custody,
+    ControlProof, HermeticProof, LogDigest, cas_key, compute_closure, prepare_entry,
+    test_file_for_nodeid, validate_custody_stamp, validate_entry_custody, validate_entry_integrity,
 };
 pub use custody::{
     CustodyLedger, KeyMaterial, PrincipalSideAttestation, SignedReceipt, VerificationStatus,

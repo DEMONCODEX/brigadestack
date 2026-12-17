@@ -1023,12 +1023,27 @@ fn main() -> Result<()> {
                     .with_context(|| {
                         format!("parsing CAS put request {}", request_file.display())
                     })?;
+                // Validate the request (hermetic proof, closure/manifest
+                // hashes, stamp if any) before opening the store, so a
+                // refused put creates no store file or WAL sidecar.
+                let custody_index = match custody_db {
+                    Some(db) => Some(ReceiptIndex::open_read_only(db)?),
+                    None => None,
+                };
+                if let Some(index) = &custody_index {
+                    let stamp = request.custody.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unsigned CAS write refused: custody validation requires a signing key id and generation stamp"
+                        )
+                    })?;
+                    brigade_verify_engine::validate_custody_stamp(index, stamp)?;
+                } else if request.custody.is_some() {
+                    anyhow::bail!("CAS custody stamp requires validation: pass --custody-db");
+                }
+                brigade_verify_engine::prepare_entry(&request)?;
                 let store = brigade_verify_engine::CasStore::open(&args.db)?;
-                let entry = match custody_db {
-                    Some(db) => {
-                        let index = ReceiptIndex::open_read_only(db)?;
-                        store.put_with_custody(&request, &index)?
-                    }
+                let entry = match custody_index {
+                    Some(index) => store.put_with_custody(&request, &index)?,
                     None => store.put(&request)?,
                 };
                 println!("{}", serde_json::to_string_pretty(&entry)?);

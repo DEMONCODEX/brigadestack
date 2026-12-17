@@ -490,23 +490,43 @@ crate exists to produce.
   unless `tree_kind == snapshot`, custody is base-pinned (`MergeBase`
   source, `BasePinned` class, not downgraded), at least one control file
   came from the base with a digest and none from a fallback source, and
-  the manifest's scrubbed env fingerprint matches the key's environment.
-  A non-hermetic request, malformed result JSONL, nodeid mismatch inside
-  the event stream, invalid log digest, or env mismatch returns an error
-  and writes no row.
+  the scrubbed env fingerprint recomputes from the manifest's own `env`,
+  `path_pins`, and `interpreter_pin` fields and matches the key's
+  environment. Every closure file must also appear in `manifest.files`
+  with the same content digest, so a valid manifest from one snapshot
+  cannot be paired with hashes from another. A non-hermetic request,
+  closure/manifest hash mismatch, malformed result JSONL, nodeid mismatch
+  inside the event stream, outcome that disagrees with the folded event
+  stream, invalid log digest, or env mismatch returns an error and writes
+  no row; the CLI validates before opening the store so a refused put
+  creates no store file. The RFC 3.5 key tuple intentionally does not
+  include control-file or snapshot digests; those live in the proof and
+  should be revisited before any hit-serving cutover.
 - **Custody metadata hooks (RFC 3.5)**: entries optionally carry a
   `CasCustodyStamp` with `principal_id`, `key_id`, `generation`, and
   `policy_digest` (the signing key id and policy generation, so a later
   Hub-side verifier can validate without trusting the submitting host).
   `put_with_custody` requires the stamp and validates it against the
-  Phase 2B receipt index: active principal, matching key id, current
-  published generation, and matching policy digest; a missing stamp,
-  revoked principal, wrong key id, stale or future generation, or policy
-  mismatch refuses the write and stores nothing. `validate_entry_custody`
-  re-checks a stored entry (including its hermetic proof and env match)
-  and refuses unsigned or tampered metadata. Local shadow puts without a
-  stamp remain allowed and make no custody claim; signed Hub-side CAS
-  entries and gate serving remain later Phase 3 work.
+  Phase 2B receipt index: active principal listed in the published active
+  set, matching key id, current published generation, and matching policy
+  digest; a missing stamp, revoked or unlisted principal, wrong key id,
+  stale or future generation, or policy mismatch refuses the write and
+  stores nothing. Plain `put` refuses a request that carries a stamp (no
+  unvalidated custody claim is stored), and an unsigned request can never
+  replace an existing custody-stamped entry. `validate_entry_custody`
+  re-checks a stored entry (including its hermetic proof, env match,
+  recomputed key, and event/outcome fold) and refuses unsigned or tampered
+  metadata. Local shadow puts without a stamp remain allowed and make no
+  custody claim; the stamp is metadata validated against the index, not a
+  cryptographic signature, so signed Hub-side CAS entries and gate serving
+  remain later Phase 3 work.
+- **Read integrity**: every stored row carries a deterministic SHA-256
+  entry digest, and `get`/`lookup` recompute the key and closure hash from
+  stored fields, revalidate the hermetic proof, env match, and event
+  stream fold, and compare the digest before returning an entry. Corrupted
+  or directly edited rows fail hard rather than returning a hit; the
+  digest catches corruption and naive edits, while cryptographic
+  authenticity waits on signed entries.
 - **Opt-in CLI surface (`brigade-verify cas`)**: `put --request-file PATH`
   (with optional `--custody-db` for the stamp check), `get --key-hex`,
   `lookup --input-file`, and `stats`. Get/lookup/stats open the store

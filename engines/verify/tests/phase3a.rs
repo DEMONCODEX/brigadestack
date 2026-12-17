@@ -27,6 +27,18 @@ fn hex(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
 }
 
+fn empty_env_digest() -> String {
+    brigade_verify_engine::sha256_hex(
+        serde_json::json!({
+            "vars": BTreeMap::<String, String>::new(),
+            "path_pins": Vec::<brigade_verify_engine::hermetic::PathPin>::new(),
+            "interpreter_pin": Option::<brigade_verify_engine::hermetic::PathPin>::None,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+}
+
 fn test_hashes() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("tests/test_a.py".into(), hex(1));
@@ -63,16 +75,24 @@ fn manifest() -> HermeticManifest {
             bytes: Some(12),
             mode: Some("100644".into()),
         }],
-        files: vec![ManifestFile {
-            path: "tests/test_a.py".into(),
-            sha256: hex(1),
-            bytes: 1,
-            mode: "100644".into(),
-        }],
+        files: vec![
+            ManifestFile {
+                path: "tests/test_a.py".into(),
+                sha256: hex(1),
+                bytes: 1,
+                mode: "100644".into(),
+            },
+            ManifestFile {
+                path: "src/a.py".into(),
+                sha256: hex(2),
+                bytes: 1,
+                mode: "100644".into(),
+            },
+        ],
         links: Vec::new(),
         skipped: Vec::new(),
         snapshot_digest: hex(0x66),
-        env_fingerprint: hex(0xaa),
+        env_fingerprint: empty_env_digest(),
         env: BTreeMap::new(),
         interpreter_pin: None,
         path_pins: Vec::new(),
@@ -85,7 +105,7 @@ fn request() -> CasPutRequest {
             nodeid: "tests/test_a.py::test_one".into(),
             observed_files: vec!["src/a.py".into()],
             file_hashes: test_hashes(),
-            env_fingerprint: hex(0xaa),
+            env_fingerprint: empty_env_digest(),
             engine_version: "engine-test".into(),
             plugin_version: "plugin-test".into(),
         },
@@ -209,6 +229,10 @@ fn cli_cas_refuses_non_hermetic_request_and_writes_nothing() {
     assert!(!out.status.success(), "non-hermetic put must fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("hermetic"), "{stderr}");
+    assert!(
+        !db.exists(),
+        "a refused put must not create the CAS store file"
+    );
     let out = run(&["cas", "--db", db.to_str().unwrap(), "stats"]);
     let stats: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(stats["entries"], 0);
@@ -276,6 +300,21 @@ fn cli_cas_custody_db_requires_and_validates_stamp() {
     });
     let signed_file = dir.path().join("signed.json");
     std::fs::write(&signed_file, serde_json::to_string_pretty(&signed).unwrap()).unwrap();
+    // A stamped request without --custody-db is refused and creates nothing.
+    let unstored_db = dir.path().join("never-created.db");
+    let out = run(&[
+        "cas",
+        "--db",
+        unstored_db.to_str().unwrap(),
+        "put",
+        "--request-file",
+        signed_file.to_str().unwrap(),
+    ]);
+    assert!(
+        !out.status.success(),
+        "plain put must refuse a custody stamp"
+    );
+    assert!(!unstored_db.exists());
     let out = run(&[
         "cas",
         "--db",
