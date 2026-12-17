@@ -77,17 +77,17 @@ impl VerifyCasRoute {
                 serde_json::json!({ "error": "method not allowed; use POST /verify-cas" }),
             )));
         }
-        if let Some(q) = parts.uri.query()
-            && q.split('&').any(|pair| {
+        if let Some(q) = parts.uri.query() {
+            if q.split('&').any(|pair| {
                 pair.split('=').next().is_some_and(|k| {
                     k.eq_ignore_ascii_case("token") || k.eq_ignore_ascii_case("access_token")
                 })
-            })
-        {
-            return Err(Box::new(json_response(
-                StatusCode::UNAUTHORIZED,
-                serde_json::json!({ "error": "query tokens are refused; use Authorization: Bearer" }),
-            )));
+            }) {
+                return Err(Box::new(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({ "error": "query tokens are refused; use Authorization: Bearer" }),
+                )));
+            }
         }
         let token = parts
             .headers
@@ -113,12 +113,13 @@ impl VerifyCasRoute {
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<usize>().ok())
-            && len > VERIFY_CAS_BODY_LIMIT
         {
-            return Err(Box::new(json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                serde_json::json!({ "error": "verify-cas request body too large" }),
-            )));
+            if len > VERIFY_CAS_BODY_LIMIT {
+                return Err(Box::new(json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({ "error": "verify-cas request body too large" }),
+                )));
+            }
         }
         Ok(role)
     }

@@ -236,16 +236,17 @@ impl HubCasStore {
     pub fn open(config: VerifyCasConfig) -> Result<Self, HubCasError> {
         config.validate()?;
         let db_path = Path::new(&config.db_path);
-        if db_path != Path::new(":memory:")
-            && let Some(parent) = db_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                HubCasError::Storage(format!(
-                    "creating parent directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
+        if db_path != Path::new(":memory:") {
+            if let Some(parent) = db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        HubCasError::Storage(format!(
+                            "creating parent directory {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+            }
         }
         let conn = if db_path == Path::new(":memory:") {
             Connection::open_in_memory()
