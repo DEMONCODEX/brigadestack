@@ -353,17 +353,22 @@ impl HubCasStore {
         now_unix: i64,
     ) -> Result<(), HubCasError> {
         self.verify_entry(signed)?;
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| HubCasError::Storage("store mutex poisoned".into()))?;
-        if is_volatile_conn(&conn, &signed.entry.key.nodeid)? {
+        let tx = conn
+            .transaction()
+            .map_err(|e| HubCasError::Storage(format!("starting put transaction: {e}")))?;
+        if is_volatile_conn(&tx, &signed.entry.key.nodeid)? {
             return Err(HubCasError::Verification(format!(
                 "refusing Hub CAS write for volatile nodeid {:?}",
                 signed.entry.key.nodeid
             )));
         }
-        store_entry_conn(&conn, signed, actor, now_unix)
+        store_entry_conn(&tx, signed, actor, now_unix)?;
+        tx.commit()
+            .map_err(|e| HubCasError::Storage(format!("committing put transaction: {e}")))
     }
 
     /// Verify every entry in a signed bundle fail-closed, then store them
@@ -469,15 +474,35 @@ impl HubCasStore {
                 .conn
                 .lock()
                 .map_err(|_| HubCasError::Storage("store mutex poisoned".into()))?;
-            let mut stmt = conn
-                .prepare("SELECT key_hex FROM hub_cas_entries ORDER BY key_hex ASC")
-                .map_err(|e| HubCasError::Storage(format!("preparing key list: {e}")))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| HubCasError::Storage(format!("querying key list: {e}")))?;
             let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| HubCasError::Storage(e.to_string()))?);
+            if let Some(pd) = &self.policy_digest {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT key_hex FROM hub_cas_entries \
+                         WHERE generation = ?1 AND policy_digest = ?2 \
+                         ORDER BY key_hex ASC",
+                    )
+                    .map_err(|e| HubCasError::Storage(format!("preparing key list: {e}")))?;
+                let rows = stmt
+                    .query_map(params![self.generation, pd], |r| r.get::<_, String>(0))
+                    .map_err(|e| HubCasError::Storage(format!("querying key list: {e}")))?;
+                for r in rows {
+                    out.push(r.map_err(|e| HubCasError::Storage(e.to_string()))?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT key_hex FROM hub_cas_entries \
+                         WHERE generation = ?1 \
+                         ORDER BY key_hex ASC",
+                    )
+                    .map_err(|e| HubCasError::Storage(format!("preparing key list: {e}")))?;
+                let rows = stmt
+                    .query_map(params![self.generation], |r| r.get::<_, String>(0))
+                    .map_err(|e| HubCasError::Storage(format!("querying key list: {e}")))?;
+                for r in rows {
+                    out.push(r.map_err(|e| HubCasError::Storage(e.to_string()))?);
+                }
             }
             out
         };
@@ -631,11 +656,14 @@ impl HubCasStore {
         actor: &str,
         now_unix: i64,
     ) -> Result<bool, HubCasError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| HubCasError::Storage("store mutex poisoned".into()))?;
-        let removed = conn
+        let tx = conn
+            .transaction()
+            .map_err(|e| HubCasError::Storage(format!("starting clear_volatile tx: {e}")))?;
+        let removed = tx
             .execute(
                 "DELETE FROM hub_cas_volatile_nodeids WHERE nodeid = ?1",
                 params![nodeid],
@@ -643,7 +671,7 @@ impl HubCasStore {
             .map_err(|e| HubCasError::Storage(e.to_string()))?;
         if removed > 0 {
             append_audit_conn(
-                &conn,
+                &tx,
                 now_unix,
                 "clear_volatile",
                 actor,
@@ -653,6 +681,8 @@ impl HubCasStore {
                 &serde_json::json!({ "cleared": true }),
             )?;
         }
+        tx.commit()
+            .map_err(|e| HubCasError::Storage(format!("committing clear_volatile tx: {e}")))?;
         Ok(removed > 0)
     }
 
