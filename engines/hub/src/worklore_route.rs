@@ -219,8 +219,50 @@ impl Worklore {
         };
         let operator_nodes = worklore::operator_nodes();
         let auth_caller = write::Caller::from_node(caller, &operator_nodes);
-        if let Err(error) = write::guard_route(&route, &auth_caller) {
+        if let Err(error) = write::base_guard(&auth_caller) {
             return outcome_response(error.outcome());
+        }
+        if let Err(error) = route.validate_query(parts.uri.query()) {
+            return outcome_response(error.outcome());
+        }
+        if route.requires_operator() {
+            if let Err(error) = write::guard(&auth_caller) {
+                return outcome_response(error.outcome());
+            }
+        }
+        if let MutationRoute::RequiredChecksCompare(work_id) = &route {
+            let work_id = work_id.clone();
+            let is_admin = auth_caller.is_admin;
+            let actor_id = if is_admin {
+                "admin".to_string()
+            } else {
+                auth_caller.node_id.clone().unwrap_or_default()
+            };
+            let clock = self.clock.clone();
+            let result = self
+                .readers
+                .submit(move |c| {
+                    Ok(worklore::verification_compare(
+                        c,
+                        &work_id,
+                        &parsed,
+                        &actor_id,
+                        is_admin,
+                        clock.as_deref(),
+                    ))
+                })
+                .await;
+            return match result {
+                Ok(Ok(value)) => Some(
+                    Reply {
+                        status: 200,
+                        body: value.to_json(),
+                    }
+                    .response(),
+                ),
+                Ok(Err(error)) => outcome_response(error.outcome()),
+                Err(_) => Some(crate::busy("reader-timeout")),
+            };
         }
         let writer = self.writer.clone()?;
         let key = key(parts)?;

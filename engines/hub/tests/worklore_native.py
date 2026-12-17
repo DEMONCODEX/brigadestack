@@ -21,9 +21,14 @@ from urllib.parse import quote, urlsplit
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "registry/skills/verify-brigade"))
 sys.path.insert(0, str(ROOT / "src"))
-import hub_contract as hc  # noqa: E402
+import hub_contract as hc
 
-from brigade import fleet_hub, worklore_campaigns, worklore_edges, worklore_required_checks  # noqa: E402
+from brigade import (
+    fleet_hub,
+    worklore_campaigns,
+    worklore_edges,
+    worklore_required_checks,
+)
 
 BINARY = Path(os.environ.get("BRIGADE_HUB_BINARY", ROOT / "engines/hub/target/debug/brigade-hub"))
 START = 1767225600  # 2026-01-01T00:00:00+00:00
@@ -2420,6 +2425,143 @@ def seed_phase3(path: Path):
         return tokens
     finally:
         conn.close()
+
+def seed_phase4(path: Path):
+    """Phase-4 verification mutation fixture: phase-3 observations plus a
+    capacity-exhausted observation item and a second current item."""
+    tokens = seed_phase3(path)
+    conn = sqlite3.connect(path)
+    try:
+        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+
+        def next_seq():
+            nonlocal seq
+            value = seq
+            seq += 1
+            return value
+
+        def owned_item(work_id, pr_number):
+            insert_item(
+                conn,
+                work_id,
+                title=work_id,
+                status="ready",
+                acceptance_json='["x"]',
+                version=1,
+                created_at=iso(99),
+                updated_at=iso(99),
+            )
+            url = f"https://github.com/Owner/Repo/pull/{pr_number}"
+            insert_link(
+                conn,
+                f"ln-{work_id}",
+                work_id,
+                "url",
+                external_key=url,
+                display_ref=f"ref-{work_id}",
+                url=url,
+                source_policy="eligible",
+                source_acceptance=[],
+                synced_at=iso(0),
+                stale_at=None,
+            )
+            snapshot = ownership_snapshot(
+                state="owned",
+                generation=1,
+                revision=2,
+                owner_node="node-a",
+                holder_hash=PHASE3_HOLDER_HASH,
+                repo_identity="example/checks",
+                updated_at=iso(-10),
+                last_seq=seq,
+            )
+            insert_event(
+                conn,
+                work_id,
+                f"own-{work_id}",
+                "ownership-accepted",
+                next_seq(),
+                occurred_at=iso(0),
+                detail={"action": "accept", "authority": {}, "ownership": snapshot},
+            )
+
+        proof = {
+            "app_id": 1,
+            "workflow_id": 2,
+            "check_run_id": 3,
+            "run_id": 4,
+            "run_attempt": 1,
+            "job_id": 5,
+            "context": "ci",
+            "workflow_path": ".github/workflows/ci.yml",
+            "workflow_blob": "1" * 40,
+            "actions_commit_sha": "2" * 40,
+            "actions_tree_sha": "3" * 40,
+        }
+
+        def current_item(work_id, pr_number):
+            owned_item(work_id, pr_number)
+            state, _, binding = worklore_required_checks._snapshot(conn, work_id, iso(0))
+            subject = {
+                "repository": "owner/repo",
+                "pr_number": pr_number,
+                "target_branch": "main",
+                "target_base_sha": "b" * 40,
+                "head_sha": "c" * 40,
+                "pr_head_tree_sha": "d" * 40,
+                "predecessors": [],
+            }
+            body = {
+                "binding": worklore_required_checks._digest([state, None]),
+                "observed_at": iso(0),
+                "subject": subject,
+                "checks": [proof],
+                "waiting_reason": None,
+            }
+            fingerprint = worklore_required_checks._digest(body)
+            insert_event(
+                conn,
+                work_id,
+                f"checks-p3-{pr_number}",
+                "required-checks-observed",
+                next_seq(),
+                occurred_at=iso(0),
+                detail={
+                    **body,
+                    "state": state,
+                    "fingerprint": fingerprint,
+                    "item_version": binding["version"],
+                    "ownership_revision": binding["ownership_revision"],
+                    "ownership_generation": binding["ownership_generation"],
+                },
+            )
+
+        current_item("wl-99-current", 99)
+
+        owned_item("wl-98-full", 98)
+        for index in range(200):
+            insert_event(
+                conn,
+                "wl-98-full",
+                f"checks-p4-full-{index:03d}",
+                "required-checks-observed",
+                next_seq(),
+                occurred_at=iso(-400),
+                detail={
+                    "binding": "0" * 64,
+                    "observed_at": iso(-400),
+                    "subject": None,
+                    "checks": [],
+                    "waiting_reason": "candidate-changed",
+                    "state": "stale",
+                    "fingerprint": "0" * 64,
+                },
+            )
+        conn.commit()
+        return tokens
+    finally:
+        conn.close()
+
 
 def send(hub, method, path, token=None, body=None, headers=None, raw=None):
     origin = urlsplit(hub.url)
@@ -5789,6 +5931,1017 @@ class WorklorePhase3Parity(unittest.TestCase):
                     ):
                         self.assertIn((method, route), seen, (route, seen))
                     self.assertEqual(self.db_snapshot(Path(hub.state_dir) / "hub.db"), before)
+            finally:
+                self.stop(hubs)
+
+
+
+class WorklorePhase4MutationParity(unittest.TestCase):
+    maxDiff = None
+
+    def run_fixture(self, work: Path, seed):
+        work.mkdir(parents=True, exist_ok=True)
+        clock = work / "clock"
+        clock.write_text(str(START), encoding="utf-8")
+        template = work / "template.db"
+        tokens = seed(template)
+        hubs, _ = launch_pair(
+            work,
+            template,
+            clock,
+            env_overrides={
+                "BRIGADE_WORKLORE_ENABLED": "1",
+                "BRIGADE_WORKLORE_OPERATOR_NODES": "node-a",
+            },
+        )
+        return tokens, hubs
+
+    def stop(self, hubs):
+        for hub in hubs:
+            hc.stop_hub(hub)
+
+    @staticmethod
+    def proof(**overrides):
+        proof = {
+            "app_id": 1,
+            "workflow_id": 2,
+            "check_run_id": 3,
+            "run_id": 4,
+            "run_attempt": 1,
+            "job_id": 5,
+            "context": "ci",
+            "workflow_path": ".github/workflows/ci.yml",
+            "workflow_blob": "1" * 40,
+            "actions_commit_sha": "2" * 40,
+            "actions_tree_sha": "3" * 40,
+        }
+        proof.update(overrides)
+        return proof
+
+    @staticmethod
+    def subject83(**overrides):
+        subject = {
+            "repository": "owner/repo",
+            "pr_number": 83,
+            "target_branch": "main",
+            "target_base_sha": "b" * 40,
+            "head_sha": "c" * 40,
+            "pr_head_tree_sha": "d" * 40,
+            "predecessors": [],
+        }
+        subject.update(overrides)
+        return subject
+
+    def test_required_checks_writes_and_compare_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work, seed_phase4)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                _, view83_parsed = pair.compare(
+                    "GET", "/work/items/wl-83-current/required-checks", "admin"
+                )
+                _, view70_parsed = pair.compare(
+                    "GET", "/work/items/wl-70-checks/required-checks", "admin"
+                )
+                _, view98_parsed = pair.compare(
+                    "GET", "/work/items/wl-98-full/required-checks", "admin"
+                )
+                subject83 = self.subject83()
+                proof = self.proof()
+                base_accept = {
+                    "binding": view83_parsed["binding"]["token"],
+                    "observed_at": iso(0),
+                    "subject": subject83,
+                    "checks": [proof],
+                    "waiting_reason": None,
+                }
+                before = pair.snapshot()
+
+                # Auth ladder on every phase-4 route.
+                routes = (
+                    "/work/items/wl-83-current/required-checks",
+                    "/work/items/wl-83-current/required-checks/compare",
+                    "/work/items/wl-83-current/merge-completion",
+                )
+                expected = {
+                    "admin": 400,
+                    "node-a": 400,
+                    "node-b": 403,
+                    "revoked": 401,
+                    "reserved": 403,
+                    "bogus": 401,
+                    "none": 401,
+                }
+                for route in routes:
+                    for who, status in expected.items():
+                        response, _ = pair.compare(
+                            "POST",
+                            route,
+                            who,
+                            {},
+                            {"Idempotency-Key": "auth"},
+                        )
+                        self.assertEqual(response.status, status, (route, who))
+
+                # Query validation precedes the operator gate, after body parse.
+                for route in routes:
+                    for suffix in ("?x=1", "?x=", "?"):
+                        response, _ = pair.compare("POST", route + suffix, "admin", {})
+                        self.assertEqual(response.status, 400, (route, suffix))
+                        response, _ = pair.compare("POST", route + suffix, "node-b", {})
+                        self.assertEqual(
+                            response.status,
+                            403 if suffix == "?" else 400,
+                            (route, suffix, "node-b"),
+                        )
+                    response, _ = pair.compare(
+                        "POST", route + "?x=1", "reserved", {"x": 1}
+                    )
+                    self.assertEqual(response.status, 403, (route, "reserved-query"))
+
+                # Raw body framing/error order and bounds.
+                for raw in (b"{", b"[]", b"null", b"", b"x" * 262145):
+                    pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/required-checks",
+                        "admin",
+                        raw=raw,
+                        headers={"Idempotency-Key": "raw"},
+                    )
+                malformed_reserved, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/required-checks",
+                    "reserved",
+                    raw=b"{",
+                    headers={"Idempotency-Key": "raw"},
+                )
+                self.assertEqual(malformed_reserved.status, 400)
+                non_operator_malformed, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/required-checks",
+                    "node-b",
+                    raw=b"{",
+                    headers={"Idempotency-Key": "raw"},
+                )
+                self.assertEqual(non_operator_malformed.status, 400)
+                for route in routes:
+                    responses = [
+                        send_raw(
+                            hub,
+                            "POST",
+                            route,
+                            hub.admin_token,
+                            headers=["Idempotency-Key: raw"],
+                            body=b"{}",
+                        )
+                        for hub in hubs
+                    ]
+                    self.assertEqual(responses[0].status, 400, route)
+                    self.assertEqual(responses[0].body, responses[1].body, route)
+
+                # Idempotency-Key validation precedes body validation for accept.
+                for key, expected_body in (
+                    ("missing", b'{"error": "Idempotency-Key is required", "code": "idempotency-key-required"}'),
+                    ("empty", b'{"error": "Idempotency-Key is required", "code": "idempotency-key-required"}'),
+                ):
+                    hdrs = {} if key == "missing" else {"Idempotency-Key": ""}
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/required-checks",
+                        "admin",
+                        base_accept,
+                        hdrs,
+                    )
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(response.body, expected_body, key)
+                for key in (
+                    " ",
+                    "a/b",
+                    "k" * 129,
+                    "/home/alice/key",  # content-guard: allow home-path
+                ):
+                    pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/required-checks",
+                        "admin",
+                        base_accept,
+                        {"Idempotency-Key": key},
+                    )
+                # A valid key with a stale binding refuses without writing.
+                stale_body = {**base_accept, "binding": "0" * 64}
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/required-checks",
+                    "admin",
+                    stale_body,
+                    {"Idempotency-Key": "."},
+                )
+
+                # Required-check observation validation matrix.
+                cases = []
+
+                def add(mutator, **headers):
+                    body = json.loads(json.dumps(base_accept))
+                    mutator(body)
+                    cases.append((body, headers or {"Idempotency-Key": "vk"}))
+
+                for body in (
+                    {},
+                    {"extra": 1},
+                    {key: base_accept[key] for key in base_accept if key != "checks"},
+                ):
+                    cases.append((body, {"Idempotency-Key": "vk"}))
+                for binding in (
+                    None,
+                    1,
+                    "a" * 63,
+                    "A" * 64,
+                    "g" * 64,
+                    "a" * 65,
+                ):
+                    add(lambda b, binding=binding: b.__setitem__("binding", binding))
+                for stamp in (
+                    None,
+                    1,
+                    "",
+                    "2026-01-01T00:00:00",
+                    "2026-01-01t00:00:00Z",
+                    "2026-01-01T00:00:00z",
+                    "2026-01-01T00:00:00+24:00",
+                    "2026-01-01T00:00:00.1234567Z",
+                    "2026-02-30T00:00:00Z",
+                    "0001-01-01T00:00:00+01:00",
+                    "9999-12-31T23:59:59-01:00",
+                    "x" * 65,
+                ):
+                    add(lambda b, stamp=stamp: b.__setitem__("observed_at", stamp))
+                add(lambda b: b.__setitem__("subject", None))
+                add(lambda b: b.__setitem__("subject", []))
+                add(lambda b: b["subject"].__setitem__("repository", "Owner/Repo"))
+                add(lambda b: b["subject"].__setitem__("repository", "owner/.git"))
+                add(lambda b: b["subject"].__setitem__("repository", "owner/repo/extra"))
+                for pr_number in (True, 1.0, "83", 0, -1, 2**63, 2**64):
+                    add(lambda b, pr_number=pr_number: b["subject"].__setitem__("pr_number", pr_number))
+                for branch in ("", "bad branch", "-branch", "a" * 256, "main\nx"):
+                    add(lambda b, branch=branch: b["subject"].__setitem__("target_branch", branch))
+                for revision in (
+                    None,
+                    "b" * 39,
+                    "b" * 41,
+                    "B" * 40,
+                    "g" * 40,
+                    "/home/alice/x",  # content-guard: allow home-path
+                ):
+                    for field in ("target_base_sha", "head_sha", "pr_head_tree_sha"):
+                        add(
+                            lambda b, field=field, revision=revision: b["subject"].__setitem__(
+                                field, revision
+                            )
+                        )
+                add(lambda b: b["subject"].__setitem__("predecessors", "x"))
+                add(lambda b: b["subject"].__setitem__("predecessors", [
+                    {
+                        "work_id": f"wl-{index}",
+                        "repository": "owner/repo",
+                        "pr_number": index + 1,
+                        "merge_sha": "e" * 40,
+                    }
+                    for index in range(13)
+                ]))
+                for pred in (
+                    {},
+                    {"work_id": "wl-1", "repository": "owner/repo", "pr_number": 1, "merge_sha": "e" * 40, "extra": 1},
+                    {"work_id": "", "repository": "owner/repo", "pr_number": 1, "merge_sha": "e" * 40},
+                    {"work_id": "wl 1", "repository": "owner/repo", "pr_number": 1, "merge_sha": "e" * 40},
+                    {"work_id": "a/b", "repository": "owner/repo", "pr_number": 1, "merge_sha": "e" * 40},
+                    {"work_id": "/home/alice/x", "repository": "owner/repo", "pr_number": 1, "merge_sha": "e" * 40},  # content-guard: allow home-path
+                    {"work_id": "wl-1", "repository": "Owner/Repo", "pr_number": 1, "merge_sha": "e" * 40},
+                    {"work_id": "wl-1", "repository": "owner/repo", "pr_number": True, "merge_sha": "e" * 40},
+                    {"work_id": "wl-1", "repository": "owner/repo", "pr_number": 1, "merge_sha": "E" * 40},
+                ):
+                    add(lambda b, pred=pred: b["subject"].__setitem__("predecessors", [pred]))
+                add(lambda b: b.__setitem__("checks", None))
+                add(lambda b: b.__setitem__("checks", "x"))
+                add(lambda b: b.__setitem__("checks", [proof] * 13))
+                add(lambda b: b["checks"].__setitem__(0, []))
+                add(lambda b: b["checks"][0].pop("context"))
+                add(lambda b: b["checks"][0].__setitem__("extra", 1))
+                for field in (
+                    "app_id",
+                    "workflow_id",
+                    "check_run_id",
+                    "run_id",
+                    "run_attempt",
+                    "job_id",
+                ):
+                    for bad in (True, 1.0, "1", 0, -1, 2**63):
+                        add(
+                            lambda b, field=field, bad=bad: b["checks"][0].__setitem__(field, bad)
+                        )
+                for context in (
+                    None,
+                    "",
+                    "a\nb",
+                    "a" * 256,
+                    "/home/alice/x",  # content-guard: allow home-path
+                    "ghp_aaaaaaaaaaaaaaaa",
+                ):
+                    add(lambda b, context=context: b["checks"][0].__setitem__("context", context))
+                for workflow_path in (
+                    None,
+                    "",
+                    ".github/workflows/.yml",
+                    ".github/workflows/ci.txt",
+                    ".github/workflows/" + "a" * 101 + ".yml",
+                    ".github/workflows/ci.yml\n",
+                    "x/.github/workflows/ci.yml",
+                ):
+                    add(
+                        lambda b, workflow_path=workflow_path: b["checks"][0].__setitem__(
+                            "workflow_path", workflow_path
+                        )
+                    )
+                for field in ("workflow_blob", "actions_commit_sha", "actions_tree_sha"):
+                    add(lambda b, field=field: b["checks"][0].__setitem__(field, "A" * 40))
+                add(lambda b: b["checks"].append(self.proof(check_run_id=4)))
+                add(lambda b: b["checks"].append(self.proof(context="ci-2")))
+                for reason in (
+                    True,
+                    1,
+                    "",
+                    "merge-unavailable",
+                    "bogus",
+                ):
+                    add(lambda b, reason=reason: b.__setitem__("waiting_reason", reason))
+                add(lambda b: b.__setitem__("waiting_reason", "candidate-changed"))
+                add(lambda b: b.__setitem__("checks", []))
+                add(lambda b: b.__setitem__("binding", "0" * 64))
+                add(lambda b: b.__setitem__("observed_at", iso(-400)))
+                add(lambda b: b.__setitem__("observed_at", iso(400)))
+                add(lambda b: b.__setitem__("subject", self.subject83(pr_number=84)))
+                add(lambda b: b["subject"].__setitem__(
+                    "predecessors",
+                    [
+                        {
+                            "work_id": "wl-71-pred",
+                            "repository": "owner/repo",
+                            "pr_number": 71,
+                            "merge_sha": "e" * 40,
+                        }
+                    ],
+                ))
+                for body, headers in cases:
+                    pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/required-checks",
+                        "admin",
+                        body,
+                        headers,
+                    )
+
+                # Missing items, inactive items and external history.
+                for work_id in ("missing", "wl-86-unowned", "wl-56-external"):
+                    pair.compare(
+                        "POST",
+                        f"/work/items/{work_id}/required-checks",
+                        "admin",
+                        stale_body,
+                        {"Idempotency-Key": f"x-{work_id}"},
+                    )
+
+                self.assertEqual(pair.snapshot(), before)
+
+                # Capacity is bounded to 200 observations per work item.
+                full_body = {
+                    "binding": view98_parsed["binding"]["token"],
+                    "observed_at": iso(0),
+                    "subject": None,
+                    "checks": [],
+                    "waiting_reason": "candidate-changed",
+                }
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-98-full/required-checks",
+                    "admin",
+                    full_body,
+                    {"Idempotency-Key": "full-key"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "ownership-capacity-exhausted")
+                self.assertEqual(pair.snapshot(), before)
+
+                # Compare: validation, green, waiting and read-only behavior.
+                compare_body = {
+                    "evidence_binding": view83_parsed["evidence_binding"],
+                    "observed_at": iso(0),
+                    "subject": subject83,
+                }
+                compare_cases = []
+                for body in (
+                    {},
+                    {"extra": 1},
+                    {"evidence_binding": None, "observed_at": iso(0), "subject": subject83},
+                    {"evidence_binding": "0" * 64, "observed_at": iso(0), "subject": subject83},
+                    {
+                        "evidence_binding": view83_parsed["evidence_binding"],
+                        "observed_at": iso(-400),
+                        "subject": subject83,
+                    },
+                    {
+                        "evidence_binding": view83_parsed["evidence_binding"],
+                        "observed_at": "2026-01-01T00:00:00.1Z",
+                        "subject": subject83,
+                    },
+                    {
+                        "evidence_binding": view83_parsed["evidence_binding"],
+                        "observed_at": iso(0),
+                        "subject": self.subject83(target_branch="dev"),
+                    },
+                    {
+                        "evidence_binding": view83_parsed["evidence_binding"],
+                        "observed_at": iso(0),
+                        "subject": None,
+                    },
+                    {
+                        "evidence_binding": "short",
+                        "observed_at": iso(0),
+                        "subject": subject83,
+                    },
+                    {
+                        "evidence_binding": view83_parsed["evidence_binding"],
+                        "observed_at": "bad",
+                        "subject": {"bad": 1},
+                    },
+                    {
+                        "evidence_binding": view83_parsed["evidence_binding"],
+                        "observed_at": "bad",
+                        "subject": subject83,
+                    },
+                ):
+                    compare_cases.append(("/work/items/wl-83-current/required-checks/compare", body))
+                for path in (
+                    "/work/items/missing/required-checks/compare",
+                    "/work/items/wl-86-unowned/required-checks/compare",
+                    "/work/items/wl-56-external/required-checks/compare",
+                ):
+                    compare_cases.append((path, compare_body))
+                for path, body in compare_cases:
+                    pair.compare("POST", path, "admin", body)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/required-checks/compare",
+                    "admin",
+                    compare_body,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["state"], "green")
+                self.assertEqual(parsed["observed_at"], "2026-01-01T00:00:00Z")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/required-checks/compare",
+                    "admin",
+                    {
+                        "evidence_binding": view83_parsed["evidence_binding"],
+                        "observed_at": "2026-01-01T02:30:00.000000+02:30",
+                        "subject": self.subject83(
+                            repository="owner/repo",
+                        ),
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["state"], "green")
+                reordered = {
+                    "evidence_binding": view83_parsed["evidence_binding"],
+                    "observed_at": iso(0),
+                    "subject": {
+                        "predecessors": [],
+                        "pr_head_tree_sha": "d" * 40,
+                        "head_sha": "c" * 40,
+                        "target_base_sha": "b" * 40,
+                        "target_branch": "main",
+                        "pr_number": 83,
+                        "repository": "owner/repo",
+                    },
+                }
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/required-checks/compare",
+                    "admin",
+                    reordered,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["state"], "green")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/required-checks/compare",
+                    "node-a",
+                    compare_body,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["state"], "green")
+                self.assertEqual(pair.snapshot(), before)
+
+                # Accept happy path, replay, changed payload, and node operator.
+                subject70 = {
+                    "repository": "owner/repo",
+                    "pr_number": 70,
+                    "target_branch": "main",
+                    "target_base_sha": "b" * 40,
+                    "head_sha": "c" * 40,
+                    "pr_head_tree_sha": "d" * 40,
+                    "predecessors": [
+                        {
+                            "work_id": "wl-71-pred",
+                            "repository": "owner/repo",
+                            "pr_number": 71,
+                            "merge_sha": "e" * 40,
+                        }
+                    ],
+                }
+                body70 = {
+                    "binding": view70_parsed["binding"]["token"],
+                    "observed_at": "2026-01-01T02:30:00+02:30",
+                    "subject": subject70,
+                    "checks": [self.proof(check_run_id=70, context="ci-70")],
+                    "waiting_reason": None,
+                }
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-70-checks/required-checks",
+                    "admin",
+                    body70,
+                    {"Idempotency-Key": "accept-70"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["state"], "waiting")
+                self.assertEqual(parsed["waiting_reason"], "current-comparison-required")
+                self.assertIsNotNone(parsed["evidence_binding"])
+                self.assertEqual(parsed["observed_at"], "2026-01-01T00:00:00Z")
+                snapshots = pair.snapshot()
+                self.assertGreater(len(snapshots["events"]), len(before["events"]))
+                response, replay_parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-70-checks/required-checks",
+                    "admin",
+                    body70,
+                    {
+                        "idempotency-key": "accept-70",
+                        "If-Match": "99",
+                        "X-Worklore-Generation": "7",
+                        "X-Worklore-Holder": "A" * 43,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(replay_parsed, parsed)
+                changed = {**body70, "checks": [self.proof(check_run_id=71, context="ci-71")]}
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-70-checks/required-checks",
+                    "admin",
+                    changed,
+                    {"Idempotency-Key": "accept-70"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "idempotency-conflict")
+                # Same payload under a new key is stale after the new event.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-70-checks/required-checks",
+                    "admin",
+                    body70,
+                    {"Idempotency-Key": "accept-70-other"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "version-conflict")
+                _, refreshed70 = pair.compare(
+                    "GET", "/work/items/wl-70-checks/required-checks", "admin"
+                )
+                node_body = {
+                    **body70,
+                    "binding": refreshed70["binding"]["token"],
+                    "checks": [self.proof(check_run_id=72, context="ci-72")],
+                }
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-70-checks/required-checks",
+                    "node-a",
+                    node_body,
+                    {"Idempotency-Key": "accept-70-node"},
+                )
+                self.assertEqual(response.status, 200)
+                node_snapshot = pair.snapshot()
+                self.assertNotEqual(node_snapshot, snapshots)
+                for state in (Path(hub.state_dir) for hub in hubs):
+                    conn = sqlite3.connect(f"file:{state / 'hub.db'}?mode=ro", uri=True)
+                    try:
+                        rows = conn.execute(
+                            "SELECT actor_type, actor_id, node_id, occurred_at, received_at "
+                            "FROM work_events WHERE work_id='wl-70-checks' "
+                            "AND event_type='required-checks-observed' ORDER BY seq DESC LIMIT 1"
+                        ).fetchall()
+                        self.assertEqual(
+                            rows,
+                            [("operator", "node-a", "node-a", "2026-01-01T00:00:00Z", iso(0))],
+                        )
+                    finally:
+                        conn.close()
+
+                # Unported ownership mutations and imports stay on Python.
+                for method, path, body in (
+                    ("POST", "/work/items/wl-70-checks/ownership", {"action": "nope"}),
+                    ("POST", "/work/imports", {"adapter_id": "bad"}),
+                ):
+                    response, _ = pair.compare(method, path, "admin", body)
+                    self.assertIn(response.status, (400, 409, 403), (method, path))
+                pair.snapshot()
+
+                # Request log family and route labels.
+                for hub in hubs:
+                    lines = [
+                        json.loads(line)
+                        for line in hub.log.read_text().splitlines()
+                        if line.startswith("{") and '"event":"request"' in line
+                    ]
+                    work_lines = [
+                        line for line in lines if line.get("route", "").startswith("/work")
+                    ]
+                    self.assertTrue(work_lines)
+                    self.assertTrue(all(line["family"] == "work" for line in work_lines))
+                    seen = {(line["method"], line["route"]) for line in work_lines}
+                    for method, route in (
+                        ("POST", "/work/items/:id/required-checks"),
+                        ("POST", "/work/items/:id/required-checks/compare"),
+                        ("POST", "/work/items/:id/merge-completion"),
+                        ("POST", "/work/items/:id/ownership"),
+                        ("POST", "/work/imports"),
+                    ):
+                        self.assertIn((method, route), seen, (route, seen))
+            finally:
+                self.stop(hubs)
+
+    def test_merge_completion_writes_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(work, seed_phase4)
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                _, mc83 = pair.compare(
+                    "GET", "/work/items/wl-83-current/merge-completion", "admin"
+                )
+                subject = mc83["binding"]["check_subject"]
+                merge = {
+                    **subject,
+                    "merge_sha": "e" * 40,
+                    "merge_tree_sha": "d" * 40,
+                    "merged_at": "2026-01-01T02:30:00+02:30",
+                    "target_tip_sha": "9" * 40,
+                    "parents": ["b" * 40],
+                }
+                base_body = {
+                    "binding": mc83["binding"]["token"],
+                    "observed_at": iso(0),
+                    "merge": merge,
+                    "waiting_reason": None,
+                }
+                before = pair.snapshot()
+
+                # Auth ladder.
+                for who, status in (
+                    ("admin", 400),
+                    ("node-a", 400),
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/merge-completion",
+                        who,
+                        {},
+                        {"Idempotency-Key": "auth"},
+                    )
+                    self.assertEqual(response.status, status, who)
+                # Query validation precedes operator gating.
+                for who in ("admin", "node-b"):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/merge-completion?x=1",
+                        who,
+                        {},
+                    )
+                    self.assertEqual(response.status, 400, who)
+                response, _ = pair.compare(
+                    "POST", "/work/items/wl-83-current/merge-completion?", "admin", {}
+                )
+                self.assertEqual(response.status, 400)
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/merge-completion",
+                    "reserved",
+                    raw=b"{",
+                    headers={"Idempotency-Key": "raw"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/merge-completion",
+                    "admin",
+                    raw=b"x" * 262145,
+                    headers={"Idempotency-Key": "raw"},
+                )
+
+                # Idempotency key is validated as an ownership reference.
+                for headers in ({}, {"Idempotency-Key": ""}):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/merge-completion",
+                        "admin",
+                        base_body,
+                        headers,
+                    )
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(json.loads(response.body)["error"], "reference must be a string")
+                for key in (
+                    " ",
+                    "a/b",
+                    "k" * 129,
+                    "/home/alice/key",  # content-guard: allow home-path
+                ):
+                    pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/merge-completion",
+                        "admin",
+                        base_body,
+                        {"Idempotency-Key": key},
+                    )
+                stale_key_body = {**base_body, "binding": "0" * 64}
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/merge-completion",
+                    "admin",
+                    stale_key_body,
+                    {"Idempotency-Key": "."},
+                )
+
+                cases = []
+
+                def add(mutator):
+                    body = json.loads(json.dumps(base_body))
+                    mutator(body)
+                    cases.append(body)
+
+                cases.extend(
+                    (
+                        {},
+                        {"extra": 1},
+                        {key: base_body[key] for key in base_body if key != "merge"},
+                    )
+                )
+                for binding in (None, 1, "a" * 63, "A" * 64, "g" * 64):
+                    add(lambda b, binding=binding: b.__setitem__("binding", binding))
+                for stamp in (
+                    None,
+                    1,
+                    "",
+                    "2026-01-01T00:00:00",
+                    "2026-01-01T00:00:00z",
+                    "2026-01-01T00:00:00+24:00",
+                    "2026-02-30T00:00:00Z",
+                    "x" * 65,
+                ):
+                    add(lambda b, stamp=stamp: b.__setitem__("observed_at", stamp))
+                for reason in (
+                    True,
+                    1,
+                    "",
+                    "check-unproven",
+                    "bogus",
+                ):
+                    add(lambda b, reason=reason: b.__setitem__("waiting_reason", reason))
+                add(lambda b: b.__setitem__("waiting_reason", "merge-unavailable"))
+                add(lambda b: b.__setitem__("waiting_reason", "merge-unavailable") or b.__setitem__("merge", None))
+                add(lambda b: b.__setitem__("waiting_reason", "merge-parents-mismatch") or b.__setitem__("merge", None))
+                add(lambda b: b.__setitem__("waiting_reason", "merge-unavailable") or b.__setitem__("merge", merge))
+                add(lambda b: b.__setitem__("waiting_reason", "merge-unavailable") or b.__setitem__("merge", None) or b.__setitem__("observed_at", iso(-400)))
+                add(lambda b: b.__setitem__("merge", None))
+                add(lambda b: b.__setitem__("merge", []))
+                add(lambda b: b["merge"].pop("parents"))
+                add(lambda b: b["merge"].__setitem__("extra", 1))
+                for field in (
+                    "merge_sha",
+                    "merge_tree_sha",
+                    "target_tip_sha",
+                    "merged_at",
+                    "parents",
+                ):
+                    if field == "parents":
+                        for parents in (None, [], ["b" * 40, "c" * 40, "d" * 40], [None], ["B" * 40]):
+                            add(lambda b, parents=parents: b["merge"].__setitem__("parents", parents))
+                    elif field == "merged_at":
+                        for merged_at in (None, "", "2026-01-01T00:00:00", "bad", "2026-02-30T00:00:00Z", 1):
+                            add(lambda b, merged_at=merged_at: b["merge"].__setitem__("merged_at", merged_at))
+                    else:
+                        for bad in (None, "a" * 39, "A" * 40, "g" * 40):
+                            add(lambda b, field=field, bad=bad: b["merge"].__setitem__(field, bad))
+                add(lambda b: b["merge"].__setitem__("repository", "Owner/Repo"))
+                add(lambda b: b["merge"].__setitem__("pr_number", True))
+                add(lambda b: b["merge"].__setitem__("target_branch", "bad branch"))
+                add(lambda b: b["merge"].__setitem__("target_base_sha", "A" * 40))
+                add(lambda b: b["merge"].__setitem__("predecessors", "x"))
+                add(lambda b: b["merge"].__setitem__("predecessors", [
+                    {
+                        "work_id": "wl-71-pred",
+                        "repository": "owner/repo",
+                        "pr_number": 71,
+                        "merge_sha": "e" * 40,
+                    }
+                ]))
+                # Binding/freshness/staleness and merge-subject conflicts.
+                add(lambda b: b.__setitem__("binding", "0" * 64))
+                add(lambda b: b.__setitem__("observed_at", iso(-400)))
+                add(lambda b: b.__setitem__("observed_at", iso(400)))
+                add(lambda b: b["merge"].__setitem__("merge_tree_sha", "9" * 40))
+                add(lambda b: b["merge"].__setitem__("merge_sha", "b" * 40))
+                add(lambda b: b["merge"].__setitem__("merge_sha", "c" * 40))
+                add(lambda b: b["merge"].__setitem__("merge_sha", "2" * 40))
+                add(lambda b: b["merge"].__setitem__("parents", ["b" * 40, "b" * 40]))
+                add(lambda b: b["merge"].__setitem__("parents", ["c" * 40]))
+                for body in cases:
+                    pair.compare(
+                        "POST",
+                        "/work/items/wl-83-current/merge-completion",
+                        "admin",
+                        body,
+                        {"Idempotency-Key": "merge-vk"},
+                    )
+
+                # Missing, inactive, external and non-current-check items.
+                for work_id in ("missing", "wl-56-external"):
+                    waiting = {
+                        "binding": "0" * 64,
+                        "observed_at": iso(0),
+                        "merge": None,
+                        "waiting_reason": "merge-unavailable",
+                    }
+                    pair.compare(
+                        "POST",
+                        f"/work/items/{work_id}/merge-completion",
+                        "admin",
+                        waiting,
+                        {"Idempotency-Key": f"m-{work_id}"},
+                    )
+                _, mc80 = pair.compare(
+                    "GET", "/work/items/wl-80-wait/merge-completion", "admin"
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-80-wait/merge-completion",
+                    "admin",
+                    {
+                        "binding": mc80["binding"]["token"],
+                        "observed_at": iso(0),
+                        "merge": merge,
+                        "waiting_reason": None,
+                    },
+                    {"Idempotency-Key": "m-80"},
+                )
+
+                # Predecessor that is not terminal refuses open-blockers.
+                _, mc70 = pair.compare(
+                    "GET", "/work/items/wl-70-checks/merge-completion", "admin"
+                )
+                merge70 = {
+                    **mc70["binding"]["check_subject"],
+                    "merge_sha": "f" * 40,
+                    "merge_tree_sha": "d" * 40,
+                    "merged_at": iso(0),
+                    "target_tip_sha": "9" * 40,
+                    "parents": ["b" * 40],
+                }
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-70-checks/merge-completion",
+                    "admin",
+                    {
+                        "binding": mc70["binding"]["token"],
+                        "observed_at": iso(0),
+                        "merge": merge70,
+                        "waiting_reason": None,
+                    },
+                    {"Idempotency-Key": "m-70"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "open-blockers")
+                self.assertEqual(pair.snapshot(), before)
+
+                # Merge completion accepts a squash merge once and replays it.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/merge-completion",
+                    "admin",
+                    base_body,
+                    {"Idempotency-Key": "merge-admin"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["status"], "completed")
+                self.assertEqual(parsed["item"]["version"], 5)
+                after = pair.snapshot()
+                self.assertGreater(len(after["events"]), len(before["events"]))
+                response, replay = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/merge-completion",
+                    "admin",
+                    base_body,
+                    {"Idempotency-Key": "merge-admin"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(replay, parsed)
+                changed = {**base_body, "merge": {**merge, "target_tip_sha": "8" * 40}}
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/merge-completion",
+                    "admin",
+                    changed,
+                    {"Idempotency-Key": "merge-admin"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "idempotency-conflict")
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-83-current/merge-completion",
+                    "admin",
+                    base_body,
+                    {"Idempotency-Key": "merge-admin-2"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "version-conflict")
+
+                # Node operator completion carries node attribution.
+                _, mc99 = pair.compare(
+                    "GET", "/work/items/wl-99-current/merge-completion", "admin"
+                )
+                merge99 = {
+                    **mc99["binding"]["check_subject"],
+                    "merge_sha": "e" * 40,
+                    "merge_tree_sha": "d" * 40,
+                    "merged_at": "2026-01-01T02:30:00+02:30",
+                    "target_tip_sha": "9" * 40,
+                    "parents": ["b" * 40, "c" * 40],
+                }
+                node_body = {
+                    "binding": mc99["binding"]["token"],
+                    "observed_at": iso(0),
+                    "merge": merge99,
+                    "waiting_reason": None,
+                }
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-99-current/merge-completion",
+                    "node-a",
+                    node_body,
+                    {"Idempotency-Key": "merge-node"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["status"], "completed")
+                pair.snapshot()
+                for state in (Path(hub.state_dir) for hub in hubs):
+                    conn = sqlite3.connect(f"file:{state / 'hub.db'}?mode=ro", uri=True)
+                    try:
+                        rows = conn.execute(
+                            "SELECT event_type, actor_type, actor_id, node_id "
+                            "FROM work_events WHERE work_id='wl-99-current' "
+                            "AND event_type IN ('completion-recorded', 'github-merge-observed') "
+                            "ORDER BY seq"
+                        ).fetchall()
+                        self.assertEqual(
+                            rows,
+                            [
+                                ("completion-recorded", "operator", "node-a", "node-a"),
+                                ("github-merge-observed", "operator", "node-a", "node-a"),
+                            ],
+                        )
+                    finally:
+                        conn.close()
+
+                for hub in hubs:
+                    lines = [
+                        json.loads(line)
+                        for line in hub.log.read_text().splitlines()
+                        if line.startswith("{") and '"event":"request"' in line
+                    ]
+                    seen = {
+                        (line["method"], line["route"])
+                        for line in lines
+                        if line.get("family") == "work"
+                    }
+                    self.assertIn(("POST", "/work/items/:id/merge-completion"), seen)
+                    self.assertTrue(all(
+                        line["family"] == "work"
+                        for line in lines
+                        if line.get("route", "").startswith("/work")
+                    ))
             finally:
                 self.stop(hubs)
 

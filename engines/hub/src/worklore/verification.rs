@@ -17,17 +17,17 @@ use std::cmp::Ordering;
 const EVENT: &str = "required-checks-observed";
 const TERMINAL_STATUSES: [&str; 3] = ["completed", "canceled", "archived"];
 const MAX_PREDECESSORS: usize = 12;
-const MAX_AGE_SECONDS: i64 = 300;
+pub(super) const MAX_AGE_SECONDS: i64 = 300;
 const MAX_PROVIDER_ID: i64 = i64::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrReference {
+pub(super) struct PrReference {
     pub repository: String,
     pub pr_number: i64,
 }
 
 impl PrReference {
-    fn to_py(&self) -> PyValue {
+    pub(super) fn to_py(&self) -> PyValue {
         py_object(vec![
             ("repository", PyValue::s(&self.repository)),
             ("pr_number", PyValue::Int(self.pr_number)),
@@ -36,27 +36,27 @@ impl PrReference {
 }
 
 #[derive(Clone, Debug)]
-struct PrLink {
-    link_id: PyValue,
-    reference: PrReference,
+pub(super) struct PrLink {
+    pub(super) link_id: PyValue,
+    pub(super) reference: PrReference,
 }
 
 impl PrLink {
-    fn digest_value(&self) -> PyValue {
+    pub(super) fn digest_value(&self) -> PyValue {
         PyValue::Array(vec![self.link_id.clone(), self.reference.to_py()])
     }
 }
 
-fn digest(value: &PyValue) -> String {
+pub(super) fn digest(value: &PyValue) -> String {
     sha256_hex(&compact_json(value, true, true))
 }
 
-fn is_terminal_status(status: &str) -> bool {
+pub(super) fn is_terminal_status(status: &str) -> bool {
     TERMINAL_STATUSES.contains(&status)
 }
 
 /// `claude_actions_evidence._repository`: ASCII GitHub owner/repository.
-fn repository(value: &PyValue) -> Option<String> {
+pub(super) fn repository(value: &PyValue) -> Option<String> {
     let text = py_text(value)?;
     if text.is_empty() || text.chars().count() > 140 {
         return None;
@@ -91,6 +91,21 @@ fn repository(value: &PyValue) -> Option<String> {
     Some(text.to_ascii_lowercase())
 }
 
+/// `claude_actions_evidence._provider_id` on a parsed JSON integer.
+pub(super) fn provider_id_value(value: &PyValue) -> Option<i64> {
+    let parsed = match value {
+        PyValue::Int(value) => *value,
+        PyValue::UInt(value) => i64::try_from(*value).ok()?,
+        PyValue::BigInt(text) => text.parse::<i64>().ok()?,
+        _ => return None,
+    };
+    if (1..=MAX_PROVIDER_ID).contains(&parsed) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
 /// `_provider_id(int(digits))`.
 fn provider_id(digits: &str) -> Option<i64> {
     if digits.is_empty()
@@ -107,7 +122,7 @@ fn provider_id(digits: &str) -> Option<i64> {
     Some(value as i64)
 }
 
-fn pr_link_from_url(url: &str) -> Option<PrReference> {
+pub(super) fn pr_link_from_url(url: &str) -> Option<PrReference> {
     let rest = url.strip_prefix("https://github.com/")?;
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 4 || parts[2] != "pull" {
@@ -156,7 +171,7 @@ fn pr_link(c: &Connection, work_id: &str) -> WResult<Option<PrLink>> {
     Ok(Some(link))
 }
 
-fn py_to_sql(value: &PyValue) -> WResult<Sql> {
+pub(super) fn py_to_sql(value: &PyValue) -> WResult<Sql> {
     match value {
         PyValue::Null => Ok(Sql::Null),
         PyValue::Bool(b) => Ok(Sql::Integer(i64::from(*b))),
@@ -191,7 +206,7 @@ fn py_cmp(a: &PyValue, b: &PyValue) -> Ordering {
     }
 }
 
-fn row_cmp(a: &[PyValue], b: &[PyValue]) -> Ordering {
+pub(super) fn row_cmp(a: &[PyValue], b: &[PyValue]) -> Ordering {
     for (left, right) in a.iter().zip(b.iter()) {
         let order = py_cmp(left, right);
         if order != Ordering::Equal {
@@ -294,14 +309,14 @@ fn predecessors(c: &Connection, work_id: &str) -> WResult<Predecessors> {
     })
 }
 
-struct Snapshot {
-    state: String,
-    active: bool,
-    binding: PyValue,
+pub(super) struct Snapshot {
+    pub(super) state: String,
+    pub(super) active: bool,
+    pub(super) binding: PyValue,
 }
 
 /// `worklore_required_checks._snapshot`.
-fn snapshot(c: &Connection, work_id: &str, now: &str) -> WResult<Snapshot> {
+pub(super) fn snapshot(c: &Connection, work_id: &str, now: &str) -> WResult<Snapshot> {
     let item = get_item(c, work_id)?;
     let holder = ownership::current(c, work_id)?;
     let link = pr_link(c, work_id)?;
@@ -356,7 +371,7 @@ fn snapshot(c: &Connection, work_id: &str, now: &str) -> WResult<Snapshot> {
 }
 
 /// `worklore_required_checks._latest`.
-fn latest(c: &Connection, work_id: &str) -> WResult<(PyValue, PyValue)> {
+pub(super) fn latest(c: &Connection, work_id: &str) -> WResult<(PyValue, PyValue)> {
     let rows = query(
         c,
         "SELECT event_id, detail_json FROM work_events WHERE work_id=? AND event_type=? \
@@ -371,7 +386,7 @@ fn latest(c: &Connection, work_id: &str) -> WResult<(PyValue, PyValue)> {
 }
 
 /// `worklore_required_checks._fresh`.
-fn fresh(observed_at: Option<&PyValue>, now: &str) -> bool {
+pub(super) fn fresh(observed_at: Option<&PyValue>, now: &str) -> bool {
     let Some(text) = observed_at.and_then(py_text) else {
         return false;
     };
@@ -387,22 +402,20 @@ fn fresh(observed_at: Option<&PyValue>, now: &str) -> bool {
     (0..=MAX_AGE_SECONDS * 1_000_000).contains(&age)
 }
 
-fn is_none(value: Option<&PyValue>) -> bool {
+pub(super) fn is_none(value: Option<&PyValue>) -> bool {
     value.is_none_or(|value| matches!(value, PyValue::Null))
 }
 
-/// `worklore_required_checks.read`.
-pub fn required_checks_read(
-    c: &Connection,
-    work_id: &str,
-    clock: Option<&str>,
-) -> WResult<PyValue> {
-    let now = utc_now(clock);
-    let snap = snapshot(c, work_id, &now)?;
-    let (latest_id, latest) = latest(c, work_id)?;
+/// `worklore_required_checks._view` over already-loaded snapshot/latest parts.
+pub(super) fn view_value(
+    snap: &Snapshot,
+    latest_id: &PyValue,
+    latest: &PyValue,
+    now: &str,
+) -> PyValue {
     let matching = snap.active
         && latest.get("state").and_then(py_text) == Some(snap.state.as_str())
-        && fresh(latest.get("observed_at"), &now);
+        && fresh(latest.get("observed_at"), now);
     let recorded = matching
         && is_none(latest.get("waiting_reason"))
         && latest.get("checks").is_some_and(PyValue::truthy);
@@ -415,7 +428,7 @@ pub fn required_checks_read(
     } else {
         PyValue::s("observation-required")
     };
-    let mut binding = snap.binding;
+    let mut binding = snap.binding.clone();
     binding.set(
         "token",
         PyValue::s(&digest(&PyValue::Array(vec![
@@ -426,13 +439,13 @@ pub fn required_checks_read(
     let evidence_binding = if recorded {
         PyValue::s(&digest(&PyValue::Array(vec![
             PyValue::s(&snap.state),
-            latest_id,
+            latest_id.clone(),
             latest.get("fingerprint").cloned().unwrap_or(PyValue::Null),
         ])))
     } else {
         PyValue::Null
     };
-    Ok(py_object(vec![
+    py_object(vec![
         ("binding", binding),
         ("evidence_binding", evidence_binding),
         ("state", PyValue::s("waiting")),
@@ -461,11 +474,23 @@ pub fn required_checks_read(
                 PyValue::Null
             },
         ),
-    ]))
+    ])
+}
+
+/// `worklore_required_checks.read`.
+pub fn required_checks_read(
+    c: &Connection,
+    work_id: &str,
+    clock: Option<&str>,
+) -> WResult<PyValue> {
+    let now = utc_now(clock);
+    let snap = snapshot(c, work_id, &now)?;
+    let (latest_id, latest) = latest(c, work_id)?;
+    Ok(view_value(&snap, &latest_id, &latest, &now))
 }
 
 /// `worklore_merge_completion._checks_current`.
-fn checks_current(active: bool, latest: &PyValue, state: &str, now: &str) -> bool {
+pub(super) fn checks_current(active: bool, latest: &PyValue, state: &str, now: &str) -> bool {
     let subject = latest.get("subject");
     active
         && latest.get("state").and_then(py_text) == Some(state)
