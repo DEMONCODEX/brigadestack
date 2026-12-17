@@ -135,6 +135,28 @@ def test_cli_generates_and_verifies_plan_from_directory(tmp_path):
     assert wrong_count_rc == 2
 
 
+def test_exclude_regex_keeps_matching_nodeids_on_hash_fallback():
+    weights = {
+        "tests/test_keep.py::test_heavy": 5.0,
+        "tests/test_skip.py::test_secret_param[token]": 4.0,
+        "tests/test_other.py::test_medium": 3.0,
+    }
+    plan = ci_shard_plan.build_shard_plan(
+        weights,
+        shard_count=2,
+        min_duration_seconds=0.5,
+        exclude_patterns=[r"test_skip\.py::"],
+    )
+    assert "tests/test_skip.py::test_secret_param[token]" not in plan["assignments"]
+    assert set(plan["assignments"]) == {
+        "tests/test_keep.py::test_heavy",
+        "tests/test_other.py::test_medium",
+    }
+    assert plan["summary"]["pinned_nodeids"] == 2
+    assert plan["summary"]["fallback_nodeids"] == 1
+    assert plan["summary"]["total_estimated_seconds"] == pytest.approx(12.0)
+
+
 def test_checked_in_shard_plan_is_valid_for_six_shards():
     plan_path = ROOT / "scripts/ci_shard_plan.json"
     assert plan_path.is_file()

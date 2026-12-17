@@ -38,6 +38,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import sys
 from typing import Any
@@ -200,6 +201,7 @@ def build_shard_plan(
     shard_count: int,
     min_duration_seconds: float = 0.0,
     outlier_cap_seconds: float | None = None,
+    exclude_patterns: Sequence[str] = (),
     input_files: int = 0,
     events_read: int = 0,
     skipped_lines: int = 0,
@@ -211,6 +213,12 @@ def build_shard_plan(
         raise ValueError("shard_count must be a positive integer")
     if isinstance(min_duration_seconds, bool) or not math.isfinite(min_duration_seconds) or min_duration_seconds < 0.0:
         raise ValueError("min_duration_seconds must be a non-negative finite number")
+    compiled_excludes: list[re.Pattern[str]] = []
+    for pattern in exclude_patterns:
+        try:
+            compiled_excludes.append(re.compile(pattern, re.IGNORECASE))
+        except re.error as exc:
+            raise ValueError(f"invalid exclude regex {pattern!r}: {exc}") from exc
 
     loads = [0.0] * shard_count
     pinned_counts = [0] * shard_count
@@ -221,7 +229,8 @@ def build_shard_plan(
         if not isinstance(nodeid, str) or not nodeid:
             raise ValueError(f"invalid nodeid in weights: {nodeid!r}")
         weight = max(0.0, float(raw_weight)) if math.isfinite(float(raw_weight)) else 0.0
-        if weight >= min_duration_seconds:
+        excluded = any(regex.search(nodeid) for regex in compiled_excludes)
+        if weight >= min_duration_seconds and not excluded:
             pinned_items.append((weight, nodeid))
         else:
             target = shard_for_nodeid(nodeid, shard_count)
@@ -292,6 +301,7 @@ def generate_shard_plan(
     shard_count: int,
     min_duration_seconds: float = 0.0,
     outlier_cap_seconds: float | None = None,
+    exclude_patterns: Sequence[str] = (),
 ) -> dict[str, Any]:
     aggregated = aggregate_nodeid_durations(paths, outlier_cap_seconds=outlier_cap_seconds)
     return build_shard_plan(
@@ -299,6 +309,7 @@ def generate_shard_plan(
         shard_count=shard_count,
         min_duration_seconds=min_duration_seconds,
         outlier_cap_seconds=outlier_cap_seconds,
+        exclude_patterns=exclude_patterns,
         input_files=aggregated.input_files,
         events_read=aggregated.events_read,
         skipped_lines=aggregated.skipped_lines,
@@ -348,6 +359,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional maximum aggregated duration in seconds per nodeid before LPT bin-packing",
     )
     parser.add_argument(
+        "--exclude-regex",
+        action="append",
+        default=[],
+        help="Regex matching nodeids to keep on sha256 fallback instead of pinning in assignments (repeatable)",
+    )
+    parser.add_argument(
         "--compact",
         action="store_true",
         help="Emit compact single-line JSON instead of indented JSON",
@@ -389,6 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard_count=parsed.shard_count,
             min_duration_seconds=parsed.min_duration,
             outlier_cap_seconds=parsed.outlier_cap,
+            exclude_patterns=parsed.exclude_regex,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
