@@ -40,7 +40,7 @@ use crate::sha256::sha256_hex;
 
 pub const CUSTODY_SCHEMA: &str = "brigade.verify-custody.v1";
 pub const SIGNING_DOMAIN: &str = "brigade-verify-receipt-v1";
-const LEDGER_FILE: &str = "custody.json";
+pub const LEDGER_FILE: &str = "custody.json";
 const KEYS_DIR: &str = "keys";
 
 /// Explicit principal-side attestation. Enrollment/revocation require one;

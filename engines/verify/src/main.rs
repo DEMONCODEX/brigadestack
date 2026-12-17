@@ -1317,7 +1317,7 @@ fn main() -> Result<()> {
                     Some(d) => Some(d.clone()),
                     None => brigade_verify_engine::default_custody_dir()
                         .ok()
-                        .filter(|d| d.join("ledger.json").exists()),
+                        .filter(|d| d.join(brigade_verify_engine::custody::LEDGER_FILE).exists()),
                 };
                 brigade_verify_engine::verify_signed_cas_bundle(
                     &index,
@@ -1350,7 +1350,7 @@ fn main() -> Result<()> {
                     Some(d) => Some(d.clone()),
                     None => brigade_verify_engine::default_custody_dir()
                         .ok()
-                        .filter(|d| d.join("ledger.json").exists()),
+                        .filter(|d| d.join(brigade_verify_engine::custody::LEDGER_FILE).exists()),
                 };
                 brigade_verify_engine::verify_signed_cas_bundle(
                     &index,
