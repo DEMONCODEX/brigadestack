@@ -815,6 +815,32 @@ brigade-verify quarantine --db .brigade/verify/quarantine.db list --state quaran
 brigade-verify quarantine --db .brigade/verify/quarantine.db release \
   --nodeid tests/test_foo.py::test_bar --reason "fixed race" --actor maintainer
   # shadow/opt-in only; status/list open read-only and do not create an absent DB
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out seal \
+  --source-dir /path/to/held-out-checks --set-id acceptance --version v1 \
+  --owner reviewer
+  # seals a held-out check set under Verifier Principal custody (outside
+  # worktree, never under .brigade/, 0700/0600 on Unix, readonly on Windows)
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out inject \
+  --snapshot-dir /tmp/snap-2a --out /tmp/review-snap \
+  --set-id acceptance --version v1
+  # verifies the Phase 2A snapshot and writes a read-only review snapshot
+  # with held-out files under control/held-out/; prints redacted summary
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out record \
+  --db .brigade/verify/receipts.db --custody-dir ~/.brigade-verifier \
+  --principal-id verifier-a --input-file held-out-run.json --store
+  # signs the third closeout fact (fact_kind: held_out_check) with Phase 2B
+  # Ed25519 custody; per-case details stay in the principal store only
+
+brigade-verify held-out verify --db .brigade/verify/receipts.db \
+  --custody-dir ~/.brigade-verifier --id ho-run-1
+  # verifies signature and redaction (author view); add --with-principal-detail
+  # and --store-dir for principal-side audit of withheld per-case details
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out status
+  # validates store custody/permissions and sealed set integrity
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
