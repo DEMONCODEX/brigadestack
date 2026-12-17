@@ -965,6 +965,19 @@ impl QuarantineStore {
                     }
                     ObservationOutcome::Skip => {
                         rec.skip_count += 1;
+                        if obs.prior_fail_or_error && !predates_last_change {
+                            rec.clean_pass_streak = 0;
+                            if rec.state == QuarantineState::Quarantined {
+                                rec.quarantined_failure_count += 1;
+                                non_blocking_quarantined_failures.push(rec.nodeid.clone());
+                                history_events.push((
+                                    "quarantined_failure",
+                                    Some(QuarantineState::Quarantined),
+                                    QuarantineState::Quarantined,
+                                    "non-blocking failure before skipped retry".into(),
+                                ));
+                            }
+                        }
                     }
                     ObservationOutcome::Conflicted => {
                         rec.conflicted_count += 1;
@@ -1712,11 +1725,26 @@ mod tests {
         assert!(st49.quarantined_nodeids[0].non_blocking);
         assert!(!st49.quarantined_nodeids[0].eligible_for_gate);
 
-        // A skip neither advances nor resets the streak.
+        // A pure skip neither advances nor resets the streak.
         ingest(&store, skip, Some("skip-1"), 1_051, &policy).unwrap();
         assert_eq!(
             store.status(1_051, &policy).unwrap().quarantined_nodeids[0].clean_pass_streak,
             49
+        );
+
+        // A fail followed by a skipped retry MUST reset the streak and record a failure.
+        let fail_then_skip = concat!(
+            "{\"event\":\"fail\",\"nodeid\":\"tests/t.py::test_flaky\",\"duration_s\":0.1,\"retry\":0}\n",
+            "{\"event\":\"skip\",\"nodeid\":\"tests/t.py::test_flaky\",\"reason\":\"os\",\"retry\":1}\n",
+        );
+        let u_fs = ingest(&store, fail_then_skip, Some("fail-skip-1"), 1_051, &policy).unwrap();
+        assert_eq!(
+            u_fs.non_blocking_quarantined_failures,
+            vec!["tests/t.py::test_flaky"]
+        );
+        assert_eq!(
+            store.status(1_051, &policy).unwrap().quarantined_nodeids[0].clean_pass_streak,
+            0
         );
 
         // A failure resets the streak to 0 and is recorded as a non-blocking quarantined failure.
@@ -1734,7 +1762,7 @@ mod tests {
         );
         assert_eq!(
             st_after_fail.quarantined_nodeids[0].quarantined_failure_count,
-            1
+            2
         );
 
         // Now 49 clean passes again -> still quarantined.
@@ -1766,6 +1794,7 @@ mod tests {
             vec![
                 "observed",
                 "quarantined",
+                "quarantined_failure",
                 "quarantined_failure",
                 "released_clean_streak"
             ]
