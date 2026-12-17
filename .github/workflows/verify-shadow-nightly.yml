@@ -3,15 +3,17 @@ name: verify-shadow-nightly
 # Phase 1D of #3569: nightly shadow measurement of the Rust verify engine.
 # Each shard runs the full Python suite twice with the RFC 3.3 plugin
 # (scripts/brigade_verify_plugin.py via ci_pytest_shard.py):
-# 1. An untraced outcome pass (--verify-no-trace) for clean ground truth
-#    (terminal outcomes, failures, skipped/conflicted/recovered nodeids),
-#    so sys.settrace overhead cannot break wall-clock budget assertions and
-#    manufacture false nightly failures.
-# 2. A traced edge-collection pass (default sys.settrace) for real per-nodeid
-#    touched/covered dynamic edges consumed only by brigade-verify edges.
-#    Traced outcomes are never used as ground truth or evaluate verdicts.
+# 1. An instrumentation-free outcome-only pass (--verify-outcomes-only) for
+#    clean ground truth (terminal outcomes, failures, skipped/conflicted/
+#    recovered nodeids): no sys.settrace, no sys.addaudithook, and no
+#    touched/covered capture, so observer overhead or side effects cannot
+#    break timing/race assertions and manufacture false nightly failures.
+# 2. A traced edge-collection pass (default sys.settrace plus audit hook) for
+#    real per-nodeid touched/covered dynamic edges consumed only by
+#    brigade-verify edges. Traced outcomes are never used as ground truth or
+#    evaluate verdicts.
 # The report job measures edges from the traced artifacts and
-# summarize/evaluate/shadow from the untraced outcome artifacts, validates
+# summarize/evaluate/shadow from the outcome-only artifacts, validates
 # both sets of six shard files, and joins them into one report artifact.
 # Scheduled and manual only: no PR or push trigger, per-test tracing stays
 # off the PR critical path, and nothing here is in any required gate. Every
@@ -63,10 +65,10 @@ jobs:
       # A failing shard still uploads its events; test outcomes ride
       # in the events themselves (the report job needs no per-shard
       # step outcome, which a matrix job cannot expose reliably).
-      - name: Collect untraced ground-truth outcomes
+      - name: Collect clean ground-truth outcomes
         id: observe_outcomes
         continue-on-error: true
-        run: python scripts/ci_pytest_shard.py --verify-events-out verify-outcomes-${{ matrix.shard }}.jsonl --verify-no-trace --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
+        run: python scripts/ci_pytest_shard.py --verify-events-out verify-outcomes-${{ matrix.shard }}.jsonl --verify-outcomes-only --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
       - name: Upload verify outcomes
         if: ${{ always() }}
         uses: actions/upload-artifact@v7

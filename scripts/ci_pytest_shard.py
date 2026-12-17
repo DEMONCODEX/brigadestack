@@ -113,6 +113,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--ci-nodeid-events-out", default=None)
     group.addoption("--ci-verify-events-out", default=None)
     group.addoption("--ci-verify-no-trace", action="store_true", default=False)
+    group.addoption("--ci-verify-outcomes-only", action="store_true", default=False)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -146,11 +147,13 @@ def pytest_configure(config: pytest.Config) -> None:
         shard_label = f"{index}/{count}" if index is not None and count is not None else None
         global _VERIFY_PLUGIN_ROOT
         _VERIFY_PLUGIN_ROOT = Path(str(config.rootpath))
+        outcomes_only = bool(config.getoption("ci_verify_outcomes_only"))
         plugin = brigade_verify_plugin.make_plugin(
             Path(verify_events_out),
             root=_VERIFY_PLUGIN_ROOT,
             shard=shard_label,
-            trace=not bool(config.getoption("ci_verify_no_trace")),
+            trace=not (bool(config.getoption("ci_verify_no_trace")) or outcomes_only),
+            capture=not outcomes_only,
         )
         config.pluginmanager.register(plugin, f"{PLUGIN_NAME}-verify-events")
 
@@ -317,6 +320,7 @@ VERIFY_ATTEMPT_ENV = "BRIGADE_VERIFY_ATTEMPT"
 VERIFY_SHARD_ENV = "BRIGADE_VERIFY_SHARD"
 VERIFY_ROOT_ENV = "BRIGADE_VERIFY_ROOT"
 VERIFY_NO_TRACE_ENV = "BRIGADE_VERIFY_NO_TRACE"
+VERIFY_OUTCOMES_ONLY_ENV = "BRIGADE_VERIFY_OUTCOMES_ONLY"
 # Set by pytest_configure from config.rootpath so the retry child registers
 # the verify plugin with the same root the first run used, even when the
 # process cwd differs from the rootdir.
@@ -482,6 +486,7 @@ def _retry_env(
     verify_events_out: Path | None = None,
     verify_root: Path | None = None,
     verify_no_trace: bool = False,
+    verify_outcomes_only: bool = False,
 ) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("COV_CORE_")}
     env.pop("COVERAGE_PROCESS_START", None)
@@ -495,6 +500,7 @@ def _retry_env(
         VERIFY_SHARD_ENV,
         VERIFY_ROOT_ENV,
         VERIFY_NO_TRACE_ENV,
+        VERIFY_OUTCOMES_ONLY_ENV,
     ):
         env.pop(key, None)
     if nodeid_events_out is not None:
@@ -509,6 +515,8 @@ def _retry_env(
             env[VERIFY_ROOT_ENV] = str(verify_root)
         if verify_no_trace:
             env[VERIFY_NO_TRACE_ENV] = "1"
+        if verify_outcomes_only:
+            env[VERIFY_OUTCOMES_ONLY_ENV] = "1"
     env["COVERAGE_FILE"] = str(scratch / ".coverage.retry")
     return env
 
@@ -813,6 +821,7 @@ def _run_retry(
     verify_events_out: Path | None = None,
     verify_root: Path | None = None,
     verify_no_trace: bool = False,
+    verify_outcomes_only: bool = False,
 ) -> dict[str, str]:
     """Run exactly `nodeids` in a fresh pytest process; return an outcome for every one.
 
@@ -847,6 +856,7 @@ def _run_retry(
         verify_events_out=verify_events_out,
         verify_root=verify_root,
         verify_no_trace=verify_no_trace,
+        verify_outcomes_only=verify_outcomes_only,
     )
     process: subprocess.Popen[bytes] | None = None
     supervised: _Supervised | None = None
@@ -945,6 +955,7 @@ def run_with_retry(
     shard_count: int = 1,
     verify_events_out: Path | None = None,
     verify_no_trace: bool = False,
+    verify_outcomes_only: bool = False,
 ) -> int:
     recorder = OutcomeRecorder()
     positional: list[str] = []
@@ -977,6 +988,7 @@ def run_with_retry(
                 verify_events_out=verify_events_out,
                 verify_root=_VERIFY_PLUGIN_ROOT,
                 verify_no_trace=verify_no_trace,
+                verify_outcomes_only=verify_outcomes_only,
             )
         passed = all(outcomes[nodeid] == OUTCOME_PASSED for nodeid in failed)
         status = STATUS_RECOVERED if passed else STATUS_RETRY_FAILED
@@ -1030,13 +1042,16 @@ def run_retry_child(results_path: Path | str, pytest_args: list[str]) -> int:
         import brigade_verify_plugin
 
         verify_root = os.environ.get(VERIFY_ROOT_ENV)
+        outcomes_only = os.environ.get(VERIFY_OUTCOMES_ONLY_ENV) == "1"
+        no_trace = os.environ.get(VERIFY_NO_TRACE_ENV) == "1"
         plugins.append(
             brigade_verify_plugin.make_plugin(
                 Path(verify_events_out),
                 root=Path(verify_root) if verify_root else None,
                 attempt=_env_int(VERIFY_ATTEMPT_ENV, 2),
                 shard=os.environ.get(VERIFY_SHARD_ENV) or None,
-                trace=os.environ.get(VERIFY_NO_TRACE_ENV) != "1",
+                trace=not (no_trace or outcomes_only),
+                capture=not outcomes_only,
             )
         )
     return int(pytest.main(pytest_args, plugins=plugins))
@@ -1068,7 +1083,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--verify-no-trace",
         action="store_true",
-        help="Disable sys.settrace line tracing in verify events (clean outcome pass for nightly ground truth)",
+        help="Disable sys.settrace line tracing in verify events (touched-only edges)",
+    )
+    parser.add_argument(
+        "--verify-outcomes-only",
+        action="store_true",
+        help="Emit only start/terminal outcome events with no sys.settrace, audit hook, or touched/covered capture",
     )
     parser.add_argument(
         "--retry-report",
@@ -1101,8 +1121,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_events_out = parsed.verify_events_out.resolve() if parsed.verify_events_out is not None else None
     if verify_events_out is not None:
         shard_args.append(f"--ci-verify-events-out={verify_events_out}")
-        if parsed.verify_no_trace:
+        if parsed.verify_no_trace and not parsed.verify_outcomes_only:
             shard_args.append("--ci-verify-no-trace")
+        if parsed.verify_outcomes_only:
+            shard_args.append("--ci-verify-outcomes-only")
     # The flag alone is not enough: only pull requests and the merge queue retry.
     if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
         return run_with_retry(
@@ -1115,6 +1137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard_count=parsed.shard_count,
             verify_events_out=verify_events_out,
             verify_no_trace=parsed.verify_no_trace,
+            verify_outcomes_only=parsed.verify_outcomes_only,
         )
     return int(pytest.main([*shard_args, *pytest_args]))
 

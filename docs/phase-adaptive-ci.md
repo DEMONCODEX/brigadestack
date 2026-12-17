@@ -611,13 +611,15 @@ registers `scripts/brigade_verify_plugin.py`, which emits per-nodeid `touched`
 (files opened) and `covered` (executed line ranges) dynamic edges for
 `brigade-verify edges`/`plan --dynamic`/`evaluate` in shadow. Phase 1D wires the
 scheduled-only `verify-shadow-nightly` workflow: six shards first run an
-untraced `--verify-no-trace` full-suite outcome pass (`verify-outcomes-*`) for
-clean ground-truth outcomes and failures, then a traced edge-collection pass
-(`verify-edges-*`) whose real per-nodeid `touched`/`covered` edges feed only
-`brigade-verify edges`. `summarize`, `evaluate`, `shadow`, and the report's
-ground truth consume the untraced outcome artifacts, so `sys.settrace`
-wall-clock overhead cannot manufacture failures or pollute the Phase 2
-escape-rate gate; the report job validates both six-shard artifact sets and
+instrumentation-free `--verify-outcomes-only` full-suite outcome pass
+(`verify-outcomes-*`) that emits only `meta`/`start`/terminal events with no
+`sys.settrace`, no `sys.addaudithook` registration, and no touched/covered
+capture, then a traced edge-collection pass (`verify-edges-*`) whose real
+per-nodeid `touched`/`covered` edges feed only `brigade-verify edges`.
+`summarize`, `evaluate`, `shadow`, and the report's ground truth consume the
+outcome-only artifacts, so both tracing wall-clock overhead and audit-hook
+path-resolution side effects cannot manufacture failures or pollute the
+Phase 2 escape-rate gate; the report job validates both six-shard artifact sets and
 joins `edges`/`summarize`/`plan --dynamic`/`shadow`/`evaluate` via
 `scripts/ci_verify_shadow_report.py` into a shadow report artifact. Phase 2C
 adds deterministic canary sampling (`--canary-bps`, default 100 bps = 1% of
