@@ -2517,7 +2517,15 @@ fn valid_bracketed_netloc(netloc: &str) -> bool {
             && version.bytes().all(|byte| byte.is_ascii_hexdigit())
             && !tail.is_empty()
     } else {
-        hostname.parse::<std::net::Ipv6Addr>().is_ok()
+        // Python `ipaddress.ip_address` accepts an IPv6 scope id after `%`
+        // (one non-empty, single `%`-delimited scope component) before
+        // parsing the address; mirror `_split_scope_id`.
+        let addr = match hostname.split_once('%') {
+            Some((addr, scope)) if !scope.is_empty() && !scope.contains('%') => addr,
+            Some(_) => return false,
+            None => hostname,
+        };
+        addr.parse::<std::net::Ipv6Addr>().is_ok()
     }
 }
 
@@ -4629,6 +4637,36 @@ mod tests {
                 "https://u@[::1]",
                 "private-data",
                 "url must not embed URL credentials",
+            ),
+            (
+                "https://u@[fe80::1%25eth0]",
+                "private-data",
+                "url must not embed URL credentials",
+            ),
+            (
+                "https://u@[fe80::1%eth0]",
+                "private-data",
+                "url must not embed URL credentials",
+            ),
+            (
+                "https://u@[::1%1]",
+                "private-data",
+                "url must not embed URL credentials",
+            ),
+            (
+                "https://u:p@[::1%25en0]:8",
+                "private-data",
+                "url must not embed URL credentials",
+            ),
+            (
+                "https://u@[fe80::1%]",
+                "field-bound",
+                "url must be an https URL",
+            ),
+            (
+                "https://u@[fe80::1%a%b]",
+                "field-bound",
+                "url must be an https URL",
             ),
             ("https://[vZ.x]", "field-bound", "url must be an https URL"),
             ("https://[v1.]", "field-bound", "url must be an https URL"),
