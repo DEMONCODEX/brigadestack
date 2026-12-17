@@ -179,8 +179,8 @@ briefs and remote transport forward the composed prompt only. A local Claude
 seat in a hook-wired worktree gets `UserPromptSubmit` recall from the
 operator's hub, the same as an interactive session, and runs under the
 operator's own account, so it sits inside the boundary. A seat on another
-fleet node does the same on that node. Cloud seats (`cursor-cloud`,
-through `brigade run cloud launch`) receive
+fleet node does the same on that node. Cloud seats (`cursor-cloud` and
+`devin-cloud`, through `brigade run cloud launch`) receive
 only the composed prompt or the operator's `--prompt-file`, and no recall
 code reaches them. A cloud agent runs outside the operator's machines, so it
 counts as a connector audience: any future path that adds hub recall to a

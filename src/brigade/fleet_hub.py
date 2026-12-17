@@ -448,6 +448,7 @@ CLOUD_PROVIDER_ALIASES = {
     "codex-cloud": "codex",
     "claude-cloud": "claude",
     "grokbot-cloud": "grok-bot",
+    "devin-cloud": "devin",
 }
 CLOUD_LEASE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MODEL_POLICY_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9._-]{0,127}$")

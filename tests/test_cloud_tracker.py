@@ -28,7 +28,7 @@ def _prompt_hash(text: str) -> str:
 
 def _isolate_hosted_providers(monkeypatch) -> None:
     """Keep observe_providers tests off the host's live Cursor/Codex inventory."""
-    for key in ("CURSOR_API_KEY", "CURSOR_CLOUD_API_KEY", "BG_AGENT_API_KEY"):
+    for key in ("CURSOR_API_KEY", "CURSOR_CLOUD_API_KEY", "BG_AGENT_API_KEY", "DEVIN_API_KEY", "DEVIN_ORG_ID"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(cloud_tracker, "observe_github", lambda *args, **kwargs: {"branches": [], "prs": []})
 
@@ -617,7 +617,7 @@ def test_cloud_registration_commands_reject_legacy_provider(command, capsys):
 def test_new_grokbot_provider_row_is_rejected(tmp_path: Path):
     with pytest.raises(
         ValueError,
-        match="^provider must be one of: cursor-cloud, claude-cloud$",
+        match="^provider must be one of: cursor-cloud, claude-cloud, devin-cloud$",
     ):
         cloud_tracker.register(
             tmp_path,
@@ -2505,3 +2505,25 @@ def test_cursor_tracker_prioritizes_registered_agent_run_state(tmp_path, monkeyp
     assert calls[1].endswith("/agents/agent-tracked/runs/run-current")
     assert tasks["agent-tracked"]["state"] == "running"
     assert tasks["agent-untracked"]["state"] is None
+
+
+@pytest.mark.parametrize("command", ["launch", "register", "adopt", "doctor", "canary"])
+def test_cli_run_cloud_accepts_devin_provider_choice(command: str):
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    run_cloud.add_cloud_subcommands(parser)
+    extra = {
+        "launch": ["--repo", "owner/repo", "--label", "x", "--prompt-file", "p.txt"],
+        "register": ["--label", "x"],
+    }.get(command, [])
+    args = parser.parse_args([command, "--provider", "devin-cloud", *extra])
+    assert args.provider == "devin-cloud"
+
+
+def test_status_payload_lists_devin_source_unwired_without_env(tmp_path: Path, monkeypatch):
+    _isolate_hosted_providers(monkeypatch)
+    payload = cloud_tracker.status_payload(tmp_path, now=NOW)
+    assert payload["sources"]["devin-cloud"]["wired"] is False
+    assert payload["sources"]["devin-cloud"]["authority"] == "unwired"
+    assert payload["sources"]["cursor-cloud"]["authority"] == "unwired"

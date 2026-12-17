@@ -14,7 +14,7 @@ from typing import Any, ContextManager
 from uuid import uuid4
 
 from . import localio
-from . import claude_cloud_routine, cloud_observation
+from . import claude_cloud_routine, cloud_observation, devin_cloud
 from .claude_cloud_identity import normalize_claude_cloud_identity
 from .cloud_observation import ProviderObservation as ProviderObservation
 from .inbox_lock import held_file_lock
@@ -30,11 +30,13 @@ PRESERVED_RETENTION_REASONS = ("active", "ambiguous", "orphaned", "needs-investi
 
 DEFAULT_STALE_READY_HOURS = 6
 MISSING_INVENTORY_HOURS = 6
-CLOUD_BRANCH_PREFIXES = ("cursor/", "claude/")
+CLOUD_BRANCH_PREFIXES = ("cursor/", "claude/", "devin/")
 # The work brief's GitHub observation shares this budget across its reads and
 # fits inside the brief's own section deadline.
 BRIEF_GITHUB_BUDGET_SECONDS = 4.0
-TRACKER_PROVIDERS = frozenset({"cursor-cloud", "claude-cloud"})
+TRACKER_PROVIDERS = frozenset({"cursor-cloud", "claude-cloud", "devin-cloud"})
+# Providers whose inventory Brigade reads over a provider API.
+_API_OBSERVED_PROVIDERS = frozenset({"cursor-cloud", "devin-cloud"})
 # Legacy provider names remain readable so historical registry rows still render.
 _LEGACY_READ_BRANCH_PREFIXES = ("grokbot/", "codex/")
 _LEGACY_READ_PROVIDERS = frozenset({"grokbot-cloud", "codex-cloud"})
@@ -339,12 +341,27 @@ def register(
     issue: str | None = None,
     session_url: str | None = None,
     observed_status: str | None = None,
+    devin_launch: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if provider not in TRACKER_PROVIDERS:
-        raise ValueError("provider must be one of: cursor-cloud, claude-cloud")
+        raise ValueError("provider must be one of: cursor-cloud, claude-cloud, devin-cloud")
     if not label.strip():
         raise ValueError("label must not be empty")
     binding = None
+    devin_fields: dict[str, Any] | None = None
+    if provider == "devin-cloud":
+        if any(value is not None for value in (commit, pr, routine_id, issue, session_url, observed_status)):
+            raise ValueError("Devin registration accepts --task-id, --session-id, --repo, and --branch only")
+        launch = devin_launch or {}
+        devin_fields = devin_cloud.registration_fields(
+            task_id=task_id,
+            session_id=session_id,
+            repo=launch.get("repo", repo),
+            launch_tag=launch.get("launch_tag"),
+        )
+        task_id, session_id, repo = devin_fields["task_id"], None, None
+    elif devin_launch is not None:
+        raise ValueError("Devin launch metadata requires --provider devin-cloud")
     if any(value is not None for value in (repo, commit, pr, routine_id, issue, session_url, observed_status)):
         if provider != "claude-cloud" or repo is None:
             raise ValueError("Explicit Claude references require --provider claude-cloud and --repo")
@@ -386,6 +403,8 @@ def register(
                 entry[key] = value
     if isinstance(lease_holder, str) and lease_holder:
         entry["lease_holder"] = lease_holder
+    if devin_fields is not None:
+        entry.update(devin_fields)
     if binding is not None:
         entry.update(binding)
         digest = hashlib.sha256(f"claude-cloud\0{entry['session_id']}".encode()).hexdigest()[:24]
@@ -394,6 +413,18 @@ def register(
         registry = load_registry(target)
         if binding is not None:
             entry = _register_claude_binding(registry, entry)
+        elif provider == "devin-cloud" and (
+            existing_devin := next(
+                (
+                    row
+                    for row in registry["entries"]
+                    if row.get("provider") == "devin-cloud" and task_id and row.get("task_id") == task_id
+                ),
+                None,
+            )
+        ):
+            # One row per Devin session: a repeated register or adopt is idempotent.
+            return existing_devin
         else:
             if provider == "claude-cloud":
                 sessions = _claude_session_ids(entry)
@@ -429,6 +460,8 @@ def adopt(
     session_url: str | None = None,
     observed_status: str | None = None,
 ) -> dict[str, Any]:
+    if provider == "devin-cloud" and not task_id and session_id:
+        task_id = session_id
     if not task_id and not branch and not (repo is not None and session_id is not None):
         raise ValueError("adopt requires --task-id and/or --branch")
     source = "adopt-task" if task_id and not branch else "adopt-branch" if branch and not task_id else "adopt-task"
@@ -558,6 +591,15 @@ def _classify_entry(
         ready_at = None
     branches = _branch_names(github)
     prs = _prs_for_branch(github, branch)
+    devin_pr_urls: list[str] = []
+    if provider == "devin-cloud":
+        devin_pr_urls = devin_cloud.provider_pr_urls(entry, provider_info)
+        raw_prs = github.get("prs")
+        github_prs: list[Any] = raw_prs if isinstance(raw_prs, list) else []
+        extra = [pr for pr in github_prs if isinstance(pr, dict) and pr.get("url") in devin_pr_urls and pr not in prs]
+        prs = prs + extra
+        if branch is None and launch_state not in ("needs-reconcile", "not-launched"):
+            branch = next((pr["head"] for pr in extra if isinstance(pr.get("head"), str)), None)
     if provider == "claude-cloud" and entry.get("repo"):
         prefix = f"https://github.com/{entry['repo']}/pull/"
         candidates = github.get("prs")
@@ -591,10 +633,18 @@ def _classify_entry(
     expected = raw_expected if isinstance(raw_expected, dict) else {}
     expects_branch = expected.get("kind") in {"branch", "draft-pr"}
 
+    if observation is not None:
+        wired = observation.configured
+    elif provider == "cursor-cloud":
+        wired = cursor_wired
+    elif provider == "devin-cloud":
+        wired = devin_cloud.configured()
+    else:
+        wired = True
     evidence: dict[str, Any] = {
         "registry": {"id": entry.get("id"), "source": entry.get("source"), "dispatched_at": entry.get("dispatched_at")},
         "provider": {
-            "wired": observation.configured if observation else provider != "cursor-cloud" or cursor_wired,
+            "wired": wired,
             "state": provider_state,
             "task_id": task_id,
         },
@@ -615,7 +665,7 @@ def _classify_entry(
         )
 
     classification = "pending"
-    if provider == "cursor-cloud" and not (observation.configured if observation else cursor_wired):
+    if provider in _API_OBSERVED_PROVIDERS and not wired:
         evidence["provider"] = "unwired"
         if branch_exists and (provider_state in FAILED_STATES or not task_id):
             classification = "orphaned"
@@ -682,6 +732,15 @@ def _classify_entry(
         "pr": prs[0] if prs else None,
         "pr_url": entry.get("pr_url"),
     }
+    if provider == "devin-cloud":
+        row["pr_url"] = devin_pr_urls[0] if devin_pr_urls else None
+        for key in DEVIN_ENTRY_KEYS:
+            if entry.get(key) is not None:
+                row[key] = entry[key]
+        if isinstance(provider_info, dict):
+            for key in DEVIN_PROVIDER_KEYS:
+                if provider_info.get(key) is not None:
+                    row[key] = provider_info[key]
     if entry.get("missing_since") and not seen:
         row["missing_since"] = entry["missing_since"]
     if entry.get("landing_state"):
@@ -704,6 +763,9 @@ def _classify_entry(
                 row[key] = entry[key]
     return row
 
+
+DEVIN_ENTRY_KEYS = ("repo", "session_url", "launch_tag")
+DEVIN_PROVIDER_KEYS = ("devin_status", "status_detail", "is_archived", "acus_consumed", "pull_requests")
 
 CLAUDE_ROW_KEYS = (
     "repo",
@@ -843,6 +905,8 @@ def _orphan_branch_rows(
 def _provider_for_branch(branch: str) -> str:
     if branch.startswith("claude/"):
         return "claude-cloud"
+    if branch.startswith("devin/"):
+        return "devin-cloud"
     return "cursor-cloud"
 
 
@@ -882,8 +946,13 @@ def status_payload(
             registry_entries=registry["entries"],
             github=github,
             now=observed,
+            # Devin rows learn their branch from a provider-reported PR, not the registry.
+            known_branches={
+                row["branch"] for row in entries if row.get("provider") == "devin-cloud" and row.get("branch")
+            },
         )
     )
+    devin_wired = devin_cloud.configured()
 
     sources: dict[str, dict[str, Any]] = {
         "cursor-cloud": {
@@ -895,6 +964,11 @@ def status_payload(
             "wired": False,
             "authority": claude_cloud_routine.OBSERVATION_REASON,
             "detail": claude_cloud_routine.SOURCE_DETAIL,
+        },
+        "devin-cloud": {
+            "wired": devin_wired,
+            "authority": "best-effort" if devin_wired else "unwired",
+            "detail": None if devin_wired else "no DEVIN_API_KEY/DEVIN_ORG_ID; devin cloud left unwired",
         },
         "github": {"wired": True, "authority": "ground-truth"},
     }
@@ -910,6 +984,8 @@ def status_payload(
             source = sources.get(provider)
             if source is None:
                 continue
+            if provider in _API_OBSERVED_PROVIDERS:
+                source["authority"] = "best-effort" if observation.configured else "unwired"
             source.update(
                 {
                     "wired": observation.configured,
@@ -975,13 +1051,17 @@ def _record_inventory(
                 observation is None
                 or observation.capability_failed
                 or not task_id
-                or entry.get("provider") != "cursor-cloud"
+                or entry.get("provider") not in _API_OBSERVED_PROVIDERS
             ):
                 continue
             previous = _parse_time(entry.get("inventory_observed_at"))
             dispatched = _parse_time(entry.get("dispatched_at"))
             if task_id in observation.tasks:
                 entry["last_seen_at"] = timestamp
+                if entry.get("provider") == "devin-cloud":
+                    urls = devin_cloud.provider_pr_urls({"repo": entry.get("repo")}, observation.tasks[task_id])
+                    if urls and not entry.get("pr_url"):
+                        entry["pr_url"] = urls[0]
                 entry.pop("missing_since", None)
                 entry.pop("missing_confirmed", None)
             elif previous is None and dispatched is not None and dispatched > observed:
@@ -1142,6 +1222,7 @@ def stale_entries_for_brief(target: Path, *, now: datetime | None = None) -> dic
             target,
             github_budget_seconds=BRIEF_GITHUB_BUDGET_SECONDS,
             cursor_budget_seconds=cloud_observation.BRIEF_CURSOR_BUDGET_SECONDS,
+            devin_budget_seconds=cloud_observation.BRIEF_DEVIN_BUDGET_SECONDS,
         )
         payload = status_payload(
             target,
@@ -1388,6 +1469,11 @@ def observe_github(
     ]
     explicit_branches = {entry.get("branch") for entry in explicit if isinstance(entry.get("branch"), str)}
     explicit_prs = {entry.get("pr_url") for entry in explicit if isinstance(entry.get("pr_url"), str)}
+    explicit_prs |= {
+        entry["pr_url"]
+        for entry in load_registry(target)["entries"]
+        if entry.get("provider") == "devin-cloud" and isinstance(entry.get("pr_url"), str)
+    }
     branches: list[dict[str, Any]] = []
     branches_complete = False
     read_prefixes = CLOUD_BRANCH_PREFIXES + _LEGACY_READ_BRANCH_PREFIXES
@@ -1539,15 +1625,38 @@ def observe_provider(
     *,
     deadline: float | None = None,
     publish: Callable[[ProviderObservation], None] | None = None,
+    check_credentials: bool = False,
 ) -> ProviderObservation:
-    """Observe exactly one provider without exposing credentials or bodies."""
+    """Observe exactly one provider without exposing credentials or bodies.
+
+    ``check_credentials`` makes Devin probe its key even with nothing registered.
+    """
     if provider == "cursor-cloud":
         return _cursor_cloud_observation(target, deadline=deadline, publish=publish)
     if provider == "claude-cloud":
         # No provider wire exists in Brigade. The conductor launches and reads
         # routine runs, and reports what it saw through register or adopt.
         return ProviderObservation(False, False, claude_cloud_routine.OBSERVATION_REASON, {})
+    if provider == "devin-cloud":
+        return _devin_cloud_observation(target, deadline=deadline, check_credentials=check_credentials)
     return ProviderObservation(False, False, "unsupported-provider", {})
+
+
+def _devin_cloud_observation(
+    target: Path, *, deadline: float | None = None, check_credentials: bool = False
+) -> ProviderObservation:
+    """Read registered Devin sessions, newest first; unconfigured makes no request."""
+    if not devin_cloud.configured():
+        return ProviderObservation(False, False, "unconfigured", {})
+    try:
+        session_ids = [
+            task_id
+            for entry in reversed(load_registry(target)["entries"])
+            if entry.get("provider") == "devin-cloud" and isinstance(task_id := entry.get("task_id"), str)
+        ]
+        return devin_cloud.observe(session_ids, deadline=deadline, check_credentials=check_credentials)
+    except Exception as exc:  # noqa: BLE001 - observation must stay bounded
+        return cloud_observation.provider_error_observation(exc)
 
 
 def observe_provider_details(
@@ -1555,6 +1664,7 @@ def observe_provider_details(
     *,
     github_budget_seconds: float | None = None,
     cursor_budget_seconds: float | None = None,
+    devin_budget_seconds: float | None = None,
     **_kwargs: Any,
 ) -> tuple[dict[str, ProviderObservation], dict[str, Any]]:
     """Start independently timed provider reads before collecting any result."""
@@ -1563,6 +1673,12 @@ def observe_provider_details(
         cloud_observation.CURSOR_BUDGET_SECONDS if cursor_budget_seconds is None else cursor_budget_seconds,
         lambda deadline, publish: observe_provider("cursor-cloud", target, deadline=deadline, publish=publish),
         lambda reason, progress: cloud_observation.provider_failure(reason, progress, cursor_cloud_wired()),
+    )
+    devin = cloud_observation.start_observation(
+        "devin",
+        cloud_observation.DEVIN_BUDGET_SECONDS if devin_budget_seconds is None else devin_budget_seconds,
+        lambda deadline, publish: observe_provider("devin-cloud", target, deadline=deadline),
+        lambda reason, progress: cloud_observation.provider_failure(reason, progress, devin_cloud.configured()),
     )
     github = cloud_observation.start_observation(
         "github",
@@ -1581,12 +1697,13 @@ def observe_provider_details(
     return {
         "cursor-cloud": cursor(),
         "claude-cloud": observe_provider("claude-cloud", target),
+        "devin-cloud": devin(),
     }, github()
 
 
 def _legacy_provider_tasks(observations: dict[str, ProviderObservation]) -> dict[str, Any]:
     tasks: dict[str, Any] = {}
-    for provider in ("cursor-cloud",):
+    for provider in ("cursor-cloud", "devin-cloud"):
         tasks.update(observations.get(provider, ProviderObservation(False, False, None, {})).tasks)
     return tasks
 

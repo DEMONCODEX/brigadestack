@@ -1,0 +1,1 @@
+- Add an optional `devin-cloud` worker provider: `brigade run cloud launch|register|adopt|status|sync|doctor|canary --provider devin-cloud` launches and tracks Devin Cloud sessions through the Devin API v3 with `DEVIN_API_KEY` and `DEVIN_ORG_ID`, binds fleet cloud leases, and reports trusted pull request URLs.

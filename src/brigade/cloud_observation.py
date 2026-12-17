@@ -13,6 +13,8 @@ from typing import Any, TypeVar
 CURSOR_BUDGET_SECONDS = 20.0
 GITHUB_BUDGET_SECONDS = 20.0
 BRIEF_CURSOR_BUDGET_SECONDS = 4.0
+DEVIN_BUDGET_SECONDS = 20.0
+BRIEF_DEVIN_BUDGET_SECONDS = 4.0
 
 T = TypeVar("T")
 PageReport = Callable[[list[dict[str, Any]], bool], None]

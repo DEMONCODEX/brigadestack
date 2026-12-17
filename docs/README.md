@@ -64,6 +64,7 @@ The Brigade memory MCP server offers a small set of six tools. Setup does not wi
 - [Content-guard allow markers](content-guard-allow-markers.md)
 - [Context Packs](context-packs.md)
 - [CRA actor and incident worksheet](cra-actor-incident-worksheet.md)
+- [Devin Cloud worker provider](devin-cloud-provider.md)
 - [Diagnose Codex project instruction visibility](instruction-assisted-diagnosis.md)
 - [Dot connector pack](grokbot-dot.md)
 - [Duet connector pack](duet-connector.md)

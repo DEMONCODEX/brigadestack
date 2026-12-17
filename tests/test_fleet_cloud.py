@@ -145,6 +145,7 @@ def test_cloud_lease_is_idempotent_fenced_expiring_and_sanitized(conn, monkeypat
         ("codex-cloud", "codex"),
         ("claude-cloud", "claude"),
         ("grokbot-cloud", "grok-bot"),
+        ("devin-cloud", "devin"),
     ],
 )
 def test_cloud_provider_aliases_are_stored_and_compared_canonically(conn, raw_provider, canonical):

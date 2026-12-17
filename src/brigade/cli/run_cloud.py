@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 _PROMPT_FILE_MAX_BYTES = 64 * 1024
 _LAUNCH_LABEL_MAX = 120
+_DEFAULT_BRANCH_PATTERNS = {"devin-cloud": "devin/*"}
+_DEVIN_ONLY_FLAGS = ("devin_title", "devin_tag", "max_acu_limit")
 
 
 def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
@@ -44,12 +46,12 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
     p_launch = cloud_sub.add_parser(
         "launch",
         help=(
-            "Launch a Cursor Cloud session from a private prompt file. "
+            "Launch a Cursor Cloud or Devin Cloud session from a private prompt file. "
             "Claude cloud sessions are launched by the conductor through routines, never here."
         ),
     )
     p_launch.add_argument("--target", type=Path, default=Path("."), help="Workspace with .brigade/cloud state.")
-    p_launch.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud"))
+    p_launch.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud", "devin-cloud"))
     p_launch.add_argument("--repo", required=True, help="GitHub owner/repo or https://github.com/owner/repo URL.")
     p_launch.add_argument("--branch", help="Base branch. Rejected: the remaining providers accept no base branch.")
     p_launch.add_argument("--label", required=True, help="Registry label. Prompt text is never stored.")
@@ -62,13 +64,23 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
     p_launch.add_argument(
         "--auto-create-pr",
         action="store_true",
-        help="Opt in to provider autoCreatePR. Default is off.",
+        help="Opt in to provider autoCreatePR. Default is off. Cursor only.",
+    )
+    p_launch.add_argument("--devin-title", default=None, help="Devin session title (devin-cloud only).")
+    p_launch.add_argument(
+        "--devin-tag",
+        action="append",
+        default=None,
+        help="Devin session tag; repeatable (devin-cloud only).",
+    )
+    p_launch.add_argument(
+        "--max-acu-limit", type=int, default=None, help="Positive Devin ACU cap for the session (devin-cloud only)."
     )
     p_launch.add_argument("--json", action="store_true", help="Emit the public launch JSON contract.")
 
     p_register = cloud_sub.add_parser("register", help="Register a dispatched cloud task.")
     p_register.add_argument("--target", type=Path, default=Path("."))
-    p_register.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud"))
+    p_register.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud", "devin-cloud"))
     p_register.add_argument("--task-id", default=None)
     p_register.add_argument("--label", required=True)
     p_register.add_argument("--prompt-hash", default=None, help="sha256:... of the prompt; never store prompt text.")
@@ -84,7 +96,7 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
 
     p_adopt = cloud_sub.add_parser("adopt", help="Back-register an already-running task or orphaned branch.")
     p_adopt.add_argument("--target", type=Path, default=Path("."))
-    p_adopt.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud"))
+    p_adopt.add_argument("--provider", required=True, choices=("cursor-cloud", "claude-cloud", "devin-cloud"))
     p_adopt.add_argument("--task-id", default=None)
     p_adopt.add_argument("--branch", default=None)
     p_adopt.add_argument("--label", default=None)
@@ -92,7 +104,7 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
     p_adopt.add_argument("--session-id", default=None)
     p_adopt.add_argument("--json", action="store_true")
     for command_parser in (p_register, p_adopt):
-        command_parser.add_argument("--repo", default=None, help="Explicit Claude GitHub owner/repo binding.")
+        command_parser.add_argument("--repo", default=None, help="Explicit Claude or Devin GitHub owner/repo binding.")
         command_parser.add_argument("--commit", default=None, help="Claude immutable full Git commit SHA.")
         command_parser.add_argument("--pr", default=None, help="Claude PR number or canonical GitHub PR URL.")
         command_parser.add_argument(
@@ -138,12 +150,16 @@ def add_cloud_subcommands(parser: argparse.ArgumentParser) -> None:
 
     p_doctor = cloud_sub.add_parser("doctor", help="Check one cloud provider without submitting a task.")
     p_doctor.add_argument("--target", type=Path, default=Path("."))
-    p_doctor.add_argument("--provider", required=True, choices=("cursor-cloud", "grokbot-cloud", "claude-cloud"))
+    p_doctor.add_argument(
+        "--provider", required=True, choices=("cursor-cloud", "grokbot-cloud", "claude-cloud", "devin-cloud")
+    )
     p_doctor.add_argument("--json", action="store_true")
 
     p_canary = cloud_sub.add_parser("canary", help="Bounded cloud inventory check. Never exec or apply.")
     p_canary.add_argument("--target", type=Path, default=Path("."))
-    p_canary.add_argument("--provider", required=True, choices=("cursor-cloud", "grokbot-cloud", "claude-cloud"))
+    p_canary.add_argument(
+        "--provider", required=True, choices=("cursor-cloud", "grokbot-cloud", "claude-cloud", "devin-cloud")
+    )
     p_canary.add_argument("--json", action="store_true")
 
     p_grokbot = cloud_sub.add_parser("grokbot", help=f"Removed in {REMOVED_IN}.")
@@ -459,7 +475,10 @@ def dispatch(args) -> int:
                 observed_status=args.observed_status,
                 branch=args.branch,
                 expected_artifact=(
-                    {"kind": "branch", "pattern": args.branch or "cursor/*"}
+                    {
+                        "kind": "branch",
+                        "pattern": args.branch or _DEFAULT_BRANCH_PATTERNS.get(args.provider, "cursor/*"),
+                    }
                     if args.artifact_kind == "branch"
                     else {"kind": "diff"}
                 ),
@@ -667,12 +686,19 @@ def _dispatch_launch(args, target: Path) -> int:
             as_json=args.json,
             exit_code=2,
         )
-    if args.branch is not None:
+    devin_only = any(getattr(args, name, None) is not None for name in _DEVIN_ONLY_FLAGS)
+    if (
+        args.branch is not None
+        or (provider != "devin-cloud" and devin_only)
+        or (provider == "devin-cloud" and args.auto_create_pr)
+    ):
         return _emit_launch_payload(
             {"ok": False, "provider": provider, "label": label, "reason": "unsupported-flag"},
             as_json=args.json,
             exit_code=2,
         )
+    if provider == "devin-cloud":
+        return _dispatch_devin_launch(args, target, label)
     try:
         prompt = _read_prompt_file(Path(args.prompt_file))
     except ValueError:
@@ -705,6 +731,49 @@ def _dispatch_launch(args, target: Path) -> int:
         label=label,
     )
     payload = _public_launch_payload(provider=provider, label=label, prompt_hash=prompt_hash, result=launched)
+    return _emit_launch_payload(payload, as_json=args.json, exit_code=0 if launched.ok else 1)
+
+
+def _dispatch_devin_launch(args, target: Path, label: str) -> int:
+    """Validate Devin options, read the prompt, then launch with environment credentials."""
+    from .. import cloud_tracker, devin_cloud
+
+    def refuse(reason: str, **extra: Any) -> int:
+        payload = {"ok": False, "provider": "devin-cloud", "label": label, "reason": reason, **extra}
+        return _emit_launch_payload(payload, as_json=args.json, exit_code=2)
+
+    try:
+        devin_cloud.validate_title(args.devin_title)
+        devin_cloud.validate_tags(args.devin_tag)
+        devin_cloud.validate_max_acu_limit(args.max_acu_limit)
+    except ValueError as exc:
+        return refuse(str(exc))
+    if devin_cloud.normalize_repo(args.repo) is None:
+        return refuse("bad-repo")
+    try:
+        prompt = _read_prompt_file(Path(args.prompt_file))
+    except ValueError:
+        return refuse("bad-prompt-file")
+    prompt_hash = cloud_tracker.prompt_hash(prompt)
+    try:
+        config = devin_cloud.load_config()
+    except devin_cloud.DevinCloudError as exc:
+        return refuse(exc.reason, prompt_hash=prompt_hash)
+    if config is None:
+        return refuse("missing-key", prompt_hash=prompt_hash)
+    launched = devin_cloud.launch_session(
+        config,
+        repo=args.repo,
+        prompt=prompt,
+        title=args.devin_title,
+        tags=args.devin_tag or (),
+        max_acu_limit=args.max_acu_limit,
+        register_target=target,
+        label=label,
+    )
+    payload = _public_launch_payload(provider="devin-cloud", label=label, prompt_hash=prompt_hash, result=launched)
+    for key in ("session_url", "launch_tag"):
+        payload[key] = getattr(launched, key, None)
     return _emit_launch_payload(payload, as_json=args.json, exit_code=0 if launched.ok else 1)
 
 
@@ -828,6 +897,9 @@ def _dispatch_cloud_ops(args, target: Path) -> int:
 
     if args.provider == "grokbot-cloud":
         observation = _observe_explicit_grokbot()
+    elif args.provider == "devin-cloud":
+        # Doctor probes the key with GET /v3/self; neither command creates a session.
+        observation = cloud_tracker.observe_provider(args.provider, target, check_credentials=True)
     else:
         observation = cloud_tracker.observe_provider(args.provider, target)
     provider_result: dict[str, Any] = {
