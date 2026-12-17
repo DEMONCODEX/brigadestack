@@ -664,7 +664,7 @@ fn migrate_worklore(conn: &Connection, wl: &WorkloreContract) -> Result<(), Stri
             .collect::<rusqlite::Result<_>>()
             .map_err(|e| e.to_string())?;
         for (work_id, link_type, external_key, external_updated_at) in rows {
-            if is_valid_iso_datetime(&external_updated_at) {
+            if crate::worklore::stamp::parse_as_datetime_us(&external_updated_at).is_some() {
                 conn.execute(
                     "UPDATE work_links SET source_version = ? \
                      WHERE work_id = ? AND link_type = ? AND external_key = ?",
@@ -1130,102 +1130,4 @@ fn push_python_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
-}
-
-/// Match Python `worklore_validate.as_datetime` acceptance for ISO-8601 timestamps.
-fn is_valid_iso_datetime(s: &str) -> bool {
-    let s = s.strip_suffix('Z').unwrap_or(s);
-    let bytes = s.as_bytes();
-    if bytes.len() < 10 {
-        return false;
-    }
-    let parse_u32 =
-        |slice: &[u8]| -> Option<u32> { std::str::from_utf8(slice).ok()?.parse::<u32>().ok() };
-    if bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-    let (Some(year), Some(month), Some(day)) = (
-        parse_u32(&bytes[0..4]),
-        parse_u32(&bytes[5..7]),
-        parse_u32(&bytes[8..10]),
-    ) else {
-        return false;
-    };
-    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return false;
-    }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return false,
-    };
-    if day > max_day {
-        return false;
-    }
-    if bytes.len() == 10 {
-        return true;
-    }
-    if !matches!(bytes[10], b'T' | b't' | b' ') {
-        return false;
-    }
-    let rest = &bytes[11..];
-    if rest.len() < 5 || rest[2] != b':' {
-        return false;
-    }
-    let (Some(hour), Some(min)) = (parse_u32(&rest[0..2]), parse_u32(&rest[3..5])) else {
-        return false;
-    };
-    if hour > 23 || min > 59 {
-        return false;
-    }
-    let mut idx = 5;
-    if idx < rest.len() && rest[idx] == b':' {
-        if rest.len() < idx + 3 {
-            return false;
-        }
-        let Some(sec) = parse_u32(&rest[idx + 1..idx + 3]) else {
-            return false;
-        };
-        if sec > 59 {
-            return false;
-        }
-        idx += 3;
-        if idx < rest.len() && rest[idx] == b'.' {
-            idx += 1;
-            let start = idx;
-            while idx < rest.len() && rest[idx].is_ascii_digit() {
-                idx += 1;
-            }
-            if idx == start {
-                return false;
-            }
-        }
-    }
-    if idx == rest.len() {
-        return true;
-    }
-    if !matches!(rest[idx], b'+' | b'-') {
-        return false;
-    }
-    let tz = &rest[idx + 1..];
-    if tz.len() == 5 && tz[2] == b':' {
-        let (Some(th), Some(tm)) = (parse_u32(&tz[0..2]), parse_u32(&tz[3..5])) else {
-            return false;
-        };
-        return th < 24 && tm < 60;
-    }
-    if tz.len() == 4 {
-        let (Some(th), Some(tm)) = (parse_u32(&tz[0..2]), parse_u32(&tz[2..4])) else {
-            return false;
-        };
-        return th < 24 && tm < 60;
-    }
-    false
 }
