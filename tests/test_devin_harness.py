@@ -19,6 +19,9 @@ def _use_home(monkeypatch, tmp_path: Path) -> Path:
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     set_home(monkeypatch, str(home))
+    # Isolate %APPDATA% on Windows and keep the fixture's .config-based assertions
+    # identical across platforms; explicit Windows-path tests cover %APPDATA%/devin.
+    monkeypatch.setenv("APPDATA", str(home / ".config"))
     monkeypatch.setenv("BRIGADE_NO_UPDATE_CHECK", "1")
     return home
 
@@ -92,9 +95,10 @@ def test_handoff_draft_recognizes_devin_inbox_alias(tmp_path):
     assert "Devin handoff wiring" in drafts[0].read_text(encoding="utf-8")
 
 
-def test_devin_profile_paths_linux_and_windows(tmp_path):
+def test_devin_profile_paths_linux_and_windows(tmp_path, monkeypatch):
     home = tmp_path / "home"
     workspace = _workspace(tmp_path)
+    monkeypatch.setenv("APPDATA", str(home / ".config"))
 
     assert harness_profiles.devin_config_root(home, os_name="posix", platform="linux") == home / ".config" / "devin"
     assert (
@@ -139,6 +143,14 @@ def test_devin_adapters_registered_with_expected_paths(tmp_path, monkeypatch):
     root = tmp_path / "AppData" / "Roaming" / "devin"
     monkeypatch.setattr(harness_profiles, "devin_config_root", lambda _home: root)
     assert A.resolve_path(A.ADAPTERS["devin-user"], tmp_path) == root / "mcp_config.json"
+
+
+def test_devin_user_path_uses_appdata_on_windows(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(harness_profiles.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    assert A.resolve_path(A.ADAPTERS["devin-user"], tmp_path) == tmp_path / "Roaming" / "devin" / "mcp_config.json"
 
 
 def test_devin_stdio_and_remote_projection_roundtrip():
@@ -215,7 +227,6 @@ def test_devin_write_merges_and_preserves_unrelated_keys():
                 "args": ["old-arg"],
                 "disabled": True,
                 "disabledTools": ["noisy-tool"],
-                "oauthClientId": "fake-client-id",
                 "timeout": 99,
             },
         },
@@ -232,9 +243,11 @@ def test_devin_write_merges_and_preserves_unrelated_keys():
     assert github["env"] == {"GITHUB_TOKEN": "${env:GITHUB_TOKEN}"}
     assert github["disabled"] is True
     assert github["disabledTools"] == ["noisy-tool"]
-    assert github["oauthClientId"] == "fake-client-id"
     assert github["timeout"] == 99
-    assert adapter.read_file(text)["github"] == projected["github"]
+    live = adapter.read_file(text)["github"]
+    assert {key: live[key] for key in projected["github"]} == projected["github"]
+    assert live["disabled"] is True and live["disabledTools"] == ["noisy-tool"]
+    assert "timeout" not in live
 
     assert adapter.write_file(text, projected, set()) == text
     pruned = json.loads(adapter.write_file(text, {}, {"github"}))
@@ -243,9 +256,64 @@ def test_devin_write_merges_and_preserves_unrelated_keys():
     assert pruned["theme"] == "dark" and pruned["extra"] == existing["extra"]
 
 
+def test_devin_oauth_fields_are_origin_bound():
+    from brigade import mcp_native_auth
+
+    adapter = A.ADAPTERS["devin"]
+    old = {
+        "url": "https://mcp.example.com/v1",
+        "transport": "http",
+        "oauthClientId": "fake-client-id",
+        "oauthClientSecret": "${env:OAUTH_SECRET}",
+        "oauthResource": "https://mcp.example.com/resource",
+        "oauthScopes": ["read"],
+        "disabled": True,
+        "disabledTools": ["noisy-tool"],
+    }
+    projected = {
+        "docs": {
+            "url": "https://mcp.example.com/v2",
+            "transport": "sse",
+        }
+    }
+    doc = json.loads(adapter.write_file(json.dumps({"mcpServers": {"docs": old}}), projected, set()))
+    entry = doc["mcpServers"]["docs"]
+    assert entry["url"] == "https://mcp.example.com/v2"
+    assert entry["transport"] == "sse"
+    assert entry["oauthClientId"] == old["oauthClientId"]
+    assert entry["oauthClientSecret"] == old["oauthClientSecret"]
+    assert entry["oauthResource"] == old["oauthResource"]
+    assert entry["oauthScopes"] == old["oauthScopes"]
+    assert entry["disabled"] is True
+    assert entry["disabledTools"] == ["noisy-tool"]
+
+    moved = {"docs": {"url": "https://other.example.com/v2", "transport": "http"}}
+    with pytest.raises(mcp_native_auth.NativeAuthEndpointChanged) as info:
+        adapter.write_file(json.dumps({"mcpServers": {"docs": old}}), moved, set())
+    assert info.value.fields["reason"] == "native_auth_origin_changed"
+    assert "OAUTH_SECRET" not in str(info.value)
+
+    stdio = {"docs": adapter.to_provider(_stdio("docs"))}
+    with pytest.raises(mcp_native_auth.NativeAuthEndpointChanged) as info:
+        adapter.write_file(json.dumps({"mcpServers": {"docs": old}}), stdio, set())
+    assert info.value.fields["reason"] == "native_auth_transport_changed"
+
+    with_headers = {
+        "docs": {
+            "url": "https://mcp.example.com/v2",
+            "transport": "http",
+            "headers": {"Authorization": "${env:TOKEN}"},
+        }
+    }
+    with pytest.raises(mcp_native_auth.NativeAuthSourceCollision):
+        adapter.write_file(json.dumps({"mcpServers": {"docs": old}}), with_headers, set())
+
+
 @pytest.mark.parametrize(
     "text",
     [
+        "",
+        "   ",
         'not json {"token": "FAKE_SECRET"}',
         "[]",
         '{"mcpServers": []}',
@@ -343,6 +411,88 @@ def test_mcp_sync_devin_user_scope_uses_user_config(tmp_path, monkeypatch, capsy
     planned = json.loads(capsys.readouterr().out)
     assert planned["harnesses"] == ["devin-user"]
     assert planned["destination_files"] == [str(path)]
+
+
+def test_mcp_devin_prune_blocks_entry_with_preserved_fields(tmp_path, monkeypatch, capsys):
+    from brigade import mcp_native_auth
+
+    monkeypatch.setattr(mcp_cmd, "_configured_harnesses", lambda _target: {"devin"})
+    assert mcp_cmd.init(target=tmp_path, json_output=True) == 0
+    mcp_cmd._write_canonical(tmp_path, {"docs": _remote()})
+    capsys.readouterr()
+    assert mcp_cmd.sync(target=tmp_path, harness="devin", write=True, json_output=True) == 0
+    capsys.readouterr()
+
+    path = tmp_path / ".devin" / "mcp_config.json"
+    doc = json.loads(path.read_text())
+    doc["mcpServers"]["docs"]["oauthClientId"] = "fake-client-id"
+    doc["mcpServers"]["docs"]["disabledTools"] = ["noisy-tool"]
+    path.write_text(json.dumps(doc, indent=2) + "\n")
+
+    mcp_cmd._write_canonical(tmp_path, {})
+    capsys.readouterr()
+    assert mcp_cmd.sync(target=tmp_path, harness="devin", prune=True, write=True, json_output=True) == 1
+    payload = json.loads(capsys.readouterr().out)
+    row = next(item for item in payload["items"] if item["server"] == "docs")
+    assert (row["status"], row["action"], row["reason"]) == (
+        "conflicted",
+        "conflict",
+        mcp_native_auth.REMOVAL_BLOCKED,
+    )
+    live = json.loads(path.read_text())["mcpServers"]["docs"]
+    assert live["oauthClientId"] == "fake-client-id"
+    assert live["disabledTools"] == ["noisy-tool"]
+
+
+def test_harness_uninstall_blocks_devin_entry_with_preserved_fields(tmp_path, monkeypatch, capsys):
+    from brigade import harness_profile_cmd, mcp_native_auth
+
+    home = _use_home(monkeypatch, tmp_path)
+    workspace = _workspace(tmp_path)
+    assert mcp_cmd.init(target=workspace, json_output=True) == 0
+    assert (
+        mcp_cmd.add(
+            target=workspace,
+            name="brigade",
+            command="brigade",
+            args=["memory", "serve-mcp", "--stdio", "--target", "."],
+            timeout=60,
+            targets=["devin"],
+            json_output=True,
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        harness_profile_cmd.sync(
+            harness="devin",
+            workspace=workspace,
+            home=home,
+            write=True,
+            allow_global_stdio=True,
+            json_output=True,
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    config = home / ".config" / "devin" / "mcp_config.json"
+    doc = json.loads(config.read_text())
+    doc["mcpServers"]["brigade"]["disabledTools"] = ["noisy-tool"]
+    config.write_text(json.dumps(doc, indent=2) + "\n")
+
+    capsys.readouterr()
+    assert (
+        harness_profile_cmd.uninstall(harness="devin", workspace=workspace, home=home, write=True, json_output=True)
+        == 1
+    )
+    payload = json.loads(capsys.readouterr().out)
+    result = payload["results"][0]
+    assert result["status"] == "incomplete" and result["incomplete"] is True
+    rows = {item["name"]: item for item in result["items"] if item.get("surface") == "mcp" and item.get("name")}
+    assert (rows["brigade"]["status"], rows["brigade"]["reason"]) == ("blocked", mcp_native_auth.REMOVAL_BLOCKED)
+    live = json.loads(config.read_text())["mcpServers"]["brigade"]
+    assert live["disabledTools"] == ["noisy-tool"]
 
 
 def test_mcp_devin_malformed_native_refuses_without_secret_leak(tmp_path, monkeypatch, capsys):

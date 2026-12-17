@@ -50,14 +50,23 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from . import localio
-from .mcp_adapters import CanonicalServer
+from .mcp_adapters import DEVIN_ENDPOINT_BOUND_KEYS, DEVIN_PRESERVED_KEYS, CanonicalServer
 
 # Allowlist, not "every unknown key": only keys with a known auth meaning are kept, so a
 # rewrite still drops stale or unrelated native settings. Only Claude Code defines
-# ``headersHelper``; the other JSON adapters have no equivalent key.
+# ``headersHelper``; Devin defines OAuth client fields plus user-managed ``disabled`` /
+# ``disabledTools`` settings that Brigade preserves across rewrites.
 PRESERVED_NATIVE_KEYS: dict[str, tuple[str, ...]] = {
     "claude": ("headersHelper",),
     "claude-user": ("headersHelper",),
+    "devin": DEVIN_PRESERVED_KEYS,
+    "devin-user": DEVIN_PRESERVED_KEYS,
+}
+# Only auth-bearing keys bind to the endpoint; non-auth preserved settings (for example
+# ``disabledTools``) stay with the server across URL or transport changes.
+_ENDPOINT_BOUND_NATIVE_KEYS: dict[str, tuple[str, ...]] = {
+    "devin": DEVIN_ENDPOINT_BOUND_KEYS,
+    "devin-user": DEVIN_ENDPOINT_BOUND_KEYS,
 }
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -110,12 +119,21 @@ def preserved_keys(harness: str) -> tuple[str, ...]:
     return PRESERVED_NATIVE_KEYS.get(harness, ())
 
 
+def endpoint_bound_keys(harness: str) -> tuple[str, ...]:
+    return _ENDPOINT_BOUND_NATIVE_KEYS.get(harness, preserved_keys(harness))
+
+
 REMOVAL_BLOCKED = "native_auth_blocks_removal"
 
 
 def has_preserved_native_keys(harness: str, entry: object) -> bool:
     """True when a live entry carries a key Brigade keeps but does not own (see module docs)."""
     return isinstance(entry, dict) and any(entry.get(key) for key in preserved_keys(harness))
+
+
+def has_endpoint_bound_native_keys(harness: str, entry: object) -> bool:
+    """True when a live entry carries endpoint-bound preserved auth (not just user settings)."""
+    return isinstance(entry, dict) and any(entry.get(key) for key in endpoint_bound_keys(harness))
 
 
 def removal_blockers(harness: str, live: dict[str, Any], names: Iterable[str]) -> list[str]:
@@ -213,18 +231,20 @@ def carry_native_keys(harness: str, projected: dict[str, Any], live: dict[str, A
     kept = {key: live[key] for key in preserved_keys(harness) if live.get(key)}
     if not kept:
         return projected
-    if "url" not in projected:
-        raise NativeAuthEndpointChanged("native_auth_transport_changed")
-    if not same_origin(live.get("url"), projected["url"]):
-        raise NativeAuthEndpointChanged("native_auth_origin_changed")
-    if projected.get("headers"):
-        raise NativeAuthSourceCollision()
+    bound = {key: live[key] for key in endpoint_bound_keys(harness) if live.get(key)}
+    if bound:
+        if "url" not in projected:
+            raise NativeAuthEndpointChanged("native_auth_transport_changed")
+        if not same_origin(live.get("url"), projected["url"]):
+            raise NativeAuthEndpointChanged("native_auth_origin_changed")
+        if projected.get("headers"):
+            raise NativeAuthSourceCollision()
     return {**projected, **kept}
 
 
 def helper_precedence_fields(harness: str, server: CanonicalServer, live: object) -> tuple[str, ...]:
     """Codex-native carriers on ``server`` that a live helper outranks (names only, never values)."""
-    if not server.is_remote or not has_preserved_native_keys(harness, live):
+    if not server.is_remote or not has_endpoint_bound_native_keys(harness, live):
         return ()
     return tuple(key for key in _NATIVE_AUTH_FIELDS if getattr(server, key))
 

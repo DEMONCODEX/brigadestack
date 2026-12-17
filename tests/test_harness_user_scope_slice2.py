@@ -72,6 +72,9 @@ def _use_home(monkeypatch, tmp_path: Path) -> Path:
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     set_home(monkeypatch, str(home))
+    # Keep Devin's Windows %APPDATA%/devin surface under the temporary home and aligned
+    # with the .config-based fixture paths used across platforms.
+    monkeypatch.setenv("APPDATA", str(home / ".config"))
     # Harness CLI calls must not spawn the detached update-notify cache writer.
     monkeypatch.setenv("BRIGADE_NO_UPDATE_CHECK", "1")
     return home

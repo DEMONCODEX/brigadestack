@@ -1328,7 +1328,14 @@ def _hermes_write_file(text: str | None, owned: dict[str, dict[str, Any]], remov
     return result
 
 
-_DEVIN_MODELED_KEYS = frozenset({"command", "args", "env", "url", "transport", "headers", "type"})
+_DEVIN_MODELED_KEYS = frozenset({"command", "args", "env", "url", "transport", "headers"})
+DEVIN_ENDPOINT_BOUND_KEYS = (
+    "oauthClientId",
+    "oauthClientSecret",
+    "oauthResource",
+    "oauthScopes",
+)
+DEVIN_PRESERVED_KEYS = ("disabled", "disabledTools", *DEVIN_ENDPOINT_BOUND_KEYS)
 
 
 def _devin_to_provider(server: CanonicalServer) -> dict[str, Any]:
@@ -1373,10 +1380,14 @@ def _devin_from_provider(
 
 
 def _devin_read_file(text: str | None) -> dict[str, dict[str, Any]]:
-    """Return only modeled fields; unmodeled native keys stay in the file via write_file."""
+    """Return modeled and preserved native fields; ownership fingerprints ignore the latter."""
     servers = _json_read_file(text, "mcpServers")
     return {
-        name: {key: copy.deepcopy(value) for key, value in entry.items() if key in _DEVIN_MODELED_KEYS}
+        name: {
+            key: copy.deepcopy(value)
+            for key, value in entry.items()
+            if key in _DEVIN_MODELED_KEYS or key in DEVIN_PRESERVED_KEYS
+        }
         for name, entry in servers.items()
     }
 
@@ -1400,10 +1411,23 @@ def _devin_write_file(text: str | None, owned: dict[str, dict[str, Any]], remove
                 entries[str(name)] = entry
     merged: dict[str, dict[str, Any]] = {}
     for name, projected in owned.items():
+        old = entries.get(name, {})
         preserved = {
-            key: copy.deepcopy(value) for key, value in entries.get(name, {}).items() if key not in _DEVIN_MODELED_KEYS
+            key: copy.deepcopy(value)
+            for key, value in old.items()
+            if key not in _DEVIN_MODELED_KEYS and key not in DEVIN_ENDPOINT_BOUND_KEYS
         }
-        merged[name] = {**preserved, **projected}
+        endpoint_bound = {key: copy.deepcopy(old[key]) for key in DEVIN_ENDPOINT_BOUND_KEYS if old.get(key)}
+        if endpoint_bound:
+            from . import mcp_native_auth
+
+            if "url" not in projected:
+                raise mcp_native_auth.NativeAuthEndpointChanged("native_auth_transport_changed")
+            if not mcp_native_auth.same_origin(old.get("url"), projected.get("url")):
+                raise mcp_native_auth.NativeAuthEndpointChanged("native_auth_origin_changed")
+            if projected.get("headers"):
+                raise mcp_native_auth.NativeAuthSourceCollision()
+        merged[name] = {**projected, **preserved, **endpoint_bound}
     return _json_write_file(text, merged, remove, "mcpServers", reject_invalid_existing=True)
 
 

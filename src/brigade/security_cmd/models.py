@@ -527,6 +527,7 @@ HARNESS_ROOTS = {
     ".crush",
     ".openclaw",
     ".hermes",
+    ".devin",
 }
 
 

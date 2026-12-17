@@ -64,7 +64,7 @@ receipts.
 | Cursor user | `~/.cursor/mcp.json` | JSON `mcpServers`. **User-scoped** (`--harness cursor --user-scope`) |
 | Codex user | `~/.codex/config.toml` | TOML `[mcp_servers.<name>]`. **User-scoped** (`--harness codex-user --user-scope`) |
 | OpenCode user | `~/.config/opencode/opencode.json` | JSON `mcp`. **User-scoped** (`--harness opencode-user --user-scope`) |
-| Devin CLI | `.devin/mcp_config.json` | JSON `mcpServers`; stdio `{command,args,env}`, remote `{url,transport,headers}` with `transport` `http`/`sse`; `${env:VAR}` refs. Unmodeled per-server keys are preserved. Project-local `.devin/mcp_config.local.json` stays user-managed |
+| Devin CLI | `.devin/mcp_config.json` | JSON `mcpServers`; stdio `{command,args,env}`, remote `{url,transport,headers}` with `transport` `http`/`sse`; `${env:VAR}` refs. User-managed `disabled`, `disabledTools`, and OAuth client fields are preserved; OAuth fields are kept only on same-origin remote rewrites and block prune/uninstall removal. Project-local `.devin/mcp_config.local.json` stays user-managed |
 | Devin user | `~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on Windows) | JSON `mcpServers`, same shape as project. **User-scoped** (`--harness devin-user --user-scope`) |
 | Kimi user | `~/.kimi-code/mcp.json` (legacy root; `~/.kimi` when the capability probe selects it) | JSON `mcpServers`. **User-scoped** (`--harness kimi-user --user-scope`) |
 | Grok user | `~/.grok/config.toml` | TOML `[mcp_servers.<name>]`. **User-scoped** (`--harness grok-user --user-scope`) |
