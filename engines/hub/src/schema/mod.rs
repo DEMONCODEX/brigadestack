@@ -403,6 +403,22 @@ impl SchemaGate {
         self.0.store(true, Ordering::Release);
         Ok(())
     }
+    /// Revalidate a schema change the shared writer already validated. Keep
+    /// admitting concurrent requests while the check runs; only close the gate
+    /// if validation actually fails.
+    pub fn refresh(&self, c: &Connection) -> Result<(), String> {
+        match check(c) {
+            Ok(()) => {
+                c.flush_prepared_statement_cache();
+                self.0.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(error) => {
+                self.0.store(false, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
     pub fn on_error(&self, c: &Connection, error: &rusqlite::Error) -> Result<(), String> {
         if matches!(error, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::SchemaChanged)
         {

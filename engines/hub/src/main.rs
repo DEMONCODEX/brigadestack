@@ -455,10 +455,12 @@ impl SchemaFront {
     async fn ensure(
         &self,
         family: &'static str,
-        parts: &axum::http::request::Parts,
+        stage: Option<&brigade_hub::telemetry::StageSlot>,
     ) -> Result<(), brigade_hub::writer::Failure> {
         let writer = self.writer().await?;
-        brigade_hub::telemetry::mark(parts, brigade_hub::telemetry::Stage::Writer);
+        if let Some(slot) = stage {
+            slot.set(brigade_hub::telemetry::Stage::Writer);
+        }
         let budget = brigade_hub::writer::Budget {
             events: 0,
             bytes: 64 * 1024,
@@ -1113,6 +1115,10 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     };
     let headers_only = credential.lane != admission::Lane::Credential && length > 256 * 1024;
     let (parts, body) = req.into_parts();
+    let stage_slot = parts
+        .extensions
+        .get::<brigade_hub::telemetry::StageSlot>()
+        .cloned();
     // Each native route authenticates its own token again on the lookup pool.
     // A request that stalls in one of those reads stalled in the lookup, not in
     // the handler it was about to reach.
@@ -1303,30 +1309,8 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
             ));
         }
     }
-    let mut schema_ensured: Vec<&'static str> = Vec::new();
-    if let Some(schema) = app.schema_front.clone() {
-        // Only pre-ensure after the front's own lookup recognized a live bearer
-        // credential (admin, node, or message principal). Browser-cookie and
-        // anonymous requests stay behind Python's route authorization and
-        // existing DDL fallback rather than letting an unauthenticated caller
-        // create optional tables or emit writer audit records.
-        if credential.lane == admission::Lane::Credential
-            && !app.upstream.read().unwrap().is_empty()
-        {
-            let families = brigade_hub::schema::proxy::required_families(
-                parts.method.as_str(),
-                parts.uri.path(),
-                &body,
-            );
-            for family in families {
-                if let Err(error) = schema.ensure(family, &parts).await {
-                    return writer_failure(error);
-                }
-                schema_ensured.push(family);
-            }
-        }
-    }
     let bodyless = body.is_empty();
+    let request_body = body.clone();
     let outgoing = if headers_only {
         Body::from_stream(futures_util::stream::pending::<
             Result<axum::body::Bytes, std::io::Error>,
@@ -1355,12 +1339,6 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     req.headers_mut().remove("x-brigade-upstream-key");
     req.headers_mut()
         .remove(brigade_hub::schema::proxy::ENSURED_HEADER);
-    if !schema_ensured.is_empty() {
-        if let Ok(value) = axum::http::HeaderValue::from_str(&schema_ensured.join(",")) {
-            req.headers_mut()
-                .insert(brigade_hub::schema::proxy::ENSURED_HEADER, value);
-        }
-    }
     if !app.upstream_key.is_empty() {
         let peer = req
             .extensions()
@@ -1400,83 +1378,147 @@ async fn handle_inner(State(app): State<App>, req: Request<Body>) -> Response<Bo
     // processing fits this deadline. The body is already buffered, so the
     // deadline covers only Python's handling.
 
-    let retry = req.method() == "GET" && bodyless;
-    let retry_head = (
-        req.method().clone(),
-        req.uri().clone(),
-        req.headers().clone(),
-    );
+    let request_method = req.method().clone();
+    let request_uri = req.uri().clone();
+    let request_headers = req.headers().clone();
     let total_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     mark(Stage::Upstream);
-    let mut result = tokio::time::timeout(header_timeout, app.client.request(req)).await;
-    if retry && matches!(&result, Ok(Err(e)) if e.is_connect()) {
-        let mut request = Request::builder()
-            .method(retry_head.0)
-            .uri(retry_head.1)
-            .body(Body::empty())
-            .unwrap();
-        *request.headers_mut() = retry_head.2;
-        result = tokio::time::timeout(header_timeout, app.client.request(request)).await;
-    }
-    match result {
-        Ok(Ok(response)) => {
-            drop(budget);
-            let response = response::prepare(
-                response,
-                browser,
-                app.buffers.clone(),
-                app.buffer_fallbacks.clone(),
-                total_deadline,
-            )
-            .await;
-            let (mut parts, body) = response.into_parts();
-            if headers_only {
-                parts.headers.insert("connection", "close".parse().unwrap());
+    let mut request = req;
+    let mut retry_head = request_method == axum::http::Method::GET && bodyless;
+    let mut ensured: Vec<&'static str> = Vec::new();
+    let mut schema_retries = 0u8;
+    let response = loop {
+        let mut result = tokio::time::timeout(header_timeout, app.client.request(request)).await;
+        if retry_head && matches!(&result, Ok(Err(e)) if e.is_connect()) {
+            retry_head = false;
+            let mut head = Request::builder()
+                .method(request_method.clone())
+                .uri(request_uri.clone())
+                .body(Body::empty())
+                .unwrap();
+            *head.headers_mut() = request_headers.clone();
+            if !ensured.is_empty() {
+                if let Ok(value) = axum::http::HeaderValue::from_str(&ensured.join(",")) {
+                    head.headers_mut()
+                        .insert(brigade_hub::schema::proxy::ENSURED_HEADER, value);
+                }
             }
-            let body = body.into_data_stream();
-            // Once headers have been sent, a body failure terminates the stream.
-            // HTTP cannot replace an already sent status with a 504.
-            let stream = futures_util::stream::unfold(
-                (body, credential, inflight, false),
-                move |(mut stream, slot, inflight, done)| async move {
-                    if done {
-                        return None;
-                    }
-                    let deadline =
-                        total_deadline.min(tokio::time::Instant::now() + Duration::from_secs(30));
-                    match tokio::time::timeout_at(deadline, stream.next()).await {
-                        Ok(Some(item)) => Some((
-                            item.map_err(std::io::Error::other),
-                            (stream, slot, inflight, false),
-                        )),
-                        Ok(None) => None,
-                        Err(_) => Some((
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "upstream body timeout",
-                            )),
-                            (stream, slot, inflight, true),
-                        )),
-                    }
-                },
-            );
-            Response::from_parts(parts, Body::from_stream(stream))
+            result = tokio::time::timeout(header_timeout, app.client.request(head)).await;
         }
-        Err(_) => upstream_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "upstream-header-timeout",
-            browser,
-        ),
-        Ok(Err(e)) => upstream_error(
-            StatusCode::BAD_GATEWAY,
-            if e.is_connect() {
-                "upstream-down"
-            } else {
-                "upstream-outcome-unknown"
-            },
-            browser,
-        ),
+        match result {
+            Ok(Ok(mut response)) => {
+                let required = response
+                    .headers()
+                    .get(brigade_hub::schema::proxy::REQUIRED_HEADER)
+                    .cloned();
+                if let Some(value) = required {
+                    drop(response);
+                    let family = value
+                        .to_str()
+                        .ok()
+                        .and_then(brigade_hub::schema::proxy::parse_required_header);
+                    let Some(family) = family else {
+                        return upstream_error(StatusCode::BAD_GATEWAY, "schema-handoff", browser);
+                    };
+                    if headers_only
+                        || ensured.contains(&family)
+                        || schema_retries >= 4
+                        || app.schema_front.is_none()
+                    {
+                        return upstream_error(StatusCode::BAD_GATEWAY, "schema-handoff", browser);
+                    }
+                    let schema = app.schema_front.clone().unwrap();
+                    if let Err(error) = schema.ensure(family, stage_slot.as_ref()).await {
+                        return writer_failure(error);
+                    }
+                    ensured.push(family);
+                    schema_retries += 1;
+                    let body = if headers_only {
+                        Body::from_stream(futures_util::stream::pending::<
+                            Result<axum::body::Bytes, std::io::Error>,
+                        >())
+                    } else {
+                        Body::from(request_body.clone())
+                    };
+                    let mut next = Request::builder()
+                        .method(request_method.clone())
+                        .uri(request_uri.clone())
+                        .body(body)
+                        .unwrap();
+                    *next.headers_mut() = request_headers.clone();
+                    if let Ok(value) = axum::http::HeaderValue::from_str(&ensured.join(",")) {
+                        next.headers_mut()
+                            .insert(brigade_hub::schema::proxy::ENSURED_HEADER, value);
+                    }
+                    request = next;
+                    continue;
+                }
+                response
+                    .headers_mut()
+                    .remove(brigade_hub::schema::proxy::REQUIRED_HEADER);
+                break response;
+            }
+            Err(_) => {
+                return upstream_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream-header-timeout",
+                    browser,
+                );
+            }
+            Ok(Err(e)) => {
+                return upstream_error(
+                    StatusCode::BAD_GATEWAY,
+                    if e.is_connect() {
+                        "upstream-down"
+                    } else {
+                        "upstream-outcome-unknown"
+                    },
+                    browser,
+                );
+            }
+        }
+    };
+    drop(budget);
+    let response = response::prepare(
+        response,
+        browser,
+        app.buffers.clone(),
+        app.buffer_fallbacks.clone(),
+        total_deadline,
+    )
+    .await;
+    let (mut parts, body) = response.into_parts();
+    if headers_only {
+        parts.headers.insert("connection", "close".parse().unwrap());
     }
+    let body = body.into_data_stream();
+    // Once headers have been sent, a body failure terminates the stream.
+    // HTTP cannot replace an already sent status with a 504.
+    let stream = futures_util::stream::unfold(
+        (body, credential, inflight, false),
+        move |(mut stream, slot, inflight, done)| async move {
+            if done {
+                return None;
+            }
+            let deadline =
+                total_deadline.min(tokio::time::Instant::now() + Duration::from_secs(30));
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(item)) => Some((
+                    item.map_err(std::io::Error::other),
+                    (stream, slot, inflight, false),
+                )),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream body timeout",
+                    )),
+                    (stream, slot, inflight, true),
+                )),
+            }
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 fn upstream_error(status: StatusCode, reason: &str, browser: bool) -> Response<Body> {
     if browser {

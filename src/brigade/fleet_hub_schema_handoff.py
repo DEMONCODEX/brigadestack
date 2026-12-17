@@ -1,16 +1,17 @@
 """Managed Rust schema ownership handoff for lazy optional families.
 
 The Rust hub owns fresh/current-v51 schema readiness and the reviewed lazy
-catalogue. In managed mode it pre-ensures the lazy family for a matched
-proxied first-use request carrying a live bearer credential recognized by the
-front's lookup (admin, node, or message principal) in its audited writer
-transaction and marks that upstream request with `X-Brigade-Schema-Ensured`.
-Python trusts the mark only on the keyed managed loopback child, verifies the
-family objects are present read-only, and skips its local `ensure_schema` DDL
-for that request. Every other caller -- anonymous or browser-session-only
-requests, standalone `--engine python` rollback, direct library callers, tests,
-backup staging, non-managed upstreams, and unclassified paths without the mark
--- keeps Python's existing on-demand DDL.
+catalogue. Python keeps proxied route authorization and request validation.
+When an authorized managed Rust child reaches a lazy ``ensure_schema`` without
+an ensured mark, it raises :class:`RustSchemaRequired` instead of executing
+DDL; the HTTP layer returns the internal ``X-Brigade-Schema-Required`` signal
+and the keyed Rust front ensures the family in its audited writer transaction,
+refreshes the maintenance schema gate, and retries the buffered request with
+``X-Brigade-Schema-Ensured``. Python trusts that mark only on the keyed managed
+loopback child, verifies the family objects are present read-only, and skips
+its local ``ensure_schema`` DDL for that request. Standalone ``--engine python``
+rollback, direct library callers, tests, backup staging, and non-managed
+upstreams never trust a mark and keep Python's existing on-demand DDL.
 """
 
 from __future__ import annotations
@@ -34,6 +35,23 @@ KNOWN_FAMILIES = frozenset(
         "work_edges",
     }
 )
+
+
+class RustSchemaRequired(Exception):
+    """Internal signal for the managed front: ensure this family and retry.
+
+    Raised only after the Python handler's own route authorization and request
+    validation when a managed Rust child reaches a lazy ``ensure_schema`` call
+    without a prior ensured mark. The HTTP layer turns it into the internal
+    ``X-Brigade-Schema-Required`` response; the keyed Rust front then creates
+    the family through its audited writer and retries the buffered request.
+    """
+
+    def __init__(self, family: str) -> None:
+        super().__init__(family)
+        self.family = family
+
+
 _state = threading.local()
 
 
@@ -135,8 +153,10 @@ def rust_ensured(
     Python DDL fallback. Returns False when Rust did not claim the family, so
     the caller runs its existing local ``ensure_schema`` statements unchanged.
     """
-    if not rust_owns_schema() or family not in request_ensured():
+    if not rust_owns_schema():
         return False
+    if family not in request_ensured():
+        raise RustSchemaRequired(family)
     missing = _missing_objects(conn, tables=tables, indexes=indexes, triggers=triggers, columns=columns)
     if missing:
         raise sqlite3.OperationalError(

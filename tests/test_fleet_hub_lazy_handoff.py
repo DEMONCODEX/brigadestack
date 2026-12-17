@@ -255,26 +255,28 @@ def test_managed_front_mark_skips_python_ddl_for_every_lazy_family(
             assert expected <= _objects(standalone)
 
 
-def test_unclassified_request_keeps_python_ensure_ddl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_managed_request_without_mark_requests_rust_ensure_instead_of_python_ddl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "hub.db"
     _fresh(path)
     _managed(monkeypatch)
-    # The managed child received no ensured mark for this request (unknown path).
+    # The managed child received no ensured mark for this request.
     _authorize(monkeypatch, None)
     with closing(sqlite3.connect(path)) as conn:
         statements = _trace(conn)
-        fleet_mcp_inventory.ensure_schema(conn)
-        assert _ddl(statements), "unclassified request must keep Python's ensure_schema DDL"
-        assert ("table", "fleet_mcp_reports") in _objects(conn)
+        with pytest.raises(handoff.RustSchemaRequired, match="fleet_mcp_reports"):
+            fleet_mcp_inventory.ensure_schema(conn)
+        assert _ddl(statements) == [], "managed Python must leave lazy DDL to the Rust writer"
+        assert ("table", "fleet_mcp_reports") not in _objects(conn)
 
     # A mark for a different family does not authorize skipping this family.
     _authorize(monkeypatch, "work_edges")
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute("DROP TABLE fleet_mcp_reports")
-        conn.commit()
         statements = _trace(conn)
-        fleet_mcp_inventory.ensure_schema(conn)
-        assert _ddl(statements)
+        with pytest.raises(handoff.RustSchemaRequired, match="fleet_mcp_reports"):
+            fleet_mcp_inventory.ensure_schema(conn)
+        assert _ddl(statements) == []
 
 
 def test_t3_managed_handoff_requires_the_legacy_memory_column_upgrade(

@@ -194,6 +194,7 @@ fn refresh_schema(
     gate: &SchemaGate,
     schema_cookie: &mut Option<(i64, i64)>,
 ) -> Result<(), String> {
+    gate.refresh(connection)?;
     let cookie = (
         connection
             .pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
@@ -202,7 +203,6 @@ fn refresh_schema(
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .map_err(|e| e.to_string())?,
     );
-    gate.recheck(connection)?;
     *schema_cookie = Some(cookie);
     Ok(())
 }

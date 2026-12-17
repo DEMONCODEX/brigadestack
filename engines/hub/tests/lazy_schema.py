@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import runpy
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -364,6 +365,15 @@ class LazySchema(unittest.TestCase):
             )
             try:
                 db = work / "hub.db"
+                added = hc.request(
+                    hub.url,
+                    "POST",
+                    "/nodes",
+                    token=hub.admin_token,
+                    body={"action": "add", "node_id": "schema-probe"},
+                )
+                self.assertEqual(added.status, 200, added.body)
+                node_token = added.json["token"]
                 before_cookie = schema_cookie(db)
                 before_objects = schema_objects(db)
                 self.assertTrue(before_objects.isdisjoint(set().union(*FAMILY_OBJECTS.values())))
@@ -386,16 +396,97 @@ class LazySchema(unittest.TestCase):
                     for token in (None, "junk"):
                         response = hc.request(hub.url, method, path, token=token, body=body)
                         self.assertIn(response.status, (401, 403), (method, path, token, response.body))
-                malformed = hc.request(
-                    hub.url,
-                    "POST",
-                    "/policy",
-                    token=hub.admin_token,
-                    raw=b'{"action":"inventory-ingest"',
-                )
-                self.assertEqual(malformed.status, 400, malformed.body)
+                for token, method, path, raw in [
+                    (hub.admin_token, "POST", "/work//edges", b"{"),
+                    (hub.admin_token, "POST", "/policy", b'{"action":"inventory-ingest"'),
+                    (node_token, "POST", "/policy", b'{"action":"t3-observe"'),
+                    (node_token, "POST", "/mcp/report", b"{"),
+                    (node_token, "POST", "/skills/report", b"{"),
+                    (node_token, "POST", "/projects/board", b"{"),
+                ]:
+                    response = hc.request(hub.url, method, path, token=token, raw=raw)
+                    self.assertEqual(response.status, 400, (method, path, response.body))
+                report = {
+                    "schema_version": 1,
+                    "brigade_version": "0.0.0",
+                    "observed_at": "2026-01-01T00:00:00+00:00",
+                    "catalog_present": False,
+                    "servers": [],
+                    "harnesses": [],
+                }
+                for token, path, body in [
+                    (hub.admin_token, "/mcp/report", report),
+                    (hub.admin_token, "/skills/report", {}),
+                    (hub.admin_token, "/projects/board", {}),
+                    (node_token, "/work//edges", {"source": "work-a", "target": "work-b", "type": "blocks"}),
+                    (node_token, "/work/edges/", {"edges": []}),
+                ]:
+                    response = hc.request(hub.url, "POST", path, token=token, body=body)
+                    self.assertEqual(response.status, 403, (path, response.body))
                 self.assertEqual(schema_cookie(db), before_cookie)
                 self.assertEqual(schema_objects(db), before_objects)
+            finally:
+                hc.stop_hub(hub)
+
+    def test_concurrent_writes_do_not_see_schema_gate_503_during_first_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            hub = hc.launch_hub(
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}",
+                brigade=[sys.executable, "-m", "brigade"],
+                state_dir=work,
+                startup_timeout=30,
+            )
+            try:
+                added = hc.request(
+                    hub.url,
+                    "POST",
+                    "/nodes",
+                    token=hub.admin_token,
+                    body={"action": "add", "node_id": "schema-race"},
+                )
+                self.assertEqual(added.status, 200, added.body)
+                token = added.json["token"]
+                barrier = threading.Barrier(17)
+                failures = []
+                lock = threading.Lock()
+
+                def writer(index):
+                    barrier.wait()
+                    for sequence in range(1, 21):
+                        response = hc.request(
+                            hub.url,
+                            "POST",
+                            "/events",
+                            token=token,
+                            body=[
+                                {
+                                    "node_id": "schema-race",
+                                    "run_id": f"race-{index}",
+                                    "sequence": sequence,
+                                    "state": "run.started",
+                                    "ts": "2026-01-01T00:00:00+00:00",
+                                    "digest": f"race-{index}-{sequence}",
+                                    "repo": "example-repo",
+                                    "seat": "coder",
+                                    "harness": "codex",
+                                }
+                            ],
+                        )
+                        if response.status != 200:
+                            with lock:
+                                failures.append((response.status, response.body))
+
+                threads = [threading.Thread(target=writer, args=(index,)) for index in range(16)]
+                for thread in threads:
+                    thread.start()
+                barrier.wait()
+                page = hc.request(hub.url, "GET", "/deck/skills", token=hub.admin_token)
+                for thread in threads:
+                    thread.join()
+                self.assertEqual(page.status, 200, page.body)
+                self.assertEqual(failures, [])
+                self.assertLessEqual(FAMILY_OBJECTS["fleet_skills_review"], schema_objects(work / "hub.db"))
             finally:
                 hc.stop_hub(hub)
 
@@ -482,7 +573,7 @@ class LazySchema(unittest.TestCase):
                 before = schema_objects(db)
                 response = hc.request(hub.url, "GET", "/deck/mcp", token=hub.admin_token)
                 self.assertEqual(response.status, 503, response.body)
-                self.assertEqual(response.json, {"error": "hub busy", "reason": "schema-changed"})
+                self.assertNotIn(b"fleet_mcp_reports", response.body)
                 self.assertEqual(schema_objects(db), before)
             finally:
                 hc.stop_hub(hub)
