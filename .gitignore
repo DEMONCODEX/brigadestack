@@ -74,6 +74,8 @@ Thumbs.db
 !/scripts/measure_work_store.py
 !/scripts/measure_dispatch_exclusions.py
 !/scripts/ci_pytest_shard.py
+!/scripts/ci_shard_plan.py
+!/scripts/ci_shard_plan.json
 !/scripts/brigade_verify_plugin.py
 !/scripts/ci_verify_shadow_report.py
 !/scripts/ci_timing_report.py
@@ -95,6 +97,8 @@ Thumbs.db
 !/scripts/verify_lock.py
 !/scripts/verify_parallel.py
 !/scripts/verify_focused.py
+!/scripts/verify_dag.py
+!/scripts/verify_latency_bench.py
 !/scripts/verify_mutation_probe.py
 !/scripts/check_size_ratchet_baseline.py
 !/scripts/benchmark_issue266_work_status_memory.py

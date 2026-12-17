@@ -19,6 +19,7 @@ pub mod evaluate;
 pub mod hermetic;
 pub mod planner;
 pub mod protocol;
+pub mod quarantine;
 pub mod receipt_index;
 pub mod server;
 pub mod sha256;
@@ -56,6 +57,15 @@ pub use planner::{
 pub use protocol::{
     Batch, CoveredRange, EventKind, EventsSummary, Meta, NodeEvent, NodeOutcome, TerminalOutcome,
     parse_batch,
+};
+pub use quarantine::{
+    DEFAULT_CLEAN_STREAK_TO_RELEASE, DEFAULT_INTERMITTENT_THRESHOLD, DEFAULT_MAX_QUARANTINED_BPS,
+    DEFAULT_STALE_AFTER_DAYS, HistoryEntry, IngestRequest, NodeObservation, NodeRecord,
+    ObservationOutcome, QUARANTINE_LIST_SCHEMA, QUARANTINE_POLICY_SCHEMA,
+    QUARANTINE_SCHEMA_VERSION, QUARANTINE_STATUS_SCHEMA, QUARANTINE_UPDATE_SCHEMA,
+    QuarantineListReport, QuarantineNodeView, QuarantinePolicy, QuarantineSlo, QuarantineState,
+    QuarantineStatusReport, QuarantineStore, QuarantineTotals, StaleQuarantineEntry, UpdateReport,
+    classify_batch, content_digest_for_streams, empty_status_report, parse_policy_json,
 };
 pub use receipt_index::{
     ActivePrincipal, PrincipalRecord, PrincipalStatus, PublishedPolicy, Receipt, ReceiptIndex,

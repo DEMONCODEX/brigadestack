@@ -15,7 +15,8 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -26,10 +27,84 @@ PLUGIN_MODULE = Path(__file__).stem
 PLUGIN_NAME = "brigade-ci-shard"
 
 
+SHARD_PLAN_SCHEMA = "brigade.ci_shard_plan.v1"
+SHARD_PLAN_ENV = "BRIGADE_CI_SHARD_PLAN"
+
+
 def shard_for_nodeid(nodeid: str, count: int) -> int:
     if count <= 0:
         raise ValueError("shard index requires a positive shard count")
     return int(hashlib.sha256(nodeid.encode("utf-8")).hexdigest(), 16) % count
+
+
+def compute_plan_digest(*, schema: str, shard_count: int, assignments: Mapping[str, int]) -> str:
+    payload = {
+        "schema": schema,
+        "shard_count": shard_count,
+        "assignments": {nodeid: assignments[nodeid] for nodeid in sorted(assignments)},
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class ShardPlan:
+    schema: str
+    shard_count: int
+    digest: str
+    assignments: Mapping[str, int]
+    path: Path
+
+
+def load_shard_plan(path: Path | str, *, expected_shard_count: int) -> ShardPlan:
+    if type(expected_shard_count) is not int or expected_shard_count <= 0:
+        raise ValueError("expected shard count must be a positive integer")
+    plan_path = Path(path)
+    try:
+        raw_text = plan_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"cannot read shard plan {plan_path}: {exc}") from exc
+    try:
+        data = json.loads(raw_text)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON in shard plan {plan_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"shard plan {plan_path} must be a JSON object")
+    schema = data.get("schema")
+    if schema != SHARD_PLAN_SCHEMA:
+        raise ValueError(
+            f"unsupported shard plan schema in {plan_path}: expected {SHARD_PLAN_SCHEMA!r}, got {schema!r}"
+        )
+    shard_count = data.get("shard_count")
+    if type(shard_count) is not int or shard_count <= 0:
+        raise ValueError(f"invalid shard_count in shard plan {plan_path}: {shard_count!r}")
+    if shard_count != expected_shard_count:
+        raise ValueError(f"shard plan {plan_path} has shard_count={shard_count}, expected {expected_shard_count}")
+    raw_assignments = data.get("assignments")
+    if not isinstance(raw_assignments, dict):
+        raise ValueError(f"shard plan {plan_path} must contain an 'assignments' object")
+    assignments: dict[str, int] = {}
+    for nodeid, target in raw_assignments.items():
+        if not isinstance(nodeid, str) or not nodeid:
+            raise ValueError(f"shard plan {plan_path} contains an invalid nodeid key: {nodeid!r}")
+        if type(target) is not int or target < 0 or target >= shard_count:
+            raise ValueError(
+                f"shard plan {plan_path} assigns {nodeid!r} to out-of-range shard {target!r} (count={shard_count})"
+            )
+        assignments[nodeid] = target
+    digest = data.get("digest")
+    if not isinstance(digest, str) or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        raise ValueError(f"invalid digest in shard plan {plan_path}: {digest!r}")
+    expected_digest = compute_plan_digest(schema=schema, shard_count=shard_count, assignments=assignments)
+    if digest != expected_digest:
+        raise ValueError(f"shard plan {plan_path} digest mismatch: recorded {digest}, computed {expected_digest}")
+    return ShardPlan(
+        schema=schema,
+        shard_count=shard_count,
+        digest=digest,
+        assignments=assignments,
+        path=plan_path.resolve(),
+    )
 
 
 def _is_xdist_worker(config: pytest.Config) -> bool:
@@ -37,15 +112,32 @@ def _is_xdist_worker(config: pytest.Config) -> bool:
 
 
 class ShardPlugin:
-    def __init__(self, *, index: int, count: int, result_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        index: int,
+        count: int,
+        result_path: Path | None = None,
+        shard_plan: ShardPlan | None = None,
+    ) -> None:
         if count <= 0 or index < 0 or index >= count:
             raise ValueError(f"shard index must satisfy 0 <= index < count (got index={index}, count={count})")
+        if shard_plan is not None and shard_plan.shard_count != count:
+            raise ValueError(f"shard plan count {shard_plan.shard_count} does not match shard count {count}")
         self.index = index
         self.count = count
         self.collected = 0
         self.selected = 0
         self.result_path = result_path
+        self.shard_plan = shard_plan
         self.distributed = False
+
+    def shard_for(self, nodeid: str) -> int:
+        if self.shard_plan is not None:
+            assigned = self.shard_plan.assignments.get(nodeid)
+            if assigned is not None:
+                return assigned
+        return shard_for_nodeid(nodeid, self.count)
 
     def _write_marker(self, config: pytest.Config, *, newline: bool = False) -> None:
         reporter = config.pluginmanager.get_plugin("terminalreporter")
@@ -59,8 +151,8 @@ class ShardPlugin:
 
     def pytest_collection_modifyitems(self, config: pytest.Config, items: list[pytest.Item]) -> None:
         self.collected = len(items)
-        selected = [item for item in items if shard_for_nodeid(item.nodeid, self.count) == self.index]
-        deselected = [item for item in items if shard_for_nodeid(item.nodeid, self.count) != self.index]
+        selected = [item for item in items if self.shard_for(item.nodeid) == self.index]
+        deselected = [item for item in items if self.shard_for(item.nodeid) != self.index]
         self.selected = len(selected)
         if deselected:
             config.hook.pytest_deselected(items=deselected)
@@ -93,22 +185,21 @@ class ShardPlugin:
             reporter = session.config.pluginmanager.get_plugin("terminalreporter")
             if reporter is not None:
                 counts = {key: len(reports) for key, reports in reporter.stats.items()}
-                self.result_path.write_text(
-                    json.dumps(
-                        {
-                            "collected": self.collected,
-                            "selected": self.selected,
-                            "counts": counts,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+                payload: dict[str, Any] = {
+                    "collected": self.collected,
+                    "selected": self.selected,
+                    "counts": counts,
+                }
+                if self.shard_plan is not None:
+                    payload["plan_digest"] = self.shard_plan.digest
+                self.result_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup(PLUGIN_NAME)
     group.addoption("--ci-shard-index", type=int, default=None)
     group.addoption("--ci-shard-count", type=int, default=None)
+    group.addoption("--ci-shard-plan", default=None)
     group.addoption("--ci-shard-result-json", default=None)
     group.addoption("--ci-nodeid-events-out", default=None)
     group.addoption("--ci-verify-events-out", default=None)
@@ -122,7 +213,19 @@ def pytest_configure(config: pytest.Config) -> None:
     events_out = config.getoption("ci_nodeid_events_out")
     if index is not None and count is not None:
         result_json = config.getoption("ci_shard_result_json")
-        plugin = ShardPlugin(index=index, count=count, result_path=Path(result_json) if result_json else None)
+        plan_opt = config.getoption("ci_shard_plan") or os.environ.get(SHARD_PLAN_ENV, "").strip() or None
+        shard_plan: ShardPlan | None = None
+        if plan_opt:
+            try:
+                shard_plan = load_shard_plan(plan_opt, expected_shard_count=count)
+            except ValueError as exc:
+                raise pytest.UsageError(str(exc)) from exc
+        plugin = ShardPlugin(
+            index=index,
+            count=count,
+            result_path=Path(result_json) if result_json else None,
+            shard_plan=shard_plan,
+        )
         config.pluginmanager.register(plugin, PLUGIN_NAME)
     if events_out:
         recorder = NodeidEventRecorder(
@@ -483,6 +586,7 @@ def _retry_env(
     nodeid_events_out: Path | None = None,
     shard_index: int = 0,
     shard_count: int = 1,
+    shard_plan: Path | None = None,
     verify_events_out: Path | None = None,
     verify_root: Path | None = None,
     verify_no_trace: bool = False,
@@ -492,6 +596,7 @@ def _retry_env(
     env.pop("COVERAGE_PROCESS_START", None)
     env.pop("COVERAGE_PROCESS_CONFIG", None)
     for key in (
+        SHARD_PLAN_ENV,
         NODEID_EVENTS_ENV,
         NODEID_SHARD_INDEX_ENV,
         NODEID_SHARD_COUNT_ENV,
@@ -503,6 +608,8 @@ def _retry_env(
         VERIFY_OUTCOMES_ONLY_ENV,
     ):
         env.pop(key, None)
+    if shard_plan is not None:
+        env[SHARD_PLAN_ENV] = str(shard_plan)
     if nodeid_events_out is not None:
         env[NODEID_EVENTS_ENV] = str(nodeid_events_out)
         env[NODEID_SHARD_INDEX_ENV] = str(shard_index)
@@ -818,6 +925,7 @@ def _run_retry(
     nodeid_events_out: Path | None = None,
     shard_index: int = 0,
     shard_count: int = 1,
+    shard_plan: Path | None = None,
     verify_events_out: Path | None = None,
     verify_root: Path | None = None,
     verify_no_trace: bool = False,
@@ -853,6 +961,7 @@ def _run_retry(
         nodeid_events_out=nodeid_events_out,
         shard_index=shard_index,
         shard_count=shard_count,
+        shard_plan=shard_plan,
         verify_events_out=verify_events_out,
         verify_root=verify_root,
         verify_no_trace=verify_no_trace,
@@ -953,6 +1062,7 @@ def run_with_retry(
     nodeid_events_out: Path | None = None,
     shard_index: int = 0,
     shard_count: int = 1,
+    shard_plan: Path | None = None,
     verify_events_out: Path | None = None,
     verify_no_trace: bool = False,
     verify_outcomes_only: bool = False,
@@ -985,6 +1095,7 @@ def run_with_retry(
                 nodeid_events_out=nodeid_events_out,
                 shard_index=shard_index,
                 shard_count=shard_count,
+                shard_plan=shard_plan,
                 verify_events_out=verify_events_out,
                 verify_root=_VERIFY_PLUGIN_ROOT,
                 verify_no_trace=verify_no_trace,
@@ -1069,6 +1180,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one deterministic pytest shard")
     parser.add_argument("--shard-index", type=int, required=True)
     parser.add_argument("--shard-count", type=int, required=True)
+    parser.add_argument(
+        "--shard-plan",
+        type=Path,
+        default=None,
+        help=f"Optional duration-weighted shard plan JSON (overrides {SHARD_PLAN_ENV})",
+    )
     parser.add_argument("--result-json", type=Path, help="Write shard selection and pytest outcome counts")
     parser.add_argument(
         "--nodeid-events-out",
@@ -1099,10 +1216,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         " only when a test was retried",
     )
     parsed = parser.parse_args(launcher_args)
+    resolved_plan_path: Path | None = None
+    raw_plan = (
+        parsed.shard_plan if parsed.shard_plan is not None else (os.environ.get(SHARD_PLAN_ENV, "").strip() or None)
+    )
     try:
-        ShardPlugin(index=parsed.shard_index, count=parsed.shard_count)
+        loaded_plan = (
+            load_shard_plan(raw_plan, expected_shard_count=parsed.shard_count) if raw_plan is not None else None
+        )
+        ShardPlugin(index=parsed.shard_index, count=parsed.shard_count, shard_plan=loaded_plan)
     except ValueError as exc:
         parser.error(str(exc))
+    if loaded_plan is not None:
+        resolved_plan_path = loaded_plan.path
     # Popen xdist workers inherit this sys.path, so they can import the plugin too.
     plugin_dir = str(Path(__file__).resolve().parent)
     if plugin_dir not in sys.path:
@@ -1113,6 +1239,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"--ci-shard-index={parsed.shard_index}",
         f"--ci-shard-count={parsed.shard_count}",
     ]
+    if resolved_plan_path is not None:
+        shard_args.append(f"--ci-shard-plan={resolved_plan_path}")
     if parsed.result_json is not None:
         shard_args.append(f"--ci-shard-result-json={parsed.result_json.resolve()}")
     nodeid_events_out = parsed.nodeid_events_out.resolve() if parsed.nodeid_events_out is not None else None
@@ -1126,20 +1254,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         if parsed.verify_outcomes_only:
             shard_args.append("--ci-verify-outcomes-only")
     # The flag alone is not enough: only pull requests and the merge queue retry.
-    if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
-        return run_with_retry(
-            pytest_args,
-            shard_args,
-            parsed.retry_report.resolve(),
-            f"{parsed.shard_index + 1}/{parsed.shard_count}",
-            nodeid_events_out=nodeid_events_out,
-            shard_index=parsed.shard_index,
-            shard_count=parsed.shard_count,
-            verify_events_out=verify_events_out,
-            verify_no_trace=parsed.verify_no_trace,
-            verify_outcomes_only=parsed.verify_outcomes_only,
-        )
-    return int(pytest.main([*shard_args, *pytest_args]))
+    # Strip SHARD_PLAN_ENV while pytest runs so nested test subprocesses that
+    # invoke this launcher (e.g. single-shard probes in a tmp_path) do not
+    # inherit the outer runner's plan; pytest/xdist workers receive the
+    # resolved path via --ci-shard-plan and retry children via _retry_env.
+    had_plan_env = SHARD_PLAN_ENV in os.environ
+    saved_plan_env = os.environ.pop(SHARD_PLAN_ENV, None)
+    try:
+        if parsed.retry_report is not None and os.environ.get("GITHUB_EVENT_NAME") in RETRY_EVENTS:
+            return run_with_retry(
+                pytest_args,
+                shard_args,
+                parsed.retry_report.resolve(),
+                f"{parsed.shard_index + 1}/{parsed.shard_count}",
+                nodeid_events_out=nodeid_events_out,
+                shard_index=parsed.shard_index,
+                shard_count=parsed.shard_count,
+                shard_plan=resolved_plan_path,
+                verify_events_out=verify_events_out,
+                verify_no_trace=parsed.verify_no_trace,
+                verify_outcomes_only=parsed.verify_outcomes_only,
+            )
+        return int(pytest.main([*shard_args, *pytest_args]))
+    finally:
+        if had_plan_env and saved_plan_env is not None:
+            os.environ[SHARD_PLAN_ENV] = saved_plan_env
 
 
 if __name__ == "__main__":
