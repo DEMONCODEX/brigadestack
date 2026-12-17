@@ -121,6 +121,100 @@ enum Command {
     /// 7 no gated changed lines (no_changed_lines or all_waived), 1 on
     /// invalid input.
     ChangedLines(ChangedLinesArgs),
+    /// Manage structural held-out check injection (Phase 3, RFC 3.6 item 4;
+    /// opt-in, shadow only, never a gate): seal held-out sets under Verifier
+    /// Principal custody, inject them into review-only snapshots, and record
+    /// or verify signed closeout facts with withheld per-case details.
+    HeldOut(HeldOutArgs),
+}
+
+#[derive(Debug, Args)]
+struct HeldOutArgs {
+    /// Principal-owned held-out store directory (must be absolute, outside
+    /// the worktree, and never under `.brigade/`). Default:
+    /// `<home>/.brigade-verifier/held-out`.
+    #[arg(long)]
+    store_dir: Option<PathBuf>,
+    #[arg(long, default_value = ".")]
+    worktree: PathBuf,
+    #[command(subcommand)]
+    action: HeldOutAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum HeldOutAction {
+    /// Seal/import a held-out check directory into the principal store.
+    Seal {
+        #[arg(long)]
+        source_dir: PathBuf,
+        #[arg(long)]
+        set_id: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        created_at_unix: Option<i64>,
+    },
+    /// Inject a sealed held-out set into an existing Phase 2A hermetic
+    /// snapshot, producing a separate read-only review snapshot.
+    Inject {
+        #[arg(long)]
+        snapshot_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        set_id: String,
+        #[arg(long)]
+        version: String,
+        /// Print the full principal-side review manifest (including injected
+        /// file paths) instead of the redacted summary.
+        #[arg(long)]
+        principal_view: bool,
+    },
+    /// Record and sign a held-out run result as a third closeout fact using
+    /// Phase 2B Verifier Principal custody; per-case details are withheld
+    /// in the principal store only.
+    Record {
+        #[arg(long, default_value = ".brigade/verify/receipts.db")]
+        db: PathBuf,
+        #[arg(long)]
+        custody_dir: Option<PathBuf>,
+        #[arg(long)]
+        principal_id: String,
+        #[arg(long)]
+        input_file: PathBuf,
+        /// Store the signed closeout envelope in the receipt index.
+        #[arg(long)]
+        store: bool,
+        /// Also write the signed closeout envelope JSON to a file.
+        #[arg(long)]
+        out_file: Option<PathBuf>,
+    },
+    /// Verify a signed held-out closeout fact from the receipt index or a
+    /// signed envelope file; prints the redacted author view by default.
+    Verify {
+        #[arg(long, default_value = ".brigade/verify/receipts.db")]
+        db: PathBuf,
+        #[arg(long)]
+        custody_dir: Option<PathBuf>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        signed_file: Option<PathBuf>,
+        /// Principal-side audit: also load and verify withheld per-case
+        /// details from `--store-dir`.
+        #[arg(long)]
+        with_principal_detail: bool,
+    },
+    /// Inspect the held-out store and verify sealed set integrity without
+    /// exposing file contents or paths.
+    Status {
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        verify_sets: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1190,6 +1284,7 @@ fn main() -> Result<()> {
             }
         },
         Command::ChangedLines(args) => changed_lines(args)?,
+        Command::HeldOut(args) => run_held_out(args)?,
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {
                 (Some(json), None) => json.clone(),
@@ -1202,6 +1297,161 @@ fn main() -> Result<()> {
             };
             let response = brigade_verify_engine::call(&args.addr, &request)?;
             println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+    }
+    Ok(())
+}
+
+fn run_held_out(args: &HeldOutArgs) -> Result<()> {
+    let resolve_store_dir = || -> Result<PathBuf> {
+        match &args.store_dir {
+            Some(d) => Ok(d.clone()),
+            None => brigade_verify_engine::default_held_out_store_dir(),
+        }
+    };
+    match &args.action {
+        HeldOutAction::Seal {
+            source_dir,
+            set_id,
+            version,
+            owner,
+            description,
+            created_at_unix,
+        } => {
+            let store_dir = resolve_store_dir()?;
+            let manifest =
+                brigade_verify_engine::seal_held_out_set(&brigade_verify_engine::SealOptions {
+                    store_dir,
+                    worktree_root: Some(args.worktree.clone()),
+                    source_dir: source_dir.clone(),
+                    set_id: set_id.clone(),
+                    version: version.clone(),
+                    owner: owner.clone(),
+                    description: description.clone(),
+                    created_at_unix: created_at_unix.unwrap_or_else(now_unix),
+                })?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        }
+        HeldOutAction::Inject {
+            snapshot_dir,
+            out,
+            set_id,
+            version,
+            principal_view,
+        } => {
+            let store_dir = resolve_store_dir()?;
+            let review = brigade_verify_engine::inject_into_snapshot(
+                &brigade_verify_engine::InjectOptions {
+                    store_dir,
+                    worktree_root: Some(args.worktree.clone()),
+                    source_snapshot_dir: snapshot_dir.clone(),
+                    review_out: out.clone(),
+                    set_id: set_id.clone(),
+                    version: version.clone(),
+                },
+            )?;
+            if *principal_view {
+                println!("{}", serde_json::to_string_pretty(&review)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&review.summary())?);
+            }
+        }
+        HeldOutAction::Record {
+            db,
+            custody_dir,
+            principal_id,
+            input_file,
+            store,
+            out_file,
+        } => {
+            let store_dir = resolve_store_dir()?;
+            let custody_dir = match custody_dir {
+                Some(d) => d.clone(),
+                None => brigade_verify_engine::default_custody_dir()?,
+            };
+            let text = std::fs::read_to_string(input_file)
+                .with_context(|| format!("reading {}", input_file.display()))?;
+            let input: brigade_verify_engine::HeldOutRunInput = serde_json::from_str(&text)
+                .with_context(|| format!("parsing held-out input {}", input_file.display()))?;
+            let index = ReceiptIndex::open(db)?;
+            let recorded = brigade_verify_engine::record_held_out_result(
+                &brigade_verify_engine::RecordOptions {
+                    index: &index,
+                    custody_dir: &custody_dir,
+                    store_dir: &store_dir,
+                    worktree_root: Some(&args.worktree),
+                    principal_id,
+                    store_in_index: *store,
+                },
+                &input,
+            )?;
+            if let Some(path) = out_file {
+                std::fs::write(
+                    path,
+                    serde_json::to_string_pretty(&recorded.signed_receipt)?,
+                )
+                .with_context(|| format!("writing {}", path.display()))?;
+            }
+            println!("{}", serde_json::to_string_pretty(&recorded)?);
+        }
+        HeldOutAction::Verify {
+            db,
+            custody_dir,
+            id,
+            signed_file,
+            with_principal_detail,
+        } => {
+            let resolved_custody = match custody_dir {
+                Some(d) => Some(d.clone()),
+                None => match brigade_verify_engine::default_custody_dir() {
+                    Ok(default_dir) if default_dir.exists() => Some(default_dir),
+                    _ => None,
+                },
+            };
+            let index = ReceiptIndex::open_read_only(db)?;
+            let signed: brigade_verify_engine::SignedReceipt = match (id, signed_file) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("pass only one of --id and --signed-file")
+                }
+                (None, Some(f)) => {
+                    let text = std::fs::read_to_string(f)
+                        .with_context(|| format!("reading {}", f.display()))?;
+                    serde_json::from_str(&text)
+                        .with_context(|| format!("parsing signed envelope {}", f.display()))?
+                }
+                (Some(id), None) => {
+                    brigade_verify_engine::load_signed_held_out_from_index(&index, id)?
+                }
+                (None, None) => anyhow::bail!("pass --id or --signed-file"),
+            };
+            if *with_principal_detail {
+                let store_dir = resolve_store_dir()?;
+                let audit = brigade_verify_engine::audit_held_out_detail(
+                    &index,
+                    resolved_custody.as_deref(),
+                    &store_dir,
+                    Some(&args.worktree),
+                    &signed,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&audit)?);
+            } else {
+                let view = brigade_verify_engine::verify_held_out_record(
+                    &index,
+                    resolved_custody.as_deref(),
+                    Some(&args.worktree),
+                    &signed,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
+        }
+        HeldOutAction::Status { verify_sets } => {
+            let store_dir = resolve_store_dir()?;
+            let status = brigade_verify_engine::store_status(
+                &store_dir,
+                Some(&args.worktree),
+                *verify_sets,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
         }
     }
     Ok(())

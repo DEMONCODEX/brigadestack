@@ -16,6 +16,7 @@ pub mod cas;
 pub mod changed_lines;
 pub mod custody;
 pub mod evaluate;
+pub mod held_out;
 pub mod hermetic;
 pub mod planner;
 pub mod protocol;
@@ -43,6 +44,19 @@ pub use custody::{
     validate_custody_dir, verify_signed_receipt, verify_with_public_key,
 };
 pub use evaluate::{Verdict, VerdictKind, evaluate};
+pub use held_out::{
+    AuthorHeldOutView, ExecutionContext, HELD_OUT_DETAIL_SCHEMA, HELD_OUT_FACT_KIND,
+    HELD_OUT_FACT_SCHEMA, HELD_OUT_INJECTED_ROOT, HELD_OUT_REVIEW_SCHEMA, HELD_OUT_SET_SCHEMA,
+    HeldOutCaseDetail, HeldOutCaseOutcome, HeldOutCloseoutFact, HeldOutCounts, HeldOutFileRecord,
+    HeldOutOutcome, HeldOutPrincipalDetail, HeldOutReviewManifest, HeldOutReviewSummary,
+    HeldOutRunInput, HeldOutSetManifest, HeldOutSetProvenance, HeldOutSetSummary,
+    HeldOutStoreStatus, InjectOptions, InjectedFileRecord, PrincipalHeldOutAuditView,
+    RecordOptions, SealOptions, SignedHeldOutRecord, audit_held_out_detail, compute_detail_digest,
+    compute_review_snapshot_digest, compute_set_digest, default_held_out_store_dir,
+    inject_into_snapshot, load_held_out_set, load_signed_held_out_from_index,
+    record_held_out_result, seal_held_out_set, store_status, validate_held_out_store_dir,
+    verify_held_out_record, verify_review_snapshot,
+};
 pub use hermetic::{
     BaseResolution, BaseSourceKind, ControlFileRecord, ControlSource, CustodyClass, EnvSpec,
     HermeticManifest, ManifestFile, ManifestLink, MaterializeOptions, PathPin, ScrubbedEnv,
