@@ -2063,29 +2063,61 @@ class TestClaimLossAborts:
         assert interrupts, "a SystemExit-raising claim-lost callback suppressed the abort"
         assert any("interrupting anyway" in r.message for r in caplog.records)
 
-    def test_blocking_claim_lost_callback_does_not_delay_the_abort(self, tmp_path, monkeypatch):
+    def test_blocking_claim_lost_callback_does_not_delay_the_abort(self, tmp_path, monkeypatch, caplog):
         """A callback that blocks forever must not prevent the abort (#1157
         round 2): the interrupt fires after a bounded grace period without
         waiting for the callback to return."""
         self._superseding_hub(monkeypatch)
         monkeypatch.setattr(fleet_client, "CLAIM_LOST_CALLBACK_GRACE_SECONDS", 0.2)
-        monkeypatch.setattr(fleet_client, "CLAIM_TIMEOUT_SECONDS", 0.05)
+        callback_entered = threading.Event()
+        callback_exited = threading.Event()
         release = threading.Event()
+        interrupt_fired = threading.Event()
+        seen: list[str | None] = []
+        interrupts: list[int] = []
 
         def blocking_callback(reason: str | None) -> None:
-            release.wait(30)  # blocks far beyond the grace window
+            seen.append(reason)
+            callback_entered.set()
+            try:
+                release.wait(30)  # blocks far beyond the grace window
+            finally:
+                callback_exited.set()
 
-        started = time.monotonic()
-        with pytest.raises(KeyboardInterrupt):
-            with fleet_client.repo_claim("repo-a", ttl_seconds=60, on_claim_lost=blocking_callback):
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline:
-                    time.sleep(0.02)
-                pytest.fail("run kept going while the claim-lost callback was stuck")
-        # The abort landed near the grace window, not after the callback's
-        # (simulated endless) wait.
-        assert time.monotonic() - started < 10
-        release.set()
+        def record_interrupt() -> None:
+            interrupts.append(1)
+            interrupt_fired.set()
+
+        monkeypatch.setattr(fleet_client._thread, "interrupt_main", record_interrupt)
+        try:
+            with caplog.at_level("WARNING", logger="brigade.fleet"):
+                with fleet_client.repo_claim("repo-a", ttl_seconds=60, on_claim_lost=blocking_callback) as decision:
+                    assert decision.granted is True
+                    thread_sync.wait_for_event(
+                        callback_entered,
+                        description="blocking claim-lost callback entered",
+                        hard_timeout=15.0,
+                    )
+                    # Wait for the watchdog to force the interrupt while the
+                    # callback is still blocked, well before its 30s wait.
+                    thread_sync.wait_for_event(
+                        interrupt_fired,
+                        description="watchdog forced interrupt while claim-lost callback blocked",
+                        hard_timeout=15.0,
+                    )
+                    assert not callback_exited.is_set(), "abort waited for the blocking claim-lost callback to return"
+                    assert decision.cancel_event is not None and decision.cancel_event.is_set()
+                    release.set()
+                    thread_sync.wait_for_event(
+                        callback_exited,
+                        description="blocking claim-lost callback exited after release",
+                        hard_timeout=15.0,
+                    )
+        finally:
+            release.set()
+        assert seen == ["held"]
+        assert len(interrupts) == 1
+        assert any("exceeded 0.2s; forcing the abort" in r.message for r in caplog.records)
 
     def test_grace_boundary_race_fires_the_interrupt_exactly_once(self, monkeypatch):
         """#1157 round 3: the watchdog and the callback's ``finally`` share
