@@ -831,6 +831,40 @@ class TestCliEndToEnd:
         assert report["counts"]["error"] == report["counts"]["total"]
         assert all(r["reason"].startswith("pytest_runner_error_exit_") for r in report["results"])
 
+    def test_pytest_collection_error_after_passing_baseline_counts_as_killed(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "mod.py").write_text("VALUE = 10 / 1\n", encoding="utf-8")
+        (repo / "test_mod.py").write_text(
+            "import mod\n\ndef test_val():\n    assert mod.VALUE == 10\n", encoding="utf-8"
+        )
+        diff = (
+            "diff --git a/mod.py b/mod.py\n"
+            "--- a/mod.py\n"
+            "+++ b/mod.py\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-VALUE = 10 / 2\n"
+            "+VALUE = 10 / 1\n"
+        )
+        plan = probe.build_mutation_plan(repo, diff)
+        # Keep the `1 -> 0` numeric_boundary_shift mutant, which triggers ZeroDivisionError on import (pytest exit 2).
+        zero_div = [c for c in plan["candidates"] if c["original"] == "1" and c["replacement"] == "0"]
+        assert len(zero_div) == 1
+        plan["candidates"] = zero_div
+        plan["candidate_count"] = 1
+
+        report = probe.run_mutation_probe(
+            repo,
+            plan,
+            [sys.executable, "-m", "pytest", "-q", "test_mod.py::test_val"],
+            budget=probe.BudgetConfig(max_candidates=2, max_wall_seconds=30.0),
+            pytest_mode=True,
+        )
+        assert report["baseline"]["passed"] is True
+        assert report["counts"]["killed"] == 1
+        assert report["counts"]["error"] == 0
+        assert report["results"][0]["exit_code"] in (2, 4)
+
     def test_cli_returns_exit_2_on_path_escape(self, tmp_path: Path) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()

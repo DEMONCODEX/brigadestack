@@ -1057,11 +1057,18 @@ def _run_test_subprocess(
         return (None, elapsed, True, None)
 
 
-def _classify_exit_code(exit_code: int, pytest_mode: bool) -> tuple[str, str]:
+def _classify_exit_code(exit_code: int, pytest_mode: bool, *, baseline_passed: bool = False) -> tuple[str, str]:
     if exit_code == 0:
         return ("survived", "tests_passed_under_mutation")
-    if pytest_mode and exit_code in (2, 3, 4, 5):
-        return ("error", f"pytest_runner_error_exit_{exit_code}")
+    if pytest_mode:
+        # Before a passing baseline, exit codes 2-5 indicate collection, internal, usage,
+        # or empty-selection runner errors. Once the unmutated baseline has already passed,
+        # only exit 3 (pytest internal error) is a runner error; import/collection failures
+        # (exit 2 on file selectors or exit 4 when a nodeid fails to collect) mean the mutant
+        # broke the test suite (killed).
+        error_codes = (3,) if baseline_passed else (2, 3, 4, 5)
+        if exit_code in error_codes:
+            return ("error", f"pytest_runner_error_exit_{exit_code}")
     return ("killed", f"tests_failed_exit_{exit_code}")
 
 
@@ -1385,7 +1392,11 @@ def run_mutation_probe(
                 elif exit_code is None:
                     results.append(make_result(cand, "error", "missing_exit_code", None, duration_s))
                 else:
-                    outcome, reason = _classify_exit_code(exit_code, pytest_mode)
+                    outcome, reason = _classify_exit_code(
+                        exit_code,
+                        pytest_mode,
+                        baseline_passed=bool(baseline_info["passed"]),
+                    )
                     results.append(make_result(cand, outcome, reason, exit_code, duration_s))
 
     wall_seconds_used = max(0.0, clock() - run_started)
