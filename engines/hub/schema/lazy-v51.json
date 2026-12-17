@@ -1,0 +1,207 @@
+{
+  "families": {
+    "fleet_mcp_reports": {
+      "column_upgrades": [],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "fleet_mcp_reports"
+        }
+      ],
+      "statements": [
+        "CREATE TABLE IF NOT EXISTS fleet_mcp_reports (node_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL, report TEXT NOT NULL, updated_at TEXT NOT NULL)"
+      ]
+    },
+    "fleet_model_inventory": {
+      "column_upgrades": [],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "fleet_model_inventory_aliases"
+        },
+        {
+          "kind": "table",
+          "name": "fleet_model_inventory_observations"
+        },
+        {
+          "kind": "table",
+          "name": "fleet_model_inventory_projections"
+        },
+        {
+          "kind": "index",
+          "name": "idx_fmi_obs_coverage"
+        }
+      ],
+      "statements": [
+        "\n    CREATE TABLE IF NOT EXISTS fleet_model_inventory_observations (\n        observation_id TEXT PRIMARY KEY,\n        source TEXT NOT NULL,\n        provider TEXT NOT NULL,\n        harness TEXT NOT NULL DEFAULT '',\n        account_id TEXT NOT NULL DEFAULT '',\n        scope TEXT NOT NULL,\n        status TEXT NOT NULL,\n        captured_at TEXT NOT NULL,\n        expires_at TEXT NOT NULL,\n        models_json TEXT NOT NULL,\n        error_reason TEXT,\n        evidence_type TEXT NOT NULL DEFAULT 'cli_probe',\n        created_at TEXT NOT NULL\n    )\n    ",
+        "\n    CREATE INDEX IF NOT EXISTS idx_fmi_obs_coverage ON fleet_model_inventory_observations (\n        provider, harness, account_id, captured_at\n    )\n    ",
+        "\n    CREATE TABLE IF NOT EXISTS fleet_model_inventory_projections (\n        provider TEXT NOT NULL,\n        harness TEXT NOT NULL DEFAULT '',\n        account_id TEXT NOT NULL DEFAULT '',\n        observation_id TEXT NOT NULL,\n        source TEXT NOT NULL,\n        scope TEXT NOT NULL,\n        status TEXT NOT NULL,\n        captured_at TEXT NOT NULL,\n        expires_at TEXT NOT NULL,\n        models_json TEXT NOT NULL,\n        error_reason TEXT,\n        evidence_type TEXT NOT NULL,\n        updated_at TEXT NOT NULL,\n        PRIMARY KEY (provider, harness, account_id)\n    )\n    ",
+        "\n    CREATE TABLE IF NOT EXISTS fleet_model_inventory_aliases (\n        provider TEXT NOT NULL,\n        canonical_model TEXT NOT NULL,\n        native_model TEXT NOT NULL,\n        created_at TEXT NOT NULL,\n        PRIMARY KEY (provider, canonical_model)\n    )\n    "
+      ]
+    },
+    "fleet_node_projects": {
+      "column_upgrades": [],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "fleet_node_project_snapshots"
+        },
+        {
+          "kind": "table",
+          "name": "fleet_node_projects"
+        },
+        {
+          "kind": "index",
+          "name": "fleet_node_projects_repo"
+        }
+      ],
+      "statements": [
+        "\nCREATE TABLE IF NOT EXISTS fleet_node_projects (\n    node_id TEXT NOT NULL,\n    environment_id TEXT NOT NULL,\n    project_id TEXT NOT NULL,\n    repo_key TEXT NOT NULL,\n    observed_at TEXT NOT NULL,\n    ttl_seconds INTEGER NOT NULL,\n    updated_at TEXT NOT NULL,\n    bound INTEGER NOT NULL DEFAULT 0,\n    PRIMARY KEY (node_id, project_id)\n);",
+        "\nCREATE TABLE IF NOT EXISTS fleet_node_project_snapshots (\n    node_id TEXT NOT NULL PRIMARY KEY,\n    environment_id TEXT NOT NULL,\n    observed_at TEXT NOT NULL,\n    ttl_seconds INTEGER NOT NULL,\n    updated_at TEXT NOT NULL\n);",
+        "CREATE INDEX IF NOT EXISTS fleet_node_projects_repo ON fleet_node_projects (repo_key)"
+      ]
+    },
+    "fleet_policy_migration": {
+      "column_upgrades": [],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "fleet_policy_migration"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_consumer_defaults_delete"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_consumer_defaults_insert"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_consumer_defaults_update"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_policy_delete"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_policy_insert"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_policy_update"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_roster_meta_delete"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_roster_meta_insert"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_model_roster_meta_update"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_run_preference_delete"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_run_preference_insert"
+        },
+        {
+          "kind": "trigger",
+          "name": "fleet_policy_guard_run_preference_update"
+        }
+      ],
+      "statements": [
+        "\nCREATE TABLE IF NOT EXISTS fleet_policy_migration (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    activated INTEGER NOT NULL CHECK (activated IN (0, 1)),\n    activated_at TEXT,\n    activated_by TEXT,\n    reason TEXT,\n    preview_digest TEXT NOT NULL,\n    policy_revision INTEGER NOT NULL,\n    roster_revision INTEGER NOT NULL,\n    preference_digest TEXT,\n    candidate_digest TEXT\n);",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_policy_insert BEFORE INSERT ON model_policy WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_policy_update BEFORE UPDATE ON model_policy WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_policy_delete BEFORE DELETE ON model_policy WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_consumer_defaults_insert BEFORE INSERT ON model_consumer_defaults WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_consumer_defaults_update BEFORE UPDATE ON model_consumer_defaults WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_consumer_defaults_delete BEFORE DELETE ON model_consumer_defaults WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_roster_meta_insert BEFORE INSERT ON model_roster_meta WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_roster_meta_update BEFORE UPDATE ON model_roster_meta WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_model_roster_meta_delete BEFORE DELETE ON model_roster_meta WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_run_preference_insert BEFORE INSERT ON run_preference WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_run_preference_update BEFORE UPDATE ON run_preference WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;",
+        "CREATE TRIGGER IF NOT EXISTS fleet_policy_guard_run_preference_delete BEFORE DELETE ON run_preference WHEN EXISTS (SELECT 1 FROM fleet_policy_migration WHERE singleton=1 AND activated=1) BEGIN SELECT RAISE(ABORT, 'authority_owned: fleet policy owns model roster and run preference writes after migration'); END;"
+      ]
+    },
+    "fleet_project_boards": {
+      "column_upgrades": [],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "fleet_project_boards"
+        }
+      ],
+      "statements": [
+        "CREATE TABLE IF NOT EXISTS fleet_project_boards (owner TEXT NOT NULL, number INTEGER NOT NULL, observed_at TEXT NOT NULL, snapshot TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (owner, number))"
+      ]
+    },
+    "fleet_skills_review": {
+      "column_upgrades": [],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "fleet_skill_reports"
+        },
+        {
+          "kind": "table",
+          "name": "fleet_skill_review_drafts"
+        },
+        {
+          "kind": "table",
+          "name": "fleet_skill_review_events"
+        }
+      ],
+      "statements": [
+        "CREATE TABLE IF NOT EXISTS fleet_skill_reports (node_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL, report TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS fleet_skill_review_drafts (draft_id TEXT PRIMARY KEY, decisions TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS fleet_skill_review_events (event_id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL)"
+      ]
+    },
+    "fleet_t3_observations": {
+      "column_upgrades": [
+        {
+          "column": "memory_used",
+          "ddl": "ALTER TABLE fleet_t3_observations ADD COLUMN memory_used REAL",
+          "table": "fleet_t3_observations"
+        }
+      ],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "fleet_t3_observations"
+        }
+      ],
+      "statements": [
+        "\nCREATE TABLE IF NOT EXISTS fleet_t3_observations (\n    node_id TEXT NOT NULL PRIMARY KEY,\n    last_success_at TEXT,\n    last_attempt_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    memory_used REAL\n);"
+      ]
+    },
+    "work_edges": {
+      "column_upgrades": [],
+      "objects": [
+        {
+          "kind": "table",
+          "name": "work_edges"
+        },
+        {
+          "kind": "index",
+          "name": "work_edges_target"
+        }
+      ],
+      "statements": [
+        "\n    CREATE TABLE IF NOT EXISTS work_edges (\n        edge_id TEXT PRIMARY KEY,\n        source_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT,\n        target_work_id TEXT NOT NULL REFERENCES work_items(work_id) ON DELETE RESTRICT,\n        edge_type TEXT NOT NULL,\n        created_at TEXT NOT NULL,\n        UNIQUE (source_work_id, target_work_id, edge_type)\n    )\n    ",
+        "CREATE INDEX IF NOT EXISTS work_edges_target ON work_edges (target_work_id, edge_type)"
+      ]
+    }
+  },
+  "user_version": 51
+}

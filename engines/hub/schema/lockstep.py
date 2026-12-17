@@ -2,9 +2,11 @@
 
 Also owns the canonical fresh v51 DDL (`fresh-v51.sql`), default rows
 (`fresh-v51-seed.sql`) that Rust applies when brigade-hub creates a new
-database, and the same-version additive repair contract (`repair-v51.json`)
-that Rust mirrors for current v51 files. Regenerate them after a reviewed
-schema change with `python3 engines/hub/schema/lockstep.py --generate`.
+database, the same-version additive repair contract (`repair-v51.json`) that
+Rust mirrors for current v51 files, and the lazy-family DDL contract
+(`lazy-v51.json`) captured from Python's on-demand `ensure_schema` functions.
+Regenerate them after a reviewed schema change with
+`python3 engines/hub/schema/lockstep.py --generate`.
 """
 
 import ast
@@ -32,6 +34,21 @@ FRESH_HEADER = (
 )
 FRESH_SEED_SQL = Path(__file__).with_name("fresh-v51-seed.sql")
 REPAIR_CONTRACT = Path(__file__).with_name("repair-v51.json")
+LAZY_CONTRACT = Path(__file__).with_name("lazy-v51.json")
+LAZY_FAMILIES = {
+    "work_edges": "brigade.worklore_edges",
+    "fleet_mcp_reports": "brigade.fleet_mcp_inventory",
+    "fleet_model_inventory": "brigade.fleet_model_inventory",
+    "fleet_skills_review": "brigade.fleet_skills_review",
+    "fleet_project_boards": "brigade.fleet_project_board",
+    "fleet_node_projects": "brigade.fleet_node_projects",
+    "fleet_t3_observations": "brigade.fleet_t3_health",
+    "fleet_policy_migration": "brigade.fleet_policy_migration",
+}
+LAZY_COLUMN_UPGRADES = {
+    "fleet_t3_observations": ("fleet_t3_observations", "memory_used"),
+}
+_LAZY_DDL = re.compile(r"\s*(?:CREATE|ALTER)\b", re.IGNORECASE)
 FRESH_SEED_HEADER = (
     "-- Canonical default rows Python fresh init_db seeds (user_version 51).\n"
     "-- Do not edit by hand; regenerate with:\n"
@@ -773,6 +790,186 @@ def capture_repair() -> None:
     )
 
 
+def _lazy_schema_objects(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    return {
+        (kind, name)
+        for kind, name in conn.execute(
+            "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' "
+            "AND sql IS NOT NULL AND type IN ('table', 'index', 'trigger')"
+        )
+    }
+
+
+def _lazy_ddl(conn: sqlite3.Connection, ensure_schema) -> list[str]:
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        ensure_schema(conn)
+    finally:
+        conn.set_trace_callback(None)
+    return [statement for statement in statements if _LAZY_DDL.match(statement)]
+
+
+def _apply_lazy_spec(conn: sqlite3.Connection, spec: dict) -> None:
+    """Mirror Rust's lazy ensure: canonical DDL plus missing-column upgrades."""
+    for statement in spec["statements"]:
+        conn.execute(statement)
+    for upgrade in spec.get("column_upgrades", []):
+        columns = {
+            row[1]
+            for row in conn.execute(f'PRAGMA table_info("{upgrade["table"]}")')
+        }
+        if upgrade["column"] not in columns:
+            conn.execute(upgrade["ddl"])
+
+
+def lazy_contract() -> dict:
+    """Canonical lazy-family DDL captured from Python's ensure_schema functions."""
+    families: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory() as directory:
+        base_path = Path(directory) / "fresh.db"
+        with closing(fleet_hub.init_db(base_path)):
+            pass
+        for family, module_name in sorted(LAZY_FAMILIES.items()):
+            module = importlib.import_module(module_name)
+            ensure_schema = module.ensure_schema
+            with closing(sqlite3.connect(base_path)) as source, closing(
+                sqlite3.connect(":memory:")
+            ) as conn:
+                source.backup(conn)
+                before = _lazy_schema_objects(conn)
+                statements = _lazy_ddl(conn, ensure_schema)
+                after = _lazy_schema_objects(conn)
+            added = after - before
+            new_tables = sorted(name for kind, name in added if kind == "table")
+            new_indexes = sorted(name for kind, name in added if kind == "index")
+            new_triggers = sorted(name for kind, name in added if kind == "trigger")
+            upgrades = []
+            if family in LAZY_COLUMN_UPGRADES:
+                table, column = LAZY_COLUMN_UPGRADES[family]
+                with closing(sqlite3.connect(base_path)) as source, closing(
+                    sqlite3.connect(":memory:")
+                ) as legacy:
+                    source.backup(legacy)
+                    ensure_schema(legacy)
+                    legacy.execute(f'ALTER TABLE "{table}" DROP COLUMN "{column}"')
+                    legacy.commit()
+                    added_ddl = [
+                        statement
+                        for statement in _lazy_ddl(legacy, ensure_schema)
+                        if statement not in statements
+                    ]
+                assert len(added_ddl) == 1, (family, added_ddl)
+                upgrades.append({"table": table, "column": column, "ddl": added_ddl[0]})
+            objects = [
+                *({"kind": "table", "name": name} for name in new_tables),
+                *({"kind": "index", "name": name} for name in new_indexes),
+                *({"kind": "trigger", "name": name} for name in new_triggers),
+            ]
+            families[family] = {
+                "statements": statements,
+                "objects": objects,
+                "column_upgrades": upgrades,
+            }
+    return {"user_version": fleet_hub.SCHEMA_VERSION, "families": families}
+
+
+def capture_lazy() -> None:
+    LAZY_CONTRACT.write_text(
+        json.dumps(lazy_contract(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def check_lazy_contract(required: dict) -> None:
+    """Keep Python's lazy ensure_schema DDL and Rust's catalog in lockstep."""
+    recorded = json.loads(LAZY_CONTRACT.read_text(encoding="utf-8"))
+    assert recorded == lazy_contract(), (
+        "lazy-v51.json drifted from Python ensure_schema DDL; run lockstep.py --generate"
+    )
+    assert recorded["user_version"] == fleet_hub.SCHEMA_VERSION
+    families = recorded["families"]
+    assert set(families) == set(LAZY_FAMILIES)
+    # The fresh/repair startup add-ons are not lazy; every other optional
+    # object must belong to exactly one captured lazy family.
+    startup_tables = {
+        "ci_local_gates",
+        "fleet_latest_status",
+        "fleet_master_roster_revisions",
+    }
+    startup_triggers = {
+        "fleet_latest_status_insert",
+        "fleet_latest_status_update",
+        "fleet_latest_status_delete",
+    }
+    covered_tables = {
+        object["name"]
+        for spec in families.values()
+        for object in spec["objects"]
+        if object["kind"] == "table"
+    }
+    covered_triggers = {
+        object["name"]
+        for spec in families.values()
+        for object in spec["objects"]
+        if object["kind"] == "trigger"
+    }
+    assert covered_tables == set(required["optional"]["tables"]) - startup_tables, (
+        "lazy-v51.json does not cover every optional table"
+    )
+    assert covered_triggers == set(required["optional"]["triggers"]) - startup_triggers, (
+        "lazy-v51.json does not cover every optional trigger"
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        base_path = Path(directory) / "fresh.db"
+        with closing(fleet_hub.init_db(base_path)):
+            pass
+        with closing(sqlite3.connect(base_path)) as base:
+            for family, spec in families.items():
+                with closing(sqlite3.connect(":memory:")) as conn:
+                    base.backup(conn)
+                    before = snapshot(conn)
+                    _apply_lazy_spec(conn, spec)
+                    after = snapshot(conn)
+                    added_tables = set(after["tables"]) - set(before["tables"])
+                    added_triggers = set(after["triggers"]) - set(before["triggers"])
+                    assert added_tables == {
+                        object["name"]
+                        for object in spec["objects"]
+                        if object["kind"] == "table"
+                    }, f"lazy-v51.json table drift: {family}"
+                    assert added_triggers == {
+                        object["name"]
+                        for object in spec["objects"]
+                        if object["kind"] == "trigger"
+                    }, f"lazy-v51.json trigger drift: {family}"
+                    for name in added_tables:
+                        assert after["tables"][name] == required["optional"]["tables"][name], (
+                            f"lazy-v51.json differs from required.json: {name}"
+                        )
+                    for name in added_triggers:
+                        assert after["triggers"][name] == required["optional"]["triggers"][name], (
+                            f"lazy-v51.json differs from required.json: {name}"
+                        )
+                    assert compatible(after, required), f"lazy-v51.json drift: {family}"
+                    schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
+                    _apply_lazy_spec(conn, spec)
+                    assert (
+                        conn.execute("PRAGMA schema_version").fetchone()[0] == schema_version
+                    ), f"lazy-v51.json ensure is not idempotent: {family}"
+                    for upgrade in spec.get("column_upgrades", []):
+                        conn.execute(
+                            f'ALTER TABLE "{upgrade["table"]}" DROP COLUMN "{upgrade["column"]}"'
+                        )
+                        _apply_lazy_spec(conn, spec)
+                        assert (
+                            snapshot(conn)["tables"][upgrade["table"]]
+                            == required["optional"]["tables"][upgrade["table"]]
+                        ), f"lazy-v51.json column upgrade drift: {family}"
+                        assert compatible(snapshot(conn), required), (
+                            f"lazy-v51.json column upgrade drift: {family}"
+                        )
+
+
 def capture_fresh() -> None:
     with tempfile.TemporaryDirectory() as directory:
         conn = fleet_hub.init_db(Path(directory) / "fresh.db")
@@ -800,6 +997,7 @@ def fixtures(directory: Path) -> None:
         if name == "lazy":
             for kind, objects in required["optional"].items():
                 assert set(objects) <= set(actual[kind]), f"unexercised optional {kind}"
+    check_lazy_contract(required)
     for name, table_name, table in repair_variants(directory):
         assert any(matches_table(table, variant) for variant in required["variants"][table_name]), (
             f"repair variant drift: {name}.db"
@@ -863,9 +1061,12 @@ if __name__ == "__main__":
             )
         capture_fresh()
         capture_repair()
+        capture_lazy()
     elif sys.argv[1:] == ["--capture-fresh"]:
         capture_fresh()
     elif sys.argv[1:] == ["--capture-repair"]:
         capture_repair()
+    elif sys.argv[1:] == ["--capture-lazy"]:
+        capture_lazy()
     else:
         fixtures(Path(sys.argv[1]))

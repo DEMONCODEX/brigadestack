@@ -56,6 +56,50 @@ class LazySchema(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.drive(Path(directory))
 
+    def test_native_policy_inventory_creates_lazy_family_and_restarts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            db = work / "hub.db"
+            with closing(fleet_hub.init_db(db)):
+                pass
+            template = (
+                f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}} "
+                "--route-mode policy=native"
+            )
+            for phase in range(2):
+                hub = hc.launch_hub(
+                    template,
+                    brigade=[sys.executable, "-m", "brigade"],
+                    state_dir=work,
+                    startup_timeout=30,
+                )
+                try:
+                    if phase == 0:
+                        response = hc.request(
+                            hub.url, "GET", "/policy/inventory", token=hub.admin_token
+                        )
+                        self.assertEqual(response.status, 200, response.body)
+                        with closing(sqlite3.connect(db)) as conn:
+                            tables = {
+                                row[0]
+                                for row in conn.execute(
+                                    "SELECT name FROM sqlite_schema WHERE type='table' AND name IN "
+                                    "('fleet_model_inventory_observations',"
+                                    "'fleet_model_inventory_projections',"
+                                    "'fleet_model_inventory_aliases')"
+                                )
+                            }
+                            self.assertEqual(len(tables), 3)
+                            index = conn.execute(
+                                "SELECT 1 FROM sqlite_schema WHERE type='index' "
+                                "AND name='idx_fmi_obs_coverage'"
+                            ).fetchone()
+                            self.assertIsNotNone(index)
+                    time.sleep(1.5)
+                    self.assertEqual(hc.request(hub.url, "GET", "/ready").status, 200)
+                finally:
+                    hc.stop_hub(hub)
+
     def drive(self, work):
         template = f"{BINARY} --host {{host}} --port {{port}} --db {{db}} --token-file {{token_file}}"
         for phase in range(2):
