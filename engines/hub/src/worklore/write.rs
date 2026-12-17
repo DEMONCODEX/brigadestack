@@ -19,9 +19,12 @@ use super::{
 use crate::policy::PyValue;
 use crate::wire::py_trim;
 use crate::writer::{ApplyError, Command, ReadTx, WriteTx};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rusqlite::types::Value as Sql;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const TITLE_MAX: usize = 240;
 const DESCRIPTION_MAX: usize = 8000;
@@ -64,6 +67,16 @@ const CREATE_FIELDS: [&str; 13] = [
     "spend_by",
 ];
 const ITEM_COLUMNS: &str = "work_id, title, description, kind, scope, status, priority, burn_eligible, burn_rank, token_appetite, execution_mode, acceptance_json, blocker, review_after, spend_by, ready_at, attempt_count, version, created_at, updated_at, archived_at";
+const LINK_COLUMNS: &str = "link_id, work_id, link_type, external_key, display_ref, url, external_state, external_updated_at, source_policy, source_acceptance_json, synced_at, stale_at";
+const EVIDENCE_REFS_MAX_ITEMS: usize = 20;
+const ATTEMPT_RUN_ID_MAX: usize = 128;
+const ITEM_MAX_ATTEMPT_EVENTS: i64 = 100;
+const ITEM_MAX_LINKS: i64 = 200;
+const FLEET_RUN_LINK_RETENTION: i64 = 50;
+const ATTEMPT_LIMIT: i64 = 2;
+const ADMIN_LINK_TYPES: [&str; 3] = ["url", "github", "brigade"];
+const IMPORT_LINK_TYPES: [&str; 2] = ["github", "brigade"];
+const TERMINAL_STATUSES: [&str; 3] = ["completed", "canceled", "archived"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MutationRoute {
@@ -74,6 +87,24 @@ pub enum MutationRoute {
     EdgesPost,
     EdgeDelete(String),
     CreateCampaign,
+    RecordAttempt(String),
+    CompleteItem(String),
+    AddLink(String),
+    DeleteLink(String, String),
+    LinkExecution(String),
+}
+
+impl MutationRoute {
+    /// Routes Python guards with `_require_operator`, matching every route
+    /// except the node-addressable attempt and execution-link writes.
+    pub fn requires_operator(&self) -> bool {
+        !matches!(
+            self,
+            MutationRoute::Proxy
+                | MutationRoute::RecordAttempt(_)
+                | MutationRoute::LinkExecution(_)
+        )
+    }
 }
 
 /// Classify one non-GET `/work/*` request. Unported paths and methods are
@@ -93,8 +124,15 @@ pub fn classify(method: &str, path: &str) -> MutationRoute {
         "POST" if rest == ["campaigns"] => MutationRoute::CreateCampaign,
         "POST" if rest == ["edges"] => MutationRoute::EdgesPost,
         "POST" if rest.len() >= 2 && rest[0] == "items" => {
-            if rest.len() == 3 && rest[2] == "transitions" {
-                MutationRoute::Transition(rest[1].to_string())
+            if rest.len() == 3 {
+                match rest[2] {
+                    "transitions" => MutationRoute::Transition(rest[1].to_string()),
+                    "attempts" => MutationRoute::RecordAttempt(rest[1].to_string()),
+                    "completions" => MutationRoute::CompleteItem(rest[1].to_string()),
+                    "links" => MutationRoute::AddLink(rest[1].to_string()),
+                    "execution" => MutationRoute::LinkExecution(rest[1].to_string()),
+                    _ => MutationRoute::Proxy,
+                }
             } else {
                 MutationRoute::Proxy
             }
@@ -105,6 +143,9 @@ pub fn classify(method: &str, path: &str) -> MutationRoute {
         "DELETE" if rest.len() == 2 && rest[0] == "edges" => {
             MutationRoute::EdgeDelete(unquote_path_segment(rest[1]))
         }
+        "DELETE" if rest.len() == 4 && rest[0] == "items" && rest[2] == "links" => {
+            MutationRoute::DeleteLink(rest[1].to_string(), rest[3].to_string())
+        }
         _ => MutationRoute::Proxy,
     }
 }
@@ -114,6 +155,8 @@ pub fn classify(method: &str, path: &str) -> MutationRoute {
 pub struct RequestHeaders {
     pub if_match: Option<String>,
     pub idempotency_key: Option<String>,
+    pub generation: Option<String>,
+    pub holder: Option<String>,
 }
 
 /// The authenticated caller plus the request-scoped operator resolution.
@@ -139,8 +182,8 @@ impl Caller {
     }
 }
 
-/// `worklore_http._dispatch` caller checks plus `_require_operator`.
-pub fn guard(caller: &Caller) -> Result<(), WErr> {
+/// `worklore_http._dispatch` caller checks shared by every Worklore route.
+pub fn base_guard(caller: &Caller) -> Result<(), WErr> {
     if !caller.is_admin && caller.node_id.as_deref().is_none_or(str::is_empty) {
         return Err(WErr::new("unauthorized", "unauthorized"));
     }
@@ -150,10 +193,26 @@ pub fn guard(caller: &Caller) -> Result<(), WErr> {
             "forbidden",
         ));
     }
+    Ok(())
+}
+
+/// `worklore_http._dispatch` caller checks plus `_require_operator`.
+pub fn guard(caller: &Caller) -> Result<(), WErr> {
+    base_guard(caller)?;
     if !caller.is_admin && !caller.is_operator {
         return Err(WErr::forbidden("operator token required", "forbidden"));
     }
     Ok(())
+}
+
+/// Per-route authorization: base checks for every route and the operator
+/// gate only where Python calls `_require_operator`.
+pub fn guard_route(route: &MutationRoute, caller: &Caller) -> Result<(), WErr> {
+    if route.requires_operator() {
+        guard(caller)
+    } else {
+        base_guard(caller)
+    }
 }
 
 pub trait Seeds: Send + Sync {
@@ -803,7 +862,7 @@ fn parse_if_match(raw: Option<&str>) -> TResult<i64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_event<T: WriteTx + ?Sized>(
+fn append_event_run<T: WriteTx + ?Sized>(
     tx: &T,
     seeds: &dyn Seeds,
     work_id: &str,
@@ -813,6 +872,7 @@ fn append_event<T: WriteTx + ?Sized>(
     actor_type: &str,
     actor_id: &str,
     node_id: Option<&str>,
+    run_id: Option<&str>,
     now: &str,
     detail: &PyValue,
 ) -> TResult<()> {
@@ -828,13 +888,43 @@ fn append_event<T: WriteTx + ?Sized>(
             Sql::Text(actor_type.to_string()),
             Sql::Text(actor_id.to_string()),
             opt_sql(node_id),
-            Sql::Null,
+            opt_sql(run_id),
             Sql::Text(detail.to_json()),
             Sql::Text(now.to_string()),
             Sql::Text(now.to_string()),
         ],
     )?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_event<T: WriteTx + ?Sized>(
+    tx: &T,
+    seeds: &dyn Seeds,
+    work_id: &str,
+    event_type: &str,
+    from_status: Option<&str>,
+    to_status: Option<&str>,
+    actor_type: &str,
+    actor_id: &str,
+    node_id: Option<&str>,
+    now: &str,
+    detail: &PyValue,
+) -> TResult<()> {
+    append_event_run(
+        tx,
+        seeds,
+        work_id,
+        event_type,
+        from_status,
+        to_status,
+        actor_type,
+        actor_id,
+        node_id,
+        None,
+        now,
+        detail,
+    )
 }
 
 fn mint(seeds: &dyn Seeds, prefix: &str) -> TResult<String> {
@@ -1688,7 +1778,7 @@ fn campaign_parse_request(body: &PyValue) -> TResult<CampaignRequest> {
     })
 }
 
-fn campaign_offer_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<Option<Offer>> {
+fn campaign_offer_full_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<Option<(PyValue, Offer)>> {
     let rows = query_rows(
         tx,
         "SELECT event_id, actor_id, actor_type, detail_json FROM work_events WHERE work_id=? AND event_type='campaign-offered' ORDER BY seq DESC LIMIT 1",
@@ -1704,16 +1794,81 @@ fn campaign_offer_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<Option<Offer>> 
     }
     let offer_value = detail.get("offer").cloned().unwrap_or(PyValue::Null);
     let offer = campaigns::parse_offer(&offer_value).map_err(|_| stored_invalid())?;
-    Ok(Some(offer))
+    Ok(Some((row[0].clone(), offer)))
 }
 
-fn ownership_initial_public() -> PyValue {
+fn campaign_offer_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<Option<Offer>> {
+    Ok(campaign_offer_full_tx(tx, work_id)?.map(|(_, offer)| offer))
+}
+
+fn member_campaign_ref_tx(
+    tx: &dyn WriteTx,
+    work_id: &str,
+) -> TResult<Option<campaigns::CampaignMemberRef>> {
+    let rows = query_rows(
+        tx,
+        "SELECT m.campaign_key, c.work_id, m.repo FROM work_campaign_members m JOIN work_campaigns c ON c.campaign_key=m.campaign_key WHERE m.work_id=?",
+        &[Sql::Text(work_id.to_string())],
+    )?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|row| campaigns::CampaignMemberRef {
+            campaign_key: py_str(&row[0]),
+            campaign_work_id: py_str(&row[1]),
+            repo: py_str(&row[2]),
+        }))
+}
+
+fn campaign_for_work_id_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<Option<String>> {
+    let rows = query_rows(
+        tx,
+        "SELECT campaign_key FROM work_campaigns WHERE work_id = ?",
+        &[Sql::Text(work_id.to_string())],
+    )?;
+    Ok(rows.into_iter().next().map(|row| py_str(&row[0])))
+}
+
+fn eligible_campaign_tx(
+    tx: &dyn WriteTx,
+    member: &campaigns::CampaignMemberRef,
+) -> TResult<CampaignGrantTx> {
+    let campaign = loaded_item(tx, &member.campaign_work_id)?;
+    let status = campaign.get("status").and_then(py_text).unwrap_or("");
+    let blocker = campaign.get("blocker").is_some_and(PyValue::truthy);
+    if graph::TERMINAL_STATUSES.contains(&status)
+        || matches!(status, "blocked" | "deferred")
+        || blocker
+    {
+        return Err(WErr::new(
+            "campaign-ineligible",
+            "campaign is not eligible for assignment",
+        )
+        .into());
+    }
+    let Some((event_id, offer)) = campaign_offer_full_tx(tx, &member.campaign_work_id)? else {
+        return Err(WErr::forbidden(
+            "campaign has no authorization offer",
+            "campaign-not-authorized",
+        )
+        .into());
+    };
+    Ok(CampaignGrantTx { event_id, offer })
+}
+
+struct CampaignGrantTx {
+    event_id: PyValue,
+    offer: Offer,
+}
+
+fn ownership_initial_full() -> PyValue {
     py_object(vec![
         ("state", PyValue::s("unowned")),
         ("generation", PyValue::Int(0)),
         ("revision", PyValue::Int(0)),
         ("owner_node", PyValue::Null),
         ("offered_to", PyValue::Null),
+        ("holder_hash", PyValue::Null),
         ("granted_by", PyValue::Null),
         ("authorization_ref", PyValue::Null),
         ("exclusions", PyValue::Array(Vec::new())),
@@ -1731,7 +1886,7 @@ fn ownership_initial_public() -> PyValue {
     ])
 }
 
-fn ownership_current_public_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<PyValue> {
+fn ownership_current_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<PyValue> {
     let external = query_rows(
         tx,
         "SELECT 1 FROM work_events WHERE work_id=? AND typeof(event_type)='text' AND event_type COLLATE BINARY >= 'external-ownership-' AND event_type COLLATE BINARY < 'external-ownership.' UNION ALL SELECT 1 FROM work_events WHERE work_id=? AND typeof(event_type)='blob' AND event_type >= X'65787465726e616c2d6f776e6572736869702d' AND event_type < X'65787465726e616c2d6f776e6572736869702e' LIMIT 1",
@@ -1757,10 +1912,18 @@ fn ownership_current_public_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<PyVal
     }
     let rows = query_rows(tx, &sql, &params)?;
     let Some(row) = rows.first() else {
-        return Ok(ownership_initial_public());
+        return Ok(ownership_initial_full());
     };
     let parsed = parse_stored(&py_str(&row[0]))?;
     let value = parsed.get("ownership").cloned().unwrap_or(PyValue::Null);
+    match value {
+        PyValue::Object(_) => Ok(value),
+        _ => Err(WErr::field_bound("request field is out of bounds").into()),
+    }
+}
+
+fn ownership_current_public_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<PyValue> {
+    let value = ownership_current_tx(tx, work_id)?;
     match value {
         PyValue::Object(fields) => Ok(PyValue::Object(
             fields
@@ -1768,7 +1931,7 @@ fn ownership_current_public_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<PyVal
                 .filter(|(key, _)| key != "holder_hash")
                 .collect(),
         )),
-        _ => Err(WErr::field_bound("request field is out of bounds").into()),
+        other => Ok(other),
     }
 }
 
@@ -2201,6 +2364,1311 @@ fn create_campaign(
     Ok((if created { 201 } else { 200 }, payload))
 }
 
+fn py_truthy_str(value: &PyValue) -> String {
+    if value.truthy() {
+        py_str(value)
+    } else {
+        String::new()
+    }
+}
+
+fn optional_if_match(raw: Option<&str>) -> TResult<Option<i64>> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(raw) => parse_if_match(Some(raw)).map(Some),
+    }
+}
+
+fn parse_generation(raw: Option<&str>) -> TResult<Option<i64>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let invalid = || WErr::field_bound("campaign generation header is invalid");
+    if !raw.is_ascii()
+        || raw.is_empty()
+        || raw.len() > 10
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid().into());
+    }
+    match raw.parse::<i64>() {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => Err(WErr::field_bound("request field is out of bounds").into()),
+    }
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(64);
+    const HEX: &[u8] = b"0123456789abcdef";
+    for byte in Sha256::digest(bytes) {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 15) as usize] as char);
+    }
+    output
+}
+
+fn nonce_hash(raw: &str) -> TResult<String> {
+    let bytes = raw.as_bytes();
+    let syntax_ok = bytes.len() == 43
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !syntax_ok {
+        return Err(WErr::field_bound(
+            "holder header must contain a canonical 32-byte base64url nonce",
+        )
+        .into());
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| WErr::field_bound("holder header is invalid"))?;
+    if decoded.len() != 32 || URL_SAFE_NO_PAD.encode(&decoded) != raw {
+        return Err(WErr::field_bound("holder header is invalid").into());
+    }
+    Ok(sha256_bytes_hex(&decoded))
+}
+
+fn reject_nonce_echo(raw: &PyValue, key: Option<&PyValue>, nonce: &str) -> TResult<()> {
+    let decoded = URL_SAFE_NO_PAD
+        .decode(nonce)
+        .map_err(|_| WErr::field_bound("holder header is invalid"))?;
+    let standard = STANDARD.encode(&decoded);
+    let mut hex = String::with_capacity(decoded.len() * 2);
+    for byte in &decoded {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let secrets = [
+        nonce.to_string(),
+        standard.clone(),
+        standard.trim_end_matches('=').to_string(),
+        hex.clone(),
+        hex.to_uppercase(),
+    ];
+    let contains = |text: &str| {
+        secrets
+            .iter()
+            .any(|secret| !secret.is_empty() && text.contains(secret.as_str()))
+    };
+    let mut pending: Vec<&PyValue> = vec![raw];
+    if let Some(key) = key {
+        pending.push(key);
+    }
+    while let Some(value) = pending.pop() {
+        match value {
+            PyValue::Str(text) => {
+                if contains(text) {
+                    return Err(WErr::new(
+                        "private-data",
+                        "ownership metadata must not contain holder secret",
+                    )
+                    .into());
+                }
+            }
+            PyValue::Array(items) => pending.extend(items.iter()),
+            PyValue::Object(fields) => {
+                for (name, item) in fields {
+                    if contains(name) {
+                        return Err(WErr::new(
+                            "private-data",
+                            "ownership metadata must not contain holder secret",
+                        )
+                        .into());
+                    }
+                    pending.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Python `safe_https_url`: only absolute https URLs with a host and no
+/// userinfo, matched before the shared private-data checks.
+fn safe_https_url(value: &PyValue, field: &str) -> TResult<Option<String>> {
+    if matches!(value, PyValue::Null) {
+        return Ok(None);
+    }
+    let Some(text) = py_text(value) else {
+        return field_bound(format!("{field} must be a string"));
+    };
+    if contains_controls(text) {
+        return field_bound(format!("{field} must not contain control characters"));
+    }
+    let length = text.chars().count();
+    if !(1..=2048).contains(&length) {
+        return field_bound(format!("{field} must be 1 to 2048 characters"));
+    }
+    let invalid = || WErr::new("field-bound", format!("{field} must be an https URL"));
+    // Python urlsplit strips leading C0 controls and spaces before scheme
+    // detection; C0 controls already failed above, so only spaces remain.
+    let trimmed = text.trim_start_matches(' ');
+    let Some(colon) = trimmed.find(':') else {
+        return Err(invalid().into());
+    };
+    let scheme = &trimmed[..colon];
+    let scheme_valid = !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-'));
+    if !scheme_valid || !scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid().into());
+    }
+    let rest = &trimmed[colon + 1..];
+    let Some(after_slashes) = rest.strip_prefix("//") else {
+        return Err(invalid().into());
+    };
+    let netloc_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    let netloc = &after_slashes[..netloc_end];
+    if netloc.is_empty() {
+        return Err(invalid().into());
+    }
+    if netloc.contains('@') {
+        return Err(WErr::new(
+            "private-data",
+            format!("{field} must not embed URL credentials"),
+        )
+        .into());
+    }
+    let (hostname, port): (&str, Option<&str>) = if let Some(after_open) = netloc.strip_prefix('[')
+    {
+        let Some(close) = after_open.find(']') else {
+            return Err(invalid().into());
+        };
+        let host = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else if let Some(port) = tail.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return Err(invalid().into());
+        }
+    } else if let Some((host, port)) = netloc.split_once(':') {
+        (host, Some(port))
+    } else {
+        (netloc, None)
+    };
+    if hostname.is_empty() || hostname == "[]" {
+        return Err(invalid().into());
+    }
+    let parsed_port: Option<u16> = match port {
+        None | Some("") => None,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid().into());
+            }
+            match raw.parse::<u32>() {
+                Ok(value) if value <= 65535 => Some(value as u16),
+                _ => return Err(invalid().into()),
+            }
+        }
+    };
+    if parsed_port.is_none() && netloc.ends_with(':') {
+        return Err(invalid().into());
+    }
+    if hostname.is_empty()
+        || !netloc.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'[' | b']' | b'-')
+        })
+    {
+        return Err(invalid().into());
+    }
+    assert_no_private_data(text, field)?;
+    Ok(Some(text.to_string()))
+}
+
+fn safe_optional_text_value(
+    value: &PyValue,
+    field: &str,
+    max_len: usize,
+    min_len: usize,
+) -> TResult<Option<String>> {
+    if matches!(value, PyValue::Null) {
+        return Ok(None);
+    }
+    safe_text(value, field, max_len, min_len).map(Some)
+}
+
+fn parse_admin_link(raw: &PyValue) -> TResult<(String, String, Option<String>, Option<String>)> {
+    let Some(entries) = raw.as_object() else {
+        return Err(WErr::field_bound("link body must be an object").into());
+    };
+    if let Some((unknown, _)) = entries.iter().find(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "link_type" | "external_key" | "url" | "display_ref"
+        )
+    }) {
+        return Err(WErr::unknown_field(unknown).into());
+    }
+    let link_type_value = get_or_null(entries, "link_type");
+    let link_type = match link_type_value {
+        PyValue::Str(text) if ADMIN_LINK_TYPES.contains(&text.as_str()) => text.clone(),
+        _ => {
+            return Err(
+                WErr::forbidden("link type is adapter or fleet managed", "link-forbidden").into(),
+            );
+        }
+    };
+    let external_key = safe_text(get_or_null(entries, "external_key"), "external_key", 256, 1)?;
+    let url = safe_https_url(get_or_null(entries, "url"), "url")?;
+    let url = if link_type == "url" {
+        let candidate = match url {
+            Some(url) if !url.is_empty() => url,
+            _ => external_key.clone(),
+        };
+        safe_https_url(&PyValue::s(&candidate), "url")?
+    } else {
+        url
+    };
+    let display_ref =
+        safe_optional_text_value(get_or_null(entries, "display_ref"), "display_ref", 256, 1)?;
+    Ok((link_type, external_key, url, display_ref))
+}
+
+fn find_link_tx(tx: &dyn WriteTx, link_type: &str, external_key: &str) -> TResult<Option<PyValue>> {
+    let rows = query_rows(
+        tx,
+        &format!("SELECT {LINK_COLUMNS} FROM work_links WHERE link_type = ? AND external_key = ?"),
+        &[
+            Sql::Text(link_type.to_string()),
+            Sql::Text(external_key.to_string()),
+        ],
+    )?;
+    match rows.first() {
+        None => Ok(None),
+        Some(row) => Ok(Some(super::store::row_to_link(row)?)),
+    }
+}
+
+fn owning_adapter_tx(
+    tx: &dyn WriteTx,
+    work_id: &str,
+    link_type: &str,
+    external_key: &str,
+) -> TResult<Option<String>> {
+    let rows = query_rows(
+        tx,
+        "SELECT adapter_id, owner_node FROM work_links WHERE work_id = ? AND link_type = ? AND external_key = ?",
+        &[
+            Sql::Text(work_id.to_string()),
+            Sql::Text(link_type.to_string()),
+            Sql::Text(external_key.to_string()),
+        ],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    if matches!(row[0], PyValue::Null) {
+        return Ok(None);
+    }
+    Ok(Some(py_str(&row[0])))
+}
+
+fn has_source_link_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<bool> {
+    let rows = query_rows(
+        tx,
+        "SELECT 1 FROM work_links WHERE work_id = ? AND link_type IN (?, ?) LIMIT 1",
+        &[
+            Sql::Text(work_id.to_string()),
+            Sql::Text("brigade".to_string()),
+            Sql::Text("github".to_string()),
+        ],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+fn claim_item_link_tx(tx: &dyn WriteTx, work_id: &str, code: &'static str) -> TResult<()> {
+    let rows = query_rows(
+        tx,
+        "SELECT COUNT(*) FROM work_links WHERE work_id = ?",
+        &[Sql::Text(work_id.to_string())],
+    )?;
+    let count = rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(py_int)
+        .unwrap_or(0);
+    if count >= ITEM_MAX_LINKS {
+        return Err(WErr::new(
+            code,
+            format!("work item has reached its {ITEM_MAX_LINKS} link ceiling"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn trim_fleet_run_links_tx(tx: &dyn WriteTx, work_id: &str) -> TResult<()> {
+    let keep = (FLEET_RUN_LINK_RETENTION - 1).max(0);
+    tx.execute(
+        "DELETE FROM work_links WHERE work_id = ? AND link_type = 'fleet-run' AND rowid NOT IN (SELECT rowid FROM work_links WHERE work_id = ? AND link_type = 'fleet-run' ORDER BY synced_at DESC, rowid DESC LIMIT ?)",
+        &[
+            Sql::Text(work_id.to_string()),
+            Sql::Text(work_id.to_string()),
+            Sql::Integer(keep),
+        ],
+    )?;
+    Ok(())
+}
+
+fn hub_run_exists_tx(tx: &dyn WriteTx, node_id: &str, run_id: &str) -> TResult<bool> {
+    let rows = query_rows(
+        tx,
+        "SELECT 1 FROM events WHERE node_id = ? AND run_id = ? LIMIT 1",
+        &[
+            Sql::Text(node_id.to_string()),
+            Sql::Text(run_id.to_string()),
+        ],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_link_row(
+    tx: &dyn WriteTx,
+    link_id: &str,
+    work_id: &str,
+    link_type: &str,
+    external_key: &str,
+    display_ref: Option<&str>,
+    url: Option<&str>,
+    external_state: Option<&str>,
+    external_updated_at: Option<&str>,
+    source_policy: &str,
+    source_acceptance_json: &str,
+    synced_at: &str,
+    stale_at: Option<&str>,
+    adapter_id: Option<&str>,
+    owner_node: Option<&str>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO work_links (link_id, work_id, link_type, external_key, display_ref, url, external_state, external_updated_at, source_policy, source_acceptance_json, synced_at, stale_at, adapter_id, owner_node, source_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &[
+            Sql::Text(link_id.to_string()),
+            Sql::Text(work_id.to_string()),
+            Sql::Text(link_type.to_string()),
+            Sql::Text(external_key.to_string()),
+            opt_sql(display_ref),
+            opt_sql(url),
+            opt_sql(external_state),
+            opt_sql(external_updated_at),
+            Sql::Text(source_policy.to_string()),
+            Sql::Text(source_acceptance_json.to_string()),
+            Sql::Text(synced_at.to_string()),
+            opt_sql(stale_at),
+            opt_sql(adapter_id),
+            opt_sql(owner_node),
+            Sql::Null,
+        ],
+    )
+}
+
+fn enrolled_tx(tx: &dyn WriteTx, node_id: &str) -> TResult<()> {
+    let rows = query_rows(
+        tx,
+        "SELECT 1 FROM nodes WHERE node_id=? AND revoked_at IS NULL",
+        &[Sql::Text(node_id.to_string())],
+    )?;
+    if rows.is_empty() {
+        return Err(WErr::forbidden(
+            "ownership requires an enrolled nonrevoked node",
+            "holder-mismatch",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn py_numeric(value: &PyValue) -> Option<f64> {
+    match value {
+        PyValue::Int(v) => Some(*v as f64),
+        PyValue::UInt(v) => Some(*v as f64),
+        PyValue::BigInt(v) => v.parse::<f64>().ok(),
+        PyValue::Float(v) => Some(*v),
+        PyValue::Bool(v) => Some(if *v { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+fn py_values_equal(a: &PyValue, b: &PyValue) -> bool {
+    if let (Some(left), Some(right)) = (py_numeric(a), py_numeric(b)) {
+        return left == right;
+    }
+    match (a, b) {
+        (PyValue::Null, PyValue::Null) => true,
+        (PyValue::Str(x), PyValue::Str(y)) => x == y,
+        (PyValue::Array(x), PyValue::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(l, r)| py_values_equal(l, r))
+        }
+        (PyValue::Object(x), PyValue::Object(y)) => {
+            x.len() == y.len()
+                && x.iter().all(|(key, left)| {
+                    y.iter()
+                        .find(|(name, _)| name == key)
+                        .is_some_and(|(_, right)| py_values_equal(left, right))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn campaign_grant_matches(value: Option<&PyValue>, binding: &PyValue) -> bool {
+    let (Some(PyValue::Object(fields)), PyValue::Object(expected)) = (value, binding) else {
+        return false;
+    };
+    fields.len() == expected.len()
+        && expected.iter().all(|(key, left)| {
+            fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .is_some_and(|(_, right)| py_values_equal(right, left))
+        })
+}
+
+fn authorize_checkpoint(
+    action: &str,
+    authority: &PyValue,
+    actor_id: &str,
+    is_admin: bool,
+    is_operator: bool,
+    generation: Option<i64>,
+    digest: Option<&str>,
+) -> TResult<()> {
+    if matches!(action, "offer" | "withdraw" | "recover") {
+        if !(is_admin || is_operator) {
+            return Err(WErr::forbidden("operator token required", "forbidden").into());
+        }
+        if action == "recover" && generation != authority.get("generation").and_then(py_int) {
+            return Err(
+                WErr::new("stale-generation", "ownership generation does not match").into(),
+            );
+        }
+        return Ok(());
+    }
+    if is_admin {
+        return Err(WErr::forbidden("node holder authority required", "holder-mismatch").into());
+    }
+    if generation != authority.get("generation").and_then(py_int) {
+        return Err(WErr::new("stale-generation", "ownership generation does not match").into());
+    }
+    if action == "take" {
+        return Ok(());
+    }
+    let expected_field = if action == "accept" {
+        "offered_to"
+    } else {
+        "owner_node"
+    };
+    let expected_node = authority.get(expected_field);
+    let matches_node = matches!(expected_node, Some(PyValue::Str(node)) if node == actor_id);
+    if !matches_node {
+        return Err(WErr::forbidden("ownership holder does not match", "holder-mismatch").into());
+    }
+    if action != "accept" {
+        let stored_hash = py_truthy_str(authority.get("holder_hash").unwrap_or(&PyValue::Null));
+        let presented = digest.unwrap_or("");
+        if stored_hash != presented {
+            return Err(
+                WErr::forbidden("ownership holder does not match", "holder-mismatch").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn require_campaign_write_tx(
+    tx: &dyn WriteTx,
+    work_id: &str,
+    item: &PyValue,
+    actor_id: &str,
+    is_admin: bool,
+    is_operator: bool,
+    generation: Option<i64>,
+    holder_nonce: Option<&str>,
+    clock: Option<&str>,
+) -> TResult<Option<PyValue>> {
+    let member = member_campaign_ref_tx(tx, work_id)?;
+    if member.is_none() || is_admin || is_operator {
+        return Ok(None);
+    }
+    let member = member.unwrap();
+    enrolled_tx(tx, actor_id)?;
+    let grant = eligible_campaign_tx(tx, &member)?;
+    let current = ownership_current_tx(tx, work_id)?;
+    if generation.is_none() || holder_nonce.is_none() {
+        return Err(
+            WErr::forbidden("campaign holder capability required", "holder-mismatch").into(),
+        );
+    }
+    let digest = nonce_hash(holder_nonce.unwrap())?;
+    authorize_checkpoint(
+        "checkpoint",
+        &current,
+        actor_id,
+        false,
+        false,
+        generation,
+        Some(&digest),
+    )?;
+    if !matches!(current.get("state"), Some(PyValue::Str(state)) if state == "owned") {
+        return Err(WErr::new("ownership-conflict", "campaign ownership is not active").into());
+    }
+    let now = utc_now(clock);
+    if super::ownership::expired(&current, &now) {
+        return Err(WErr::new("stale-generation", "campaign ownership lease expired").into());
+    }
+    let offer = &grant.offer;
+    let same_offer = match current.get("campaign_offer_event") {
+        Some(value) => py_values_equal(value, &grant.event_id),
+        None => false,
+    };
+    if !same_offer
+        || !offer.allowed_nodes.iter().any(|node| node == actor_id)
+        || offer.exclusions.iter().any(|repo| repo == &member.repo)
+    {
+        return Err(WErr::forbidden(
+            "campaign grant does not authorize holder",
+            "campaign-not-authorized",
+        )
+        .into());
+    }
+    let status = item.get("status").and_then(py_text).unwrap_or("");
+    let attempts = item.get("attempt_count").and_then(py_int).unwrap_or(0);
+    if TERMINAL_STATUSES.contains(&status)
+        || attempts >= ATTEMPT_LIMIT.min(offer.attempt_budget_cap)
+    {
+        return Err(WErr::new(
+            "campaign-ineligible",
+            "member is not eligible for campaign progress",
+        )
+        .into());
+    }
+    Ok(Some(py_object(vec![
+        (
+            "generation",
+            current.get("generation").cloned().unwrap_or(PyValue::Null),
+        ),
+        ("holder_hash", PyValue::s(&digest)),
+        ("campaign_offer_event", grant.event_id),
+    ])))
+}
+
+fn completion_evidence(raw: Option<&PyValue>) -> TResult<Vec<String>> {
+    let Some(value) = raw else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, PyValue::Null) {
+        return Ok(Vec::new());
+    }
+    let PyValue::Array(items) = value else {
+        return Err(WErr::field_bound("evidence_refs must be an array of strings").into());
+    };
+    if items.len() > EVIDENCE_REFS_MAX_ITEMS {
+        return field_bound(format!(
+            "evidence_refs must have at most {EVIDENCE_REFS_MAX_ITEMS} items"
+        ));
+    }
+    let mut refs = Vec::with_capacity(items.len());
+    for item in items {
+        let valid = match item {
+            PyValue::Str(text) => {
+                !text.is_empty()
+                    && text.len() <= 128
+                    && text.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(WErr::field_bound(
+                "evidence_refs items must match the evidence token pattern",
+            )
+            .into());
+        }
+        if let PyValue::Str(text) = item {
+            refs.push(text.clone());
+        }
+    }
+    Ok(refs)
+}
+
+fn transition_steps(status: &str) -> &'static [&'static str] {
+    match status {
+        "captured" => &["canceled", "defining", "ready"],
+        "defining" => &["canceled", "deferred", "ready"],
+        "ready" => &["canceled", "claimed", "deferred"],
+        "claimed" => &["blocked", "canceled", "running"],
+        "running" => &["blocked", "canceled", "verifying"],
+        "verifying" => &["blocked", "canceled", "completed"],
+        "deferred" => &["canceled", "ready"],
+        "blocked" => &["canceled", "ready"],
+        "completed" | "canceled" => &["archived"],
+        _ => &[],
+    }
+}
+
+fn completion_path(current: &str) -> Option<Vec<String>> {
+    if TERMINAL_STATUSES.contains(&current) {
+        return None;
+    }
+    let target = "completed";
+    let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
+    queue.push_back((current.to_string(), Vec::new()));
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(current.to_string());
+    while let Some((status, path)) = queue.pop_front() {
+        for step in transition_steps(&status) {
+            if seen.contains(*step) {
+                continue;
+            }
+            let mut route = path.clone();
+            route.push((*step).to_string());
+            if *step == target {
+                return Some(route);
+            }
+            if TERMINAL_STATUSES.contains(step) {
+                continue;
+            }
+            seen.insert((*step).to_string());
+            queue.push_back(((*step).to_string(), route));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_locked_tx(
+    tx: &dyn WriteTx,
+    seeds: &dyn Seeds,
+    work_id: &str,
+    to_status: &str,
+    expected_version: i64,
+    actor_type: &str,
+    actor_id: &str,
+    node_id: Option<&str>,
+    now: &str,
+) -> TResult<()> {
+    let current = loaded_item(tx, work_id)?;
+    let current_version = current.get("version").and_then(py_int).unwrap_or(0);
+    if current_version != expected_version {
+        return Err(WErr::new("version-conflict", "work item version does not match").into());
+    }
+    let current_status = text_value(current.get("status").unwrap_or(&PyValue::Null));
+    if !can_transition(&current_status, to_status) {
+        return Err(WErr::new(
+            "invalid-transition",
+            format!("cannot transition from {current_status} to {to_status}"),
+        )
+        .into());
+    }
+    if to_status == "ready" {
+        let effective = current
+            .get("effective_acceptance")
+            .cloned()
+            .unwrap_or(PyValue::Array(Vec::new()));
+        let _ = acceptance_items(Some(&effective), true)?;
+    }
+    let mut record = ItemRecord::from_projection(&current, work_id)?;
+    record.status = to_status.to_string();
+    if to_status == "ready" && current_status != "ready" {
+        record.ready_at = Some(now.to_string());
+    }
+    if to_status == "archived" {
+        record.archived_at = Some(now.to_string());
+    }
+    record.version = current_version + 1;
+    record.updated_at = now.to_string();
+    record.update(tx)?;
+    append_event(
+        tx,
+        seeds,
+        work_id,
+        "transitioned",
+        Some(&current_status),
+        Some(to_status),
+        actor_type,
+        actor_id,
+        node_id,
+        now,
+        &PyValue::Object(Vec::new()),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_attempt_mutation(
+    tx: &dyn WriteTx,
+    seeds: &dyn Seeds,
+    work_id: &str,
+    body: &PyValue,
+    headers: &RequestHeaders,
+    actor_type: &str,
+    actor_id: &str,
+    node_id: Option<&str>,
+    is_admin: bool,
+    is_operator: bool,
+    clock: Option<&str>,
+) -> TResult<(u16, PyValue)> {
+    let Some(entries) = body.as_object() else {
+        return Err(WErr::field_bound("body must be an object").into());
+    };
+    if let Some((unknown, _)) = entries
+        .iter()
+        .find(|(key, _)| !matches!(key.as_str(), "action" | "run_id"))
+    {
+        return Err(WErr::unknown_field(unknown).into());
+    }
+    let action = py_truthy_str(get_or_null(entries, "action"));
+    if action == "reset" && !is_admin && !is_operator {
+        return Err(WErr::new("forbidden", "forbidden").into());
+    }
+    let expected_version = parse_if_match(headers.if_match.as_deref())?;
+    let run_id = get_or_null(entries, "run_id").clone();
+    let generation = parse_generation(headers.generation.as_deref())?;
+    let event_type = match action.as_str() {
+        "started" => "attempt-started",
+        "failed" => "attempt-failed",
+        "reset" => "attempt-reset",
+        _ => {
+            return Err(WErr::field_bound("action must be started, failed, or reset").into());
+        }
+    };
+    let accepted_run_id = if action == "reset" {
+        None
+    } else {
+        safe_optional_text_value(&run_id, "run_id", ATTEMPT_RUN_ID_MAX, 1)?
+    };
+    let current = loaded_item(tx, work_id)?;
+    if action == "reset"
+        && member_campaign_ref_tx(tx, work_id)?.is_some()
+        && !(is_admin || is_operator)
+    {
+        return Err(WErr::forbidden("operator token required", "forbidden").into());
+    }
+    if let Some(node) = node_id {
+        if matches!(action.as_str(), "started" | "failed") {
+            let Some(run) = accepted_run_id.as_deref() else {
+                return Err(WErr::forbidden(
+                    "node attempt requires an owned fleet-run",
+                    "attempt-forbidden",
+                )
+                .into());
+            };
+            let owned = query_rows(
+                tx,
+                "SELECT 1 FROM work_links WHERE work_id = ? AND link_type = 'fleet-run' AND external_key = ?",
+                &[
+                    Sql::Text(work_id.to_string()),
+                    Sql::Text(format!("{node}/{run}")),
+                ],
+            )?;
+            if owned.is_empty() {
+                return Err(WErr::forbidden(
+                    "node attempt requires an owned fleet-run",
+                    "attempt-forbidden",
+                )
+                .into());
+            }
+        }
+    }
+    if let Some(run) = accepted_run_id.as_deref() {
+        let duplicate = query_rows(
+            tx,
+            "SELECT 1 FROM work_events WHERE work_id = ? AND event_type = ? AND node_id IS ? AND run_id = ? LIMIT 1",
+            &[
+                Sql::Text(work_id.to_string()),
+                Sql::Text(event_type.to_string()),
+                opt_sql(node_id),
+                Sql::Text(run.to_string()),
+            ],
+        )?;
+        if !duplicate.is_empty() {
+            return Ok((200, py_object(vec![("item", current)])));
+        }
+    }
+    let binding = require_campaign_write_tx(
+        tx,
+        work_id,
+        &current,
+        actor_id,
+        is_admin,
+        is_operator,
+        generation,
+        headers.holder.as_deref(),
+        clock,
+    )?;
+    if let Some(binding) = &binding {
+        let execution = query_rows(
+            tx,
+            "SELECT detail_json FROM work_events WHERE work_id=? AND event_type='execution-linked' AND node_id=? AND run_id=? ORDER BY seq DESC LIMIT 1",
+            &[
+                Sql::Text(work_id.to_string()),
+                Sql::Text(actor_id.to_string()),
+                opt_sql(accepted_run_id.as_deref()),
+            ],
+        )?;
+        let matches_grant = match execution.first() {
+            None => false,
+            Some(row) => {
+                let detail = parse_stored(&py_str(&row[0]))?;
+                campaign_grant_matches(detail.get("campaign_grant"), binding)
+            }
+        };
+        if !matches_grant {
+            return Err(WErr::new(
+                "stale-generation",
+                "execution belongs to another campaign grant",
+            )
+            .into());
+        }
+    }
+    let current_version = current.get("version").and_then(py_int).unwrap_or(0);
+    if current_version != expected_version {
+        return Err(WErr::new("version-conflict", "work item version does not match").into());
+    }
+    if action == "started" {
+        assert_claimable(tx, work_id)?;
+    }
+    let ceiling = query_rows(
+        tx,
+        "SELECT 1 FROM work_events INDEXED BY work_events_attempt_work_seq WHERE work_id = ? AND event_type IN (?, ?, ?) LIMIT 1 OFFSET ?",
+        &[
+            Sql::Text(work_id.to_string()),
+            Sql::Text("attempt-started".to_string()),
+            Sql::Text("attempt-failed".to_string()),
+            Sql::Text("attempt-reset".to_string()),
+            Sql::Integer(ITEM_MAX_ATTEMPT_EVENTS - 1),
+        ],
+    )?;
+    if !ceiling.is_empty() {
+        return Err(WErr::new(
+            "attempt-conflict",
+            format!("work item has reached its {ITEM_MAX_ATTEMPT_EVENTS} attempt event ceiling"),
+        )
+        .into());
+    }
+    let now = utc_now(clock);
+    let current_count = current.get("attempt_count").and_then(py_int).unwrap_or(0);
+    let next_count = match action.as_str() {
+        "started" => current_count,
+        "failed" => current_count + 1,
+        _ => 0,
+    };
+    let status = text_value(current.get("status").unwrap_or(&PyValue::Null));
+    let mut record = ItemRecord::from_projection(&current, work_id)?;
+    record.attempt_count = next_count;
+    record.version = current_version + 1;
+    record.updated_at = now.clone();
+    record.update(tx)?;
+    let detail = py_object(vec![("action", PyValue::s(&action))]);
+    append_event_run(
+        tx,
+        seeds,
+        work_id,
+        event_type,
+        Some(&status),
+        Some(&status),
+        actor_type,
+        actor_id,
+        node_id,
+        accepted_run_id.as_deref(),
+        &now,
+        &detail,
+    )?;
+    let item = loaded_item(tx, work_id)?;
+    Ok((200, py_object(vec![("item", item)])))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_item_mutation(
+    tx: &dyn WriteTx,
+    seeds: &dyn Seeds,
+    work_id: &str,
+    body: &PyValue,
+    headers: &RequestHeaders,
+    actor_type: &str,
+    actor_id: &str,
+    node_id: Option<&str>,
+    is_admin: bool,
+    is_operator: bool,
+    clock: Option<&str>,
+) -> TResult<(u16, PyValue)> {
+    if !(is_admin || is_operator) {
+        return Err(WErr::forbidden("operator token required", "forbidden").into());
+    }
+    let expected_version = parse_if_match(headers.if_match.as_deref())?;
+    let Some(entries) = body.as_object() else {
+        return Err(WErr::field_bound("body must be an object").into());
+    };
+    if let Some((unknown, _)) = entries.iter().find(|(key, _)| key != "evidence_refs") {
+        return Err(WErr::unknown_field(unknown).into());
+    }
+    let evidence = entries
+        .iter()
+        .find(|(key, _)| key == "evidence_refs")
+        .map(|(_, value)| value);
+    let refs = completion_evidence(evidence)?;
+    let current = loaded_item(tx, work_id)?;
+    let current_version = current.get("version").and_then(py_int).unwrap_or(0);
+    if current_version != expected_version {
+        return Err(WErr::new("version-conflict", "work item version does not match").into());
+    }
+    let status = text_value(current.get("status").unwrap_or(&PyValue::Null));
+    let Some(path) = completion_path(&status) else {
+        return Err(WErr::new(
+            "invalid-transition",
+            format!("cannot complete from {status}"),
+        )
+        .into());
+    };
+    if let Some(campaign_key) = campaign_for_work_id_tx(tx, work_id)? {
+        let campaign = campaign_projection_tx(tx, &campaign_key)?;
+        let done = campaign
+            .get("summary")
+            .and_then(|summary| summary.get("done"))
+            == Some(&PyValue::Bool(true));
+        if !done {
+            return Err(WErr::new(
+                "campaign-incomplete",
+                "campaign has members that are not terminal",
+            )
+            .into());
+        }
+    }
+    let now = utc_now(clock);
+    for (version, step) in (current_version..).zip(path.iter()) {
+        transition_locked_tx(
+            tx, seeds, work_id, step, version, actor_type, actor_id, node_id, &now,
+        )?;
+    }
+    let last = path.last().map(String::as_str).unwrap_or("");
+    let detail = py_object(vec![
+        (
+            "path",
+            PyValue::Array(path.iter().map(|step| PyValue::s(step)).collect()),
+        ),
+        (
+            "evidence_refs",
+            PyValue::Array(refs.iter().map(|item| PyValue::s(item)).collect()),
+        ),
+    ]);
+    append_event(
+        tx,
+        seeds,
+        work_id,
+        "completion-recorded",
+        Some(&status),
+        Some(last),
+        actor_type,
+        actor_id,
+        node_id,
+        &now,
+        &detail,
+    )?;
+    let item = loaded_item(tx, work_id)?;
+    Ok((200, py_object(vec![("item", item)])))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_link_mutation(
+    tx: &dyn WriteTx,
+    seeds: &dyn Seeds,
+    work_id: &str,
+    body: &PyValue,
+    actor_type: &str,
+    actor_id: &str,
+    node_id: Option<&str>,
+    clock: Option<&str>,
+) -> TResult<(u16, PyValue)> {
+    let current = loaded_item(tx, work_id)?;
+    let (link_type, external_key, url, display_ref) = parse_admin_link(body)?;
+    if find_link_tx(tx, &link_type, &external_key)?.is_some() {
+        return Err(WErr::new("link-conflict", "external link already exists").into());
+    }
+    claim_item_link_tx(tx, work_id, "link-conflict")?;
+    let now = utc_now(clock);
+    let link_id = mint(seeds, "lnk-")?;
+    insert_link_row(
+        tx,
+        &link_id,
+        work_id,
+        &link_type,
+        &external_key,
+        display_ref.as_deref(),
+        url.as_deref(),
+        None,
+        None,
+        "eligible",
+        "[]",
+        &now,
+        None,
+        None,
+        None,
+    )?;
+    let status = text_value(current.get("status").unwrap_or(&PyValue::Null));
+    let detail = py_object(vec![
+        ("external_key", PyValue::s(&external_key)),
+        ("link_type", PyValue::s(&link_type)),
+    ]);
+    append_event(
+        tx,
+        seeds,
+        work_id,
+        "linked",
+        Some(&status),
+        Some(&status),
+        actor_type,
+        actor_id,
+        node_id,
+        &now,
+        &detail,
+    )?;
+    let link = py_object(vec![
+        ("link_id", PyValue::s(&link_id)),
+        ("work_id", PyValue::s(work_id)),
+        ("link_type", PyValue::s(&link_type)),
+        ("external_key", PyValue::s(&external_key)),
+        ("url", url.map_or(PyValue::Null, PyValue::Str)),
+        (
+            "display_ref",
+            display_ref.map_or(PyValue::Null, PyValue::Str),
+        ),
+        ("source_policy", PyValue::s("eligible")),
+        ("source_acceptance", PyValue::Array(Vec::new())),
+        ("synced_at", PyValue::s(&now)),
+        ("stale_at", PyValue::Null),
+    ]);
+    Ok((201, py_object(vec![("link", link)])))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_link_mutation(
+    tx: &dyn WriteTx,
+    seeds: &dyn Seeds,
+    work_id: &str,
+    link_id: &str,
+    headers: &RequestHeaders,
+    actor_type: &str,
+    actor_id: &str,
+    node_id: Option<&str>,
+    clock: Option<&str>,
+) -> TResult<(u16, PyValue)> {
+    let expected_version = optional_if_match(headers.if_match.as_deref())?;
+    let current = loaded_item(tx, work_id)?;
+    let current_version = current.get("version").and_then(py_int).unwrap_or(0);
+    if let Some(expected) = expected_version {
+        if current_version != expected {
+            return Err(WErr::new("version-conflict", "item version does not match").into());
+        }
+    }
+    let rows = query_rows(
+        tx,
+        &format!("SELECT {LINK_COLUMNS} FROM work_links WHERE link_id = ? AND work_id = ?"),
+        &[
+            Sql::Text(link_id.to_string()),
+            Sql::Text(work_id.to_string()),
+        ],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(WErr::not_found("work link not found").into());
+    };
+    let _projection = super::store::row_to_link(row)?;
+    let link_type = py_str(&row[2]);
+    let external_key = py_str(&row[3]);
+    let source_policy = py_str(&row[8]);
+    if !ADMIN_LINK_TYPES.contains(&link_type.as_str()) {
+        return Err(WErr::forbidden("link is adapter or fleet managed", "link-forbidden").into());
+    }
+    let adapter = owning_adapter_tx(tx, work_id, &link_type, &external_key)?;
+    if adapter.is_some() && source_policy == "eligible" {
+        return Err(WErr::forbidden("adapter link is still eligible", "link-forbidden").into());
+    }
+    tx.execute(
+        "DELETE FROM work_links WHERE link_id = ?",
+        &[Sql::Text(link_id.to_string())],
+    )?;
+    let mut detail_fields = vec![
+        ("external_key", PyValue::s(&external_key)),
+        ("link_type", PyValue::s(&link_type)),
+    ];
+    if IMPORT_LINK_TYPES.contains(&link_type.as_str()) {
+        detail_fields.push(("source_policy", PyValue::s(&source_policy)));
+        if let Some(adapter) = &adapter {
+            detail_fields.push(("adapter_id", PyValue::s(adapter)));
+        }
+        if !has_source_link_tx(tx, work_id)? {
+            detail_fields.push(("became_native", PyValue::Bool(true)));
+        }
+    }
+    let detail = py_object(detail_fields);
+    let now = utc_now(clock);
+    let status = text_value(current.get("status").unwrap_or(&PyValue::Null));
+    let mut record = ItemRecord::from_projection(&current, work_id)?;
+    record.version = current_version + 1;
+    record.updated_at = now.clone();
+    record.update(tx)?;
+    append_event(
+        tx,
+        seeds,
+        work_id,
+        "unlinked",
+        Some(&status),
+        Some(&status),
+        actor_type,
+        actor_id,
+        node_id,
+        &now,
+        &detail,
+    )?;
+    Ok((200, py_object(vec![("ok", PyValue::Bool(true))])))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_execution_mutation(
+    tx: &dyn WriteTx,
+    seeds: &dyn Seeds,
+    work_id: &str,
+    body: &PyValue,
+    headers: &RequestHeaders,
+    actor_type: &str,
+    actor_id: &str,
+    event_node_id: Option<&str>,
+    is_admin: bool,
+    is_operator: bool,
+    clock: Option<&str>,
+) -> TResult<(u16, PyValue)> {
+    let Some(entries) = body.as_object() else {
+        return Err(WErr::field_bound("body must be an object").into());
+    };
+    if let Some((unknown, _)) = entries
+        .iter()
+        .find(|(key, _)| !matches!(key.as_str(), "node_id" | "run_id"))
+    {
+        return Err(WErr::unknown_field(unknown).into());
+    }
+    let node_id = py_truthy_str(get_or_null(entries, "node_id"));
+    let run_id = py_truthy_str(get_or_null(entries, "run_id"));
+    let caller_node = event_node_id.unwrap_or("");
+    if !is_admin && node_id != caller_node {
+        return Err(WErr::new("execution-mismatch", "node may link only its own run").into());
+    }
+    let generation = parse_generation(headers.generation.as_deref())?;
+    let current = loaded_item(tx, work_id)?;
+    if !is_admin && actor_id != node_id {
+        return Err(WErr::new("execution-mismatch", "node may link only its own run").into());
+    }
+    if !hub_run_exists_tx(tx, &node_id, &run_id)? {
+        return Err(WErr::forbidden(
+            "fleet run was not found for that node",
+            "execution-mismatch",
+        )
+        .into());
+    }
+    let external_key = format!("{node_id}/{run_id}");
+    if let Some(existing) = find_link_tx(tx, "fleet-run", &external_key)? {
+        let existing_work_id = existing
+            .get("work_id")
+            .and_then(py_text)
+            .unwrap_or_default();
+        if existing_work_id == work_id {
+            return Ok((201, py_object(vec![("link", existing)])));
+        }
+        return Err(WErr::new(
+            "link-conflict",
+            "fleet run is already linked to another work item",
+        )
+        .into());
+    }
+    let member = member_campaign_ref_tx(tx, work_id)?.is_some();
+    let history = query_rows(
+        tx,
+        "SELECT 1 FROM work_events WHERE event_type='execution-linked' AND node_id=? AND run_id=? AND (? OR json_extract(detail_json, '$.campaign_grant') IS NOT NULL) LIMIT 1",
+        &[
+            Sql::Text(node_id.clone()),
+            Sql::Text(run_id.clone()),
+            Sql::Integer(i64::from(member)),
+        ],
+    )?;
+    if !history.is_empty() {
+        return Err(WErr::new(
+            "link-conflict",
+            "historical campaign execution cannot be relinked",
+        )
+        .into());
+    }
+    let binding = require_campaign_write_tx(
+        tx,
+        work_id,
+        &current,
+        actor_id,
+        is_admin,
+        is_operator,
+        generation,
+        headers.holder.as_deref(),
+        clock,
+    )?;
+    if let Some(_binding) = &binding {
+        if let Some(nonce) = headers.holder.as_deref() {
+            let echo = py_object(vec![
+                ("node_id", PyValue::s(&node_id)),
+                ("run_id", PyValue::s(&run_id)),
+            ]);
+            reject_nonce_echo(&echo, None, nonce)?;
+        }
+    }
+    trim_fleet_run_links_tx(tx, work_id)?;
+    claim_item_link_tx(tx, work_id, "link-conflict")?;
+    let now = utc_now(clock);
+    let link_id = mint(seeds, "lnk-")?;
+    insert_link_row(
+        tx,
+        &link_id,
+        work_id,
+        "fleet-run",
+        &external_key,
+        Some(&external_key),
+        None,
+        None,
+        None,
+        "eligible",
+        "[]",
+        &now,
+        None,
+        None,
+        None,
+    )?;
+    let mut detail = py_object(vec![("external_key", PyValue::s(&external_key))]);
+    if let Some(binding) = binding {
+        detail.set("campaign_grant", binding);
+    }
+    let status = text_value(current.get("status").unwrap_or(&PyValue::Null));
+    append_event_run(
+        tx,
+        seeds,
+        work_id,
+        "execution-linked",
+        Some(&status),
+        Some(&status),
+        actor_type,
+        actor_id,
+        Some(&node_id),
+        Some(&run_id),
+        &now,
+        &detail,
+    )?;
+    let stored = find_link_tx(tx, "fleet-run", &external_key)?
+        .ok_or_else(|| WriteErr::Domain(WErr::new("internal-error", "internal error")))?;
+    Ok((201, py_object(vec![("link", stored)])))
+}
+
 fn packed(status: u16, body: &PyValue) -> serde_json::Value {
     json!({"status": status, "body": body.to_json()})
 }
@@ -2216,12 +3684,15 @@ fn packed_failure(error: WriteErr) -> serde_json::Value {
 }
 
 impl WriteCommand {
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         tx: &dyn WriteTx,
         actor_id: &str,
         actor_type: &str,
         event_node_id: Option<&str>,
+        is_admin: bool,
+        is_operator: bool,
     ) -> TResult<(u16, PyValue)> {
         match &self.route {
             MutationRoute::Proxy => unreachable!("proxy routes are never submitted"),
@@ -2270,6 +3741,66 @@ impl WriteCommand {
                 event_node_id,
                 self.clock.as_deref(),
             ),
+            MutationRoute::RecordAttempt(work_id) => record_attempt_mutation(
+                tx,
+                &*self.seeds,
+                work_id,
+                &self.body,
+                &self.headers,
+                actor_type,
+                actor_id,
+                event_node_id,
+                is_admin,
+                is_operator,
+                self.clock.as_deref(),
+            ),
+            MutationRoute::CompleteItem(work_id) => complete_item_mutation(
+                tx,
+                &*self.seeds,
+                work_id,
+                &self.body,
+                &self.headers,
+                actor_type,
+                actor_id,
+                event_node_id,
+                is_admin,
+                is_operator,
+                self.clock.as_deref(),
+            ),
+            MutationRoute::AddLink(work_id) => add_link_mutation(
+                tx,
+                &*self.seeds,
+                work_id,
+                &self.body,
+                actor_type,
+                actor_id,
+                event_node_id,
+                self.clock.as_deref(),
+            ),
+            MutationRoute::DeleteLink(work_id, link_id) => delete_link_mutation(
+                tx,
+                &*self.seeds,
+                work_id,
+                link_id,
+                &self.headers,
+                actor_type,
+                actor_id,
+                event_node_id,
+                self.clock.as_deref(),
+            ),
+            MutationRoute::LinkExecution(work_id) => link_execution_mutation(
+                tx,
+                &*self.seeds,
+                work_id,
+                &self.body,
+                &self.headers,
+                actor_type,
+                actor_id,
+                event_node_id,
+                is_admin,
+                is_operator,
+                self.clock.as_deref(),
+            ),
         }
     }
 }
@@ -2283,10 +3814,11 @@ impl Command for WriteCommand {
             }
         };
         let caller = Caller::from_node(node.clone(), &self.operator_nodes);
-        if let Err(error) = guard(&caller) {
+        if let Err(error) = guard_route(&self.route, &caller) {
             return Err(ApplyError::Refused(packed_failure(WriteErr::Domain(error))));
         }
         let is_admin = caller.is_admin;
+        let is_operator = caller.is_operator;
         let actor_id = if is_admin {
             "admin".to_string()
         } else {
@@ -2298,7 +3830,14 @@ impl Command for WriteCommand {
             "node"
         };
         let event_node_id = if is_admin { None } else { node.as_deref() };
-        match self.dispatch(tx, &actor_id, actor_type, event_node_id) {
+        match self.dispatch(
+            tx,
+            &actor_id,
+            actor_type,
+            event_node_id,
+            is_admin,
+            is_operator,
+        ) {
             Ok((status, body)) => Ok(packed(status, &body)),
             Err(WriteErr::Domain(error)) => {
                 Err(ApplyError::Refused(packed_failure(WriteErr::Domain(error))))
@@ -2326,7 +3865,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_ports_only_phase_one_mutations() {
+    fn classify_ports_phase_one_and_phase_two_mutations() {
         assert_eq!(classify("POST", "/work/items"), MutationRoute::CreateItem);
         assert_eq!(classify("post", "/work/items/"), MutationRoute::CreateItem);
         assert_eq!(
@@ -2336,6 +3875,30 @@ mod tests {
         assert_eq!(
             classify("POST", "/work/items/wl-1/transitions"),
             MutationRoute::Transition("wl-1".into())
+        );
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/attempts"),
+            MutationRoute::RecordAttempt("wl-1".into())
+        );
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/completions"),
+            MutationRoute::CompleteItem("wl-1".into())
+        );
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/links"),
+            MutationRoute::AddLink("wl-1".into())
+        );
+        assert_eq!(
+            classify("DELETE", "/work/items/wl-1/links/l1"),
+            MutationRoute::DeleteLink("wl-1".into(), "l1".into())
+        );
+        assert_eq!(
+            classify("DELETE", "/work/items/wl-1/links/ln%2D1"),
+            MutationRoute::DeleteLink("wl-1".into(), "ln%2D1".into())
+        );
+        assert_eq!(
+            classify("POST", "/work/items/wl-1/execution"),
+            MutationRoute::LinkExecution("wl-1".into())
         );
         assert_eq!(classify("POST", "/work/edges"), MutationRoute::EdgesPost);
         assert_eq!(
@@ -2347,16 +3910,14 @@ mod tests {
             MutationRoute::EdgeDelete("wle-1".into())
         );
         for (method, path) in [
-            ("POST", "/work/items/wl-1/attempts"),
-            ("POST", "/work/items/wl-1/completions"),
-            ("POST", "/work/items/wl-1/links"),
-            ("DELETE", "/work/items/wl-1/links/l1"),
-            ("POST", "/work/items/wl-1/execution"),
             ("POST", "/work/items/wl-1/ownership"),
             ("POST", "/work/items/wl-1/merge-completion"),
             ("POST", "/work/items/wl-1/required-checks"),
+            ("POST", "/work/items/wl-1/required-checks/compare"),
             ("POST", "/work/imports"),
             ("DELETE", "/work/edges"),
+            ("DELETE", "/work/items/wl-1/links"),
+            ("DELETE", "/work/items/wl-1/links/l1/extra"),
             ("PUT", "/work/items"),
             ("POST", "/work/items/wl-1/unknown"),
             ("POST", "/workx/items"),
@@ -2518,11 +4079,14 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE work_items (work_id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT, status TEXT NOT NULL, priority TEXT NOT NULL, burn_eligible INTEGER NOT NULL, burn_rank INTEGER NOT NULL, token_appetite TEXT NOT NULL, execution_mode TEXT NOT NULL, acceptance_json TEXT NOT NULL, blocker TEXT, review_after TEXT, spend_by TEXT, ready_at TEXT, attempt_count INTEGER NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT);
              CREATE TABLE work_events (work_id TEXT NOT NULL, event_id TEXT NOT NULL, event_type TEXT NOT NULL, from_status TEXT, to_status TEXT, actor_type TEXT, actor_id TEXT, node_id TEXT, run_id TEXT, detail_json TEXT, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, seq INTEGER NOT NULL);
-             CREATE TABLE work_links (link_id TEXT PRIMARY KEY, work_id TEXT, link_type TEXT, external_key TEXT, display_ref TEXT, url TEXT, external_state TEXT, external_updated_at TEXT, source_policy TEXT, source_acceptance_json TEXT, synced_at TEXT, stale_at TEXT, source_version TEXT);
+             CREATE INDEX work_events_attempt_work_seq ON work_events (work_id, event_type, seq);
+             CREATE TABLE work_links (link_id TEXT PRIMARY KEY, work_id TEXT, link_type TEXT, external_key TEXT, display_ref TEXT, url TEXT, external_state TEXT, external_updated_at TEXT, source_policy TEXT, source_acceptance_json TEXT, synced_at TEXT, stale_at TEXT, adapter_id TEXT, owner_node TEXT, source_version TEXT);
              CREATE TABLE work_create_keys (actor_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL, work_id TEXT NOT NULL, received_at TEXT NOT NULL);
              CREATE TABLE work_edges (edge_id TEXT PRIMARY KEY, source_work_id TEXT NOT NULL, target_work_id TEXT NOT NULL, edge_type TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (source_work_id, target_work_id, edge_type));
              CREATE TABLE work_campaigns (campaign_key TEXT PRIMARY KEY, work_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, created_by TEXT NOT NULL);
-             CREATE TABLE work_campaign_members (campaign_key TEXT NOT NULL, repo TEXT NOT NULL, work_id TEXT NOT NULL UNIQUE, override TEXT NOT NULL DEFAULT '', spec_fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (campaign_key, repo));",
+             CREATE TABLE work_campaign_members (campaign_key TEXT NOT NULL, repo TEXT NOT NULL, work_id TEXT NOT NULL UNIQUE, override TEXT NOT NULL DEFAULT '', spec_fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (campaign_key, repo));
+             CREATE TABLE nodes (node_id TEXT PRIMARY KEY, token_sha256 TEXT, label TEXT, created_at TEXT, revoked_at TEXT);
+             CREATE TABLE events (node_id TEXT NOT NULL, run_id TEXT NOT NULL, sequence INTEGER NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, ts TEXT NOT NULL, received_at TEXT NOT NULL);",
         )
         .unwrap();
         conn
@@ -2540,6 +4104,8 @@ mod tests {
             headers: RequestHeaders {
                 if_match: if_match.map(str::to_string),
                 idempotency_key: idempotency_key.map(str::to_string),
+                generation: None,
+                holder: None,
             },
             key: "admin-token".into(),
             admin: "admin-token".into(),
@@ -2888,5 +4454,257 @@ mod tests {
             assert_eq!(body["code"], "invalid-transition");
             assert_eq!(body["error"], expected);
         }
+    }
+    #[test]
+    fn phase_two_guards_and_helpers_match_python() {
+        let plain = Caller::from_node(Some("node-b".into()), &[]);
+        assert!(guard_route(&MutationRoute::RecordAttempt("x".into()), &plain).is_ok());
+        assert!(guard_route(&MutationRoute::LinkExecution("x".into()), &plain).is_ok());
+        for route in [
+            MutationRoute::CompleteItem("x".into()),
+            MutationRoute::AddLink("x".into()),
+            MutationRoute::DeleteLink("x".into(), "l".into()),
+            MutationRoute::CreateItem,
+        ] {
+            assert_eq!(guard_route(&route, &plain).unwrap_err().code, "forbidden");
+        }
+        let reserved = Caller::from_node(Some("admin".into()), &[]);
+        assert_eq!(
+            guard_route(&MutationRoute::RecordAttempt("x".into()), &reserved)
+                .unwrap_err()
+                .code,
+            "forbidden"
+        );
+
+        let nonce = nonce_hash("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+        assert_eq!(nonce, sha256_bytes_hex(&[0u8; 32]));
+        assert_eq!(domain_error(nonce_hash("short")).code, "field-bound");
+        assert_eq!(
+            domain_error(nonce_hash("short")).message,
+            "holder header must contain a canonical 32-byte base64url nonce"
+        );
+        let bad_tail = "A".repeat(42) + "B";
+        assert_eq!(
+            domain_error(nonce_hash(&bad_tail)).message,
+            "holder header is invalid"
+        );
+        let echo = py_object(vec![(
+            "run_id",
+            PyValue::s(&format!("x{}", "A".repeat(43))),
+        )]);
+        let echo_error = domain_error(reject_nonce_echo(
+            &echo,
+            None,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ));
+        assert_eq!(echo_error.code, "private-data");
+        assert_eq!(
+            echo_error.message,
+            "ownership metadata must not contain holder secret"
+        );
+
+        assert_eq!(
+            completion_path("ready").unwrap(),
+            vec!["claimed", "running", "verifying", "completed"]
+        );
+        assert_eq!(
+            completion_path("captured").unwrap(),
+            vec!["ready", "claimed", "running", "verifying", "completed"]
+        );
+        assert_eq!(completion_path("verifying").unwrap(), vec!["completed"]);
+        assert!(completion_path("completed").is_none());
+        assert!(completion_path("unknown").is_none());
+
+        let valid = safe_https_url(&PyValue::s("https://example.com:080"), "url").unwrap();
+        assert_eq!(valid.as_deref(), Some("https://example.com:080"));
+        assert!(
+            safe_https_url(&PyValue::s("https://[::1]:443/x"), "url")
+                .unwrap()
+                .is_some()
+        );
+        for (url, expected) in [
+            ("http://example.com", "url must be an https URL"),
+            ("https:///path", "url must be an https URL"),
+            ("https://example.com:", "url must be an https URL"),
+            ("https://example.com:65536", "url must be an https URL"),
+            ("https://user:pass@x", "url must not embed URL credentials"),
+            ("https://exa mple.com", "url must be an https URL"),
+            (
+                "https://example.com/a\nb",
+                "url must not contain control characters",
+            ),
+        ] {
+            let error = domain_error(safe_https_url(&PyValue::s(url), "url"));
+            assert_eq!(error.message, expected, "{url}");
+        }
+        assert!(safe_https_url(&PyValue::Null, "url").unwrap().is_none());
+
+        let evidence =
+            completion_evidence(Some(&PyValue::Array(vec![PyValue::s("pr-1")]))).unwrap();
+        assert_eq!(evidence, vec!["pr-1".to_string()]);
+        assert!(completion_evidence(None).unwrap().is_empty());
+        assert_eq!(
+            domain_error(completion_evidence(Some(&PyValue::s("x")))).message,
+            "evidence_refs must be an array of strings"
+        );
+        assert_eq!(
+            domain_error(completion_evidence(Some(&PyValue::Array(vec![
+                PyValue::s("bad/ref")
+            ]))))
+            .message,
+            "evidence_refs items must match the evidence token pattern"
+        );
+    }
+
+    #[test]
+    fn phase_two_lifecycle_commands_write_atomically() {
+        let conn = setup();
+        let create = command(
+            MutationRoute::CreateItem,
+            r#"{"title":"Life","kind":"repo","acceptance":["done"]}"#,
+            None,
+            None,
+        );
+        let (_, body) = run(&conn, &create);
+        let id = body["item"]["work_id"].as_str().unwrap().to_string();
+
+        let started = command(
+            MutationRoute::RecordAttempt(id.clone()),
+            r#"{"action":"started"}"#,
+            Some("1"),
+            None,
+        );
+        let (status, body) = run(&conn, &started);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["item"]["version"], 2);
+        assert_eq!(body["item"]["attempt_count"], 0);
+        assert_eq!(count(&conn, "work_events"), 2);
+        let invalid_action = command(
+            MutationRoute::RecordAttempt(id.clone()),
+            r#"{"action":"nope"}"#,
+            Some("2"),
+            None,
+        );
+        let (status, body) = run(&conn, &invalid_action);
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "action must be started, failed, or reset");
+        let missing_if_match = command(
+            MutationRoute::RecordAttempt(id.clone()),
+            r#"{"action":"started"}"#,
+            None,
+            None,
+        );
+        assert_eq!(run(&conn, &missing_if_match).0, 400);
+        assert_eq!(count(&conn, "work_events"), 2);
+
+        conn.execute(
+            "INSERT INTO events (node_id, run_id, sequence, digest, state, ts, received_at) VALUES ('node-b','run-1',1,'d','done','t','t')",
+            [],
+        )
+        .unwrap();
+        let execution = command(
+            MutationRoute::LinkExecution(id.clone()),
+            r#"{"node_id":"node-b","run_id":"run-1"}"#,
+            None,
+            None,
+        );
+        let (status, body) = run(&conn, &execution);
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["link"]["link_type"], "fleet-run");
+        assert_eq!(body["link"]["external_key"], "node-b/run-1");
+        let repeat = run(&conn, &execution);
+        assert_eq!(repeat.0, 201);
+        assert_eq!(count(&conn, "work_links"), 1);
+        let execution_event: String = conn
+            .query_row(
+                "SELECT detail_json FROM work_events WHERE event_type='execution-linked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(execution_event, r#"{"external_key": "node-b/run-1"}"#);
+
+        let add_link = command(
+            MutationRoute::AddLink(id.clone()),
+            r#"{"link_type":"url","external_key":"https://example.test/a","display_ref":"A"}"#,
+            None,
+            None,
+        );
+        let (status, body) = run(&conn, &add_link);
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["link"]["url"], "https://example.test/a");
+        assert_eq!(body["link"]["display_ref"], "A");
+        let link_id = body["link"]["link_id"].as_str().unwrap().to_string();
+        assert!(link_id.starts_with("lnk-"));
+        assert_eq!(count(&conn, "work_links"), 2);
+        let duplicate = command(
+            MutationRoute::AddLink("missing".into()),
+            r#"{"link_type":"url","external_key":"https://example.test/a"}"#,
+            None,
+            None,
+        );
+        assert_eq!(run(&conn, &duplicate).0, 404);
+        let delete = command(
+            MutationRoute::DeleteLink(id.clone(), link_id),
+            "{}",
+            None,
+            None,
+        );
+        let (status, body) = run(&conn, &delete);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(count(&conn, "work_links"), 1);
+        let unlinked_event: String = conn
+            .query_row(
+                "SELECT detail_json FROM work_events WHERE event_type='unlinked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            unlinked_event,
+            r#"{"external_key": "https://example.test/a", "link_type": "url"}"#
+        );
+
+        let version_after_delete: i64 = conn
+            .query_row(
+                "SELECT version FROM work_items WHERE work_id=?",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version_after_delete, 3);
+        let complete = command(
+            MutationRoute::CompleteItem(id.clone()),
+            r#"{"evidence_refs":["ref-1"]}"#,
+            Some("3"),
+            None,
+        );
+        let (status, body) = run(&conn, &complete);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["item"]["status"], "completed");
+        assert_eq!(body["item"]["version"], 8);
+        let completion_detail: String = conn
+            .query_row(
+                "SELECT detail_json FROM work_events WHERE event_type='completion-recorded'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            completion_detail,
+            r#"{"path": ["ready", "claimed", "running", "verifying", "completed"], "evidence_refs": ["ref-1"]}"#
+        );
+        let again = run(&conn, &complete);
+        assert_eq!(again.0, 409);
+        let terminal = command(
+            MutationRoute::CompleteItem(id.clone()),
+            r#"{"evidence_refs":[]}"#,
+            Some("8"),
+            None,
+        );
+        let (status, body) = run(&conn, &terminal);
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "cannot complete from completed");
     }
 }

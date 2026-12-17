@@ -217,7 +217,7 @@ impl Worklore {
         };
         let operator_nodes = worklore::operator_nodes();
         let auth_caller = write::Caller::from_node(caller, &operator_nodes);
-        if let Err(error) = write::guard(&auth_caller) {
+        if let Err(error) = write::guard_route(&route, &auth_caller) {
             return outcome_response(error.outcome());
         }
         let writer = self.writer.clone()?;
@@ -228,6 +228,8 @@ impl Worklore {
             headers: write::RequestHeaders {
                 if_match: header(parts, "if-match"),
                 idempotency_key: header(parts, "idempotency-key"),
+                generation: header(parts, "x-worklore-generation"),
+                holder: header(parts, "x-worklore-holder"),
             },
             key,
             admin: self.admin.clone(),

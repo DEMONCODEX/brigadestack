@@ -1,6 +1,7 @@
 # Native Worklore routes preserve Python bytes for the ported reads and writes.
 # Synthetic rejection fixtures retain a public example private path.
 
+import base64
 import hashlib
 import http.client
 import json
@@ -129,17 +130,20 @@ def insert_link(
     source_acceptance=None,
     synced_at=None,
     stale_at=None,
+    adapter_id=None,
+    owner_node=None,
+    source_version=None,
 ):
     conn.execute(
         "INSERT INTO work_links (link_id, work_id, link_type, external_key, display_ref, url, "
         "external_state, external_updated_at, source_policy, source_acceptance_json, synced_at, "
-        "stale_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "stale_at, adapter_id, owner_node, source_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             link_id,
             work_id,
             link_type,
             external_key or f"key-{link_id}",
-            display_ref or f"ref-{link_id}",
+            display_ref if display_ref is not None else f"ref-{link_id}",
             url,
             external_state,
             external_updated_at,
@@ -147,6 +151,9 @@ def insert_link(
             json.dumps(source_acceptance or []),
             synced_at or iso(1),
             stale_at,
+            adapter_id,
+            owner_node,
+            source_version,
         ),
     )
 
@@ -1205,6 +1212,379 @@ def seed_writable(path: Path):
     return tokens
 
 
+
+PHASE2_NONCE = "A" * 43
+PHASE2_HOLDER_HASH = hashlib.sha256(
+    base64.urlsafe_b64decode(PHASE2_NONCE + "=")
+).hexdigest()
+PHASE2_OTHER_NONCE = base64.urlsafe_b64encode(b"\x01" * 32).decode().rstrip("=")
+
+
+def seed_phase2(path: Path):
+    """Phase-2 lifecycle fixture: fleet-run events, link ceilings, adapter-owned
+    links, campaign grants and attempt ceiling rows."""
+    tokens = seed_writable(path)
+    conn = sqlite3.connect(path)
+    try:
+        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM work_events").fetchone()[0] + 1
+        for node_id, run_id in (
+            ("node-a", "run-1"),
+            ("node-b", "run-2"),
+            ("node-b", "run-4"),
+            ("node-b", "run-4-new"),
+            ("node-b", "run-4-m2"),
+            ("node-b", "run-m1"),
+            ("node-b", "run-hist"),
+            ("node-b", PHASE2_NONCE),
+            ("node-a", "run-new"),
+            ("node-a", "run-trim"),
+            ("node-a", "run-ceil"),
+        ):
+            conn.execute(
+                "INSERT INTO events (node_id, run_id, sequence, digest, state, ts, received_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (node_id, run_id, 1, f"digest-{node_id}-{run_id}", "done", iso(1), iso(1)),
+            )
+
+        insert_item(
+            conn,
+            "wl-30-fleet",
+            title="Fleet run retention",
+            status="ready",
+            acceptance_json='["x"]',
+            ready_at=iso(0),
+            created_at=iso(30),
+            updated_at=iso(30),
+        )
+        for index in range(51):
+            insert_link(
+                conn,
+                f"ln-fleet-{index:03d}",
+                "wl-30-fleet",
+                "fleet-run",
+                external_key=f"node-a/old-{index:03d}",
+                display_ref=f"node-a/old-{index:03d}",
+                source_policy="eligible",
+                synced_at=iso(30),
+                stale_at=None,
+            )
+
+        insert_item(
+            conn,
+            "wl-31-full-links",
+            title="Full links",
+            created_at=iso(31),
+            updated_at=iso(31),
+        )
+        for index in range(200):
+            insert_link(
+                conn,
+                f"ln-full-{index:03d}",
+                "wl-31-full-links",
+                "url",
+                external_key=f"https://example.test/full/{index:03d}",
+                display_ref=f"full {index}",
+                url=f"https://example.test/full/{index:03d}",
+                source_policy="eligible",
+                synced_at=iso(31),
+                stale_at=None,
+            )
+
+        insert_item(
+            conn,
+            "wl-32-owned",
+            title="Adapter owned link",
+            created_at=iso(32),
+            updated_at=iso(32),
+        )
+        insert_link(
+            conn,
+            "ln-32-github",
+            "wl-32-owned",
+            "github",
+            external_key="owner/repo#32",
+            display_ref="owner/repo#32",
+            source_policy="closed",
+            source_acceptance=["closed"],
+            synced_at=iso(32),
+            adapter_id="github:owner",
+            owner_node="node-b",
+        )
+        conn.execute(
+            "UPDATE work_links SET adapter_id = ?, owner_node = ? WHERE link_id = 'ln-02-github'",
+            ("github:owner", "node-a"),
+        )
+
+        # Campaign whose only member is terminal: its campaign item can complete.
+        insert_item(
+            conn,
+            "wl-33-camp",
+            title="Camp Ready",
+            description="ready spec",
+            kind="fleet",
+            status="ready",
+            execution_mode="manual",
+            acceptance_json='["x"]',
+            ready_at=iso(33),
+            created_at=iso(33),
+            updated_at=iso(33),
+        )
+        conn.execute(
+            "INSERT INTO work_campaigns (campaign_key, work_id, created_at, created_by) VALUES (?,?,?,?)",
+            ("camp-3", "wl-33-camp", iso(33), "admin"),
+        )
+        spec3 = worklore_campaigns.spec_fingerprint("ready spec", ["x"])
+        insert_item(
+            conn,
+            "wl-33-m1",
+            title="Camp Ready [owner/ready]",
+            description="",
+            kind="repo",
+            status="completed",
+            execution_mode="agent",
+            acceptance_json='["x"]',
+            burn_eligible=0,
+            created_at=iso(33),
+            updated_at=iso(33),
+        )
+        conn.execute(
+            "INSERT INTO work_campaign_members (campaign_key, repo, work_id, override, "
+            "spec_fingerprint, created_at) VALUES (?,?,?,?,?,?)",
+            ("camp-3", "owner/ready", "wl-33-m1", "", worklore_campaigns.member_fingerprint(spec3, ""), iso(33)),
+        )
+
+        insert_item(
+            conn,
+            "wl-34-attempt",
+            title="Attempt target",
+            status="ready",
+            acceptance_json='["x"]',
+            ready_at=iso(0),
+            created_at=iso(34),
+            updated_at=iso(34),
+        )
+
+        insert_item(
+            conn,
+            "wl-35-ceiling",
+            title="Attempt ceiling",
+            status="ready",
+            acceptance_json='["x"]',
+            ready_at=iso(0),
+            created_at=iso(35),
+            updated_at=iso(35),
+        )
+        for _ in range(100):
+            insert_event(
+                conn,
+                "wl-35-ceiling",
+                f"evt-ceiling-{seq:04d}",
+                "attempt-started",
+                seq,
+                occurred_at=iso(35),
+                detail={"action": "started"},
+            )
+            seq += 1
+
+        insert_item(
+            conn,
+            "wl-40-camp",
+            title="Camp Four",
+            description="camp four spec",
+            kind="fleet",
+            status="captured",
+            execution_mode="manual",
+            acceptance_json='["x"]',
+            created_at=iso(40),
+            updated_at=iso(40),
+        )
+        conn.execute(
+            "INSERT INTO work_campaigns (campaign_key, work_id, created_at, created_by) VALUES (?,?,?,?)",
+            ("camp-4", "wl-40-camp", iso(40), "admin"),
+        )
+        offer4 = {
+            "allowed_nodes": ["node-b"],
+            "per_node_concurrency": 2,
+            "attempt_budget": {"cap": 2, "source_ref": "budget-4"},
+            "authorization_ref": "auth-4",
+            "exclusions": ["owner/excluded"],
+            "lease_seconds": 300,
+        }
+        insert_event(
+            conn,
+            "wl-40-camp",
+            "evt-camp4-offer",
+            "campaign-offered",
+            seq,
+            occurred_at=iso(40),
+            detail={"offer": offer4},
+        )
+        seq += 1
+        spec4 = worklore_campaigns.spec_fingerprint("camp four spec", ["x"])
+        insert_item(
+            conn,
+            "wl-40-m1",
+            title="Camp Four [owner/m4]",
+            description="",
+            kind="repo",
+            status="ready",
+            execution_mode="agent",
+            acceptance_json='["x"]',
+            burn_eligible=1,
+            burn_rank=40,
+            ready_at=iso(0),
+            created_at=iso(40),
+            updated_at=iso(40),
+        )
+        conn.execute(
+            "INSERT INTO work_campaign_members (campaign_key, repo, work_id, override, "
+            "spec_fingerprint, created_at) VALUES (?,?,?,?,?,?)",
+            ("camp-4", "owner/m4", "wl-40-m1", "", worklore_campaigns.member_fingerprint(spec4, ""), iso(40)),
+        )
+        owned4 = ownership_snapshot(
+            state="owned",
+            generation=1,
+            revision=1,
+            owner_node="node-b",
+            holder_hash=PHASE2_HOLDER_HASH,
+            campaign_key="camp-4",
+            campaign_repo="owner/m4",
+            campaign_offer_event="evt-camp4-offer",
+            expires_at=FUTURE,
+            last_seq=seq,
+            updated_at=iso(40),
+        )
+        insert_event(
+            conn,
+            "wl-40-m1",
+            "own-taken-m4",
+            "ownership-taken",
+            seq,
+            occurred_at=iso(40),
+            detail={"action": "take", "authority": {}, "ownership": owned4},
+        )
+        seq += 1
+        insert_link(
+            conn,
+            "ln-m4-fleet",
+            "wl-40-m1",
+            "fleet-run",
+            external_key="node-b/run-4",
+            display_ref="node-b/run-4",
+            source_policy="eligible",
+            synced_at=iso(40),
+            stale_at=None,
+        )
+        insert_event(
+            conn,
+            "wl-40-m1",
+            "evt-exec-m4",
+            "execution-linked",
+            seq,
+            occurred_at=iso(40),
+            detail={
+                "external_key": "node-b/run-4",
+                "campaign_grant": {
+                    "generation": 1,
+                    "holder_hash": PHASE2_HOLDER_HASH,
+                    "campaign_offer_event": "evt-camp4-offer",
+                },
+            },
+            node_id="node-b",
+            run_id="run-4",
+        )
+        seq += 1
+        insert_event(
+            conn,
+            "wl-40-m1",
+            "evt-exec-hist",
+            "execution-linked",
+            seq,
+            occurred_at=iso(40),
+            detail={"external_key": "node-b/run-hist"},
+            node_id="node-b",
+            run_id="run-hist",
+        )
+        seq += 1
+        insert_item(
+            conn,
+            "wl-40-m2",
+            title="Camp Four [owner/m2]",
+            description="",
+            kind="repo",
+            status="ready",
+            execution_mode="agent",
+            acceptance_json='["x"]',
+            burn_eligible=1,
+            burn_rank=41,
+            ready_at=iso(0),
+            created_at=iso(40),
+            updated_at=iso(40),
+        )
+        conn.execute(
+            "INSERT INTO work_campaign_members (campaign_key, repo, work_id, override, "
+            "spec_fingerprint, created_at) VALUES (?,?,?,?,?,?)",
+            ("camp-4", "owner/m2", "wl-40-m2", "", worklore_campaigns.member_fingerprint(spec4, ""), iso(40)),
+        )
+        owned_m2 = ownership_snapshot(
+            state="owned",
+            generation=1,
+            revision=1,
+            owner_node="node-b",
+            holder_hash=PHASE2_HOLDER_HASH,
+            campaign_key="camp-4",
+            campaign_repo="owner/m2",
+            campaign_offer_event="evt-camp4-offer",
+            expires_at=FUTURE,
+            last_seq=seq,
+            updated_at=iso(40),
+        )
+        insert_event(
+            conn,
+            "wl-40-m2",
+            "own-taken-m4-2",
+            "ownership-taken",
+            seq,
+            occurred_at=iso(40),
+            detail={"action": "take", "authority": {}, "ownership": owned_m2},
+        )
+        seq += 1
+        insert_link(
+            conn,
+            "ln-m4-2-fleet",
+            "wl-40-m2",
+            "fleet-run",
+            external_key="node-b/run-4-m2",
+            display_ref="node-b/run-4-m2",
+            source_policy="eligible",
+            synced_at=iso(40),
+            stale_at=None,
+        )
+        insert_event(
+            conn,
+            "wl-40-m2",
+            "evt-exec-m4-2",
+            "execution-linked",
+            seq,
+            occurred_at=iso(40),
+            detail={
+                "external_key": "node-b/run-4-m2",
+                "campaign_grant": {
+                    "generation": 2,
+                    "holder_hash": PHASE2_HOLDER_HASH,
+                    "campaign_offer_event": "evt-camp4-offer",
+                },
+            },
+            node_id="node-b",
+            run_id="run-4-m2",
+        )
+        seq += 1
+        conn.commit()
+        return tokens
+    finally:
+        conn.close()
+
+
 def send(hub, method, path, token=None, body=None, headers=None, raw=None):
     origin = urlsplit(hub.url)
     connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=30)
@@ -1953,11 +2333,11 @@ class WorkloreParity(unittest.TestCase):
 class HubIdMap:
     """Maps per-hub minted ids to shared labels for byte and row comparison."""
 
-    RANDOM = re.compile(r"(wl|wle|evt)-[0-9a-f]{24}")
+    RANDOM = re.compile(r"(wl|wle|evt|lnk)-[0-9a-f]{24}")
 
     def __init__(self):
-        self.maps = {"wl": {}, "wle": {}, "evt": {}}
-        self.counts = {"wl": 0, "wle": 0, "evt": 0}
+        self.maps = {"wl": {}, "wle": {}, "evt": {}, "lnk": {}}
+        self.counts = {"wl": 0, "wle": 0, "evt": 0, "lnk": 0}
 
     def label(self, prefix, value):
         table = self.maps[prefix]
@@ -2102,9 +2482,12 @@ class MutationPair:
                 for row in connection.execute(
                     "SELECT link_id, work_id, link_type, external_key, display_ref, url, "
                     "external_state, external_updated_at, source_policy, source_acceptance_json, "
-                    "synced_at, stale_at FROM work_links"
+                    "synced_at, stale_at, adapter_id, owner_node, source_version FROM work_links"
                 ):
-                    links.append((row[0], work_id(row[1])) + tuple(row[2:]))
+                    link_id = row[0]
+                    if isinstance(link_id, str) and HubIdMap.RANDOM.fullmatch(link_id):
+                        link_id = ids.label("lnk", link_id)
+                    links.append((link_id, work_id(row[1])) + tuple(row[2:]))
                 campaigns = []
                 for row in connection.execute(
                     "SELECT campaign_key, work_id, created_at, created_by FROM work_campaigns"
@@ -2331,10 +2714,6 @@ class WorkloreMutationParity(unittest.TestCase):
                 # partial native handling.
                 unported = [
                     ("POST", "/work/imports", {"adapter_id": "bad"}),
-                    ("POST", "/work/items/wl-01-ready/attempts", {"action": "nope"}),
-                    ("POST", "/work/items/wl-01-ready/completions", {"evidence_refs": []}),
-                    ("POST", "/work/items/wl-01-ready/links", {"link_type": "bogus"}),
-                    ("POST", "/work/items/wl-01-ready/execution", {"node_id": "x"}),
                     ("POST", "/work/items/wl-01-ready/ownership", {"action": "nope"}),
                     ("POST", "/work/items/wl-01-ready/merge-completion", {}),
                     ("POST", "/work/items/wl-01-ready/required-checks", {}),
@@ -3066,6 +3445,1027 @@ class WorkloreMutationParity(unittest.TestCase):
             finally:
                 self.stop(hubs)
 
+    def test_attempts_phase2_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_phase2, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+
+                # Auth ladder: attempts are node-addressable except reset.
+                for who, expected in (
+                    ("admin", 400),
+                    ("node-a", 400),
+                    ("node-b", 400),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-34-attempt/attempts",
+                        who,
+                        {"action": "nope"},
+                        {"If-Match": "1"},
+                    )
+                    self.assertEqual(response.status, expected, who)
+                # Reset needs admin or operator; plain nodes are refused.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-05-manual/attempts",
+                    "admin",
+                    {"action": "reset"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-05-manual/attempts",
+                    "node-a",
+                    {"action": "reset"},
+                    {"If-Match": "2"},
+                )
+                self.assertEqual(response.status, 200)
+                for who, expected in (
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-05-manual/attempts",
+                        who,
+                        {"action": "reset"},
+                        {"If-Match": "3"},
+                    )
+                    self.assertEqual(response.status, expected, who)
+                # Reset permission is checked after body shape but before If-Match.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-05-manual/attempts",
+                    "node-b",
+                    {"action": "reset", "extra": 1},
+                    {"If-Match": "3"},
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["code"], "unknown-field")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-05-manual/attempts",
+                    "node-b",
+                    {"action": "reset"},
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "forbidden")
+
+                # Link an owned fleet-run for node-a through the execution route.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-1"},
+                )
+                self.assertEqual(response.status, 201)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/execution",
+                    "admin",
+                    {"node_id": "node-b", "run_id": "run-2"},
+                )
+                self.assertEqual(response.status, 201)
+
+                # Admin lifecycle: started, failed, idempotent retry, reset.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "admin",
+                    {"action": "started"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["version"], 2)
+                self.assertEqual(parsed["item"]["attempt_count"], 0)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "admin",
+                    {"action": "failed", "run_id": "run-x"},
+                    {"If-Match": "2"},
+                )
+                self.assertEqual(parsed["item"]["version"], 3)
+                self.assertEqual(parsed["item"]["attempt_count"], 1)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "admin",
+                    {"action": "failed", "run_id": "run-x"},
+                    {"If-Match": "3"},
+                )
+                self.assertEqual(parsed["item"]["version"], 3)
+                self.assertEqual(parsed["item"]["attempt_count"], 1)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "admin",
+                    {"action": "reset", "run_id": 5},
+                    {"If-Match": "3"},
+                )
+                self.assertEqual(parsed["item"]["version"], 4)
+                self.assertEqual(parsed["item"]["attempt_count"], 0)
+
+                error_cases = [
+                    ("admin", "wl-34-attempt", {"action": "nope"}, {"If-Match": "4"}, 400),
+                    (
+                        "admin",
+                        "wl-34-attempt",
+                        {"action": "failed", "run_id": ""},
+                        {"If-Match": "4"},
+                        400,
+                    ),
+                    (
+                        "admin",
+                        "wl-34-attempt",
+                        {"action": "failed", "run_id": 5},
+                        {"If-Match": "4"},
+                        400,
+                    ),
+                    (
+                        "admin",
+                        "wl-34-attempt",
+                        {"action": "failed", "run_id": "x" * 129},
+                        {"If-Match": "4"},
+                        400,
+                    ),
+                    (
+                        "admin",
+                        "wl-34-attempt",
+                        {"action": "failed", "run_id": "/home/alice/x"},  # content-guard: allow home-path
+                        {"If-Match": "4"},
+                        400,
+                    ),
+                    (
+                        "admin",
+                        "wl-34-attempt",
+                        {"action": "failed", "run_id": "a\nb"},
+                        {"If-Match": "4"},
+                        400,
+                    ),
+                    ("admin", "wl-34-attempt", {"action": "nope"}, None, 400),
+                    (
+                        "admin",
+                        "wl-34-attempt",
+                        {"action": "nope"},
+                        {"If-Match": "4", "X-Worklore-Generation": "abc"},
+                        400,
+                    ),
+                    (
+                        "admin",
+                        "wl-34-attempt",
+                        {"action": "nope"},
+                        {"If-Match": "4", "X-Worklore-Generation": "\u00b2"},
+                        400,
+                    ),
+                    ("admin", "wl-34-attempt", {"action": "started"}, {"If-Match": "99"}, 409),
+                    ("admin", "missing", {"action": "started"}, {"If-Match": "1"}, 404),
+                    ("admin", "missing", {"action": "failed", "run_id": 5}, {"If-Match": "1"}, 400),
+                ]
+                for who, work_id, body, headers, expected in error_cases:
+                    response, _ = pair.compare(
+                        "POST", f"/work/items/{work_id}/attempts", who, body, headers
+                    )
+                    self.assertEqual(response.status, expected, (body, headers))
+
+                # Operator node-a: needs an owned fleet-run; retries are idempotent.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "node-a",
+                    {"action": "started", "run_id": "run-1"},
+                    {"If-Match": "4"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["version"], 5)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "node-a",
+                    {"action": "started", "run_id": "run-1"},
+                    {"If-Match": "5"},
+                )
+                self.assertEqual(response.status, 200)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "node-a",
+                    {"action": "failed", "run_id": "run-1"},
+                    {"If-Match": "5"},
+                )
+                self.assertEqual(parsed["item"]["version"], 6)
+                self.assertEqual(parsed["item"]["attempt_count"], 1)
+                for body in (
+                    {"action": "started", "run_id": "other"},
+                    {"action": "started"},
+                ):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-34-attempt/attempts",
+                        "node-a",
+                        body,
+                        {"If-Match": "6"},
+                    )
+                    self.assertEqual(response.status, 403)
+
+                # Plain node-b is allowed on non-campaign items with its own run.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "node-b",
+                    {"action": "started", "run_id": "run-2"},
+                    {"If-Match": "6"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["version"], 7)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "node-b",
+                    {"action": "failed", "run_id": "run-2"},
+                    {"If-Match": "7"},
+                )
+                self.assertEqual(parsed["item"]["version"], 8)
+                self.assertEqual(parsed["item"]["attempt_count"], 2)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "node-b",
+                    {"action": "reset"},
+                    {"If-Match": "8"},
+                )
+                self.assertEqual(response.status, 403)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-34-attempt/attempts",
+                    "node-b",
+                    {"action": "started"},
+                    {"If-Match": "8"},
+                )
+                self.assertEqual(response.status, 403)
+
+                # Claimability and attempt-event ceiling.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-21-blocked-ready/attempts",
+                    "admin",
+                    {"action": "started"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "open-blockers")
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-35-ceiling/attempts",
+                    "admin",
+                    {"action": "failed"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.loads(response.body)["code"], "attempt-conflict")
+
+                # Campaign member capability ladder on wl-15-m1.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-15-m1/execution",
+                    "admin",
+                    {"node_id": "node-b", "run_id": "run-m1"},
+                )
+                self.assertEqual(response.status, 201)
+                capability_cases = [
+                    ({"If-Match": "1"}, 403, "holder-mismatch"),
+                    (
+                        {"If-Match": "1", "X-Worklore-Generation": "abc"},
+                        400,
+                        "field-bound",
+                    ),
+                    (
+                        {"If-Match": "1", "X-Worklore-Generation": "0", "X-Worklore-Holder": "short"},
+                        400,
+                        "field-bound",
+                    ),
+                    (
+                        {
+                            "If-Match": "1",
+                            "X-Worklore-Generation": "0",
+                            "X-Worklore-Holder": PHASE2_NONCE,
+                        },
+                        403,
+                        "holder-mismatch",
+                    ),
+                ]
+                for headers, expected, code in capability_cases:
+                    response, parsed = pair.compare(
+                        "POST",
+                        "/work/items/wl-15-m1/attempts",
+                        "node-b",
+                        {"action": "started", "run_id": "run-m1"},
+                        headers,
+                    )
+                    self.assertEqual(response.status, expected, headers)
+                    self.assertEqual(parsed["code"], code)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-15-m1/attempts",
+                    "node-b",
+                    {"action": "reset"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 403)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-15-m1/attempts",
+                    "node-a",
+                    {"action": "reset"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+
+                # Campaign grant success and holder/generation mismatches on camp-4.
+                grant_headers = {
+                    "If-Match": "1",
+                    "X-Worklore-Generation": "1",
+                    "X-Worklore-Holder": PHASE2_NONCE,
+                }
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/attempts",
+                    "node-b",
+                    {"action": "started", "run_id": "run-4"},
+                    grant_headers,
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["version"], 2)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/attempts",
+                    "node-b",
+                    {"action": "started", "run_id": "run-4"},
+                    {
+                        "If-Match": "2",
+                        "X-Worklore-Generation": "1",
+                        "X-Worklore-Holder": PHASE2_NONCE,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/attempts",
+                    "node-b",
+                    {"action": "failed", "run_id": "run-4"},
+                    {
+                        "If-Match": "2",
+                        "X-Worklore-Generation": "1",
+                        "X-Worklore-Holder": PHASE2_OTHER_NONCE,
+                    },
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "holder-mismatch")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/attempts",
+                    "node-b",
+                    {"action": "failed", "run_id": "run-4"},
+                    {
+                        "If-Match": "2",
+                        "X-Worklore-Generation": "0",
+                        "X-Worklore-Holder": PHASE2_NONCE,
+                    },
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "stale-generation")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m2/attempts",
+                    "node-b",
+                    {"action": "started", "run_id": "run-4-m2"},
+                    grant_headers,
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "stale-generation")
+
+                pair.snapshot()
+                pair.compare("GET", "/work/items/wl-40-m1/events", "admin")
+            finally:
+                self.stop(hubs)
+
+    def test_completions_phase2_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_phase2, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                for who, expected in (
+                    ("admin", 400),
+                    ("node-a", 400),
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-01-ready/completions",
+                        who,
+                        {"evidence_refs": []},
+                    )
+                    self.assertEqual(response.status, expected, who)
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-01-ready/completions",
+                    "admin",
+                    {"evidence_refs": [], "extra": 1},
+                    {"If-Match": "1"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-01-ready/completions",
+                    "admin",
+                    {"evidence_refs": [], "extra": 1},
+                )
+                bad_evidence = [
+                    "x",
+                    5,
+                    ["ok", "bad space"],
+                    [""],
+                    [1],
+                    ["a" * 129],
+                    ["ok"] * 21,
+                    ["bad/ref"],
+                ]
+                for evidence in bad_evidence:
+                    response, parsed = pair.compare(
+                        "POST",
+                        "/work/items/wl-01-ready/completions",
+                        "admin",
+                        {"evidence_refs": evidence},
+                        {"If-Match": "1"},
+                    )
+                    self.assertEqual(response.status, 400, evidence)
+                    self.assertEqual(parsed["code"], "field-bound", evidence)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-01-ready/completions",
+                    "admin",
+                    {"evidence_refs": ["ok"]},
+                    {"If-Match": "99"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "version-conflict")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/missing/completions",
+                    "admin",
+                    {"evidence_refs": "x"},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["code"], "field-bound")
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/missing/completions",
+                    "admin",
+                    {"evidence_refs": []},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 404)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-18-m1/completions",
+                    "admin",
+                    {"evidence_refs": []},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["error"], "cannot complete from completed")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-15-campaign/completions",
+                    "admin",
+                    {"evidence_refs": []},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "campaign-incomplete")
+
+                # Happy paths across statuses, evidence, operator and campaign.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-01-ready/completions",
+                    "admin",
+                    {"evidence_refs": ["pr-1", "check_2"]},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["status"], "completed")
+                self.assertEqual(parsed["item"]["version"], 5)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-06-noacc/completions",
+                    "admin",
+                    {},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["status"], "completed")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-33-camp/completions",
+                    "admin",
+                    {"evidence_refs": []},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["status"], "completed")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/completions",
+                    "node-a",
+                    {"evidence_refs": ["evt-ref"]},
+                    {"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["version"], 6)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/completions",
+                    "node-b",
+                    {"evidence_refs": []},
+                    {"If-Match": "6"},
+                )
+                self.assertEqual(response.status, 403)
+
+                _, created = pair.compare(
+                    "POST",
+                    "/work/items",
+                    "admin",
+                    {"title": "Complete me", "kind": "repo", "acceptance": ["done"]},
+                )
+                created_label = created["item"]["work_id"]
+                ids = [
+                    next(
+                        actual
+                        for actual, label in pair.ids[i].maps["wl"].items()
+                        if label == created_label
+                    )
+                    for i in range(2)
+                ]
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    {"evidence_refs": []},
+                    {"If-Match": "1"},
+                    path_for=lambda i: f"/work/items/{ids[i]}/completions",
+                )
+                self.assertEqual(response.status, 200)
+                self.assertEqual(parsed["item"]["version"], 6)
+                self.assertEqual(parsed["item"]["ready_at"], iso(0))
+
+                _, noacc = pair.compare(
+                    "POST",
+                    "/work/items",
+                    "admin",
+                    {"title": "No acc", "kind": "repo", "acceptance": []},
+                )
+                noacc_label = noacc["item"]["work_id"]
+                noacc_ids = [
+                    next(
+                        actual
+                        for actual, label in pair.ids[i].maps["wl"].items()
+                        if label == noacc_label
+                    )
+                    for i in range(2)
+                ]
+                response, parsed = pair.compare(
+                    "POST",
+                    "",
+                    "admin",
+                    {"evidence_refs": []},
+                    {"If-Match": "1"},
+                    path_for=lambda i: f"/work/items/{noacc_ids[i]}/completions",
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["code"], "acceptance-required")
+
+                pair.snapshot()
+                pair.compare("GET", "/work/items/wl-01-ready/events", "admin")
+                pair.compare("GET", "/work/items/wl-14-events/events", "admin")
+                pair.compare("GET", "/work/items/wl-15-campaign", "admin")
+            finally:
+                self.stop(hubs)
+
+    def test_links_phase2_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_phase2, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                for who, expected in (
+                    ("admin", 403),
+                    ("node-a", 403),
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare(
+                        "POST",
+                        "/work/items/wl-13-links/links",
+                        who,
+                        {"link_type": "bogus"},
+                    )
+                    self.assertEqual(response.status, expected, who)
+                pair.compare(
+                    "POST",
+                    "/work/items/missing/links",
+                    "admin",
+                    {"bogus": 1},
+                )
+                link_errors = [
+                    {"link_type": "url", "external_key": "https://example.test/x", "extra": 1},
+                    {"link_type": "fleet-run", "external_key": "https://example.test/x"},
+                    {"link_type": "bogus", "external_key": "https://example.test/x"},
+                    {"link_type": 1, "external_key": "https://example.test/x"},
+                    {"link_type": "url"},
+                    {"link_type": "url", "external_key": ""},
+                    {"link_type": "url", "external_key": "a\nb"},
+                    {"link_type": "url", "external_key": "/home/alice/link"},  # content-guard: allow home-path
+                    {"link_type": "url", "external_key": "ghp_aaaaaaaaaaaaaaaa"},
+                    {"link_type": "url", "external_key": "key-1", "url": ""},
+                    {"link_type": "url", "external_key": "key-1", "url": "http://example.com"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https:///path"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com:"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com:abc"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com:65536"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://user:pass@x"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://exa mple.com"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com/a\nb"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://%65xample.com"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://\u4f8b\u3048.jp"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://::1"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com\\path"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com/path "},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com", "display_ref": 1},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com", "display_ref": ""},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com", "display_ref": "a\nb"},
+                    {"link_type": "url", "external_key": "key-1", "url": "https://example.com", "display_ref": "/home/alice/ref"},  # content-guard: allow home-path
+                ]
+                for body in link_errors:
+                    pair.compare("POST", "/work/items/wl-13-links/links", "admin", body)
+
+                # Happy add paths across link types.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-13-links/links",
+                    "admin",
+                    {"link_type": "url", "external_key": "https://example.test/new"},
+                )
+                self.assertEqual(response.status, 201)
+                self.assertEqual(parsed["link"]["url"], "https://example.test/new")
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-13-links/links",
+                    "node-a",
+                    {
+                        "link_type": "url",
+                        "external_key": "key-u2",
+                        "url": "https://example.test/u2",
+                        "display_ref": "u2",
+                    },
+                )
+                self.assertEqual(response.status, 201)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-13-links/links",
+                    "admin",
+                    {"link_type": "github", "external_key": "owner/repo#new", "display_ref": "new"},
+                )
+                self.assertEqual(response.status, 201)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-13-links/links",
+                    "admin",
+                    {
+                        "link_type": "brigade",
+                        "external_key": "brigade-new",
+                        "url": "https://example.test/b",
+                    },
+                )
+                self.assertEqual(response.status, 201)
+                for body in (
+                    {"link_type": "url", "external_key": "https://example.com:080"},
+                    {
+                        "link_type": "github",
+                        "external_key": "ipv6",
+                        "url": "https://[::1]:443/x",
+                        "display_ref": "v6",
+                    },
+                    {"link_type": "url", "external_key": " https://example.com"},
+                ):
+                    response, _ = pair.compare(
+                        "POST", "/work/items/wl-13-links/links", "admin", body
+                    )
+                    self.assertEqual(response.status, 201, body)
+                # Global uniqueness by (link_type, external_key).
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/links",
+                    "admin",
+                    {"link_type": "url", "external_key": "https://example.test/new"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["error"], "external link already exists")
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/links",
+                    "admin",
+                    {"link_type": "github", "external_key": "owner/repo#13"},
+                )
+                self.assertEqual(response.status, 409)
+
+                # Ceiling and delete validation.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-31-full-links/links",
+                    "admin",
+                    {"link_type": "url", "external_key": "https://example.test/full/new"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "link-conflict")
+                self.assertIn("link ceiling", parsed["error"])
+                response, parsed = pair.compare(
+                    "DELETE",
+                    "/work/items/wl-31-full-links/links/ln-full-000",
+                    "admin",
+                    headers={"If-Match": "9"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["error"], "item version does not match")
+                response, _ = pair.compare(
+                    "DELETE",
+                    "/work/items/wl-31-full-links/links/ln-full-000",
+                    "admin",
+                    headers={"If-Match": "abc"},
+                )
+                self.assertEqual(response.status, 400)
+                response, _ = pair.compare(
+                    "DELETE",
+                    "/work/items/wl-31-full-links/links/ln-full-000",
+                    "admin",
+                )
+                self.assertEqual(response.status, 200)
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-31-full-links/links",
+                    "admin",
+                    {"link_type": "url", "external_key": "https://example.test/full/new"},
+                )
+                self.assertEqual(response.status, 201)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-31-full-links/links",
+                    "admin",
+                    {"link_type": "url", "external_key": "https://example.test/full/another"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "link-conflict")
+
+                # DELETE auth and errors.
+                for who, expected in (
+                    ("admin", 404),
+                    ("node-a", 404),
+                    ("node-b", 403),
+                    ("revoked", 401),
+                    ("reserved", 403),
+                    ("bogus", 401),
+                    ("none", 401),
+                ):
+                    response, _ = pair.compare(
+                        "DELETE", "/work/items/wl-13-links/links/missing", who
+                    )
+                    self.assertEqual(response.status, expected, who)
+                response, _ = pair.compare(
+                    "DELETE", "/work/items/missing/links/ln-13-url", "admin"
+                )
+                self.assertEqual(response.status, 404)
+                response, _ = pair.compare(
+                    "DELETE", "/work/items/wl-13-links/links/ln%2D13-url", "admin"
+                )
+                self.assertEqual(response.status, 404)
+                response, _ = pair.compare(
+                    "DELETE", "/work/items/wl-13-links/links/ln-13-url", "admin"
+                )
+                self.assertEqual(response.status, 200)
+                # Adapter-owned eligible link refuses; closed link deletes with detail.
+                response, parsed = pair.compare(
+                    "DELETE", "/work/items/wl-02-imported/links/ln-02-github", "admin"
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["error"], "adapter link is still eligible")
+                response, _ = pair.compare(
+                    "DELETE", "/work/items/wl-32-owned/links/ln-32-github", "admin",
+                    headers={"If-Match": "1"},
+                )
+                self.assertEqual(response.status, 200)
+                # Operator-managed source links delete; last source link becomes native.
+                for link_id in ("ln-13-github", "ln-13-brigade-a", "ln-13-brigade-b"):
+                    response, _ = pair.compare(
+                        "DELETE", f"/work/items/wl-13-links/links/{link_id}", "admin"
+                    )
+                    self.assertEqual(response.status, 200, link_id)
+                response, parsed = pair.compare(
+                    "DELETE", "/work/items/wl-40-m1/links/ln-m4-fleet", "admin"
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["error"], "link is adapter or fleet managed")
+                pair.compare("GET", "/work/items/wl-31-full-links?links_limit=5", "admin")
+                pair.snapshot()
+            finally:
+                self.stop(hubs)
+
+    def test_execution_phase2_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tokens, hubs = self.run_fixture(
+                work, seed_phase2, env_overrides={"BRIGADE_WORKLORE_OPERATOR_NODES": "node-a"}
+            )
+            try:
+                pair = MutationPair(self, hubs, tokens)
+                pair.compare(
+                    "POST",
+                    "/work/items/missing/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-1"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-1", "extra": 1},
+                )
+                for who, body, expected in (
+                    ("admin", {"node_id": "node-a", "run_id": "missing"}, 403),
+                    ("admin", {}, 403),
+                    ("admin", {"node_id": 5, "run_id": 5}, 403),
+                    ("node-a", {"node_id": "node-a", "run_id": "missing"}, 403),
+                    ("node-b", {"node_id": "node-a", "run_id": "run-1"}, 403),
+                    ("revoked", {"node_id": "node-a", "run_id": "run-1"}, 401),
+                    ("reserved", {"node_id": "node-a", "run_id": "run-1"}, 403),
+                    ("bogus", {"node_id": "node-a", "run_id": "run-1"}, 401),
+                    ("none", {"node_id": "node-a", "run_id": "run-1"}, 401),
+                ):
+                    response, _ = pair.compare(
+                        "POST", "/work/items/wl-14-events/execution", who, body
+                    )
+                    self.assertEqual(response.status, expected, (who, body))
+                # Plain node-b may link its own run.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-03-claimed/execution",
+                    "node-b",
+                    {"node_id": "node-b", "run_id": "run-2"},
+                )
+                self.assertEqual(response.status, 201)
+                # Repeat returns the existing link.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-03-claimed/execution",
+                    "node-b",
+                    {"node_id": "node-b", "run_id": "run-2"},
+                )
+                self.assertEqual(response.status, 201)
+
+                # Admin creates and replays a fleet-run link; conflicts across items.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-02-imported/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-1"},
+                )
+                self.assertEqual(response.status, 201)
+                self.assertEqual(parsed["link"]["link_type"], "fleet-run")
+                self.assertEqual(parsed["link"]["external_key"], "node-a/run-1")
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-02-imported/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-1"},
+                )
+                self.assertEqual(response.status, 201)
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-01-ready/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-1"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["error"], "fleet run is already linked to another work item")
+                # Operator node-a and plain node-b create links for their own runs.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-02-imported/execution",
+                    "node-a",
+                    {"node_id": "node-a", "run_id": "run-new"},
+                )
+                self.assertEqual(response.status, 201)
+
+                # Campaign grant binding, nonce echo and historical relink fences.
+                camp_headers = {
+                    "X-Worklore-Generation": "1",
+                    "X-Worklore-Holder": PHASE2_NONCE,
+                }
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/execution",
+                    "node-b",
+                    {"node_id": "node-b", "run_id": "run-4-new"},
+                )
+                self.assertEqual(response.status, 403)
+                self.assertEqual(parsed["code"], "holder-mismatch")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/execution",
+                    "node-b",
+                    {"node_id": "node-b", "run_id": "run-4-new"},
+                    camp_headers,
+                )
+                self.assertEqual(response.status, 201)
+                self.assertEqual(parsed["link"]["external_key"], "node-b/run-4-new")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/execution",
+                    "node-b",
+                    {"node_id": "node-b", "run_id": PHASE2_NONCE},
+                    camp_headers,
+                )
+                self.assertEqual(response.status, 400)
+                self.assertEqual(parsed["code"], "private-data")
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/execution",
+                    "admin",
+                    {"node_id": "node-b", "run_id": "run-hist"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["error"], "historical campaign execution cannot be relinked")
+                # Existing execution link returns before capability checks.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-40-m1/execution",
+                    "node-b",
+                    {"node_id": "node-b", "run_id": "run-4"},
+                )
+                self.assertEqual(response.status, 201)
+
+                # Fleet-run retention trims oldest links before insert.
+                response, _ = pair.compare(
+                    "POST",
+                    "/work/items/wl-30-fleet/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-trim"},
+                )
+                self.assertEqual(response.status, 201)
+                snapshot = pair.snapshot()
+                fleet_links = [
+                    row for row in snapshot["links"] if row[1] == "wl-30-fleet"
+                ]
+                self.assertEqual(len(fleet_links), 50)
+                # Link ceiling applies to execution links too.
+                response, parsed = pair.compare(
+                    "POST",
+                    "/work/items/wl-31-full-links/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-ceil"},
+                )
+                self.assertEqual(response.status, 409)
+                self.assertEqual(parsed["code"], "link-conflict")
+                self.assertIn("link ceiling", parsed["error"])
+                pair.compare("GET", "/work/items/wl-40-m1", "admin")
+                pair.compare("GET", "/work/items/wl-30-fleet?links_limit=100", "admin")
+            finally:
+                self.stop(hubs)
+
+
     def test_mutation_request_log_labels(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -3096,6 +4496,37 @@ class WorkloreMutationParity(unittest.TestCase):
                     {"source": "wl-01-ready", "target": "wl-05-manual", "type": "blocks"},
                 )
                 pair.compare("DELETE", "/work/edges/missing", "admin")
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/attempts",
+                    "admin",
+                    {"action": "started"},
+                    {"If-Match": "1"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-01-ready/completions",
+                    "admin",
+                    {"evidence_refs": []},
+                    {"If-Match": "1"},
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-13-links/links",
+                    "admin",
+                    {"link_type": "url", "external_key": "https://example.test/log"},
+                )
+                pair.compare(
+                    "DELETE",
+                    "/work/items/wl-13-links/links/missing",
+                    "admin",
+                )
+                pair.compare(
+                    "POST",
+                    "/work/items/wl-14-events/execution",
+                    "admin",
+                    {"node_id": "node-a", "run_id": "run-1"},
+                )
                 for hub in hubs:
                     lines = [
                         json.loads(line)
@@ -3112,6 +4543,11 @@ class WorkloreMutationParity(unittest.TestCase):
                         ("POST", "/work/items/:id/transitions"),
                         ("POST", "/work/edges"),
                         ("DELETE", "/work/edges/:id"),
+                        ("POST", "/work/items/:id/attempts"),
+                        ("POST", "/work/items/:id/completions"),
+                        ("POST", "/work/items/:id/links"),
+                        ("DELETE", "/work/items/:id/links/:link"),
+                        ("POST", "/work/items/:id/execution"),
                     ):
                         self.assertIn((method, route), seen, (route, seen))
             finally:
