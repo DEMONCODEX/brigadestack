@@ -507,9 +507,7 @@ fn query_exists(conn: &Connection, sql: &str) -> rusqlite::Result<bool> {
         .is_some())
 }
 
-/// Python `fleet_hub_claims.validate_schema`: read-only integrity check of the
-/// claim generation and retired-holder fences.
-pub fn validate_claims(conn: &Connection) -> Result<(), String> {
+pub(crate) fn validate_fences(conn: &Connection) -> Result<(), String> {
     let claims = &contract().claims;
     validate_structure(
         conn,
@@ -542,13 +540,11 @@ pub fn validate_claims(conn: &Connection) -> Result<(), String> {
     if count > claims.max_claim_targets {
         return Err("claim generation fence capacity exceeded".into());
     }
-    let version: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if version < 33 {
-        return Ok(());
-    }
-    let legacy = version == 33;
+    Ok(())
+}
+
+pub(crate) fn validate_retired(conn: &Connection, legacy: bool) -> Result<(), String> {
+    let claims = &contract().claims;
     let schema = if legacy {
         &claims.retired_legacy_schema
     } else {
@@ -595,4 +591,17 @@ pub fn validate_claims(conn: &Connection) -> Result<(), String> {
         return Err("claim retired-holder fence capacity exceeded".into());
     }
     Ok(())
+}
+
+/// Python `fleet_hub_claims.validate_schema`: read-only integrity check of the
+/// claim generation and retired-holder fences.
+pub fn validate_claims(conn: &Connection) -> Result<(), String> {
+    validate_fences(conn)?;
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version < 33 {
+        return Ok(());
+    }
+    validate_retired(conn, version == 33)
 }

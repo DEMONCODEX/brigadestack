@@ -1,12 +1,13 @@
 # brigade-hub
 
 A Rust HTTP front for the Python Fleet Hub. Operators run it through
-`brigade fleet serve --engine rust` (S10), which prepares the database schema
-(Rust creates, validates, or applies same-version additive repairs to
-fresh/current v51 files and lazily creates optional families from the reviewed
+`brigade fleet serve --engine rust` (S10), which delegates database schema
+readiness to `brigade-hub` (Rust creates canonical v51 for fresh files,
+migrates supported pre-v51 legacy files to canonical v51 using the reviewed
+`migrate-v51.json` contract, validates or applies same-version additive repairs
+to current v51 files, and lazily creates optional families from the reviewed
 `lazy-v51.json` catalog on first native use or through the post-authorization
-internal schema handshake on proxied routes; legacy pre-v51 files use Python's
-`init_db` migration fallback), checks the binary
+internal schema handshake on proxied routes), checks the binary
 against its recorded checksum and supervises it. Install it with
 `brigade setup --component brigade-hub` (Linux only). Cutover and rollback:
 [docs/runbooks/fleet-hub-rust-engine.md](../../docs/runbooks/fleet-hub-rust-engine.md).
@@ -44,9 +45,10 @@ keeps its Python checkpoint thread. Standalone Python keeps automatic
 checkpoints. External `--upstream` mode starts no Rust maintenance, so its
 operator must retain the upstream's checkpoint owner. Managed Rust also sets
 `BRIGADE_HUB_SCHEMA_OWNER=rust` alongside the per-start loopback key. The
-Python startup helper verifies current v51, complete additive repairs, and
-valid claim fences read-only before skipping `hub.init_db`; any failed check
-falls back to `hub.init_db` so legacy migration and repairs still run. When an
+Python startup helper verifies current v51, WAL journal mode, complete additive
+repairs, and valid claim fences read-only before skipping `hub.init_db`; any
+failed check refuses to start instead of silently falling back to `hub.init_db`.
+When an
 authorized proxied handler reaches a lazy `ensure_schema` in managed mode, the
 Python child returns the internal `X-Brigade-Schema-Required` signal instead of
 running DDL; the front ensures that reviewed family in the audited shared
@@ -498,7 +500,7 @@ native families.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
-natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases, same-version v51 additive repairs, and the reviewed lazy-family catalog (`lazy-v51.json`); Python's `init_db` remains the migration fallback for pre-v51 files and the managed upstream skips it only after a read-only handoff check. Native Worklore edge writes and native policy inventory reads create their optional families themselves; on proxied routes Python keeps authorization and validation and raises its internal schema-required signal only when an authorized handler reaches lazy `ensure_schema`, after which the managed front creates the family through the shared writer, refreshes maintenance readiness, and retries with the keyed `X-Brigade-Schema-Ensured` mark so Python skips local DDL. Refused, malformed, or unclassified requests, direct callers, and standalone `--engine python` keep normal Python behavior, as listed in the Rust engine runbook.
+natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh, supported pre-v51 historical, and current-v51 databases, same-version v51 additive repairs, and the reviewed lazy-family catalog (`lazy-v51.json`); the managed Python upstream verifies the handoff read-only and refuses to start if Rust did not produce a valid current v51 WAL database. Native Worklore edge writes and native policy inventory reads create their optional families themselves; on proxied routes Python keeps authorization and validation and raises its internal schema-required signal only when an authorized handler reaches lazy `ensure_schema`, after which the managed front creates the family through the shared writer, refreshes maintenance readiness, and retries with the keyed `X-Brigade-Schema-Ensured` mark so Python skips local DDL. Refused, malformed, or unclassified requests, direct callers, and standalone `--engine python` keep normal Python behavior, as listed in the Rust engine runbook.
 
 S7 claims handlers run natively by default (`--route-mode claims=proxy` rolls back).
 This serves `GET /claims` and every `POST /claims` action natively, with

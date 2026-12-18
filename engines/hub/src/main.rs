@@ -1829,37 +1829,14 @@ async fn start_and_serve(
             "schema repaired: Rust applied same-version v{supported} additive repairs in {}",
             path.display()
         ),
-        Ensured::Legacy(version) => eprintln!(
-            "schema fallback: database {} has legacy schema version {version}; Python migrations will run",
+        Ensured::Migrated(version) => eprintln!(
+            "schema migrated: Rust migrated legacy v{version} schema to v{supported} in {}",
             path.display()
         ),
     }
     let upstream = signals
         .before(upstream(config, &client, key, child))
         .await?;
-    if let Ensured::Legacy(version) = initial_schema {
-        match ensure(&path, native_clock.as_deref())
-            .map_err(|e| format!("fleet hub schema: {e}"))?
-        {
-            Ensured::Current => eprintln!(
-                "schema ready: Rust validated migrated v{supported} schema in {} (from legacy {version})",
-                path.display()
-            ),
-            Ensured::Created => eprintln!(
-                "schema ready: Rust created fresh v{supported} schema in {} after upstream startup",
-                path.display()
-            ),
-            Ensured::Repaired => eprintln!(
-                "schema repaired: Rust applied same-version v{supported} additive repairs in {} (from legacy {version})",
-                path.display()
-            ),
-            Ensured::Legacy(still) => {
-                return Err(format!(
-                    "legacy schema version {still} was not migrated to v{supported} by Python startup"
-                ));
-            }
-        }
-    }
     let port = u16::try_from(config.port).map_err(|_| "port must be 0-65535")?;
     let address = tokio::net::lookup_host((config.host.as_str(), port))
         .await

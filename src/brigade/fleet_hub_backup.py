@@ -626,6 +626,28 @@ def restore(
         return _restore_locked(copy, target, ledger_paths, assert_no_prior_restore=assert_no_prior_restore, now=now)
 
 
+def _open_staging_db(staging: Path) -> sqlite3.Connection:
+    """Open a restore staging database, skipping ``init_db`` for current v51 copies.
+
+    Current v51 backups already carry the full schema and valid claim fences, so
+    restore opens them directly with ``fleet_hub.open_db`` and only falls back
+    to ``fleet_hub.init_db`` when restoring a pre-v51 or unrepaired backup copy.
+    """
+    conn = fleet_hub.open_db(staging, busy_timeout_ms=fleet_hub._INIT_BUSY_TIMEOUT_MS)
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION:
+            fleet_hub_claims.validate_schema(conn)
+            if not fleet_hub._missing_additive_columns(conn):
+                return conn
+    except fleet_hub.FleetHubUnsupportedSchema:
+        conn.close()
+        raise
+    except (sqlite3.Error, ValueError, fleet_hub.FleetHubError):
+        pass
+    conn.close()
+    return fleet_hub.init_db(staging)
+
+
 def _restore_locked(
     copy: Path,
     target: Path,
@@ -665,7 +687,7 @@ def _restore_locked(
         locks.__enter__()
         base = ledger_base(locks.read())
         _online_copy(copy, staging)
-        conn = fleet_hub.init_db(staging)
+        conn = _open_staging_db(staging)
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:

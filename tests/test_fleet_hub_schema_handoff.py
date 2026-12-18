@@ -136,7 +136,7 @@ def test_managed_handoff_requires_the_managed_loopback_key(tmp_path: Path, monke
     assert not fleet_hub_startup._rust_owns_schema()
 
 
-def test_managed_handoff_repairs_missing_additive_columns_via_init_db_fallback(
+def test_managed_handoff_refuses_missing_additive_columns_without_init_db(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = _canonical(tmp_path / "hub.db")
@@ -145,54 +145,47 @@ def test_managed_handoff_repairs_missing_additive_columns_via_init_db_fallback(
         conn.execute("DROP INDEX events_node_received")
         conn.commit()
     _managed(monkeypatch)
-    calls = []
-    real_init_db = fleet_hub.init_db
 
-    def tracking_init_db(*args, **kwargs):
-        calls.append(args)
-        return real_init_db(*args, **kwargs)
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("managed Rust handoff must not silently fall back to Python init_db")
 
-    monkeypatch.setattr(fleet_hub, "init_db", tracking_init_db)
-    server = fleet_hub.make_server(HOST, 0, path, TOKEN)
-    try:
-        assert len(calls) == 1, "handoff verification must fall back to init_db for missing additive repairs"
-    finally:
-        server.server_close()
-    with closing(sqlite3.connect(path)) as conn:
-        columns = [row[1] for row in conn.execute("PRAGMA table_info(events)")]
-        assert "context" in columns
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
-        assert not fleet_hub._missing_additive_columns(conn)
-        assert (
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_node_received'").fetchone()
-            is not None
-        )
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    with pytest.raises(fleet_hub.FleetHubError, match="still needs additive repairs"):
+        fleet_hub.make_server(HOST, 0, path, TOKEN)
 
 
-def test_managed_handoff_migrates_legacy_database_via_init_db_fallback(
+def test_managed_handoff_refuses_unmigrated_legacy_database_without_init_db(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "hub.db"
     with closing(sqlite3.connect(path)) as conn:
         conn.executescript((UPGRADE_FIXTURES / "schema-45.sql").read_text(encoding="utf-8"))
     _managed(monkeypatch)
-    calls = []
-    real_init_db = fleet_hub.init_db
 
-    def tracking_init_db(*args, **kwargs):
-        calls.append(args)
-        return real_init_db(*args, **kwargs)
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("managed Rust handoff must not silently fall back to Python init_db")
 
-    monkeypatch.setattr(fleet_hub, "init_db", tracking_init_db)
-    server = fleet_hub.make_server(HOST, 0, path, TOKEN)
-    try:
-        assert len(calls) == 1, "legacy migration must still run before serving"
-    finally:
-        server.server_close()
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    with pytest.raises(fleet_hub.FleetHubError, match=f"expected schema v{fleet_hub.SCHEMA_VERSION}, got v45"):
+        fleet_hub.make_server(HOST, 0, path, TOKEN)
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert not fleet_hub._missing_additive_columns(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 45
+
+
+def test_managed_handoff_refuses_non_wal_journal_mode_without_init_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _canonical(tmp_path / "hub.db")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+    _managed(monkeypatch)
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("managed Rust handoff must not silently fall back to Python init_db")
+
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    with pytest.raises(fleet_hub.FleetHubError, match="expected WAL journal_mode"):
+        fleet_hub.make_server(HOST, 0, path, TOKEN)
 
 
 def test_managed_handoff_accepts_rust_created_lazy_optional_families(

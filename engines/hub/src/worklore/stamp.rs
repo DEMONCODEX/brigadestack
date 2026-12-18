@@ -323,7 +323,7 @@ pub(super) fn parse_py_datetime(raw: &str) -> Option<Stamp> {
 
 /// `worklore_validate.as_datetime`: replace a trailing uppercase `Z` with
 /// `+00:00`, parse, and treat naive values as UTC.
-pub(super) fn parse_as_datetime_us(raw: &str) -> Option<i64> {
+pub(crate) fn parse_as_datetime_us(raw: &str) -> Option<i64> {
     if let Some(prefix) = raw.strip_suffix('Z') {
         let normalized = format!("{prefix}+00:00");
         parse_py_datetime(&normalized).map(|stamp| stamp.micros)
