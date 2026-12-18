@@ -1,0 +1,1 @@
+- Add `engines/fleet-client` (`brigade-fleet-client`), a Rust library port of the node identity and Fleet Hub client that reads the same `.brigade/node.toml`, `fleet.toml` and token files and speaks the same hub wire protocol as the Python client. The Python CLI is unchanged and nothing uses the crate yet.
