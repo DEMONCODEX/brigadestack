@@ -1,0 +1,26 @@
+[package]
+name = "brigade-work"
+publish = false
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/escoffier-labs/brigadestack"
+homepage = "https://brigade.tools"
+readme = "README.md"
+description = "Work-ledger, claim, brief, and outcome-ledger core for BrigadeStack, reading and writing the on-disk formats of the Python `brigade work` CLI."
+keywords = ["work-ledger", "claims", "brigade"]
+categories = ["development-tools"]
+
+[lib]
+name = "brigade_work"
+
+[dependencies]
+getrandom = "0.3"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
