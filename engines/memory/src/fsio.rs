@@ -304,7 +304,7 @@ mod tests {
             Some(r"\\host\share\x")
         );
         assert_eq!(without_verbatim_prefix(r"\\?\Volume{1}\x"), None);
-        assert_eq!(without_verbatim_prefix("/home/x"), None);
+        assert_eq!(without_verbatim_prefix("/srv/x"), None);
     }
 
     #[test]
