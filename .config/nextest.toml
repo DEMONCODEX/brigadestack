@@ -1,0 +1,14 @@
+# nextest reads its configuration from the workspace root, so the hub's
+# test group lives here as well as in `engines/hub/.config/nextest.toml`
+# (which still applies when the hub crate is built outside this workspace).
+#
+# The hub retrieval eval tests drive the authority lock and SQLite hard and
+# answer 503 `authority-lock-timeout` when several run at once. Serialize just
+# that group; see the hub file for the full rationale.
+
+[test-groups.hub-heavy-lock]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(brigade-hub) & test(memory::retrieval_eval_tests::)'
+test-group = 'hub-heavy-lock'

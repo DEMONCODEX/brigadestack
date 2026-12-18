@@ -1,0 +1,6 @@
+# Keeps this engine's build output in `engines/<engine>/target` when cargo runs
+# from this directory, as it did before the engine joined the root workspace.
+# CI, release packaging and the Fleet Hub container read binaries from there.
+# Cargo run from the repository root writes to the root `target/` instead.
+[build]
+target-dir = "target"

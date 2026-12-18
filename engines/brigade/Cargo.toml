@@ -1,0 +1,22 @@
+[package]
+name = "brigade-cli"
+publish = false
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/escoffier-labs/brigadestack"
+homepage = "https://brigade.tools"
+readme = "README.md"
+description = "The single `brigade` binary: CLI wiring for the BrigadeStack Rust workspace."
+autobins = false
+
+[lib]
+name = "brigade_cli"
+
+[[bin]]
+name = "brigade"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
