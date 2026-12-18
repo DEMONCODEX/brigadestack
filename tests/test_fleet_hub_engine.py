@@ -1093,3 +1093,70 @@ def test_the_hub_starts_with_stop_signals_blocked_so_a_pending_stop_waits(tmp_pa
     assert capsys.readouterr().out.strip() == fleet_hub_engine.STOPPED
     # This process's own mask is back as it was.
     assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == mask
+
+
+@linux_only
+def test_ensure_schema_with_rust_invokes_verified_binary(tmp_path):
+    hub, digest = _fake_hub(
+        tmp_path,
+        "import json, sys\n"
+        "assert sys.argv[1] == 'ensure-schema'\n"
+        "assert sys.argv[2] == '--db'\n"
+        "print(json.dumps({'ok': True, 'db': sys.argv[3], 'action': 'migrated', 'from_version': 45, 'user_version': 51}))\n",
+    )
+    hub.with_name(f"{hub.name}.sha256").write_text(f"{digest}  {hub.name}\n", encoding="utf-8")
+    result = fleet_hub_engine.ensure_schema_with_rust(
+        tmp_path / "staging.db",
+        env={"BRIGADE_HUB_BINARY": str(hub)},
+    )
+    assert result is not None
+    assert result["ok"] is True
+    assert result["action"] == "migrated"
+    assert result["user_version"] == 51
+
+
+@linux_only
+def test_ensure_schema_with_rust_returns_none_when_unavailable_or_older_binary(tmp_path, monkeypatch):
+    # No installed binary in an empty HOME -> None
+    assert (
+        fleet_hub_engine.ensure_schema_with_rust(
+            tmp_path / "hub.db",
+            env={"HOME": str(tmp_path), "XDG_DATA_HOME": str(tmp_path / "data")},
+        )
+        is None
+    )
+    # Older binary that rejects the ensure-schema subcommand with exit code 2 -> None
+    hub, digest = _fake_hub(tmp_path, "import sys\nsys.exit(2)\n")
+    hub.with_name(f"{hub.name}.sha256").write_text(f"{digest}  {hub.name}\n", encoding="utf-8")
+    assert (
+        fleet_hub_engine.ensure_schema_with_rust(
+            tmp_path / "hub.db",
+            env={"BRIGADE_HUB_BINARY": str(hub)},
+        )
+        is None
+    )
+    # Non-Linux -> None
+    monkeypatch.setattr(fleet_hub_engine.sys, "platform", "darwin")
+    assert (
+        fleet_hub_engine.ensure_schema_with_rust(
+            tmp_path / "hub.db",
+            env={"BRIGADE_HUB_BINARY": str(hub)},
+        )
+        is None
+    )
+
+
+@linux_only
+def test_ensure_schema_with_rust_raises_on_schema_refusal(tmp_path):
+    hub, digest = _fake_hub(
+        tmp_path,
+        "import json, sys\n"
+        "print(json.dumps({'ok': False, 'db': sys.argv[3], 'error': 'claim generation fence missing'}))\n"
+        "sys.exit(1)\n",
+    )
+    hub.with_name(f"{hub.name}.sha256").write_text(f"{digest}  {hub.name}\n", encoding="utf-8")
+    with pytest.raises(fleet_hub_engine.EngineError, match="claim generation fence missing"):
+        fleet_hub_engine.ensure_schema_with_rust(
+            tmp_path / "bad.db",
+            env={"BRIGADE_HUB_BINARY": str(hub)},
+        )
