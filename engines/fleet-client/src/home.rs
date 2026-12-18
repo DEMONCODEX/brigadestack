@@ -473,14 +473,14 @@ mod tests {
     #[test]
     fn the_default_home_and_identity_target_match_python() {
         let env = Env {
-            user_home: Some("/home/op".into()),
+            user_home: Some("/srv/op".into()),
             ..Env::default()
         };
-        assert_eq!(env.brigade_home(), Some("/home/op/.brigade".into()));
-        assert_eq!(env.home_identity_target(), Ok("/home/op".into()));
+        assert_eq!(env.brigade_home(), Some("/srv/op/.brigade".into()));
+        assert_eq!(env.home_identity_target(), Ok("/srv/op".into()));
         assert_eq!(
             env.fleet_config_path(true),
-            Ok(Some("/home/op/.brigade/fleet.toml".into()))
+            Ok(Some("/srv/op/.brigade/fleet.toml".into()))
         );
         let custom = Env::with_brigade_home("/srv/brigade");
         assert_eq!(custom.home_identity_target(), Ok("/srv/brigade".into()));
@@ -490,10 +490,10 @@ mod tests {
         );
         let tilde = Env {
             brigade_home: Some("~/alt".into()),
-            user_home: Some("/home/op".into()),
+            user_home: Some("/srv/op".into()),
             ..Env::default()
         };
-        assert_eq!(tilde.brigade_home(), Some("/home/op/alt".into()));
+        assert_eq!(tilde.brigade_home(), Some("/srv/op/alt".into()));
     }
 
     #[cfg(unix)]
