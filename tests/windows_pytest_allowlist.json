@@ -20,6 +20,7 @@
     "test_claude_hooks_settings_merge.py",
     "test_claude_hooks_user_scope.py",
     "test_claude_hooks_user_target.py",
+    "test_cli_setup.py",
     "test_cloud_tracker.py",
     "test_component_install.py",
     "test_component_paths.py",
