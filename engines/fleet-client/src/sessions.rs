@@ -13,18 +13,24 @@ use crate::{
 use hyper::Method;
 use serde_json::{Value, json};
 
+/// `fleet_session_presence.DEFAULT_TTL_SECONDS`.
+pub const DEFAULT_SESSION_TTL_SECONDS: u64 = 900;
+
 /// One interactive session, as the Python `SessionSnapshot` publishes it.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionSnapshot {
     pub harness: String,
     pub session_id: String,
     pub repo_identity: String,
     pub identity_scope: String,
     pub repo_label: String,
-    pub checkout_path: String,
+    /// `None` sends `null`, which the hub accepts only with a
+    /// `cloud_context`.
+    pub checkout_path: Option<String>,
     pub branch: Option<String>,
     pub dirty_paths: Vec<String>,
     pub dirty_truncated: bool,
+    /// Defaults to [`DEFAULT_SESSION_TTL_SECONDS`].
     pub ttl_seconds: u64,
     /// Version 1 cloud context. Requires the node token. Version 2 task
     /// reports need a stored readback and are not ported; they are refused.
@@ -33,6 +39,26 @@ pub struct SessionSnapshot {
     pub provider_link: Option<Option<JsonObject>>,
     /// REX presence fields, already filtered to the hub's allowed keys.
     pub rex_metadata: Option<JsonObject>,
+}
+
+impl Default for SessionSnapshot {
+    fn default() -> Self {
+        Self {
+            harness: String::new(),
+            session_id: String::new(),
+            repo_identity: String::new(),
+            identity_scope: String::new(),
+            repo_label: String::new(),
+            checkout_path: None,
+            branch: None,
+            dirty_paths: Vec::new(),
+            dirty_truncated: false,
+            ttl_seconds: DEFAULT_SESSION_TTL_SECONDS,
+            cloud_context: None,
+            provider_link: None,
+            rex_metadata: None,
+        }
+    }
 }
 
 /// The outcome of one session write.
@@ -180,7 +206,7 @@ mod tests {
             repo_identity: "github.com/o/r".into(),
             identity_scope: "remote".into(),
             repo_label: "r".into(),
-            checkout_path: "/w/r".into(),
+            checkout_path: Some("/w/r".into()),
             branch: None,
             dirty_paths: vec!["a.py".into()],
             dirty_truncated: false,
