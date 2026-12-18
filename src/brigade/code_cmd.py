@@ -15,7 +15,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import code_graph_background, context_cmd, engine_paths, proc
+from . import code_graph_background, code_graph_delta, engine_paths, proc
 
 # `brigade search` executable aliases remain supported through at least this
 # compatibility window. Keep these public constants so release tooling and
@@ -148,7 +148,7 @@ def run(verb: str, arguments: Sequence[str]) -> int:
             print(f"error: --target is not a directory: {target}", file=sys.stderr)
             return 2
 
-    binary = context_cmd._graphtrail_bin()
+    binary = code_graph_delta._graphtrail_bin()
     if binary is None:
         print("error: brigade-code-graph is not installed; run `brigade setup`", file=sys.stderr)
         return 127

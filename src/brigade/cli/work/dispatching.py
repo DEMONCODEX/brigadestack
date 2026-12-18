@@ -8,9 +8,7 @@ import json
 import sys
 from pathlib import Path
 
-from ... import extras as _extras_mod
 from ...work_cmd import TASK_PRIORITIES, TASK_TYPES
-from .. import extras as _extras_cli
 
 _HELP_FLAGS = frozenset({"-h", "--help"})
 
@@ -679,47 +677,6 @@ def _dispatch_impl(args) -> int:
             parallel_safe=args.parallel_safe,
             json_output=args.json,
         )
-    if args.work_command in {"dispatches", "dispatch-show", "dispatch-reset"}:
-        from ...work_cmd import dispatch_state
-
-        try:
-            if args.work_command == "dispatch-reset":
-                return dispatch_state.reset(
-                    target=args.target.resolve(),
-                    task_id=args.task_id,
-                    reason=args.reason,
-                    json_output=args.json,
-                    release_unknown=args.release_unknown,
-                )
-            return dispatch_state.status(
-                target=args.target.resolve(), dispatch_id=getattr(args, "dispatch_id", None), json_output=args.json
-            )
-        except (OSError, ValueError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-    if args.work_command == "dispatch":
-        from ...work_cmd.dispatch import dispatch as plan_dispatch
-
-        return plan_dispatch(
-            target=args.target,
-            wave=args.wave,
-            max_workers=args.max_workers,
-            batch_size=args.batch_size,
-            worker=args.worker,
-            seat_map=args.seat_map,
-            base=args.base,
-            run_budget=args.run_budget,
-            max_total=args.max_total,
-            deadline=args.deadline,
-            spawn_delay=args.spawn_delay,
-            watch=args.watch,
-            interval=args.interval,
-            drain_wait=args.drain_wait,
-            no_wait=args.no_wait,
-            commit=args.commit,
-            dry_run=args.dry_run,
-            json_output=args.json,
-        )
     if args.work_command == "claim":
         return work_cmd.claim(
             target=args.target,
@@ -977,22 +934,6 @@ def _dispatch_impl(args) -> int:
         return work_cmd.show(target=args.target, session=args.session)
     if args.work_command == "recap":
         return work_cmd.recap(target=args.target, limit=args.limit, since=args.since)
-    if args.work_command == "run":
-        task = " ".join(args.task) if args.task else None
-        return work_cmd.run(
-            task,
-            target=args.target,
-            title=args.title,
-            output_dir=args.output_dir,
-            handoff=not args.no_handoff,
-            handoff_inbox=args.handoff_inbox,
-            dogfood_handoff=args.dogfood_handoff,
-            inspect=not args.no_inspect,
-            native_read_only_sandbox=args.native_read_only_sandbox,
-            timeout_seconds=_timeout_seconds(args),
-            recap_limit=args.recap_limit,
-            queue_next=args.queue_next,
-        )
     if args.work_command == "start":
         title = " ".join(args.title) if args.title else None
         return work_cmd.start(target=args.target, title=title, force=args.force)

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from . import care_enable, care_patrol, care_receipts, care_runbooks, care_schedules, managed_block, memory_cmd
+from . import care_enable, care_receipts, care_runbooks, care_schedules, managed_block, memory_cmd
 from .care_launchers import entry_argv, explicit_workspace, install_refusal, persisted_scope
 from .care_launchers import hub_job_status as hub_job_status
 from .care_launchers import runbook_argv, scoped_entries, verify_entry
@@ -63,15 +63,13 @@ DAILY_OBSERVABILITY_RUNBOOK_NAME = "daily-observability.json"
 DAILY_OBSERVABILITY_RUNBOOK_PAYLOAD: dict[str, Any] = {
     "id": "daily-observability",
     "description": (
-        "Daily handoff health, daily driver snapshot, and operator report bundle. "
+        "Daily handoff health check. "
         "Run from the repo or workspace root: "
         "brigade runbook run --approved .brigade/memory-care/runbooks/daily-observability.json"
     ),
     "allowed_commands": ["brigade"],
     "steps": [
         {"id": "handoff-doctor", "run": "brigade handoff doctor --target ."},
-        {"id": "daily-status", "run": "brigade daily status --target ."},
-        {"id": "center-report", "run": "brigade center report build --target ."},
     ],
 }
 
@@ -244,7 +242,6 @@ REPEATED_FAILURE_THRESHOLD = 2
 
 
 def _catalog_by_id() -> dict[str, CareEntry]:
-    patrol_entry = care_patrol.entry(CareEntry)
     return {
         entry.entry_id: entry
         for entry in (
@@ -253,7 +250,6 @@ def _catalog_by_id() -> dict[str, CareEntry]:
             MEMORY_REFLECT_ENTRY,
             MEMORY_VERIFY_ENTRY,
             LESSON_REVIEW_ENTRY,
-            patrol_entry,
         )
     }
 
@@ -594,7 +590,7 @@ def _crontab_body(
     home: Path | None = None,
     entries: tuple[CareEntry, ...] | None = None,
 ) -> str:
-    selected = care_patrol.select(CARE_ENTRIES, None, "crontab", CareEntry) if entries is None else entries
+    selected = CARE_ENTRIES if entries is None else entries
     lines = [f"PATH={_path_prefix(home)}"]
     for entry in selected:
         lines.append(f"{entry.schedule} {_cron_command(entry, workspace=workspace)}")
@@ -703,7 +699,7 @@ def _install_runbook_specs(
         if shipped_specs is None:
             return None, rc
         specs = shipped_specs
-    extra = care_patrol.selected_specs(entries)
+    extra: list[care_runbooks.RunbookSpec] = []
     if shipped and any(entry.entry_id == "memory-closeout" for entry in entries):
         extra.append(_memory_closeout_spec())
     known = {spec.rel for spec in specs}
@@ -1021,7 +1017,6 @@ def install(
         print(f"error: {runbook_error}", file=sys.stderr)
         return 2
     backend = _resolve_backend(backend) or ""
-    entries = care_patrol.select(entries, entry_ids, backend, CareEntry)
     if not backend:
         print(
             f"error: care scheduler is unsupported on {sys.platform}; supported platforms: Linux (systemd user timers), macOS (launchd), Windows (schtasks)",
@@ -1223,7 +1218,6 @@ def _install_crontab(
     _print_payload(payload, json_output=json_output)
     if not json_output:
         print("next_command: brigade care status --target .")
-        print("note: scheduled runbook entries require `brigade extras on` (or BRIGADE_EXTRAS=1).")
     return 0
 
 
@@ -1410,7 +1404,6 @@ def _install_systemd(
         return 1
     if not json_output and not dry_run:
         print("\n".join(care_enable.install_notes(enable=timer_enable)))
-        print("note: scheduled runbook entries require `brigade extras on` (or BRIGADE_EXTRAS=1).")
     return 0
 
 
@@ -1694,7 +1687,6 @@ def status_payload(*, target: Path, home: Path | None = None) -> dict[str, Any]:
         selected_entries = installed_systemd
     else:
         selected_entries = CARE_ENTRIES
-    selected_entries = care_patrol.select(selected_entries, None, "crontab" if crontab_enabled else "", CareEntry)
     entry_payloads = [_entry_status(target, entry) for entry in selected_entries]
     installed = [unit for unit in systemd.get("units") or [] if unit.get("status") in _INSTALLED_CARE_STATUSES]
     disabled_timers = [
@@ -1730,7 +1722,6 @@ def status(
         print(f"error: {entry_error}", file=sys.stderr)
         return 2
     backend = _resolve_backend(backend) or ""
-    entries = care_patrol.select(entries, entry_ids, backend, CareEntry)
     if not backend:
         print(
             f"error: care scheduler is unsupported on {sys.platform}; supported platforms: Linux (systemd user timers), macOS (launchd), Windows (schtasks)",
@@ -1804,7 +1795,6 @@ def uninstall(
         print(f"error: {entry_error}", file=sys.stderr)
         return 2
     backend = _resolve_backend(backend) or ""
-    entries = care_patrol.select(entries, entry_ids, backend, CareEntry)
     if not backend:
         print(
             f"error: care scheduler is unsupported on {sys.platform}; supported platforms: Linux (systemd user timers), macOS (launchd), Windows (schtasks)",

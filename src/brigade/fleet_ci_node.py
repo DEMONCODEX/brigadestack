@@ -277,7 +277,7 @@ def pull(
 
 
 def inventory(target: Path) -> list[dict[str, str]]:
-    from .repos_cmd.fleet import _load_config
+    from .repo_fleet_config import _load_config
     from .fleet_session_presence import repository_identity
 
     entries, errors, loaded = _load_config(target)

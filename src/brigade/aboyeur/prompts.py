@@ -60,10 +60,56 @@ from ..route_policy import (
     worker_skill_policy_constraint,
 )
 
-from . import briefs, run_io, planning, artifacts
-from . import orchestrator as _orchestrator_mod
+from . import briefs, run_io, artifacts
 
 NOOP_DETAIL = "no-op"
+
+
+def _read_only_rules() -> str:
+    return (
+        "READ-ONLY MODE:\n"
+        "- Do not modify files.\n"
+        "- Do not install packages, change configuration, commit, push, or call external write APIs.\n"
+        "- You may inspect, reason, summarize, and recommend exact next steps.\n"
+        "- If a task appears to require changes, describe the proposed changes instead of making them."
+    )
+
+
+def _result_from_seat(result: WorkerResult) -> str:
+    """Seat that actually produced the terminal text (fallback-aware)."""
+
+    for attempt in result.attempts:
+        if attempt.selected and attempt.worker:
+            return attempt.worker
+    return result.worker
+
+
+def _admitted_result_output(
+    result: WorkerResult,
+    *,
+    run_id: str | None = None,
+    to_seat: str | None = None,
+) -> str:
+    env = result.provenance
+    if not isinstance(env, dict):
+        _legacy, display = message_envelope.synthesize_legacy_message_provenance()
+        return display
+    binding = message_envelope.message_binding(env)
+    expected_message_id = binding["message_id"] if binding is not None else env.get("item_id")
+    admission = message_envelope.admit_message(
+        result.text,
+        env,
+        kind="worker-result",
+        producer="run_transport.dispatch",
+        run_id=run_id or message_envelope.IN_MEMORY_RUN_ID,
+        message_id=expected_message_id if isinstance(expected_message_id, str) else None,
+        assignment_id=message_envelope.assignment_id_for(result.worker, result.task),
+        from_seat=_result_from_seat(result),
+        to_seat=to_seat,
+    )
+    if not admission.delivered:
+        return admission.display or admission.reason or message_envelope.LEGACY_MESSAGE_DISPLAY
+    return message_envelope.wrap_message_body(result.text, env)
 
 
 def build_synth_prompt(
@@ -86,7 +132,7 @@ def build_synth_prompt(
                     f"Status: {'ok' if result.ok else 'failed'}",
                     f"Detail: {result.detail}" if result.detail else "Detail:",
                     "Output:",
-                    planning._admitted_result_output(result, run_id=run_id, to_seat=to_seat) or "(no output)",
+                    _admitted_result_output(result, run_id=run_id, to_seat=to_seat) or "(no output)",
                 ]
             )
             for result in results
@@ -94,7 +140,7 @@ def build_synth_prompt(
     else:
         rendered = "(No workers were assigned.)"
 
-    policy = f"\n\n{planning._read_only_rules()}" if read_only else ""
+    policy = f"\n\n{_read_only_rules()}" if read_only else ""
     facts = _ground_truth_facts(ground_truth)
     facts_block = f"\n\n{facts}" if facts else ""
     prompt = (

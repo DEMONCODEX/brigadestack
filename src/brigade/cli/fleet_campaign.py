@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from ..repos_cmd.constants import RepoEntry
+    from ..repo_fleet_config import RepoEntry
 
 
 def register(fleet_sub: argparse._SubParsersAction) -> None:
@@ -53,7 +53,7 @@ def register(fleet_sub: argparse._SubParsersAction) -> None:
 def _inspect(args: argparse.Namespace) -> int:
     from .. import fleet_campaign as campaign
     from .. import fleet_campaign_authority as authority
-    from ..repos_cmd.sweeps import _select_sweep_entries
+    from ..repo_fleet_config import _select_sweep_entries
 
     try:
         campaign.opaque_key(args.campaign_id)
@@ -99,7 +99,7 @@ def _read_input(path: Path) -> object:
 
 def _dispatch(args: argparse.Namespace) -> int:
     from .. import fleet_campaign as campaign
-    from ..repos_cmd.sweeps import _select_sweep_entries
+    from ..repo_fleet_config import _select_sweep_entries
 
     try:
         campaign.opaque_key(args.campaign_id)
@@ -180,21 +180,6 @@ def _register_hub_commands(commands: argparse._SubParsersAction, fleet_sub: argp
     )
     complete.add_argument("--json", action="store_true", help="Emit JSON instead of text.")
     complete.set_defaults(func=_complete)
-    consume = commands.add_parser(
-        "consume",
-        help="Take the next eligible member on this node and work it through work dispatch.",
-        description=(
-            "Take one eligible member of a campaign through its generation-fenced ownership, run a local task for "
-            "that repository through work dispatch apply, then record the attempt and checkpoint the run. "
-            "A successful run never completes the member. --watch repeats until no member is eligible."
-        ),
-    )
-    consume.add_argument("campaign_key", help="Campaign key.")
-    consume.add_argument("--target", type=Path, default=Path.cwd(), help="Workspace containing .brigade/repos.toml.")
-    consume.add_argument("--worker", required=True, help="Roster seat that works each member.")
-    consume.add_argument("--watch", action="store_true", help="Repeat until no member is eligible.")
-    consume.add_argument("--json", action="store_true", help="Emit JSON instead of text.")
-    consume.set_defaults(func=_consume)
     listing = fleet_sub.add_parser("campaigns", help="List campaigns on the Hub with rollup counts.")
     listing.add_argument("--limit", type=int, default=None, help="Campaigns to show (1-50, default 20).")
     listing.add_argument("--json", action="store_true", help="Emit JSON instead of text.")
@@ -278,7 +263,7 @@ def _identity(entry: RepoEntry) -> str:
 
 def _members(args: argparse.Namespace) -> list[dict[str, str]]:
     from .. import fleet_campaign as campaign
-    from ..repos_cmd.sweeps import _select_sweep_entries
+    from ..repo_fleet_config import _select_sweep_entries
 
     ids = None
     if args.repos is not None:
@@ -623,7 +608,7 @@ def _complete(args: argparse.Namespace) -> int:
 def _local_repos(target: Path) -> tuple[dict[str, Path], list[dict[str, str]]]:
     """Return resolvable checkouts and safe diagnostics for entries that were dropped."""
     from .. import fleet_campaign as campaign
-    from ..repos_cmd.sweeps import _select_sweep_entries
+    from ..repo_fleet_config import _select_sweep_entries
 
     entries, errors, loaded = _select_sweep_entries(target, repo_ids=None)
     if not loaded or errors:
@@ -636,63 +621,3 @@ def _local_repos(target: Path) -> tuple[dict[str, Path], list[dict[str, str]]]:
         except campaign.PreviewError as exc:
             dropped.append({"identity": entry.repo_id, "reason": str(exc)})
     return repos, dropped
-
-
-def _consume(args: argparse.Namespace) -> int:
-    from functools import partial
-
-    from .. import fleet_campaign as campaign
-    from .. import fleet_client, worklore_client
-    from .. import fleet_campaign_consume as consumer
-
-    target = args.target.expanduser().resolve()
-    try:
-        key = campaign.opaque_key(args.campaign_key)
-        repos, dropped = _local_repos(target)
-    except campaign.PreviewError as exc:
-        return _refuse(args, str(exc))
-    except (OSError, ValueError, TypeError, IndexError, RecursionError, RuntimeError):
-        return _refuse(args, "input_refused")
-    if not repos:
-        if args.json:
-            print(json.dumps({"dropped": dropped, "passes": []}, sort_keys=True, indent=2))
-        else:
-            for item in dropped:
-                print(f"dropped  {_text(item['identity'])}  {_text(item['reason'])}")
-        return _refuse(args, "no_local_repositories")
-    try:
-        passes = consumer.consume(
-            worklore_client,
-            watch=args.watch,
-            campaign_key=key,
-            node_id=fleet_client.resolve_node_id(target),
-            repos=repos,
-            launcher=partial(consumer.launch_local, worker=args.worker),
-            emit=consumer.receipt_writer(target, key),
-            holds=consumer.Holds(consumer.holds_path(target, key)),
-        )
-    except worklore_client.FleetClientError as exc:
-        return _hub_failure(args, exc)
-    except consumer.HoldsUnreadable:
-        return _refuse(args, "campaign_holds_unreadable")
-    rows = [
-        {
-            "outcome": p.outcome,
-            "repo": p.repo,
-            "work_id": p.work_id,
-            "generation": p.generation,
-            "run_id": p.run_id,
-            "detail": p.detail,
-        }
-        for p in passes
-    ]
-    code = 1 if any(p.outcome in consumer.FAILING for p in passes) else 0
-    if args.json:
-        print(json.dumps({"dropped": dropped, "passes": rows}, sort_keys=True, indent=2))
-        return code
-    for item in dropped:
-        print(f"dropped  {_text(item['identity'])}  {_text(item['reason'])}")
-    for row in rows:
-        line = f"{_text(row['outcome'])}  {_text(row['repo'])}  generation {_text(row['generation'])}  run {_text(row['run_id'])}"
-        print(f"{line}  {_text(row['detail'])}" if row["detail"] else line)
-    return code

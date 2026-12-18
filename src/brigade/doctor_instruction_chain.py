@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import extras
 from .codex_user_config import read_user_base_cap
 from .station import CheckResult, DoctorContext
 
@@ -164,36 +162,20 @@ def check_codex_instruction_chain(target: Path, *, cwd: Path | None = None) -> C
     target_text = str(target)
     # Controls would reach the terminal and backticks would split agent command
     # extraction, so only display-safe targets are spelled out.
-    # `context` is an extras-only command, so the remedy must enable extras first.
-    # Only the persistent marker survives this process; a one-shot BRIGADE_EXTRAS=1
-    # on the doctor invocation does not carry over to the emitted command.
-    # An explicit BRIGADE_EXTRAS=0 in the shell overrides the marker for later commands too.
-    explicitly_off = os.environ.get("BRIGADE_EXTRAS", "").strip().lower() in {"0", "false", "no", "off"}
-    persistent = extras.marker_path().is_file() and not explicitly_off
-    enable = "" if persistent else "run `brigade extras on` (or set BRIGADE_EXTRAS=1), then "
     if explicit_cwd or cap.fallback_filenames is not None or cap.root_markers is not None:
         remedy = (
-            f"{enable}run brigade context preview with the same target and cwd, effective settings, "
+            "re-check with the same target and cwd, effective settings, "
             "and an explicit Codex home and global safety limit to include user scope"
         )
     elif target_text.isprintable() and "`" not in target_text:
         quoted = shlex.quote(target_text)
-        remedy = (
-            f"{enable}replace assumptions with effective settings and run "
-            f"`brigade context preview --target {quoted} --cwd {quoted} {flags}`"
-        )
+        remedy = f"replace assumptions with effective settings for target {quoted} ({flags})"
     else:
-        remedy = (
-            f"{enable}replace assumptions with effective settings and run brigade context preview "
-            f"with --target and --cwd set to this target and {flags}"
-        )
+        remedy = f"replace assumptions with effective settings for this target ({flags})"
     if not context_preview._POSIX_NOFOLLOW_SUPPORTED:
         remedy = "preview is unsupported on this platform (requires POSIX nofollow capabilities)"
     elif cap.value is None:
-        remedy = (
-            "supply a known effective cap with --project-doc-max-bytes and effective settings "
-            "to brigade context preview"
-        )
+        remedy = "set a known effective project_doc_max_bytes cap in the Codex config"
     if cap.value is None:
         return (MANUAL, CHECK_NAME, f"not evaluated ({cap.reason}); {assumptions}; {remedy}")
     if cap.value == 0 and not explicit_cwd:

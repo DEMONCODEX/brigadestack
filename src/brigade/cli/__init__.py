@@ -16,7 +16,7 @@ from ._common import (
     _TopLevelHelpFormatter,
     _grouped_epilog,
 )
-from ._index import COMMANDS, COMMANDS_BY_NAME, EXTRAS_STUB_HELP
+from ._index import COMMANDS, COMMANDS_BY_NAME
 
 # Command families are imported on first use. ``brigade <family> ...`` imports
 # and registers only that family's module; the others get placeholder
@@ -88,31 +88,14 @@ def _assemble_parser(*, full: bool, selected: str | None = None) -> argparse.Arg
     sub = parser.add_subparsers(dest="command", metavar="<command>")
     sub.required = True
 
-    from .. import extras as extras_mod
-
-    extras_enabled = extras_mod.enabled()
     selected_entry = COMMANDS_BY_NAME.get(selected) if selected is not None else None
 
     for entry in COMMANDS:
-        disabled = entry.extras and not extras_enabled
         if full or entry is selected_entry:
-            if disabled:
-                from . import extras as extras_group
-
-                extras_group.register_stub(sub, entry.name)
-            else:
-                _family_module(entry.module).register(sub)
+            _family_module(entry.module).register(sub)
         else:
-            # Same name, help line, and aliases as the real registration, so
-            # top-level help and argparse's choice list are unchanged.
-            sub.add_parser(
-                entry.name,
-                help=EXTRAS_STUB_HELP if disabled else entry.help,
-                aliases=entry.aliases,
-                add_help=False,
-            )
-
-    parser.epilog = _grouped_epilog(sub, extras_enabled=extras_enabled)
+            sub.add_parser(entry.name, help=entry.help, aliases=entry.aliases, add_help=False)
+    parser.epilog = _grouped_epilog(sub)
     return parser
 
 
@@ -191,56 +174,7 @@ def main(argv=None) -> int:
     if func is None:
         parser.error(f"unknown command: {args.command}")
         return 2
-    if args.command == "fleet" and args.fleet_command == "keys" and args.keys_command in {"init", "show", "rotate"}:
-        # Offline custody must not persist global diagnostics or launch an
-        # update refresh, including after invalid scope or a lost return.
-        return func(args)
-    if (
-        args.command == "fleet"
-        and args.fleet_command == "roster"
-        and args.fleet_roster_command in {"preview", "publish", "fetch"}
-    ):
-        # These operations leave local diagnostics and update state untouched.
-        return func(args)
-    if args.command == "bug" and args.bug_command == "diagnose":
-        # A selected-project preview must not persist global failure state or
-        # read update caches and launch refreshes, including on safe refusal.
-        return func(args)
-    if args.command == "memory" and args.memory_command == "care" and args.memory_care_command == "rollback-preview":
-        # The preview also leaves global diagnostics and update state untouched.
-        return func(args)
-    from .. import bug_last_error
-
-    command = bug_last_error.command_path(parser, parse_argv)
-    try:
-        exit_code = func(args)
-    except SystemExit as exc:
-        import traceback
-
-        usage_error = exc.code == 2 and any(
-            frame.f_code is argparse.ArgumentParser.error.__code__ for frame, _ in traceback.walk_tb(exc.__traceback__)
-        )
-        if exc.code not in (None, 0) and command != "bug report" and not usage_error:
-            bug_last_error.record(command, exc.code if isinstance(exc.code, int) else 1, exc, args=args)
-        raise
-    except Exception as exc:
-        if command != "bug report":
-            bug_last_error.record(command, 1, exc, args=args)
-        raise
-    if command == "bug report":
-        return exit_code
-    if exit_code:
-        bug_last_error.record(command, exit_code, args=args)
-    if args.command == "work" and args.work_command in {"presence-hook", "hook-run"}:
-        # Agent hooks must never print update notices or launch cache refreshes.
-        return exit_code
-    try:
-        from .. import update_notify
-
-        update_notify.maybe_notify(parse_argv, exit_code)
-    except Exception:  # never let the notice break a command
-        pass
-    return exit_code
+    return func(args)
 
 
 def process_main() -> None:
