@@ -1,0 +1,12 @@
+# One Cargo workspace for every Rust engine and the `brigade` CLI.
+# Members keep their own dependency requirements; `Cargo.lock` here is the
+# only lockfile cargo reads for a build inside this repository.
+[workspace]
+resolver = "3"
+members = [
+    "engines/brigade",
+    "engines/brigade-guard",
+    "engines/code-graph",
+    "engines/hub",
+    "engines/verify",
+]
