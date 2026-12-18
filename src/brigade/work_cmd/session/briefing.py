@@ -216,6 +216,7 @@ def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = F
         phases_cmd,
         security_cmd,
         tools_cmd,
+        update_notify,
     )
 
     target = target.expanduser().resolve()
@@ -375,6 +376,7 @@ def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = F
         _UnavailableSection(),
         key="interactive_sessions",
     )
+    update = sections.call("update", lambda: update_notify.available_update(), None)
     payload: dict[str, Any] = {
         "target": str(target),
         "session_close": {
@@ -536,6 +538,7 @@ def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = F
         "suggested_command": suggested,
         "orphaned_runs": orphaned_runs,
         "patrol": patrol,
+        "update": update,
         "cloud_tracker": cloud_tracker,
         "fleet_routing": fleet_routing,
         **interactive_presence,
@@ -800,6 +803,12 @@ def _render_brief_text(*, target: Path, limit: int, emit: Any) -> int:
                 f"{brief_values.code(str(top_section_issue.get('name') or ''))} "
                 f"{brief_values.text(top_section_issue.get('detail'))}"
             )
+    update = payload.get("update")
+    if isinstance(update, dict):
+        print(
+            f"update_available: {brief_values.name(update.get('latest'))} "
+            f'(installed {brief_values.name(update.get("installed"))}); run "brigade update"'
+        )
     git = payload.get("git")
     if isinstance(git, dict) and git.get("available"):
         print(f"branch: {brief_values.name(git.get('branch'))}")

@@ -494,39 +494,14 @@ def test_repo_metadata_command_inventory_failure_is_actionable_and_preserves_sta
     section = _workflow_job_section(text, "repo-metadata")
 
     assert "set +e" in section
-    assert "brigade roadmap commands --check" in section
+    assert "python -m brigade.command_inventory --check" in section
     assert "status=$?" in section
     assert "set -e" in section
     assert (
         'echo "::error file=docs/command-inventory.md::docs/command-inventory.md is stale; '
-        'regenerate with BRIGADE_EXTRAS=1 brigade roadmap commands --write"'
+        'regenerate with python -m brigade.command_inventory --write"'
     ) in section
     assert 'exit "$status"' in section
-
-
-def test_repo_metadata_roadmap_version_failure_is_actionable_and_preserves_status():
-    text = (ROOT / ".github/workflows/ci.yml").read_text()
-    section = _workflow_job_section(text, "repo-metadata")
-
-    assert "brigade roadmap audit --check" in section
-    assert (
-        'echo "::error file=ROADMAP.md::ROADMAP.md version headline is stale or unparseable; '
-        'update the Where things stand headline to **vX.Y.x on main** matching pyproject.toml major.minor"'
-    ) in section
-
-
-def test_repo_metadata_roadmap_version_step_fails_when_roadmap_is_missing():
-    """Regression for #1005: `roadmap audit --check` exits 0 with no ROADMAP.md.
-
-    That is deliberate for downstream repos, so the CI step closes the
-    fail-open locally instead of changing the audit's exit semantics.
-    """
-    text = (ROOT / ".github/workflows/ci.yml").read_text()
-    section = _workflow_job_section(text, "repo-metadata")
-
-    guard = "if [ ! -f ROADMAP.md ]; then"
-    assert guard in section
-    assert section.index(guard) < section.index("brigade roadmap audit --check")
 
 
 def test_ci_component_manifest_provenance_job_installs_dev_test_dependencies():

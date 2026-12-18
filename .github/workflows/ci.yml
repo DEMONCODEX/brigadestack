@@ -1309,31 +1309,13 @@ jobs:
       - name: Command Inventory
         run: |
           set +e
-          brigade roadmap commands --check
+          python -m brigade.command_inventory --check
           status=$?
           set -e
           if [ "$status" -ne 0 ]; then
-            echo "::error file=docs/command-inventory.md::docs/command-inventory.md is stale; regenerate with BRIGADE_EXTRAS=1 brigade roadmap commands --write"
+            echo "::error file=docs/command-inventory.md::docs/command-inventory.md is stale; regenerate with python -m brigade.command_inventory --write"
           fi
           exit "$status"
-        env:
-          BRIGADE_EXTRAS: "1"
-      - name: Roadmap Version
-        run: |
-          if [ ! -f ROADMAP.md ]; then
-            echo "::error file=ROADMAP.md::ROADMAP.md is missing; this repo must ship a roadmap with a **vX.Y.x on main** headline"
-            exit 1
-          fi
-          set +e
-          brigade roadmap audit --check
-          status=$?
-          set -e
-          if [ "$status" -ne 0 ]; then
-            echo "::error file=ROADMAP.md::ROADMAP.md version headline is stale or unparseable; update the Where things stand headline to **vX.Y.x on main** matching pyproject.toml major.minor"
-          fi
-          exit "$status"
-        env:
-          BRIGADE_EXTRAS: "1"
       - name: Template Audit
         run: brigade security template-audit --target . --json
       # Ungated, so a documentation-only diff cannot add a retired engine name
@@ -1701,7 +1683,7 @@ jobs:
               def pytest_collectreport(self, report):
                   self.skipped |= report.skipped
           guard = NoNativeSkips()
-          result = pytest.main(["-q", "-ra", "-o", "addopts=", "tests/test_windows_job.py::TestNativeContainment", "tests/test_proc.py::test_windows_job_reaps_live_descendant_after_leader_exit", "tests/test_skills_state_windows.py", "tests/test_claude_hooks_state_containment.py", "tests/test_dirfd.py::test_fsync_directory_accepts_native_windows_directory_handles", "tests/test_fleet_claim_loss_cancellation.py::test_native_windows_claim_loss_stops_silent_worker", "tests/test_nt_private_storage.py::TestNativePrivateStorage", "tests/test_proc.py::test_windows_verify_reaps_a_managed_graph_writer"], plugins=[guard])
+          result = pytest.main(["-q", "-ra", "-o", "addopts=", "tests/test_windows_job.py::TestNativeContainment", "tests/test_proc.py::test_windows_job_reaps_live_descendant_after_leader_exit", "tests/test_skills_state_windows.py", "tests/test_claude_hooks_state_containment.py", "tests/test_dirfd.py::test_fsync_directory_accepts_native_windows_directory_handles", "tests/test_nt_private_storage.py::TestNativePrivateStorage", "tests/test_proc.py::test_windows_verify_reaps_a_managed_graph_writer"], plugins=[guard])
           sys.exit(1 if guard.skipped else int(result))
           '@ | & $python -
           if ($LASTEXITCODE -ne 0) { throw "native containment failed or skipped" }

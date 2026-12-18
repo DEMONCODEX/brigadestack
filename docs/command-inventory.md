@@ -19,7 +19,7 @@ These groups follow the order in `brigade --help`.
 - **Operator**: `operator`, `care`, `runbook`, `code`, `search`, `tokens`
 - **Security**: `security`, `guard`
 - **Fleet**: `fleet`, `node`, `hub`, `run`
-- **Shell**: `completions`
+- **Shell**: `update`, `completions`
 
 ## Command Groups
 
@@ -46,6 +46,7 @@ These groups follow the order in `brigade --help`.
 - `brigade security`: 16 command path(s)
 - `brigade status`: 1 command path(s)
 - `brigade tokens`: 3 command path(s)
+- `brigade update`: 1 command path(s)
 - `brigade version`: 1 command path(s)
 - `brigade work`: 167 command path(s)
 
@@ -426,6 +427,7 @@ These groups follow the order in `brigade --help`.
 - `brigade tokens doctor`
 - `brigade tokens status`
 - `brigade tokens wire plan`
+- `brigade update`
 - `brigade version`
 - `brigade work acceptance`
 - `brigade work backup closeout`

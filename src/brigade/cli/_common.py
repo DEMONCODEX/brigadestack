@@ -17,7 +17,7 @@ COMMAND_GROUPS: list[tuple[str, list[str]]] = [
     ("Operator", ["operator", "care", "runbook", "code", "search", "tokens"]),
     ("Security", ["security", "guard"]),
     ("Fleet", ["fleet", "node", "hub", "run"]),
-    ("Shell", ["completions"]),
+    ("Shell", ["update", "completions"]),
 ]
 
 _START_HERE = """Brigade Stack: coordinate agents, shared context, and verified work.

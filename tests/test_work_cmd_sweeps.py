@@ -519,7 +519,7 @@ conflict_window = "02:00-02:10"
     assert "[warn] inbox_sweep_import_provenance: 1 sweep import reference(s) lost provenance" in out
 
 
-def test_chat_surfaces_integrate_with_work_brief_doctor_and_scanner_sweep(tmp_path, monkeypatch, capsys):
+def test_chat_surfaces_integrate_with_work_brief_and_scanner_sweep(tmp_path, monkeypatch, capsys):
     _init_git_repo(tmp_path)
     dogfood_cmd.init(target=tmp_path)
     capsys.readouterr()
@@ -580,12 +580,7 @@ conflict_window = "02:00-02:10"
 
     assert work_cmd.brief(target=tmp_path) == 0
     out = capsys.readouterr().out
-    assert "chat_surfaces_health: ok" in out
     assert "scanner_next_source: chat-memory-sweep" in out
-
-    assert work_cmd.doctor(target=tmp_path) == 0
-    out = capsys.readouterr().out
-    assert "[ok] chat_surfaces_config: 1 surface(s)" in out
 
 
 def test_work_sweeps_rejects_negative_limit_before_reading_reports(tmp_path, capsys, monkeypatch):

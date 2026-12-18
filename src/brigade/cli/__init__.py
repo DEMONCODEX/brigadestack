@@ -174,7 +174,30 @@ def main(argv=None) -> int:
     if func is None:
         parser.error(f"unknown command: {args.command}")
         return 2
-    return func(args)
+    if args.command == "fleet" and args.fleet_command == "keys" and args.keys_command in {"init", "show", "rotate"}:
+        # Offline custody must not launch an update refresh.
+        return func(args)
+    if (
+        args.command == "fleet"
+        and args.fleet_command == "roster"
+        and args.fleet_roster_command in {"preview", "publish", "fetch"}
+    ):
+        # These operations leave update state untouched.
+        return func(args)
+    if args.command == "memory" and args.memory_command == "care" and args.memory_care_command == "rollback-preview":
+        # The preview also leaves update state untouched.
+        return func(args)
+    exit_code = func(args)
+    if args.command == "work" and args.work_command in {"presence-hook", "hook-run"}:
+        # Agent hooks must never print update notices or launch cache refreshes.
+        return exit_code
+    try:
+        from .. import update_notify
+
+        update_notify.maybe_notify(parse_argv, exit_code)
+    except Exception:  # never let the notice break a command
+        pass
+    return exit_code
 
 
 def process_main() -> None:

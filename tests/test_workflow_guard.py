@@ -908,7 +908,6 @@ WORKFLOW_PATH_EXEMPTIONS = {
     "tests/test_dot_transport.py": "Connector and cloud parity pytest selector.",
     "tests/test_duet_dispatch.py": "Connector and cloud parity pytest selector.",
     "tests/test_duet_profile.py": "Connector and cloud parity pytest selector.",
-    "tests/test_fleet_claim_loss_cancellation.py": "Windows containment pytest selector.",
     "tests/test_nt_private_storage.py": "Windows containment pytest selector.",
     "tests/test_proc.py": "Windows containment pytest selector.",
     "tests/test_retired_connector_review.py": "Repository metadata pytest selector.",

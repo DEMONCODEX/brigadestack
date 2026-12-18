@@ -3322,6 +3322,31 @@ def test_doctor_grok_cli_check_operator_visibility_and_boundary(
     assert len(calls) == (0 if version is None else 1)
 
 
+def test_grok_operator_version_does_not_change_status(tmp_target: Path, monkeypatch, capsys):
+    from brigade import status as status_mod
+
+    install_selection(
+        tmp_target,
+        Selection(depth="workspace", harnesses=["claude", "grok"], owner="grok", includes=[]),
+    )
+    capsys.readouterr()
+    core = next(station for station in status_mod.all_stations() if station.name == "core")
+    monkeypatch.setattr(status_mod, "all_stations", lambda: [core])
+    monkeypatch.setattr(status_mod.update_notify, "available_update", lambda: None)
+
+    old_calls = _fake_grok_probe(monkeypatch, proc.Result(0, "grok 1.0.9\n", ""))
+    assert status_mod.run(tmp_target, json_output=True) == 0
+    old_payload = json.loads(capsys.readouterr().out)
+    assert old_calls == []
+    assert old_payload["stations"][0]["fail"] == 0
+
+    compatible_calls = _fake_grok_probe(monkeypatch, proc.Result(0, "grok 1.0.46\n", ""))
+    assert status_mod.run(tmp_target, json_output=True) == 0
+    compatible_payload = json.loads(capsys.readouterr().out)
+    assert compatible_calls == []
+    assert compatible_payload == old_payload
+
+
 def _codex_chain_check(target: Path, harnesses: list[str] | None = None):
     from brigade.station import DoctorContext
 

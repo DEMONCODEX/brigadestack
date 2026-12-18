@@ -52,6 +52,7 @@ COMMANDS: tuple[CommandEntry, ...] = (
     CommandEntry("security", "security", "Scan agent workspace security posture."),
     CommandEntry("handoff-template", "handoff_template", "Print the handoff TEMPLATE.md."),
     CommandEntry("ingest", "ingest", "Process writer memory-handoff inboxes into canonical memory."),
+    CommandEntry("update", "update", "Update Brigade through an immutable stable or beta channel."),
     CommandEntry("completions", "completions", "Print a shell completion script (bash, zsh, or fish)."),
 )
 
