@@ -557,6 +557,11 @@ impl FleetClient {
             Ok(labels) => labels,
             Err(message) => return refuse(ClaimReason::Invalid, Some(message)),
         };
+        // The hub accepts `lock`, `supersede` and the labels only on an
+        // acquire and `acquired_at` only on a release, so one options value
+        // can serve a claim's whole life.
+        let acquiring = matches!(action, ClaimAction::Acquire);
+        let releasing = matches!(action, ClaimAction::Release);
         let body = ClaimBody {
             action: action.wire().0,
             target,
@@ -564,15 +569,15 @@ impl FleetClient {
             ttl_seconds: options.ttl_seconds.unwrap_or(DEFAULT_CLAIM_TTL_SECONDS),
             holder,
             scope: scope.wire(),
-            lock: options.lock.as_ref(),
-            supersede: options.supersede.as_ref(),
-            acquired_at: options.acquired_at.as_deref(),
+            lock: options.lock.as_ref().filter(|_| acquiring),
+            supersede: options.supersede.as_ref().filter(|_| acquiring),
+            acquired_at: options.acquired_at.as_deref().filter(|_| releasing),
             generation: options.generation,
             conductor: options.conductor.as_deref().filter(|c| !c.is_empty()),
-            harness,
-            role,
-            job,
-            session,
+            harness: harness.filter(|_| acquiring),
+            role: role.filter(|_| acquiring),
+            job: job.filter(|_| acquiring),
+            session: session.filter(|_| acquiring),
         };
         let request = HubRequest::new(
             Method::POST,
