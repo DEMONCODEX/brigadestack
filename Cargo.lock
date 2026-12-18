@@ -227,6 +227,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "brigade-memory"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "brigade-verify-engine"
 version = "0.1.0"
 dependencies = [

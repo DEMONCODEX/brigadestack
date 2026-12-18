@@ -1,0 +1,1 @@
+- Add `engines/memory` (`brigade-memory`), a Rust library for local memory search, recall and the search log, and for handoff draft, lint, list, show and ingest-receipt reads, on the same files and paths as the Python package. The Python CLI is unchanged.
