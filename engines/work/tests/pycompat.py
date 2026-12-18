@@ -11,6 +11,7 @@ import hashlib
 import json
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from brigade import localio, outcome as core, outcome_cmd
@@ -136,6 +137,64 @@ def dumps(path: Path) -> dict:
     }
 
 
+def corpus(out: Path) -> dict:
+    """Floats and timestamps with Python's own renderings and parses."""
+    import random
+    import struct
+
+    rng = random.Random(3643)
+    floats = [0.50000762939453125, 1.0000152587890625, 5e-324, 2.2250738585072014e-308, 1e23, 9007199254740993.0]
+    for _ in range(4000):
+        value = struct.unpack("<d", struct.pack("<Q", rng.getrandbits(64)))[0]
+        if value == value and abs(value) != float("inf"):
+            floats.append(value)
+    for _ in range(8000):
+        # Few significant bits: these land exactly halfway between decimal candidates.
+        floats.append(rng.choice([1, -1]) * rng.getrandbits(rng.randint(1, 53)) / 2.0 ** rng.randint(0, 80))
+        floats.append((1 + rng.getrandbits(8)) / 2.0 ** 4 + 2.0 ** -rng.randint(10, 50))
+    (out / "floats.json").write_text(json.dumps(floats), encoding="utf-8")
+
+    stamps = [
+        "2026-02-01", "20260201", "2026-W05-7", "2026W057", "2026W05", "2026-W05", "2026-02-01T", "2026-02-01X00:00",
+        "2026-12-18T11", "2026-12-18T1142", "2026-12-18T114200", "2026-12-18T11:42:00,5", "2026-12-18 11:42:00.1234567",
+        "20261218T114200Z", "2026-12-18T11:42:00+0530", "2026-12-18T11:42:00-05", "2026-12-18T11:42:00+05:30:15.25",
+        "2026-12-18T11:42:00+24:00", "2026-12-18T11:42:00+23:59", "2026-12-18T24:00:00", "2026-12-18T11:60", "2026-02-30",
+        "2026-13-01", "2026-W53-1", "2020-W53-7", "2026-W00-1", "2026-W05-8", "2026-W05-0", "2026W5", "2026020", "202602",
+        "2026-2-1", "2026-02-01T11:42:00+", "2026-02-01T11:42:00+5", "2026-02-01T11:4", "2026-02-01T11:42:00.", "",
+        "yesterday", "2026-02-01T11:42:00.12x", "2026-02-01T11:42:00Z", "2026-02-01Z", "0001-01-01", "9999-12-31T23:59:59",
+        "2026-02-01T11-42", "2026-W05-1T10", "2026W051T10", "2026-W051", "2026W05-1", "20260201T1", "2026-02-0111:42",
+        "2026-02-01é11:42", "٢٠٢٦-02-01", "2026-02-01T11:42:00+00:00:00.000001", "2026-02-01T11.5", "2026-02-01T11:42.5",
+    ]
+    alphabet = "0123456789-:TWZ+., "
+    for _ in range(6000):
+        base = rng.choice(stamps[:20])
+        chars = list(base)
+        for _ in range(rng.randint(0, 2)):
+            action = rng.randint(0, 2)
+            index = rng.randrange(len(chars) + 1)
+            if action == 0 and index < len(chars):
+                chars[index] = rng.choice(alphabet)
+            elif action == 1 and index < len(chars):
+                del chars[index]
+            else:
+                chars.insert(index, rng.choice(alphabet))
+        stamps.append("".join(chars))
+    parsed = []
+    for stamp in stamps:
+        try:
+            value = localio.parse_iso_datetime(stamp)
+        except OverflowError:
+            # Not a deadline either side can use; Python raises here and Rust need not agree.
+            continue
+        micros = None
+        if value is not None:
+            delta = value - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            micros = (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
+        parsed.append([stamp, micros])
+    (out / "stamps.json").write_text(json.dumps(parsed), encoding="utf-8")
+    return {"floats": len(floats), "stamps": len(parsed)}
+
+
 def main(argv: list[str]) -> int:
     command, target = argv[1], Path(argv[2]).resolve()
     if command == "seed":
@@ -146,6 +205,8 @@ def main(argv: list[str]) -> int:
         result = hold_lock(target, float(argv[3]))
     elif command == "try-claim":
         result = try_claim(target, argv[3], float(argv[4]))
+    elif command == "corpus":
+        result = corpus(target)
     elif command == "dumps":
         result = dumps(target)
     else:

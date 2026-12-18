@@ -350,3 +350,46 @@ fn json_rendering_and_digests_match_python_byte_for_byte() {
     );
     assert!(rust_now.ends_with("+00:00") && Timestamp::parse_iso(&python_now).is_some());
 }
+
+#[test]
+fn float_rendering_and_timestamp_parsing_match_python_on_a_generated_corpus() {
+    let Some(python) = python() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let counts = run(&python, &["corpus", dir.path().to_str().unwrap()]);
+    assert!(counts.get("floats").is_some());
+
+    // Python's rendering of each float, read and re-rendered by Rust, is unchanged.
+    let floats = fs::read_to_string(dir.path().join("floats.json")).unwrap();
+    let rendered = json::parse(&floats).unwrap().to_line();
+    if rendered != floats {
+        let differing: Vec<(&str, &str)> = floats
+            .split(", ")
+            .zip(rendered.split(", "))
+            .filter(|(python, rust)| python != rust)
+            .take(10)
+            .collect();
+        panic!("float renderings differ (python, rust): {differing:?}");
+    }
+
+    // Every timestamp spelling parses to the same instant, or is rejected by both.
+    let stamps = json::parse(&fs::read_to_string(dir.path().join("stamps.json")).unwrap()).unwrap();
+    let mut mismatches = Vec::new();
+    for pair in stamps.as_array().unwrap() {
+        let pair = pair.as_array().unwrap();
+        let stamp = pair[0].as_str().unwrap();
+        let expected = match &pair[1] {
+            Value::Null => None,
+            other => Some(other.py_str().parse::<i64>().unwrap()),
+        };
+        let actual = Timestamp::parse_iso(stamp).map(|stamp| stamp.0);
+        if actual != expected {
+            mismatches.push(format!("{stamp:?}: python {expected:?}, rust {actual:?}"));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches: {:#?}",
+        mismatches.len(),
+        &mismatches[..mismatches.len().min(15)]
+    );
+}
