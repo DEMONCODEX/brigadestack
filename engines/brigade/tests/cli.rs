@@ -46,7 +46,12 @@ fn version_flag_and_verb_agree() {
 #[test]
 fn unported_verbs_fail_and_say_so() {
     for verb in Verb::NAMES.into_iter().filter(|verb| *verb != "version") {
-        for args in [vec![verb], vec![verb, "sub", "--flag", "value"]] {
+        for args in [
+            vec![verb],
+            vec![verb, "sub", "--flag", "value"],
+            vec![verb, "--version"],
+            vec![verb, "-V"],
+        ] {
             let output = brigade(&args);
             assert_eq!(
                 output.status.code(),

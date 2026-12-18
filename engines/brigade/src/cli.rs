@@ -14,8 +14,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI skeleton; verbs other than `version` are not ported yet)",
-    propagate_version = true
+    about = "BrigadeStack control plane (Rust CLI skeleton; verbs other than `version` are not ported yet)"
 )]
 pub struct Cli {
     #[command(subcommand)]
