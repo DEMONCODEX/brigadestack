@@ -1160,3 +1160,18 @@ def test_ensure_schema_with_rust_raises_on_schema_refusal(tmp_path):
             tmp_path / "bad.db",
             env={"BRIGADE_HUB_BINARY": str(hub)},
         )
+
+
+@linux_only
+def test_ensure_schema_with_rust_handles_unicode_line_separator_in_path(tmp_path):
+    hub, digest = _fake_hub(
+        tmp_path,
+        "import json, sys\n"
+        "print(json.dumps({'ok': True, 'db': sys.argv[-1], 'action': 'created', 'user_version': 51}, ensure_ascii=False))\n",
+    )
+    hub.with_name(f"{hub.name}.sha256").write_text(f"{digest}  {hub.name}\n", encoding="utf-8")
+    target = tmp_path / "dir\u2028name" / "staging.db"
+    result = fleet_hub_engine.ensure_schema_with_rust(target, env={"BRIGADE_HUB_BINARY": str(hub)})
+    assert result is not None
+    assert result["ok"] is True
+    assert "\u2028" in result["db"]

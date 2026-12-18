@@ -442,7 +442,7 @@ def ensure_schema_with_rust(
     if proc.returncode == 2:
         # Older brigade-hub binaries without the ensure-schema subcommand exit 2.
         return None
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    lines = [line.rstrip("\r") for line in proc.stdout.split("\n") if line.strip()]
     payload: Any = None
     if lines:
         try:
