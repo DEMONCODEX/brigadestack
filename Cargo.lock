@@ -241,6 +241,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "brigade-work"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "libc",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "bstr"
 version = "1.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
