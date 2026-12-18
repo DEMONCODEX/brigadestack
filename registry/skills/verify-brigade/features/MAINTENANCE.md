@@ -158,6 +158,7 @@ search               no feature file yet
 security             no feature file yet
 status               run by hand on the checkout in SKILL.md, not recorded as a drive
 tokens               no feature file yet
+setup                no feature file yet
 update               no feature file yet
 version              doctor reads --version; the version subcommand is not driven
 guard *              only guard scan and guard redact are driven (guard-parity)
