@@ -553,7 +553,7 @@ async fn a_silent_hub_times_out_at_the_claim_deadline() {
 
 #[tokio::test]
 async fn a_closed_port_is_a_connection_failure() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // <!-- content-guard: allow loopback-ipv4 -->
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let client = client(&url);
@@ -927,11 +927,11 @@ async fn the_run_preference_is_read_with_the_node_token_and_written_with_the_adm
     let requests = hub.requests();
     assert_eq!(
         (requests[0].method.as_str(), bearer(&requests[0])),
-        ("GET", "Bearer node-token-for-tests")
+        ("GET", "Bearer node-token-for-tests") // <!-- content-guard: allow bearer-token -->
     );
     assert_eq!(
         (requests[1].method.as_str(), bearer(&requests[1])),
-        ("PUT", "Bearer admin-token-for-tests")
+        ("PUT", "Bearer admin-token-for-tests") // <!-- content-guard: allow bearer-token -->
     );
     assert_eq!(requests[1].json(), json!({"preference": {"order": ["b"]}}));
 }
@@ -945,7 +945,7 @@ fn snapshot() -> SessionSnapshot {
         repo_identity: "github.com/o/r".into(),
         identity_scope: "remote".into(),
         repo_label: "r".into(),
-        checkout_path: "/w/r".into(),
+        checkout_path: Some("/w/r".into()),
         branch: Some("main".into()),
         ttl_seconds: 120,
         ..SessionSnapshot::default()
@@ -1421,7 +1421,7 @@ mod messages {
         .await;
         let (_dir, env, authority) = home(&hub.url());
         // The client's own settings are not what authorizes a message.
-        let client = client("http://127.0.0.1:1");
+        let client = client("http://127.0.0.1:1"); // <!-- content-guard: allow loopback-ipv4 -->
         let page = client
             .list_messages(&authority, &env, 5, true, 0, None)
             .await
@@ -1637,4 +1637,81 @@ mod messages {
             json!({"action": "list", "after": 0, "unacked": false, "wait_ms": 20_000})
         );
     }
+}
+
+#[tokio::test]
+async fn one_options_value_serves_acquire_renew_inspect_and_release() {
+    let hub = MockHub::start(|_, request| {
+        let body = request.json();
+        match body["action"].as_str().unwrap() {
+            "acquire" => granted(&body),
+            "renew" => Reply::Json(200, json!({"renewed": true})),
+            "inspect" => Reply::Json(200, json!({"inspected": true, "claim": null})),
+            _ => Reply::Json(200, json!({"released": true})),
+        }
+    })
+    .await;
+    let client = client(&hub.url());
+    let mut options = ClaimOptions {
+        acquired_at: Some("2026-01-01T00:00:00+00:00".into()),
+        lock: Some(Lease {
+            token: "lock-token".into(),
+            acquired_at: None,
+            run_dir: None,
+        }),
+        ..ClaimOptions::default()
+    };
+    options.labels.role = Some("line-cook".into());
+    assert!(
+        client
+            .acquire_claim("repo", Some("h"), &options)
+            .await
+            .granted
+    );
+    assert!(client.renew_claim("repo", "h", &options).await.granted);
+    assert!(client.inspect_claim("repo", &options).await.granted);
+    assert!(
+        client
+            .release_claim("repo", Some("h"), false, &options)
+            .await
+            .granted
+    );
+    let bodies: Vec<Value> = hub.requests().iter().map(Recorded::json).collect();
+    // The hub refuses these fields on any other action.
+    assert_eq!(bodies[0]["lock"]["token"], "lock-token");
+    assert_eq!(bodies[0]["role"], "line-cook");
+    assert!(bodies[0].get("acquired_at").is_none());
+    assert_eq!(
+        bodies[1],
+        json!({"action": "renew", "target": "repo", "node_id": NODE, "ttl_seconds": 900, "holder": "h"})
+    );
+    assert_eq!(
+        bodies[2],
+        json!({"action": "inspect", "target": "repo", "node_id": NODE, "ttl_seconds": 900})
+    );
+    assert_eq!(
+        bodies[3],
+        json!({
+            "action": "release", "target": "repo", "node_id": NODE, "ttl_seconds": 900,
+            "holder": "h", "acquired_at": "2026-01-01T00:00:00+00:00",
+        })
+    );
+}
+
+#[tokio::test]
+async fn cloud_presence_sends_a_null_checkout_and_the_default_lifetime() {
+    let hub = MockHub::start(|_, _| Reply::Json(200, json!({"ok": true}))).await;
+    let cloud = SessionSnapshot {
+        harness: "codex-cloud".into(),
+        session_id: "s-1".into(),
+        repo_identity: "github.com/o/r".into(),
+        identity_scope: "remote".into(),
+        cloud_context: Some(json!({"version": 1}).as_object().unwrap().clone()),
+        ..SessionSnapshot::default()
+    };
+    assert!(client(&hub.url()).publish_session(&cloud).await.ok);
+    let body = hub.requests()[0].json();
+    assert_eq!(body["checkout_path"], Value::Null);
+    assert_eq!(body["repo_label"], "");
+    assert_eq!(body["ttl_seconds"], 900);
 }

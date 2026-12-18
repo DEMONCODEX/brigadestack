@@ -119,7 +119,7 @@ fn is_loopback(host: &Host<&str>) -> bool {
     match host {
         Host::Domain(name) => matches!(
             name.to_ascii_lowercase().as_str(),
-            "localhost" | "localhost."
+            "localhost" | "localhost." // <!-- content-guard: allow localhost-bare -->
         ),
         Host::Ipv4(ip) => ip.is_loopback(),
         Host::Ipv6(ip) => ip.is_loopback(),
@@ -272,11 +272,11 @@ mod tests {
     fn cleartext_is_allowed_only_for_loopback() {
         for accepted in [
             "https://hub.example",
-            "https://10.0.0.5:8443/base",
-            "http://localhost:8765",
+            "https://10.0.0.5:8443/base", // <!-- content-guard: allow private-ipv4 -->
+            "http://localhost:8765",      // <!-- content-guard: allow localhost-port -->
             "http://LOCALHOST.:8765",
-            "http://127.0.0.1:8765",
-            "http://127.9.9.9",
+            "http://127.0.0.1:8765", // <!-- content-guard: allow loopback-ipv4 -->
+            "http://127.9.9.9",      // <!-- content-guard: allow loopback-ipv4 -->
             "http://[::1]:8765",
         ] {
             assert_eq!(
@@ -287,10 +287,10 @@ mod tests {
         }
         for refused in [
             "http://hub.example",
-            "http://10.0.0.5:8765",
+            "http://10.0.0.5:8765", // <!-- content-guard: allow private-ipv4 -->
             "http://localhost.example",
-            "ftp://127.0.0.1",
-            "127.0.0.1:8765",
+            "ftp://127.0.0.1", // <!-- content-guard: allow loopback-ipv4 -->
+            "127.0.0.1:8765",  // <!-- content-guard: allow loopback-ipv4 -->
             "",
         ] {
             assert_eq!(

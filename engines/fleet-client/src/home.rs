@@ -516,10 +516,10 @@ mod tests {
         assert_eq!(settings.token().expose(), "node-secret");
         assert!(!settings.uses_shared_token());
 
-        env.hub_url = Some("http://127.0.0.1:9".into());
+        env.hub_url = Some("http://127.0.0.1:9".into()); // <!-- content-guard: allow loopback-ipv4 -->
         env.node_token = Some(Secret::new("env-node"));
         let settings = load_fleet_settings(&env, SettingsRequest::default()).unwrap();
-        assert_eq!(settings.hub_url, "http://127.0.0.1:9");
+        assert_eq!(settings.hub_url, "http://127.0.0.1:9"); // <!-- content-guard: allow loopback-ipv4 -->
         assert_eq!(settings.node_token.expose(), "env-node");
         assert_eq!(settings.admin_token.expose(), "admin-secret");
 
