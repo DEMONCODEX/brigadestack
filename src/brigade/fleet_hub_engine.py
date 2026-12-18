@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import http.client
 import ipaddress
+import json
 import os
 import re
 import signal
@@ -49,6 +50,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import brigade
@@ -396,6 +398,65 @@ def prepare_schema(db_path: Path) -> str:
         f"{ENGINE_LOG} schema legacy v{version}: delegated to brigade-hub (Rust migrates "
         f"v{version} to canonical v{fleet_hub.SCHEMA_VERSION}; Python init_db skipped)"
     )
+
+
+def ensure_schema_with_rust(
+    db_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any] | None:
+    """Run ``brigade-hub ensure-schema --db <db_path>`` via a verified Rust binary.
+
+    Returns the parsed JSON payload on success, or ``None`` when ``brigade-hub``
+    is unavailable (non-Linux, not installed, checksum/install mismatch, or an
+    older binary that predates ``ensure-schema``) so callers can fall back to
+    Python ``fleet_hub.init_db``. Raises ``EngineError`` when a verified binary
+    runs and refuses or fails the schema operation.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    environ = os.environ if env is None else env
+    try:
+        binary = resolve_binary(None, None, env=environ)
+        image = open_binary(binary)
+    except (EngineError, ValueError, OSError):
+        return None
+    target = Path(db_path).expanduser()
+    try:
+        try:
+            proc = subprocess.run(
+                [str(binary.path), "ensure-schema", f"--db={target}"],
+                executable=f"/proc/self/fd/{image}",
+                pass_fds=(image,),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EngineError(f"brigade-hub ensure-schema failed: {exc}") from exc
+    finally:
+        os.close(image)
+    if proc.returncode == 2:
+        # Older brigade-hub binaries without the ensure-schema subcommand exit 2.
+        return None
+    lines = [line.rstrip("\r") for line in proc.stdout.split("\n") if line.strip()]
+    payload: Any = None
+    if lines:
+        try:
+            payload = json.loads(lines[-1])
+        except json.JSONDecodeError:
+            payload = None
+    if proc.returncode == 0 and isinstance(payload, dict) and payload.get("ok") is True:
+        return payload
+    detail = (
+        payload.get("error")
+        if isinstance(payload, dict) and isinstance(payload.get("error"), str)
+        else (proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}")
+    )
+    raise EngineError(f"brigade-hub ensure-schema refused {target}: {detail}")
 
 
 def exit_code(returncode: int) -> int:

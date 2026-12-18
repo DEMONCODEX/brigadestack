@@ -3,15 +3,18 @@
 Rust owns fresh v51 creation, pre-v51 historical migrations, current-v51
 validation, same-version v51 additive repairs mirrored from Python's
 `_missing_additive_columns`, `fleet_hub_events.ensure_schema`, and
-`fleet_hub_claims.validate_schema`, the reviewed lazy-family DDL catalog in
-`lazy-v51.json`, and creation of proxied lazy families requested by an
-authorized Python handler through the internal schema-required handshake: the
-front ensures the family in the audited shared writer, refreshes maintenance
-readiness, and retries the buffered request with the internal ensured-family
-header so Python verifies the objects read-only and skips local DDL. Python
-retains `init_db` and on-demand `ensure_schema` for standalone `--engine python`
-rollback, legacy backup restore fallback, direct library callers, and
-non-managed upstreams.
+`fleet_hub_claims.validate_schema`, offline schema preparation via
+`brigade-hub ensure-schema --db <PATH>` (used by `fleet_hub_backup` restore
+staging and `scripts/benchmark_fleet_paging.py` when a verified Linux binary is
+available), the reviewed lazy-family DDL catalog in `lazy-v51.json`, and
+creation of proxied lazy families requested by an authorized Python handler
+through the internal schema-required handshake: the front ensures the family in
+the audited shared writer, refreshes maintenance readiness, and retries the
+buffered request with the internal ensured-family header so Python verifies the
+objects read-only and skips local DDL. Python retains `init_db` and on-demand
+`ensure_schema` for standalone `--engine python` rollback, cross-platform or
+no-binary fallback in backup staging/scripts, lockstep/fixture capture tooling,
+direct library/test callers, and non-managed upstreams.
 `migrate-v51.json` is generated from Python's schema modules by
 `lockstep.py --capture-migrate`, `repair-v51.json` by
 `lockstep.py --capture-repair`, and `lazy-v51.json` by

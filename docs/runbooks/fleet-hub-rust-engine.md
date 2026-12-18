@@ -193,17 +193,26 @@ the reviewed catalog and the Python handshake, but its activation has no HTTP
 route in this revision, so direct library callers remain the only first-use
 path and keep Python DDL.
 
-Still Python-owned:
+Offline schema preparation: `brigade-hub ensure-schema --db <PATH>` runs the
+same Rust `schema::ownership::ensure` path (fresh v51 creation, pre-v51
+migration, additive repair, and current-v51 validation) without binding a
+socket or starting a Python upstream. `fleet_hub_backup` restore staging
+invokes a verified `brigade-hub ensure-schema` binary for pre-v51 or unrepaired
+backup copies when available on Linux (failing closed on real Rust schema
+refusals) and `scripts/benchmark_fleet_paging.py` uses the same helper.
+
+Still Python-owned (intentional):
 
 - Standalone `--engine python` rollback/opt-out (`fleet_hub.init_db` and
-  on-demand `ensure_schema`).
-- Legacy pre-v51 or unrepaired backup restore staging in
-  `src/brigade/fleet_hub_backup.py` (current v51 backup copies open directly
-  via `fleet_hub.open_db` and skip `init_db`).
-- Direct library `init_db` and `ensure_schema` callers outside the keyed
-  managed Rust startup/request paths (including Python unit tests,
-  `scripts/benchmark_fleet_paging.py`, `engines/hub/schema` lockstep tooling,
-  and `fleet_policy_migration` activation).
+  on-demand `ensure_schema`), plus non-managed upstreams.
+- Cross-platform / no-binary fallback in `src/brigade/fleet_hub_backup.py` and
+  `scripts/benchmark_fleet_paging.py` when `brigade-hub` is unavailable
+  (non-Linux, not installed, or older binary without `ensure-schema`). Current
+  v51 backup copies open directly via `fleet_hub.open_db` and skip both.
+- Historical fixture capture and lockstep contract tooling
+  (`engines/hub/schema/lockstep.py`, `engines/hub/schema/capture_upgrades.py`).
+- Direct Python library callers, unit/parity tests, and `fleet_policy_migration`
+  activation (no HTTP route in this revision).
 
 ## Settings
 

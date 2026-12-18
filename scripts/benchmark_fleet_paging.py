@@ -13,14 +13,20 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-from brigade import fleet_hub, fleet_hub_paging as paging
+from brigade import fleet_hub, fleet_hub_engine, fleet_hub_paging as paging
+
+
+def _open_bench_db(db_path: Path):
+    if fleet_hub_engine.ensure_schema_with_rust(db_path) is not None:
+        return fleet_hub.open_db(db_path)
+    return fleet_hub.init_db(db_path)
 
 
 def test_measure_snapshot_walks():
     count = 2000
     data = {"claims": [{"owner_node": "reader", "target": f"item-{i:05d}", "note": "x" * 4096} for i in range(count)]}
     with tempfile.TemporaryDirectory() as root:
-        conn = fleet_hub.init_db(Path(root) / "fleet.db")
+        conn = _open_bench_db(Path(root) / "fleet.db")
         fleet_hub.add_node(conn, "reader")
         raw = {"action": "claims", "limit": 1}
         first = paging.page(conn, raw, data, caller="reader", limit=1, visible=lambda *_: True, snapshot_write=True)

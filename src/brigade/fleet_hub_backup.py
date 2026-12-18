@@ -627,12 +627,16 @@ def restore(
 
 
 def _open_staging_db(staging: Path) -> sqlite3.Connection:
-    """Open a restore staging database, skipping ``init_db`` for current v51 copies.
+    """Open a restore staging database, preferring Rust schema ownership over ``init_db``.
 
     Current v51 backups already carry the full schema and valid claim fences, so
-    restore opens them directly with ``fleet_hub.open_db`` and only falls back
-    to ``fleet_hub.init_db`` when restoring a pre-v51 or unrepaired backup copy.
+    restore opens them directly with ``fleet_hub.open_db``. Pre-v51 or unrepaired
+    staging copies are migrated offline via a verified ``brigade-hub ensure-schema``
+    binary when available on Linux, and fall back to ``fleet_hub.init_db`` only
+    when ``brigade-hub`` is unavailable (non-Linux, not installed, or older binary).
     """
+    from . import fleet_hub_engine
+
     conn = fleet_hub.open_db(staging, busy_timeout_ms=fleet_hub._INIT_BUSY_TIMEOUT_MS)
     try:
         if conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION:
@@ -645,6 +649,25 @@ def _open_staging_db(staging: Path) -> sqlite3.Connection:
     except (sqlite3.Error, ValueError, fleet_hub.FleetHubError):
         pass
     conn.close()
+    try:
+        ensured = fleet_hub_engine.ensure_schema_with_rust(staging)
+    except fleet_hub_engine.EngineError as exc:
+        raise BackupError(str(exc)) from exc
+    if ensured is not None:
+        conn = fleet_hub.open_db(staging, busy_timeout_ms=fleet_hub._INIT_BUSY_TIMEOUT_MS)
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != fleet_hub.SCHEMA_VERSION:
+                raise BackupError(
+                    f"Rust offline schema ensure left unexpected schema v{version} (expected v{fleet_hub.SCHEMA_VERSION})"
+                )
+            fleet_hub_claims.validate_schema(conn)
+            if fleet_hub._missing_additive_columns(conn):
+                raise BackupError("Rust offline schema ensure left missing additive columns/indexes")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
     return fleet_hub.init_db(staging)
 
 

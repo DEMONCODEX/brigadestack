@@ -1,5 +1,6 @@
 pub(crate) mod admin_stats;
 pub mod audit;
+pub mod cli;
 pub mod lazy;
 pub(crate) mod migrate;
 pub mod ownership;
