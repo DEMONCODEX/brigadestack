@@ -1101,17 +1101,19 @@ def test_ensure_schema_with_rust_invokes_verified_binary(tmp_path):
         tmp_path,
         "import json, sys\n"
         "assert sys.argv[1] == 'ensure-schema'\n"
-        "assert sys.argv[2] == '--db'\n"
-        "print(json.dumps({'ok': True, 'db': sys.argv[3], 'action': 'migrated', 'from_version': 45, 'user_version': 51}))\n",
+        "assert sys.argv[2].startswith('--db=')\n"
+        "db = sys.argv[2].removeprefix('--db=')\n"
+        "print(json.dumps({'ok': True, 'db': db, 'action': 'migrated', 'from_version': 45, 'user_version': 51}))\n",
     )
     hub.with_name(f"{hub.name}.sha256").write_text(f"{digest}  {hub.name}\n", encoding="utf-8")
     result = fleet_hub_engine.ensure_schema_with_rust(
-        tmp_path / "staging.db",
+        Path("-leading-dash.db"),
         env={"BRIGADE_HUB_BINARY": str(hub)},
     )
     assert result is not None
     assert result["ok"] is True
     assert result["action"] == "migrated"
+    assert result["db"] == "-leading-dash.db"
     assert result["user_version"] == 51
 
 
@@ -1151,7 +1153,8 @@ def test_ensure_schema_with_rust_raises_on_schema_refusal(tmp_path):
     hub, digest = _fake_hub(
         tmp_path,
         "import json, sys\n"
-        "print(json.dumps({'ok': False, 'db': sys.argv[3], 'error': 'claim generation fence missing'}))\n"
+        "db = sys.argv[2].removeprefix('--db=')\n"
+        "print(json.dumps({'ok': False, 'db': db, 'error': 'claim generation fence missing'}))\n"
         "sys.exit(1)\n",
     )
     hub.with_name(f"{hub.name}.sha256").write_text(f"{digest}  {hub.name}\n", encoding="utf-8")

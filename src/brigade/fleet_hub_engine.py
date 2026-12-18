@@ -426,7 +426,7 @@ def ensure_schema_with_rust(
     try:
         try:
             proc = subprocess.run(
-                [str(binary.path), "ensure-schema", "--db", str(target)],
+                [str(binary.path), "ensure-schema", f"--db={target}"],
                 executable=f"/proc/self/fd/{image}",
                 pass_fds=(image,),
                 stdin=subprocess.DEVNULL,

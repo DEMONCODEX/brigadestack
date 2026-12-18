@@ -18,7 +18,7 @@ pub const COMMAND: &str = "ensure-schema";
 )]
 struct Args {
     /// Path to the hub SQLite database file.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     db: PathBuf,
     /// Acceptance-only clock file for deterministic timestamps.
     #[arg(long, hide = true)]

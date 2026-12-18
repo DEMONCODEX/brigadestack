@@ -99,7 +99,16 @@ fn ensure_schema_cli_creates_validates_migrates_and_refuses_newer() {
         "unexpected error: {json}"
     );
 
-    // 5. Missing --db exits 2 (usage error)
+    // 5. Leading-dash relative path is accepted via `--db=...` and `--db <path>`
+    let dash = dir.join("-dash.db");
+    let (code, json, stderr) =
+        run_cli(&["ensure-schema", &format!("--db={}", dash.to_str().unwrap())]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["action"], "created");
+    assert_valid_v51(&dash);
+
+    // 6. Missing --db exits 2 (usage error)
     let (code, _json, _stderr) = run_cli(&["ensure-schema"]);
     assert_eq!(code, 2);
 
