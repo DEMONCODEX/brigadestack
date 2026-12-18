@@ -3,7 +3,6 @@ import shlex
 
 import pytest
 
-from brigade import cli
 from brigade import run_journal
 from brigade import runs_cmd
 
@@ -156,16 +155,6 @@ def test_watch_exec_transport_without_events_dir_still_finishes(tmp_path, capsys
     assert "events directory not found" not in captured.err
 
 
-def test_watch_cli_resolves_run_name_with_runs_dir(tmp_path, capsys):
-    runs_root = tmp_path / "runs"
-    run_dir = runs_root / "run-1"
-    _finish_run(run_dir)
-
-    assert cli.main(["runs", "watch", "run-1", "--cwd", str(tmp_path), "--runs-dir", str(runs_root)]) == 0
-
-    assert f"watching: {run_dir.resolve()}" in capsys.readouterr().out
-
-
 _FAKE_TOKEN = "tok-SECRET-123"
 _PROMPT_BODY = "FULL PROMPT BODY\nsecond prompt line"
 _STDOUT_BODY = "RAW STDOUT\nsecond stdout line"
@@ -311,49 +300,6 @@ def test_watch_json_stale_lock_inspect_command_uses_run_id(tmp_path, capsys):
     summary = next(json.loads(line) for line in out.splitlines() if json.loads(line).get("type") == "summary")
     assert summary["run_id"] == run_dir.name
     _assert_inspect_command_well_formed(summary["inspect_command"], run_id=run_dir.name, run_dir=run_dir)
-
-
-def test_watch_json_stale_lock_inspect_command_is_runnable(tmp_path, capsys, monkeypatch):
-    """Regression: emitting `runs show <run_id>` was unrunnable before show resolved ids.
-
-    The #958 path redaction swapped the absolute run path for `run_id` but left
-    `inspect_command` pointing at `runs show`, which previously required a
-    filesystem path. Executing the emitted argv from the workspace cwd would
-    have caught that: rc 2 / `run directory not found: <run_id>`.
-    """
-    run_dir = tmp_path / ".brigade" / "runs" / "20260817-100000-watch-bbbbbb"
-    leaks = _plant_watch_secrets(run_dir, tmp_path, status="failed", failure_phase="stale-lock-recovery")
-
-    assert runs_cmd.watch(run_dir, cwd=tmp_path, interval=0.0, json_output=True) == 1
-    out = capsys.readouterr().out
-    summary = next(json.loads(line) for line in out.splitlines() if json.loads(line).get("type") == "summary")
-    inspect_command = summary["inspect_command"]
-    _assert_inspect_command_well_formed(inspect_command, run_id=run_dir.name, run_dir=run_dir)
-    _assert_no_planted_secrets(inspect_command, leaks)
-
-    argv = shlex.split(inspect_command)
-    monkeypatch.chdir(tmp_path)
-    rc = cli.main(argv[1:])
-    captured = capsys.readouterr()
-    assert "run directory not found" not in captured.err
-    assert rc == 1
-    assert "status: failed" in captured.out
-    assert "failure phase: stale-lock-recovery" in captured.out
-
-
-def test_runs_show_cli_resolves_bare_run_id_and_path(tmp_path, capsys):
-    run_dir = tmp_path / ".brigade" / "runs" / "20260817-100000-watch-dddddd"
-    _plant_watch_secrets(run_dir, tmp_path, status="failed", failure_phase="stale-lock-recovery")
-
-    assert cli.main(["runs", "show", run_dir.name, "--cwd", str(tmp_path)]) == 1
-    by_id = capsys.readouterr()
-    assert "run directory not found" not in by_id.err
-    assert "failure phase: stale-lock-recovery" in by_id.out
-
-    assert cli.main(["runs", "show", str(run_dir)]) == 1
-    by_path = capsys.readouterr()
-    assert "run directory not found" not in by_path.err
-    assert "failure phase: stale-lock-recovery" in by_path.out
 
 
 def _append_watch_lifecycle(run_dir, event_type, payload):

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import care_cmd, care_enable, care_receipts, care_schedules, cli, doctor, extras, work_cmd
+from brigade import care_cmd, care_enable, care_receipts, care_schedules, cli, doctor, work_cmd
 from tests.test_care_cmd import _write_runbook_receipt
 from tests.work_cmd_test_helpers import _init_git_repo
 
@@ -40,7 +40,6 @@ def care_home(tmp_path, monkeypatch):
     monkeypatch.setattr(care_cmd, "_is_windows", lambda: False)
     monkeypatch.setattr(care_cmd, "_install_shipped_specs", lambda: ([], 0))
     monkeypatch.setattr(care_schedules, "effective_systemd_calendar", lambda timer_name: (None, None))
-    monkeypatch.setattr(extras, "enabled", lambda: True)
     # Callers that pass no home (doctor, work brief) must still inspect the tmp home.
     monkeypatch.setattr(care_cmd, "_systemd_user_dir", lambda h=None: _unit_dir(home if h is None else h))
     monkeypatch.setattr(
@@ -246,7 +245,7 @@ def test_schedule_health_warns_for_each_disabled_timer(care_home):
     name = _timer_name(target, "weekly-outcome-ratchet")
     (_wants_dir(home) / name).unlink()
 
-    health = care_receipts.schedule_health(target, home=home, extras_on=True)
+    health = care_receipts.schedule_health(target, home=home)
 
     assert [warning["code"] for warning in health["warnings"]] == [care_receipts.SCHEDULE_WARNING_TIMER_DISABLED]
     warning = health["warnings"][0]
@@ -265,7 +264,7 @@ def test_schedule_health_warns_when_installed_timer_never_recorded_a_receipt(car
     os.utime(timer, (old, old))
     os.utime(_wants_dir(home) / timer.name, (old, old), follow_symlinks=False)
 
-    health = care_receipts.schedule_health(target, home=home, extras_on=True, now=stamp)
+    health = care_receipts.schedule_health(target, home=home, now=stamp)
 
     codes = [warning["code"] for warning in health["warnings"]]
     assert codes == [care_receipts.SCHEDULE_WARNING_NEVER_RAN]
@@ -284,22 +283,9 @@ def test_schedule_health_ignores_young_timers_and_recorded_receipts(care_home):
         target, runbook_id="daily-care-pass", status="completed", started_at="2026-11-16T06:15:00+00:00"
     )
 
-    health = care_receipts.schedule_health(target, home=home, extras_on=True)
+    health = care_receipts.schedule_health(target, home=home)
 
     assert health["warnings"] == []
-
-
-def test_schedule_health_warns_when_runbook_entries_run_with_extras_off(care_home):
-    home, target = care_home
-    _install(home, target, entry_ids=["daily-care"])
-
-    health = care_receipts.schedule_health(target, home=home, extras_on=False)
-
-    assert [warning["code"] for warning in health["warnings"]] == [care_receipts.SCHEDULE_WARNING_EXTRAS_OFF]
-    warning = health["warnings"][0]
-    assert warning["entry"] == "daily-care"
-    assert warning["fix_command"] == "brigade extras on"
-    assert care_receipts.schedule_health(target, home=home, extras_on=True)["warnings"] == []
 
 
 def test_work_brief_prints_schedule_health_warning(care_home, monkeypatch, capsys):
@@ -668,49 +654,6 @@ def test_care_status_has_no_warnings_for_a_healthy_install(care_home, capsys):
 # --- Crontab and launchd workspaces get schedule warnings (finding 6) ---
 
 
-def test_crontab_workspace_is_inspected_from_the_spool_file(care_home, monkeypatch):
-    home, target = care_home
-    block = care_cmd.render_crontab_block(workspace=target, home=home)
-    monkeypatch.setattr(care_receipts, "_crontab_spool_text", lambda: block)
-
-    health = care_receipts.schedule_health(target, home=home, extras_on=False)
-
-    assert health["not_inspected"] == []
-    assert health["installed"] >= 1
-    assert health["warnings"]
-    assert {warning["code"] for warning in health["warnings"]} == {care_receipts.SCHEDULE_WARNING_EXTRAS_OFF}
-    assert care_receipts.schedule_health(target, home=home, extras_on=True)["warnings"] == []
-
-
-def test_unreadable_crontab_is_reported_as_not_inspected(care_home):
-    home, target = care_home
-
-    health = care_receipts.schedule_health(target, home=home, extras_on=False)
-
-    assert health["not_inspected"] == ["crontab"]
-    assert health["installed"] == 0
-    assert health["warnings"] == []
-
-
-def test_launchd_workspace_warns_from_installed_plists(care_home):
-    home, target = care_home
-    assert care_cmd.install(target=target, backend="launchd", home=home, entry_ids=["daily-care"]) == 0
-    identity = care_cmd._target_identity(target)
-    plist = home / "Library" / "LaunchAgents" / f"dev.brigade.care.{identity}.daily-care.plist"
-    assert plist.is_file()
-
-    off = care_receipts.schedule_health(target, home=home, extras_on=False)
-    assert [warning["code"] for warning in off["warnings"]] == [care_receipts.SCHEDULE_WARNING_EXTRAS_OFF]
-    assert off["installed"] == 1
-
-    stamp = time.time()
-    old = stamp - 30 * 24 * 60 * 60
-    os.utime(plist, (old, old))
-    health = care_receipts.schedule_health(target, home=home, extras_on=True, now=stamp)
-    assert [warning["code"] for warning in health["warnings"]] == [care_receipts.SCHEDULE_WARNING_NEVER_RAN]
-    assert health["warnings"][0]["fix_command"] == f"launchctl load -w {plist}"
-
-
 def test_care_status_launchd_reports_schedule_health(care_home, capsys):
     home, target = care_home
     assert care_cmd.install(target=target, backend="launchd", home=home, entry_ids=["daily-care"]) == 0
@@ -734,28 +677,12 @@ def test_never_ran_detail_formats_sub_day_ages_in_hours(care_home):
     os.utime(timer, (old, old))
     os.utime(_wants_dir(home) / timer.name, (old, old), follow_symlinks=False)
 
-    health = care_receipts.schedule_health(target, home=home, extras_on=True, now=stamp)
+    health = care_receipts.schedule_health(target, home=home, now=stamp)
 
     [warning] = health["warnings"]
     assert warning["code"] == care_receipts.SCHEDULE_WARNING_NEVER_RAN
     assert "7 hours ago" in warning["detail"]
     assert "0 days" not in warning["detail"]
-
-
-def test_never_ran_is_only_emitted_for_an_enabled_timer_with_extras_on(care_home):
-    home, target = care_home
-    _install(home, target, entry_ids=["daily-care"])
-    timer = _unit_path(home, target, "daily-care", ".timer")
-    stamp = time.time()
-    old = stamp - 30 * 24 * 60 * 60
-    os.utime(timer, (old, old))
-
-    extras_off = care_receipts.schedule_health(target, home=home, extras_on=False, now=stamp)
-    assert [warning["code"] for warning in extras_off["warnings"]] == [care_receipts.SCHEDULE_WARNING_EXTRAS_OFF]
-
-    (_wants_dir(home) / timer.name).unlink()
-    disabled = care_receipts.schedule_health(target, home=home, extras_on=True, now=stamp)
-    assert [warning["code"] for warning in disabled["warnings"]] == [care_receipts.SCHEDULE_WARNING_TIMER_DISABLED]
 
 
 # --- @claude review on 2db648849: never-ran age, rewritten timers, uninstall stop ---
@@ -772,11 +699,11 @@ def test_never_ran_counts_from_when_an_old_timer_was_enabled(care_home):
 
     _install(home, target, entry_ids=["daily-care"])
     assert (_wants_dir(home) / timer.name).is_symlink()
-    fresh = care_receipts.schedule_health(target, home=home, extras_on=True, now=stamp)
+    fresh = care_receipts.schedule_health(target, home=home, now=stamp)
     assert fresh["warnings"] == []
 
     os.utime(_wants_dir(home) / timer.name, (old, old), follow_symlinks=False)
-    stale = care_receipts.schedule_health(target, home=home, extras_on=True, now=stamp)
+    stale = care_receipts.schedule_health(target, home=home, now=stamp)
     assert [warning["code"] for warning in stale["warnings"]] == [care_receipts.SCHEDULE_WARNING_NEVER_RAN]
 
 

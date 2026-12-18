@@ -64,11 +64,6 @@ def test_each_family_builds_the_same_subtree_alone(extras):
             assert lazy_choices[alias] is lazy_choices[entry.name]
 
 
-def test_alias_selects_the_owning_family():
-    parser = cli._build_parser_for(["stations", "list"])
-    assert parser.parse_args(["stations", "list"]).command == "stations"
-
-
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
@@ -78,19 +73,12 @@ def test_alias_selects_the_owning_family():
         (["memory", "search", "x"], "memory"),
         (["-h", "guard"], "guard"),
         (["--", "init"], "init"),
-        (["stations"], "stations"),
         (["memroy", "search"], None),
         (["notify-probe"], None),
     ],
 )
 def test_selected_command(argv, expected):
     assert cli._selected_command(argv) == expected
-
-
-def test_disabled_extras_family_still_gets_the_stub(monkeypatch, capsys):
-    monkeypatch.setenv("BRIGADE_EXTRAS", "0")
-    assert cli.main(["pantry", "--help"]) == 2
-    assert "brigade extras on" in capsys.readouterr().err
 
 
 def test_historical_package_attributes_resolve_lazily():

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 
 from brigade import route_catalog, router
@@ -490,48 +489,6 @@ def test_derive_auth_surface_pulls_tests() -> None:
     signals = derive_signals("add rate limiting to the login endpoint")
     assert "auth-surface" in signals
     assert "needs-tests" in signals
-
-
-def test_route_cli_text_and_json(capsys) -> None:
-    from brigade.cli import main
-
-    assert main(["route", "add rate limiting to the login endpoint"]) == 0
-    out = capsys.readouterr().out
-    assert "signals: code, auth-surface, needs-tests" in out
-    assert "security-review" in out
-
-    assert main(["route", "implement the export module and open a PR", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["held"] == {"ship": ["ship-approved"]}
-
-    assert main(["route", "implement the export module and open a PR", "--approve-ship", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["held"] == {}
-    assert "ship" in payload["route"]
-
-
-def test_route_cli_template_flag(capsys) -> None:
-    from brigade.cli import main
-
-    assert main(["route", "add pagination", "--json"]) == 0
-    baseline = json.loads(capsys.readouterr().out)
-    assert "needs-tests" not in baseline["signals"]
-
-    assert main(["route", "add pagination", "--template", "vertical-slice", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["signals"] == ["code", "needs-tests"]
-
-
-def test_route_cli_changed_path_flag(capsys) -> None:
-    from brigade.cli import main
-
-    assert main(["route", "tidy helpers", "--json"]) == 0
-    baseline = json.loads(capsys.readouterr().out)
-    assert "ui-touched" not in baseline["signals"]
-
-    assert main(["route", "tidy helpers", "--changed-path", "web/src/Settings.tsx", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["signals"] == ["code", "ui-touched"]
 
 
 def test_derive_docs_task_keeps_ship_hold() -> None:

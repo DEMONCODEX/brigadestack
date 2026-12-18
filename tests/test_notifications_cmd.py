@@ -5,11 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import cli
 from brigade import notifications_cmd
-from brigade import center_cmd
-from brigade import daily_cmd
-from brigade import work_cmd
 
 
 def _configured_doctor_result(profile: str = "operator") -> notifications_cmd.proc.Result:
@@ -199,24 +195,6 @@ def test_notifications_health_is_read_only_when_missing(monkeypatch, tmp_target)
     assert payload["stores_secrets"] is False
 
 
-def test_notifications_surface_in_center_work_and_daily(monkeypatch, tmp_target, capsys):
-    tmp_target.mkdir()
-    monkeypatch.setattr(notifications_cmd.component_bins, "resolve", lambda name, **kw: None)
-
-    center_payload = center_cmd.status_payload(tmp_target)
-    assert center_payload["notifications"]["status"] == "manual"
-
-    assert work_cmd.brief(target=tmp_target, json_output=True) == 0
-    work_payload = json.loads(capsys.readouterr().out)
-    assert work_payload["notifications"]["suggested_next_command"] == "brigade add notifications"
-
-    daily_payload = daily_cmd.status_payload(tmp_target)
-    assert daily_payload["notifications"]["issue_count"] == 1
-
-    plan_payload = daily_cmd.plan_payload(tmp_target)
-    assert any(item["source_subsystem"] == "notifications" for item in plan_payload["candidate_actions"])
-
-
 def test_notifications_event_record_writes_local_receipt_without_sending(monkeypatch, tmp_target, capsys):
     tmp_target.mkdir()
     calls = []
@@ -252,58 +230,6 @@ def test_notifications_event_record_writes_local_receipt_without_sending(monkeyp
     health = notifications_cmd.health(tmp_target)
     assert health["latest_event"]["event_type"] == "handoff-waiting"
     assert all(args[1] == "doctor" for args in calls)
-
-
-def test_notifications_event_record_can_explicitly_send(monkeypatch, tmp_target, capsys):
-    tmp_target.mkdir()
-    seen = {}
-
-    def fake_run(args, timeout=30.0, env=None, cwd=None, stdin=None):
-        if args[1] == "doctor":
-            return _configured_doctor_result()
-        seen["args"] = args
-        seen["cwd"] = cwd
-        seen["stdin"] = stdin
-        return notifications_cmd.proc.Result(code=0, stdout="sent", stderr="")
-
-    monkeypatch.setattr(notifications_cmd.component_bins, "resolve", lambda name, **kw: "/usr/bin/agent-notify")
-    monkeypatch.setattr(notifications_cmd.proc, "run", fake_run)
-
-    assert (
-        cli.main(
-            [
-                "notifications",
-                "event",
-                "record",
-                "--target",
-                str(tmp_target),
-                "--type",
-                "ci-green",
-                "--title",
-                "CI green",
-                "--message",
-                "Brigade CI passed.",
-                "--level",
-                "success",
-                "--profile",
-                "operator",
-                "--source",
-                "ci",
-                "--send",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["sent"] is True
-    assert payload["send_exit_code"] == 0
-    assert payload["send_failure_class"] is None
-    assert seen["args"] == ["/usr/bin/agent-notify", "send", "--profile", "operator"]
-    assert seen["stdin"] == (
-        b'{"body":"Brigade CI passed.","level":"success","source":"ci","tags":["ci-green"],"title":"CI green"}\n'
-    )
-    assert seen["cwd"] == tmp_target.resolve()
 
 
 @pytest.mark.parametrize(

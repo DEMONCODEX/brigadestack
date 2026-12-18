@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from brigade import cli
 from brigade import dogfood_cmd
 from brigade import localio
-from brigade import release_cmd
 from brigade import work_cmd
 
 from tests.work_cmd_test_helpers import (
@@ -316,68 +315,6 @@ enabled = true
     assert payload["quieted_issue_count"] == 0
     assert payload["changed_fingerprint_count"] == 1
     assert payload["top_issue"]["issue_type"] == "snapshot_stale"
-
-
-def test_release_evidence_includes_restore_rehearsal_backup_summary(tmp_path, monkeypatch, capsys):
-    _init_git_repo(tmp_path)
-    monkeypatch.setattr(
-        work_cmd.helpers,
-        "_now",
-        lambda: datetime(2026, 5, 30, 12, 0, 0, tzinfo=timezone.utc),
-    )
-    monkeypatch.setattr(
-        release_cmd,
-        "_now",
-        lambda: datetime(2026, 5, 30, 12, 0, 0, tzinfo=timezone.utc),
-    )
-    config = tmp_path / ".brigade" / "backups.toml"
-    config.parent.mkdir(parents=True)
-    config.write_text(
-        """
-[[destination]]
-id = "cloud"
-kind = "cloud"
-command_label = "safe summary"
-summary_path = ".brigade/backups/cloud-summary.json"
-snapshot_stale_hours = 24
-check_stale_hours = 48
-prune_stale_hours = 48
-restore_rehearsal_stale_days = 30
-enabled = true
-"""
-    )
-    summary = tmp_path / ".brigade" / "backups" / "cloud-summary.json"
-    summary.parent.mkdir(parents=True)
-    _write_json(
-        summary,
-        {
-            "destination_label": "Cloud backup",
-            "latest_snapshot_at": "2026-05-30T08:00:00+00:00",
-            "latest_check_at": "2026-05-30T10:00:00+00:00",
-            "latest_check_result": "ok",
-            "latest_prune_at": "2026-05-30T10:00:00+00:00",
-            "latest_prune_result": "ok",
-            "latest_restore_rehearsal_at": "2026-04-01T12:00:00+00:00",
-            "latest_restore_rehearsal_result": "ok",
-            "summary": "Restore rehearsal needs review.",
-            "evidence_path": ".brigade/backups/cloud-evidence.json",
-            "hostname": "backup-host.private",
-        },
-    )
-
-    assert work_cmd.backup_closeout(target=tmp_path, reason="reviewed", json_output=True) == 0
-    capsys.readouterr()
-
-    assert release_cmd.plan(target=tmp_path, base_ref=None, json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    backup = payload["evidence"]["backup"]
-    assert backup["issue_count"] == 0
-    assert backup["raw_issue_count"] == 2
-    assert backup["quieted_issue_count"] == 2
-    assert backup["restore_rehearsal_issue_count"] == 1
-    assert "restore rehearsal issue(s)" in backup["operator_summary"]
-    rendered = json.dumps(backup, sort_keys=True)
-    assert "backup-host.private" not in rendered
 
 
 def test_work_brief_and_doctor_include_backup_health(tmp_path, monkeypatch, capsys):

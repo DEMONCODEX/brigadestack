@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from brigade import cli, mcp_cmd, mcp_runtime
+from brigade import mcp_cmd, mcp_runtime
 from brigade.mcp_adapters import CanonicalServer
 
 
@@ -663,30 +663,6 @@ def test_sync_verify_timeout_error_names_sync_flag(tmp_path, capsys):
     payload = _payload(capsys)
 
     assert payload["errors"] == ["--verify-timeout must be greater than 0 and no more than 300 seconds"]
-
-
-def test_mcp_verify_cli_supports_harness_and_name_filters(tmp_path, capsys):
-    script = _script(tmp_path, "cli_mcp.py", VALID_STDIO)
-    _seed_stdio(tmp_path, "cli-fixture", script)
-
-    capsys.readouterr()
-    assert (
-        cli.main(
-            [
-                "mcp",
-                "verify",
-                "--target",
-                str(tmp_path),
-                "--harness",
-                "claude",
-                "--name",
-                "cli-fixture",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    assert _payload(capsys)["results"][0]["runtime_healthy"] is True
 
 
 @pytest.mark.parametrize(

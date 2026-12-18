@@ -138,21 +138,6 @@ def test_dry_run_lists_the_hub_only_when_requested(tmp_path, monkeypatch, capsys
     assert "component: brigade-hub" in capsys.readouterr().out
 
 
-def test_cli_forwards_component_flag(monkeypatch):
-    captured: dict[str, object] = {}
-
-    def fake_setup(**kwargs):
-        captured.update(kwargs)
-        return 0
-
-    monkeypatch.setattr("brigade.component_install.setup_native_components", fake_setup)
-    assert cli.main(["setup", "--component", "brigade-hub"]) == 0
-    assert captured["components"] == ("brigade-hub",)
-    captured.clear()
-    assert cli.main(["setup"]) == 0
-    assert "components" not in captured
-
-
 def test_cli_rejects_a_component_that_is_not_optional(capsys):
     with pytest.raises(SystemExit) as raised:
         cli.main(["setup", "--component", "sessionfind"])

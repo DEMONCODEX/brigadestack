@@ -505,21 +505,6 @@ def test_explicit_run_child_shares_derivation(workspace, capsys):
     assert result["coverage"]["unknown_decisions"] == 1
 
 
-def test_preview_does_not_initialize(tmp_path, capsys, monkeypatch):
-    from brigade import bug_last_error, update_notify
-
-    def unexpectedly_called(*args, **kwargs):
-        pytest.fail("read-only preview ran a global side effect")
-
-    monkeypatch.setattr(bug_last_error, "record", unexpectedly_called)
-    monkeypatch.setattr(update_notify, "maybe_notify", unexpectedly_called)
-    result = _preview(tmp_path, capsys)
-    assert result["paths"] == []
-    assert "journal_missing" in result["coverage"]["gaps"]
-    assert cli.main(["memory", "care", "rollback-preview", "run:../bad", "--target", str(tmp_path)]) == 2
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_same_name_draft_replacement_cannot_reuse_bound_stamp(workspace, monkeypatch, capsys):
     frozen = drafts.time.gmtime()
     monkeypatch.setattr(drafts.time, "gmtime", lambda *args: frozen)

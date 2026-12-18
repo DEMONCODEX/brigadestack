@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
-from pathlib import Path
 
 import pytest
 
 from brigade import (
     agents,
-    cli,
     run_audit,
     run_cassette,
     run_checkpoint,
@@ -23,11 +20,9 @@ from brigade import (
     runguard,
 )
 from brigade import run_cassette_store as store
-from brigade import work_run_archive
 from tests.test_run_cassette import _documents, _record
 from tests.test_run_cassette import auto_recording as auto_recording
 from tests.test_run_redaction import _authority_run
-from tests.test_work_run_archive import RUN_ID, _seed_run
 
 
 def _finish_recording(run_dir, snapshot):
@@ -78,64 +73,6 @@ def test_redaction_removes_cassettes_and_anchors_a_coherent_audit(tmp_path):
     assert redacted.payload["byte_size"] == 0
     assert all(value == "[REDACTED]" for key, value in redacted.payload.items() if key != "byte_size")
     assert run_audit.audit_run(run_dir).result == "match"
-
-
-def test_export_strips_cassettes_and_archive_build_refuses_them(tmp_path):
-    run_dir = _seed_run(tmp_path / "runs" / RUN_ID)
-    run_path = run_dir / "run.json"
-    terminal = run_path.read_bytes()
-    run_meta = json.loads(terminal)
-    run_meta.pop("finished_at")
-    run_meta["status"] = "dispatching"
-    run_path.write_text(json.dumps(run_meta))
-    _record(run_dir, result=agents.AgentResult(text="adversarial-cassette-secret", ok=True))
-    run_path.write_bytes(terminal)
-    with pytest.raises(work_run_archive.WorkRunArchiveError, match="cassette"):
-        work_run_archive.build_manifest_for_payload(run_dir, run_id=run_dir.name)
-    destination = tmp_path / "archive"
-    work_run_archive.export_run(run_dir, destination)
-    assert (
-        "adversarial-cassette-secret"
-        not in b"".join(p.read_bytes() for p in destination.rglob("*") if p.is_file()).decode()
-    )
-    assert _documents(run_dir)
-
-
-def test_export_with_cassette_journal_reference_validates_imports_and_audits(tmp_path, monkeypatch):
-    monkeypatch.setattr("tests.test_run_redaction.RUN_ID", RUN_ID)
-    run, snapshot, _ = _authority_run(tmp_path)
-    _record(run, result=agents.AgentResult(text="adversarial-cassette-secret", ok=True))
-    _finish_recording(run, snapshot)
-    assert any(
-        e.event_type == run_cassette.EVENT_TYPE
-        for e in run_journal.read_journal(run / "events" / "lifecycle.jsonl").events
-    )
-    destination = tmp_path / "archive"
-    work_run_archive.export_run(run, destination)
-    assert work_run_archive.validate_cli(destination) == 0
-    assert b"adversarial-cassette-secret" not in b"".join(p.read_bytes() for p in destination.rglob("*") if p.is_file())
-    assert not (destination / "payload" / "events" / "lifecycle.jsonl").exists()
-    manifest = json.loads((destination / "work-run.json").read_text(encoding="utf-8"))
-    assert manifest["compatibility"]["journal_authority"] == "withheld"
-    assert manifest["journal_withheld"]["event_count"] == len(
-        run_journal.read_journal(run / "events" / "lifecycle.jsonl").events
-    )
-    imported = work_run_archive.import_archive(destination, runs_dir=tmp_path / "imported")
-    audit = run_audit.audit_run(Path(imported["run_dir"]))
-    assert audit.result == run_audit.RESULT_JOURNAL_WITHHELD
-    assert "withheld" in audit.not_auditable_reason
-
-
-def test_purge_command_keeps_journal_and_audit_unchanged(tmp_path):
-    run_dir, snapshot, _ = _authority_run(tmp_path)
-    _record(run_dir)
-    _finish_recording(run_dir, snapshot)
-    before = run_audit.audit_run(run_dir).to_receipt()
-    journal = (run_dir / "events" / "lifecycle.jsonl").read_bytes()
-    assert cli.main(["runs", "cassette", "purge", str(run_dir)]) == 0
-    assert not _documents(run_dir)
-    assert (run_dir / "events" / "lifecycle.jsonl").read_bytes() == journal
-    assert run_audit.audit_run(run_dir).to_receipt() == before
 
 
 def test_purge_finishes_when_retention_removes_an_inventoried_file(tmp_path, monkeypatch):
@@ -259,38 +196,6 @@ def test_sidecars_refuse_linked_files_and_directories(tmp_path, kind):
     with pytest.raises((OSError, store.CassetteError)):
         store.purge(run)
     assert outside.read_text() == "do not touch"
-
-
-@pytest.mark.parametrize("seat", ["worker", "security_review"])
-def test_appserver_projection_contains_no_worker_text(tmp_path, seat):
-    from brigade.aboyeur.planning import _worker_event_writer
-    from brigade.roster import Agent
-
-    run = tmp_path / ".brigade" / "runs" / "20261020-120000-cassette"
-    events = run / "events"
-    events.mkdir(parents=True)
-    raw = {
-        "method": "item/completed",
-        "params": {
-            "threadId": "t",
-            "turnId": "u",
-            "item": {
-                "id": "i",
-                "type": "agentMessage",
-                "text": "adversarial-stream-secret",
-            },
-        },
-    }
-    _worker_event_writer(events, seat)(raw)
-    _record(
-        run,
-        agent=Agent(name=seat, cli="codex", role="review"),
-        result=agents.AgentResult(text="answer", ok=True, transport="codex-app-server"),
-    )
-    metadata = next(d for d in _documents(run) if d["privacy_class"] == "scrubbed")
-    assert "adversarial-stream-secret" not in json.dumps(metadata)
-    projection = metadata["notification_projection"]
-    assert metadata["notification_projection_sha256"] == hashlib.sha256(store.encode(projection)).hexdigest()
 
 
 def test_verify_archival_refuses_cassette_bodies_before_copy(tmp_path):

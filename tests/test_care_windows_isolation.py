@@ -246,35 +246,6 @@ def _scheduled_extras_config(monkeypatch, workspace):
     return marker
 
 
-def test_scheduled_extras_configuration_does_not_escape_its_scope(tmp_path, monkeypatch):
-    from brigade import care_launchers
-    from brigade.isolated_exec import trusted_cwd
-
-    monkeypatch.delenv("BRIGADE_EXTRAS", raising=False)
-    empty_config = tmp_path / "unconfigured"
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(empty_config))
-    with monkeypatch.context() as scoped:
-        _scheduled_extras_config(scoped, tmp_path / "scheduled-fixture")
-        enabled = subprocess.run(
-            care_launchers.module_argv("brigade", "runbook", "--help"),
-            cwd=trusted_cwd(),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert enabled.returncode == 0 and "usage: brigade runbook" in enabled.stdout
-    disabled = subprocess.run(
-        care_launchers.module_argv("brigade", "runbook", "--help"),
-        cwd=trusted_cwd(),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert disabled.returncode == 2 and "extras surface, which is disabled" in disabled.stderr
-    assert os.environ["XDG_CONFIG_HOME"] == str(empty_config)
-    assert "BRIGADE_EXTRAS" not in os.environ and not (empty_config / "brigade/extras").exists()
-
-
 @pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows Task Scheduler")
 @pytest.mark.parametrize("extras_on", [True, False], ids=["configured", "unconfigured"])
 def test_native_scheduler_diagnostic_replay(monkeypatch, extras_on):

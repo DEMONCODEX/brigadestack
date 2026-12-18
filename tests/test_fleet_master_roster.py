@@ -4,11 +4,10 @@ import hashlib
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-from brigade import agents, bug_last_error, cli, fleet_master_roster, update_notify
+from brigade import cli, fleet_master_roster
 
 
 def _document() -> dict[str, object]:
@@ -281,133 +280,6 @@ def test_fleet_roster_validate_cli_reports_document_digest(tmp_path, capsys) -> 
     assert output["revision"] == 7
     assert output["seats"] == 2
     assert output["sha256"].startswith("sha256:")
-
-
-@pytest.fixture
-def preview_files(tmp_path, monkeypatch):
-    home = tmp_path / "user"
-    home.mkdir()
-    monkeypatch.setattr(Path, "home", lambda: home)
-
-    def unexpected_side_effect(*args, **kwargs):
-        pytest.fail("preview entered a CLI hook that can write global state")
-
-    monkeypatch.setattr(bug_last_error, "record", unexpected_side_effect)
-    monkeypatch.setattr(update_notify, "maybe_notify", unexpected_side_effect)
-    path = tmp_path / "master.json"
-    path.write_text(json.dumps(_document()), encoding="utf-8")
-    local = tmp_path / ".brigade" / "roster.toml"
-    local.parent.mkdir()
-    local.write_text('orchestrator = "chef"\n[agents.chef]\ncli = "codex"\nrole = "plan"\n', encoding="utf-8")
-    return ["fleet", "roster", "preview", "--file", str(path), "--target", str(tmp_path)], local, path
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_fleet_roster_preview_exact_local_seat_wins(preview_files, capsys, monkeypatch, enabled) -> None:
-    argv, local, master = preview_files
-    contents = local.read_text() + (
-        "\n[agents.implementer]\n"
-        'cli = "claude"\nrole = "implement"\n'
-        'command = ["private-wrapper", "private-argument"]\n'
-        f"enabled = {str(enabled).lower()}\n"
-        '[agents.implementer.env]\nDEMO_SETTING = "private-value"\n'
-    )
-    local.write_text(contents, encoding="utf-8")
-    original_master = master.read_bytes()
-    detected = []
-
-    def detect(cli_ref):
-        detected.append(cli_ref)
-        return False
-
-    monkeypatch.setattr(agents, "detect", detect)
-
-    assert cli.main([*argv, "--json"]) == 0
-
-    output = capsys.readouterr()
-    assert output.err == ""
-    assert json.loads(output.out) == {"fills": [{"name": "reviewer", "needs_local_setup": True}]}
-    assert detected == ["claude"]
-    assert local.read_text() == contents
-    assert master.read_bytes() == original_master
-
-
-def test_fleet_roster_preview_missing_seat_and_disabled_master_entry(preview_files, capsys, monkeypatch) -> None:
-    argv, _, master = preview_files
-    document = json.loads(master.read_bytes())
-    document["seats"][0]["enabled"] = False
-    document["seats"][1]["cli"] = "cursor-agent"
-    monkeypatch.setattr(agents, "detect", lambda cli_ref: cli_ref == "cursor")
-    master.write_text(json.dumps(document), encoding="utf-8")
-
-    assert cli.main(argv) == 0
-
-    assert capsys.readouterr().out == "reviewer: can fill\n"
-
-
-@pytest.mark.parametrize("mapping", ["unknown-adapter", "unavailable-binary", "locally-disallowed"])
-def test_fleet_roster_preview_needs_local_setup(preview_files, capsys, monkeypatch, mapping) -> None:
-    argv, local, master = preview_files
-    document = json.loads(master.read_bytes())
-    document["seats"][1]["enabled"] = False
-    if mapping == "unknown-adapter":
-        document["seats"][0]["cli"] = "unknown-cli"
-    if mapping == "locally-disallowed":
-        local.write_text(
-            'orchestrator = "chef"\n[limits]\nallow_models = ["claude"]\n'
-            '[agents.chef]\ncli = "claude"\nrole = "plan"\n',
-            encoding="utf-8",
-        )
-    master.write_text(json.dumps(document), encoding="utf-8")
-    monkeypatch.setattr(agents, "detect", lambda cli_ref: mapping != "unavailable-binary")
-
-    assert cli.main(argv) == 0
-
-    assert capsys.readouterr().out == "implementer: needs local execution setup\n"
-
-
-def test_fleet_roster_preview_rejects_forbidden_master_input(preview_files, capsys) -> None:
-    argv, _, master = preview_files
-    document = json.loads(master.read_bytes())
-    document["seats"][0]["command"] = ["private-wrapper"]
-    master.write_text(json.dumps(document), encoding="utf-8")
-
-    assert cli.main([*argv, "--json"]) == 1
-
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert "unknown seats[0] field(s)" in output.err
-    assert "private-wrapper" not in output.err
-
-
-@pytest.mark.parametrize("invalid", [True, False], ids=["malformed", "missing"])
-def test_fleet_roster_preview_refuses_unreadable_local_roster(preview_files, capsys, invalid) -> None:
-    argv, local, _ = preview_files
-    if invalid:
-        local.write_text(
-            'orchestrator = "private-profile"\n[agents.chef]\ncli = "private-cli"\nrole = "plan"\n', encoding="utf-8"
-        )
-    else:
-        local.unlink()
-
-    assert cli.main(argv) == 1
-
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert output.err == "error: cannot load the effective local roster\n"
-
-
-@pytest.mark.parametrize("output_args", [[], ["--json"]], ids=["text", "json"])
-def test_fleet_roster_preview_refuses_overflowing_local_timeout(preview_files, capsys, output_args) -> None:
-    argv, local, _ = preview_files
-    with local.open("a", encoding="utf-8") as roster:
-        roster.write(f"\n[limits]\ntimeout_seconds = {10**309}\n")
-
-    assert cli.main([*argv, *output_args]) == 1
-
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert output.err == "error: cannot load the effective local roster\n"
 
 
 def test_cli_parser_defers_roster_validator_import() -> None:

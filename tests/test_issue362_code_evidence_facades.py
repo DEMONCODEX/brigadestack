@@ -19,11 +19,11 @@ from brigade import (
     code_references,
     completions,
     component_manifest,
-    context_cmd,
+    code_graph_delta,
     evidence_brief,
     evidence_cmd,
     proc,
-    roadmap_cmd,
+    command_inventory,
     search_cmd,
 )
 
@@ -66,7 +66,7 @@ def _patch_graphtrail(monkeypatch, *, run_calls: list | None = None):
         stdout = '{"ok": true}\n' if "--json" in args else "graphtrail-stdout\n"
         return proc.Result(exit_code, stdout, "")
 
-    monkeypatch.setattr(context_cmd, "_graphtrail_bin", lambda: "/fake/graphtrail")
+    monkeypatch.setattr(code_graph_delta, "_graphtrail_bin", lambda: "/fake/graphtrail")
     monkeypatch.setattr(code_graph_background, "may_run_killable_foreground_sync", lambda *args: True)
     monkeypatch.setattr(proc, "run", fake_run)
 
@@ -127,7 +127,7 @@ def test_completion_scripts_advertise_issue_362_commands(shell):
 
 
 def test_roadmap_command_contract_includes_issue_362_paths(tmp_path):
-    payload = roadmap_cmd.command_contract_payload(tmp_path)
+    payload = command_inventory.command_contract_payload(tmp_path)
     commands = set(payload["cli_commands"])
     for command in (*ISSUE_362_CODE_COMMANDS, *ISSUE_362_SEARCH_ALIASES, *ISSUE_362_EVIDENCE_COMMANDS):
         assert command in commands
@@ -220,7 +220,7 @@ def test_code_impact_propagates_child_exit_code(monkeypatch):
 
 
 def test_code_sync_missing_engine_exits_127_with_diagnostic(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(context_cmd, "_graphtrail_bin", lambda: None)
+    monkeypatch.setattr(code_graph_delta, "_graphtrail_bin", lambda: None)
 
     rc = cli.main(["code", "sync", str(tmp_path)])
 
@@ -501,7 +501,7 @@ def test_proc_run_uses_argv_lists_not_shell(monkeypatch, tmp_path):
         observed.append({"args": args, "shell": kwargs.get("shell")})
         return proc.Result(0, "", "")
 
-    monkeypatch.setattr(context_cmd, "_graphtrail_bin", lambda: "/fake/graphtrail")
+    monkeypatch.setattr(code_graph_delta, "_graphtrail_bin", lambda: "/fake/graphtrail")
     monkeypatch.setattr(code_graph_background, "may_run_killable_foreground_sync", lambda *args: True)
     monkeypatch.setattr(proc, "run", fake_run)
 

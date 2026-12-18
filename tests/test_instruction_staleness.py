@@ -1,20 +1,14 @@
 """Scheduled detection of stale instructions and review of its findings."""
 
 import json
-import os
 import shutil
 import subprocess
 import sys
 from itertools import permutations
-from pathlib import Path
 
 import pytest
 
-from brigade import care_cmd, instruction_staleness, outcome_ratchet_report, runbook_cmd
-from brigade.cli import main
-from brigade.center_cmd.dashboard.views import outcome_rank
-from brigade.skills_cmd import inbox
-from brigade.work_cmd.session import briefing
+from brigade import instruction_staleness
 from tests._home import set_home
 
 
@@ -192,92 +186,3 @@ def test_card_roots_inherit_memory_care_and_support_scan_override(tmp_path, monk
     with config.open("a", encoding="utf-8") as stream:
         stream.write('card_roots = ["scan-cards"]\n')
     assert [row["path"] for row in instruction_staleness.scan(target)["findings"]] == ["scan-cards/scan.md"]
-
-
-def test_follow_up_candidate_retains_its_own_review(tmp_path, monkeypatch, capsys):
-    target, _home = _seed(tmp_path, monkeypatch)
-    instruction = _write(target, "rules/sample/SKILL.md", "Use example-v1.")
-    result = instruction_staleness.scan(target, file_proposals=True)
-    request = result["findings"][0]["proposal_id"]
-    proposal_dir = target / ".brigade/skills/inbox" / request
-    before = {path: path.read_bytes() for path in target.rglob("*") if path.is_file()}
-    assert inbox.inbox_accept(target=target, proposal_id=request, json_output=True) == 0
-    acknowledged = json.loads(capsys.readouterr().out)
-    assert acknowledged["status"] == "acknowledged"
-    assert "acknowledged_at" in acknowledged
-    after = {path: path.read_bytes() for path in target.rglob("*") if path.is_file()}
-    assert after.keys() == before.keys()
-    assert [path for path in after if after[path] != before[path]] == [proposal_dir / "proposal.json"]
-
-    candidate = _write(
-        target, "draft/SKILL.md", "---\nname: sample\ndescription: A revised sample.\n---\nUse the current model.\n"
-    )
-    assert (
-        main(
-            [
-                "skills",
-                "inbox",
-                "add",
-                str(candidate),
-                "--target",
-                str(target),
-                "--cleanup-request",
-                request,
-                "--behavioral-contract-json",
-                json.dumps(acknowledged["behavioral_contract"]),
-                "--json",
-            ]
-        )
-        == 0
-    )
-    filed = json.loads(capsys.readouterr().out)
-    assert filed["status"] == "pending"
-    assert filed["cleanup_request_id"] == request
-    assert not (target / ".brigade/skills/registry").exists()
-    assert inbox.inbox_accept(target=target, proposal_id=filed["proposal_id"], json_output=True) == 0
-    accepted = json.loads(capsys.readouterr().out)
-    assert accepted["status"] == "accepted"
-    assert accepted["cleanup_request_id"] == request
-    assert instruction.read_text() == "Use example-v1."
-
-
-def test_weekly_run_files_deduped_review_requests_and_surfaces_findings(tmp_path, monkeypatch, capsys):
-    target, _home = _seed(tmp_path, monkeypatch)
-    scanned = [
-        _write(target, "AGENTS.md", "Use example-v1."),
-        _write(target, "CLAUDE.md", "x" * 61),
-    ]
-    original = {path: path.read_bytes() for path in scanned}
-    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
-    assert care_cmd._ensure_memory_care_runbooks(target) == 0
-    runbook = target / ".brigade/memory-care/runbooks/weekly-outcome-ratchet.json"
-
-    assert runbook_cmd.run(target=target, runbook=runbook, approved=True) == 0
-    report = outcome_ratchet_report.load_report(target)
-    result = report["instruction_staleness"]
-    assert result["counts"] == {"filed": 2, "existing": 0, "failed": 0}
-    assert report["summary"]["decisions"] == 0
-    assert {row["kind"] for row in result["findings"]} == {"retired-model", "over-budget"}
-    proposal_ids = {row["proposal_id"] for row in result["findings"]}
-    capsys.readouterr()
-    assert inbox.inbox_list(target=target, json_output=True) == 0
-    proposals = json.loads(capsys.readouterr().out)["proposals"]
-    assert {row["proposal_id"] for row in proposals} == proposal_ids
-    assert all(row["behavioral_contract"]["expected_observable_behavior"] for row in proposals)
-    assert all(row["status"] == "pending" for row in proposals)
-
-    brief = outcome_ratchet_report.brief_payload(report)
-    assert "AGENTS.md" in briefing._instruction_staleness_line(brief)
-    assert "retired-model" in briefing._instruction_staleness_line(brief)
-    panel = outcome_rank._ratchet_panel(report)
-    assert "Instruction staleness" in panel and "AGENTS.md" in panel and "61 / 60 bytes" in panel
-
-    accepted, rejected = sorted(proposal_ids)
-    assert inbox.inbox_accept(target=target, proposal_id=accepted) == 0
-    assert inbox.inbox_reject(target=target, proposal_id=rejected, reason="Test decision") == 0
-    assert runbook_cmd.run(target=target, runbook=runbook, approved=True) == 0
-    result = outcome_ratchet_report.load_report(target)["instruction_staleness"]
-    assert result["counts"] == {"filed": 0, "existing": 2, "failed": 0}
-    assert {row["proposal_id"] for row in result["findings"]} == proposal_ids
-    assert not (target / ".brigade/skills/registry").exists()
-    assert {path: path.read_bytes() for path in scanned} == original

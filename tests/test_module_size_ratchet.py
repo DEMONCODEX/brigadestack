@@ -13,10 +13,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LEGACY_OVERSIZED: dict[str, int] = {
     "src/brigade/runs_cmd.py": 3584,
     "src/brigade/claude_hooks/runtime.py": 3314,
-    "src/brigade/research_cmd.py": 3088,
     "src/brigade/outcome_cmd.py": 2903,
     "src/brigade/run_redaction.py": 2802,
-    "src/brigade/harness_profile_cmd.py": 2570,
     "src/brigade/work_cmd/verification.py": 2380,
     "src/brigade/receipts_cmd.py": 2055,
 }

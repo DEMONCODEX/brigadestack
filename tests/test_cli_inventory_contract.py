@@ -1,7 +1,7 @@
 """CLI parser / inventory contract (#1229).
 
-The parser, docs/command-inventory.md, and the roadmap missing-command
-check must agree after alias normalization. Paths with zero direct test
+The parser and docs/command-inventory.md must agree after alias
+normalization. Paths with zero direct test
 invocations are reported, not failed.
 """
 
@@ -13,20 +13,12 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
 
-from brigade import cli, roadmap_cmd
+from brigade import cli, command_inventory
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMMAND_INVENTORY = REPO_ROOT / "docs" / "command-inventory.md"
-
-
-@pytest.fixture(autouse=True)
-def _pin_extras(monkeypatch, tmp_path):
-    """Keep parser expectations independent from a developer's extras config."""
-    monkeypatch.setenv("BRIGADE_EXTRAS", "0")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
 
 def _inventory_command_paths(text: str) -> list[str]:
@@ -84,7 +76,7 @@ def _direct_test_invocations(tests_root: Path) -> set[str]:
 def untested_parser_paths_report(*, tests_root: Path | None = None) -> dict[str, object]:
     """Build a non-failing report of parser paths with no direct test invocation."""
     tests_root = tests_root or Path(__file__).resolve().parent
-    parser_paths = roadmap_cmd._cli_command_paths()
+    parser_paths = command_inventory._cli_command_paths()
     invoked = _direct_test_invocations(tests_root)
     covered = set()
     for path in parser_paths:
@@ -99,29 +91,18 @@ def untested_parser_paths_report(*, tests_root: Path | None = None) -> dict[str,
     }
 
 
-@pytest.mark.parametrize("extras", ["0", "1"])
-def test_parser_inventory_and_missing_cli_agree_after_alias_normalization(monkeypatch, tmp_path, extras):
-    # The inventory describes the full surface under either extras setting.
-    monkeypatch.setenv("BRIGADE_EXTRAS", extras)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
-    parser_paths = roadmap_cmd._cli_command_paths()
+def test_parser_and_inventory_agree_after_alias_normalization():
+    parser_paths = command_inventory._cli_command_paths()
     inventory_paths = _inventory_command_paths(COMMAND_INVENTORY.read_text(encoding="utf-8"))
 
     assert "brigade run cloud status" in parser_paths
     assert "brigade run-cloud status" not in parser_paths
-    assert "brigade harness fragments" in parser_paths
     assert "brigade openclaw-fragments" not in parser_paths
     assert "brigade hermes-fragments" not in parser_paths
-    assert "brigade run" in parser_paths
 
-    parser_normalized = {roadmap_cmd._apply_command_alias(path) for path in parser_paths}
-    inventory_normalized = {roadmap_cmd._apply_command_alias(path) for path in inventory_paths}
+    parser_normalized = {command_inventory._apply_command_alias(path) for path in parser_paths}
+    inventory_normalized = {command_inventory._apply_command_alias(path) for path in inventory_paths}
     assert parser_normalized == inventory_normalized
-
-    payload = roadmap_cmd.audit_payload(REPO_ROOT)
-    missing = next(item for item in payload["checks"] if item["name"] == "roadmap_documented_command_missing_cli")
-    assert missing["status"] == "ok"
-    assert payload["missing_cli_commands"] == []
 
 
 def test_untested_parser_paths_report_is_well_formed_and_non_failing():
@@ -133,7 +114,7 @@ def test_untested_parser_paths_report_is_well_formed_and_non_failing():
 
 
 def test_deprecation_metadata_has_no_retired_commands():
-    payload = roadmap_cmd.command_contract_payload(REPO_ROOT)
+    payload = command_inventory.command_contract_payload(REPO_ROOT)
     assert payload["deprecated_paths"] == []
 
 
@@ -149,13 +130,6 @@ def test_run_cloud_is_a_native_parser_branch():
     assert "status" in {
         name for action in cloud._actions if isinstance(action, argparse._SubParsersAction) for name in action.choices
     }
-
-
-def test_harness_fragments_writes_shared_backend(tmp_path):
-    out = tmp_path / "frags"
-    assert cli.main(["harness", "fragments", "--harness", "openclaw", "--out", str(out)]) == 0
-    assert (out / "README.md").is_file()
-    assert cli.main(["harness", "fragments", "--harness", "hermes", "--out", str(tmp_path / "hermes")]) == 0
 
 
 def main(argv: list[str] | None = None) -> int:

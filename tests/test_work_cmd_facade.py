@@ -118,7 +118,6 @@ EXPECTED_FACADE_SYMBOLS = (
     "review_run",
     "review_runs",
     "review_show",
-    "run",
     "scanners_doctor",
     "scanners_init",
     "scanners_list",

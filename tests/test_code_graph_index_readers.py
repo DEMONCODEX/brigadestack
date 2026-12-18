@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from brigade import code_export, component_bins, context_cmd, engine_paths, code_graph_delta, proc, search_cmd
+from brigade import code_export, component_bins, engine_paths, code_graph_delta, proc, search_cmd
 from brigade.aboyeur import briefs
 from brigade.claude_hooks import dependencies
 from brigade.operator_cmd import lifecycle
@@ -70,18 +70,6 @@ def test_aboyeur_brief_reads_the_resolved_index(tmp_path, monkeypatch, layout):
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_context_pack_reads_the_resolved_index(tmp_path, monkeypatch, layout):
-    expected = _seed(tmp_path, layout)
-    _fake_engine(monkeypatch)
-    calls = _capture_runs(monkeypatch, stdout=json.dumps({"schema_version": 1, "entry_points": []}))
-
-    summary = context_cmd._code_graph_summary(tmp_path, {"id": "t1", "text": "lint"})
-
-    assert summary is not None
-    assert [_db_arg(argv) for argv in calls] == [str(expected)]
-
-
-@pytest.mark.parametrize("layout", LAYOUTS)
 def test_work_footprint_reads_the_resolved_index(tmp_path, monkeypatch, layout):
     expected = _seed(tmp_path, layout)
     _fake_engine(monkeypatch)
@@ -130,23 +118,6 @@ def test_status_readers_report_the_resolved_index(tmp_path, monkeypatch, layout)
     assert tool["db_path"] == str(expected)
     assert graph["status"] == "ok"
     assert str(expected) in graph["detail"]
-
-
-@pytest.mark.parametrize("legacy_present", [False, True])
-def test_readers_see_no_index_on_an_unindexed_repo(tmp_path, monkeypatch, legacy_present):
-    if legacy_present:
-        _, legacy = engine_paths.code_graph_db_paths(tmp_path)
-        legacy.parent.mkdir()
-        legacy.touch()
-    _fake_engine(monkeypatch)
-    calls = _capture_runs(monkeypatch)
-
-    assert briefs.code_graph_brief(tmp_path, "fix dispatch").attached is False
-    assert context_cmd._code_graph_summary(tmp_path, {"text": "lint"}) is None
-    assert calls == []
-    graph = lifecycle._loop_stations_payload(tmp_path)["graph"]
-    assert graph["status"] == "missing-db"
-    assert str(engine_paths.code_graph_db_paths(tmp_path)[0]) in graph["detail"]
 
 
 def test_readers_honor_the_explicit_variable(tmp_path, monkeypatch):

@@ -925,17 +925,6 @@ def test_run_audit_receipt_includes_approval_decision_and_sod(tmp_path: Path):
     }
 
 
-def test_runs_show_prints_the_approval_projection(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    target, key, _signers = _workspace(tmp_path)
-    assert _approve(target, key) == 0
-    capsys.readouterr()
-
-    assert cli.main(["runs", "show", RUN_ID, "--cwd", str(target)]) == 0
-    shown = capsys.readouterr().out
-    assert "approval: allow" in shown
-    assert "approval sod: PASSED" in shown
-
-
 def test_run_audit_detects_approval_keyid_projection_drift(tmp_path: Path):
     target, key, _signers = _workspace(tmp_path)
     assert _approve(target, key) == 0

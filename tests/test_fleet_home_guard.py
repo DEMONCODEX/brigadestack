@@ -319,43 +319,6 @@ def _run_argv(workspace: Path) -> list[str]:
     return ["run", "do something", "--roster", str(roster), "--cwd", str(workspace)]
 
 
-def test_a_run_under_a_relative_home_takes_no_claim_on_an_env_hub(
-    relative_home_workspace, monkeypatch, no_requests, caplog
-):
-    from brigade import aboyeur, cli
-
-    monkeypatch.setenv("BRIGADE_FLEET_HUB_URL", USER_HUB)
-    monkeypatch.setenv("BRIGADE_FLEET_NODE_TOKEN", "fixture-node-credential")
-
-    def no_claim(*args, **kwargs):
-        raise AssertionError("a fleet claim was attempted")
-
-    monkeypatch.setattr(fleet_client, "repo_claim", no_claim)
-    monkeypatch.setattr(fleet_client, "acquire_claim", no_claim)
-    dispatched: list[int] = []
-    monkeypatch.setattr(aboyeur, "run", lambda *a, **kw: dispatched.append(1) or 0)
-
-    with caplog.at_level(logging.WARNING, logger="brigade.fleet"):
-        assert cli.main(_run_argv(relative_home_workspace)) == 0
-    assert dispatched == [1]
-    skipped = [r.message for r in caplog.records if "fleet claim skipped for run directory" in r.message]
-    assert skipped == [
-        "fleet claim skipped for run directory ws (BRIGADE_HOME is relative); relying on the local run lock alone"
-    ]
-    assert not no_requests
-
-
-def test_require_fleet_claim_under_a_relative_home_fails_cleanly(relative_home_workspace, monkeypatch, capsys):
-    from brigade import aboyeur, cli
-
-    dispatched: list[int] = []
-    monkeypatch.setattr(aboyeur, "run", lambda *a, **kw: dispatched.append(1) or 0)
-    assert cli.main([*_run_argv(relative_home_workspace), "--require-fleet-claim"]) == 2
-    err = capsys.readouterr().err
-    assert "BRIGADE_HOME must be an absolute path" in err and "Traceback" not in err
-    assert dispatched == []
-
-
 def test_one_home_resolution_serves_the_section_and_its_token_files(tmp_path, monkeypatch, no_fleet_env):
     first, second = tmp_path / "first" / ".brigade", tmp_path / "second" / ".brigade"
     for home, label in ((first, "first"), (second, "second")):
@@ -369,23 +332,6 @@ def test_one_home_resolution_serves_the_section_and_its_token_files(tmp_path, mo
     assert fleet_client.load_fleet_settings()["node_token"] == "first-node-token"
     homes = iter([first, second, second, second])
     assert fleet_claim_lifecycle._token_snapshot()[1] == "first-node-token"
-
-
-def test_a_local_only_run_with_no_fleet_claim_works_under_a_relative_home(
-    relative_home_workspace, monkeypatch, no_requests, capsys
-):
-    from brigade import aboyeur, cli
-
-    roster = relative_home_workspace / "roster.toml"
-    roster.write_text('orchestrator = "chef"\n\n[agents.chef]\ncli = "codex"\nrole = "plan"\n', encoding="utf-8")
-    dispatched: list[int] = []
-    monkeypatch.setattr(aboyeur, "run", lambda *a, **kw: dispatched.append(1) or 0)
-    argv = ["run", "do something", "--roster", str(roster), "--cwd", str(relative_home_workspace)]
-
-    assert cli.main([*argv, "--no-fleet-claim"]) == 0
-    assert dispatched == [1]
-    assert "Traceback" not in capsys.readouterr().err
-    assert not no_requests
 
 
 def test_model_admission_under_a_relative_home_fails_closed_without_the_cache(
@@ -430,23 +376,6 @@ def test_worklore_best_effort_receipts_skip_a_relative_home(relative_home_worksp
         "brigade:example", adapter_id="brigade", idempotency_key="", observation_count=0, last_error_code=None
     )
     assert not (relative_home_workspace / ".brigade" / "worklore").exists()
-
-
-def test_no_fleet_claim_never_resolves_a_claim_target(relative_home_workspace, monkeypatch, no_requests):
-    from brigade import aboyeur, cli
-
-    def refused(base_path=None):
-        raise fleet_home_guard.RelativeBrigadeHomeError(fleet_home_guard.RELATIVE_HOME_REFUSAL)
-
-    monkeypatch.setattr(fleet_client, "resolve_claim_target", refused)
-    roster = relative_home_workspace / "roster.toml"
-    roster.write_text('orchestrator = "chef"\n\n[agents.chef]\ncli = "codex"\nrole = "plan"\n', encoding="utf-8")
-    dispatched: list[int] = []
-    monkeypatch.setattr(aboyeur, "run", lambda *a, **kw: dispatched.append(1) or 0)
-    argv = ["run", "do something", "--roster", str(roster), "--cwd", str(relative_home_workspace)]
-
-    assert cli.main([*argv, "--no-fleet-claim"]) == 0
-    assert dispatched == [1]
 
 
 @pytest.mark.parametrize("operation", ["acquire", "renew", "release", "inspect"])

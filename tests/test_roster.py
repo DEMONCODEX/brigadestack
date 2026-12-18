@@ -4,7 +4,6 @@ from pathlib import Path
 import pytest
 
 from brigade import agents
-from brigade import cli
 from brigade import cloud_tracker
 from brigade import roster as roster_mod
 
@@ -413,17 +412,6 @@ def test_load_rejects_invalid_sandbox_limit(tmp_path):
     assert "read-only" in message
     assert "workspace-write" in message
     assert "danger-full-access" in message
-
-
-def test_roster_doctor_prints_sandbox_info(tmp_path, capsys):
-    text = VALID.replace("[limits]\n", '[limits]\nsandbox = "workspace-write"\n')
-    _write(tmp_path, text)
-
-    assert cli.main(["roster", "doctor", "--roster", str(tmp_path / "roster.toml")]) == 0
-    out = capsys.readouterr().out
-    assert "[info]" in out
-    assert "roster: sandbox" in out
-    assert "workspace-write" in out
 
 
 def test_load_rejects_bad_timeout(tmp_path):

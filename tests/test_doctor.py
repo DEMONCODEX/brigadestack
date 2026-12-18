@@ -3322,31 +3322,6 @@ def test_doctor_grok_cli_check_operator_visibility_and_boundary(
     assert len(calls) == (0 if version is None else 1)
 
 
-def test_grok_operator_version_does_not_change_status(tmp_target: Path, monkeypatch, capsys):
-    from brigade import status as status_mod
-
-    install_selection(
-        tmp_target,
-        Selection(depth="workspace", harnesses=["claude", "grok"], owner="grok", includes=[]),
-    )
-    capsys.readouterr()
-    core = next(station for station in status_mod.all_stations() if station.name == "core")
-    monkeypatch.setattr(status_mod, "all_stations", lambda: [core])
-    monkeypatch.setattr(status_mod.update_notify, "available_update", lambda: None)
-
-    old_calls = _fake_grok_probe(monkeypatch, proc.Result(0, "grok 1.0.9\n", ""))
-    assert status_mod.run(tmp_target, json_output=True) == 0
-    old_payload = json.loads(capsys.readouterr().out)
-    assert old_calls == []
-    assert old_payload["stations"][0]["fail"] == 0
-
-    compatible_calls = _fake_grok_probe(monkeypatch, proc.Result(0, "grok 1.0.46\n", ""))
-    assert status_mod.run(tmp_target, json_output=True) == 0
-    compatible_payload = json.loads(capsys.readouterr().out)
-    assert compatible_calls == []
-    assert compatible_payload == old_payload
-
-
 def _codex_chain_check(target: Path, harnesses: list[str] | None = None):
     from brigade.station import DoctorContext
 
@@ -3459,20 +3434,6 @@ def test_doctor_codex_instruction_chain_selects_override_over_agents(tmp_path: P
     assert '"AGENTS.md"' not in detail
 
 
-def test_doctor_codex_instruction_chain_warns_on_consumer_truncation(tmp_path: Path):
-    repo = _codex_repo(tmp_path)
-    (repo / "AGENTS.md").write_text("x" * 40_000, encoding="utf-8")
-    status, _name, detail = _codex_chain_check(repo)
-    if not context_preview._POSIX_NOFOLLOW_SUPPORTED:
-        _assert_unsupported_codex_chain(status, detail)
-        return
-    assert status == doctor_mod.WARN
-    assert '"AGENTS.md" 40,000 bytes (39.0625 KiB) truncated' in detail
-    assert "selected 40,000 bytes (39.0625 KiB) / cap 32,768 bytes (32 KiB)" in detail
-    assert "consumed 32,768 bytes (32 KiB)" in detail
-    assert "brigade context preview" in detail
-
-
 def test_doctor_codex_instruction_chain_empty_override_reports_empty(tmp_path: Path):
     repo = _codex_repo(tmp_path)
     (repo / "AGENTS.md").write_text("rules\n", encoding="utf-8")
@@ -3495,20 +3456,6 @@ def test_doctor_codex_instruction_chain_missing_files(tmp_path: Path):
     assert status == doctor_mod.OK
     assert "no project instruction files selected" in detail
     assert "selected 0 bytes (0 KiB) / cap 32,768 bytes (32 KiB)" in detail
-
-
-def test_doctor_codex_instruction_chain_unknown_root_is_manual(tmp_path: Path):
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    (workspace / "AGENTS.md").write_text("rules\n", encoding="utf-8")
-    status, _name, detail = _codex_chain_check(workspace)
-    if not context_preview._POSIX_NOFOLLOW_SUPPORTED:
-        _assert_unsupported_codex_chain(status, detail)
-        return
-    assert status == doctor_mod.MANUAL
-    assert "root_outside_scope_or_unknown" in detail
-    assert "not evaluated" in detail
-    assert "brigade context preview" in detail
 
 
 def test_doctor_codex_instruction_chain_unsupported_platform_has_no_remedy(tmp_path: Path, monkeypatch):
@@ -3551,93 +3498,6 @@ def test_doctor_codex_instruction_chain_does_not_write(tmp_path: Path):
     assert sorted(str(p.relative_to(repo)) for p in repo.rglob("*")) == before
     if not context_preview._POSIX_NOFOLLOW_SUPPORTED:
         _assert_unsupported_codex_chain(status, detail)
-
-
-def test_doctor_codex_instruction_chain_remedy_command_roundtrips(tmp_path: Path):
-    import shlex
-
-    from brigade import doctor_agent
-
-    repo = tmp_path / "my repo's"
-    repo.mkdir()
-    (repo / ".git").write_text("gitdir: /nonexistent/common\n", encoding="utf-8")
-    (repo / "AGENTS.md").write_text("x" * 40_000, encoding="utf-8")
-    status, _name, detail = _codex_chain_check(repo)
-    if not context_preview._POSIX_NOFOLLOW_SUPPORTED:
-        _assert_unsupported_codex_chain(status, detail)
-        return
-    assert status == doctor_mod.WARN
-    # The remedy may lead with `brigade extras on`; the preview command comes last.
-    commands = [c for c in doctor_agent.extract_commands(detail) if c != "brigade extras on"]
-    assert len(commands) == 1
-    argv = shlex.split(commands[0])
-    assert argv[:3] == ["brigade", "context", "preview"]
-    assert argv[argv.index("--target") + 1] == str(repo)
-    assert argv[argv.index("--cwd") + 1] == str(repo)
-
-
-@pytest.mark.parametrize("unsafe", ["new\nline", "esc\x1b[31m", "back`tick"])
-def test_doctor_codex_instruction_chain_unsafe_target_omits_path(tmp_path: Path, unsafe: str, monkeypatch):
-    import shlex
-
-    from brigade import doctor_agent
-    from brigade.doctor_instruction_chain import check_codex_instruction_chain
-
-    result = _codex_truncated_preview(tmp_path)
-    monkeypatch.setattr(context_preview, "preview", lambda **_kwargs: result)
-    status, _name, detail = check_codex_instruction_chain(tmp_path / unsafe)
-    assert status == doctor_mod.WARN
-    assert unsafe not in detail
-    assert detail.isprintable()
-    assert "--target and --cwd set to this target" in detail
-    for command in doctor_agent.extract_commands(detail):
-        shlex.split(command)
-
-
-def test_doctor_codex_instruction_chain_fix_prefix_inside_path_roundtrips(tmp_path: Path, monkeypatch):
-    import shlex
-
-    from brigade import doctor_agent
-    from brigade.doctor_instruction_chain import check_codex_instruction_chain
-
-    result = _codex_truncated_preview(tmp_path)
-    monkeypatch.setattr(context_preview, "preview", lambda **_kwargs: result)
-    repo = tmp_path / "a fix: brigade foo"
-    status, _name, detail = check_codex_instruction_chain(repo)
-    assert status == doctor_mod.WARN
-    # The remedy may lead with `brigade extras on`; the preview command comes last.
-    commands = [c for c in doctor_agent.extract_commands(detail) if c != "brigade extras on"]
-    assert len(commands) == 1
-    argv = shlex.split(commands[0])
-    assert argv[argv.index("--target") + 1] == str(repo)
-
-
-@pytest.mark.parametrize(
-    ("marker_present", "env", "extras_on"),
-    [(False, "1", False), (True, "1", True), (True, "", True), (True, "0", False)],
-)
-def test_doctor_codex_instruction_chain_remedy_enables_extras_when_off(
-    tmp_path: Path, monkeypatch, marker_present: bool, env: str, extras_on: bool
-):
-    from brigade import doctor_agent, extras
-
-    marker = tmp_path / "extras-marker"
-    if marker_present:
-        marker.write_text("on\n", encoding="utf-8")
-    monkeypatch.setattr(extras, "marker_path", lambda: marker)
-    # A one-shot opt-in does not persist; an explicit opt-out overrides the marker.
-    monkeypatch.setenv("BRIGADE_EXTRAS", env)
-    repo = _codex_repo(tmp_path)
-    (repo / "AGENTS.md").write_text("x" * 40_000, encoding="utf-8")
-    status, _name, detail = _codex_chain_check(repo)
-    if not context_preview._POSIX_NOFOLLOW_SUPPORTED:
-        _assert_unsupported_codex_chain(status, detail)
-        return
-    assert "brigade context preview" in detail
-    assert ("`brigade extras on`" in detail) is (not extras_on)
-    commands = doctor_agent.extract_commands(detail)
-    assert any(command.startswith("brigade context preview") for command in commands)
-    assert ("brigade extras on" in commands) is (not extras_on)
 
 
 _requires_nonblocking_config = pytest.mark.skipif(
@@ -4079,16 +3939,3 @@ def test_doctor_codex_absent_config_revalidates_custom_home(
         assert "not evaluated" in detail
         assert "cap source default-assumption" not in detail
         assert str(home) not in detail
-
-
-def test_doctor_codex_unknown_cap_requires_explicit_value_without_default_command(
-    tmp_path: Path, codex_user_config: Path
-):
-    from brigade import doctor_agent
-
-    codex_user_config.write_text('project_doc_max_bytes = "unknown"\n', encoding="utf-8")
-    status, _name, detail = _codex_chain_check(_codex_repo(tmp_path))
-    assert status == doctor_mod.MANUAL
-    assert "known effective cap" in detail
-    assert "--project-doc-max-bytes" in detail
-    assert doctor_agent.extract_commands(detail) == []

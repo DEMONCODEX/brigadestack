@@ -10,10 +10,18 @@ import pytest
 
 from brigade.research import claim_audit as claim_audit_mod
 from brigade.research import registry
-from brigade.research.engine import ResearchEngine
-from brigade.research.types import Caps, ClaimAudit, Finding, ResearchRunError, ResumeState
+from brigade.research.types import Finding
 
-from tests.test_research_engine import FIXTURE_SOURCE_ID, ScriptedBackend, fake_lanes, fixed_source_provider
+from brigade.research.types import SourceEnvelope
+
+FIXTURE_SOURCE_ID = SourceEnvelope.build(
+    origin="web",
+    provider="fixture-web",
+    uri="https://example.test/fact",
+    content="Verified fact",
+    trust="web",
+    acquired_at="2026-08-13T12:00:00+00:00",
+).source_id
 
 CITE = f"[source:{FIXTURE_SOURCE_ID}]"
 REPORT = f"Answer {CITE}"
@@ -48,17 +56,6 @@ def _review(
     if claims is not None:
         payload["claims"] = claims
     return json.dumps(payload)
-
-
-def _lanes(calls, review_payloads: list[str], *, repair_report: str | None = None):
-    lanes = fake_lanes(calls, gemini_report=REPORT, repair_report=repair_report, review="accepted")
-    lanes.reviewer.responses = list(review_payloads)
-    return lanes
-
-
-def _run(lanes, **kwargs):
-    engine = ResearchEngine(lanes=lanes, sources=[fixed_source_provider()], caps=Caps(max_rounds=1), **kwargs)
-    return engine, engine.run("q")
 
 
 # --- parse / derive -----------------------------------------------------------
@@ -234,173 +231,6 @@ def test_summary_line_handles_unavailable() -> None:
 # --- engine -------------------------------------------------------------------
 
 
-def test_engine_persists_claim_audit_bound_to_report_and_synthesis_attempt() -> None:
-    persisted: list[ClaimAudit] = []
-    completed: list[tuple[str, dict]] = []
-    calls: list[tuple[str, str]] = []
-    lanes = _lanes(
-        calls,
-        [_review([{"span": [0, 6], "source_ids": [FIXTURE_SOURCE_ID], "result": "backed", "explanation": "ok"}])],
-    )
-    _engine, result = _run(
-        lanes,
-        persist_claim_audit=lambda audit: persisted.append(audit) or {"path": "claim-audit.json", "digest": "d" * 64},
-        on_phase_completed=lambda phase, detail: completed.append((phase, detail)),
-    )
-    assert result.claim_audit is not None
-    assert result.claim_audit.accepted is True
-    assert persisted == [result.claim_audit]
-    assert result.claim_audit.report_digest == claim_audit_mod.text_digest(REPORT)
-    assert result.claim_audit.synthesis_attempt_id == result.synthesis_attempt_id
-    assert result.claim_audit.review_attempt_id == result.review.attempt_id
-    review_detail = next(detail for phase, detail in completed if phase == "review")
-    assert review_detail["claim_audit"]["artifact"]["path"] == "claim-audit.json"
-    assert review_detail["claim_audit"]["counts"]["backed"] == 1
-    assert "claims" not in review_detail["claim_audit"]
-
-
-def test_engine_reviewer_prompt_asks_for_claims_and_forbids_fetching() -> None:
-    prompts: list[str] = []
-    lanes = fake_lanes([], gemini_report=REPORT, review="accepted", review_prompts=prompts)
-    ResearchEngine(lanes=lanes, sources=[fixed_source_provider()], caps=Caps(max_rounds=1)).run("q")
-    assert '"claims"' in prompts[0]
-    assert "Do not fetch new evidence" in prompts[0]
-
-
-def test_known_citation_on_unrelated_claim_fails_semantic_check_after_repair() -> None:
-    """Citation tokens resolve, but the reviewer marks the claim unsupported twice."""
-    calls: list[tuple[str, str]] = []
-    unrelated = [
-        {"span": [0, 6], "source_ids": [FIXTURE_SOURCE_ID], "result": "insufficient", "explanation": "off-topic"}
-    ]
-    lanes = _lanes(calls, [_review(unrelated), _review(unrelated)], repair_report=f"Still {CITE}")
-    with pytest.raises(ResearchRunError) as caught:
-        _run(lanes)
-    assert caught.value.failure_kind == "review-rejected"
-    assert "insufficient-unstated" in caught.value.detail
-    assert [phase for phase, _ in calls].count("review") == 2
-    assert "synthesis" in [phase for phase, _ in calls]
-
-
-def test_disputed_claim_triggers_single_repair_and_reruns_both_checks() -> None:
-    calls: list[tuple[str, str]] = []
-    persisted: list[ClaimAudit] = []
-    repaired = f"Repaired {CITE}"
-    disputed = [
-        {
-            "span": [0, 6],
-            "source_ids": [FIXTURE_SOURCE_ID],
-            "result": "disputed",
-            "conflicting_source_ids": [FIXTURE_SOURCE_ID],
-            "explanation": "conflict",
-        }
-    ]
-    backed = [{"span": [0, 8], "source_ids": [FIXTURE_SOURCE_ID], "result": "backed"}]
-    lanes = _lanes(calls, [_review(disputed), _review(backed)], repair_report=repaired)
-    _engine, result = _run(lanes, persist_claim_audit=lambda audit: persisted.append(audit) or "claim-audit.json")
-    assert result.report == repaired
-    assert len(persisted) == 2
-    assert persisted[0].accepted is False
-    assert persisted[0].claims[0].conflicting_finding_fingerprints
-    assert persisted[0].report_digest == claim_audit_mod.text_digest(REPORT)
-    # The repair invalidated the prior audit: the final one binds to the new digest.
-    assert result.claim_audit is persisted[1]
-    assert persisted[1].report_digest == claim_audit_mod.text_digest(repaired)
-    assert persisted[1].synthesis_attempt_id != persisted[0].synthesis_attempt_id
-    assert persisted[1].accepted is True
-    phases = [phase for phase, _ in calls]
-    assert phases.count("review") == 2
-    assert phases.count("synthesis") == 2  # original + repair on the synthesis seat
-
-
-def test_skipped_claim_is_repaired_and_surfaced_in_repair_prompt() -> None:
-    prompts: list[str] = []
-    calls: list[tuple[str, str]] = []
-    skipped = [{"span": [0, 6], "source_ids": [], "result": "skipped", "explanation": "not checked"}]
-    backed = [{"span": [0, 8], "source_ids": [FIXTURE_SOURCE_ID], "result": "backed"}]
-    lanes = _lanes(calls, [_review(skipped), _review(backed)], repair_report=f"Repaired {CITE}")
-    lanes.synthesizers[0].prompts = prompts
-    _engine, result = _run(lanes)
-    assert result.claim_audit is not None and result.claim_audit.accepted
-    assert any("skipped: Answer" in prompt for prompt in prompts)
-
-
-@pytest.mark.parametrize(
-    ("claims", "kind"),
-    [
-        ("garbage", "claim-audit-malformed"),
-        ([{"span": [0, 6], "source_ids": [OTHER_SOURCE], "result": "backed"}], "claim-audit-unknown-id"),
-        ([{"span": [0, 99], "source_ids": [FIXTURE_SOURCE_ID], "result": "backed"}], "claim-audit-bad-span"),
-        ([{"span": [0, 6], "source_ids": [FIXTURE_SOURCE_ID], "result": "backed"}] * 201, "claim-audit-oversized"),
-    ],
-)
-def test_engine_fails_review_on_invalid_claim_records(claims: object, kind: str) -> None:
-    persisted: list[ClaimAudit] = []
-    lanes = _lanes([], [_review(claims)])
-    with pytest.raises(ResearchRunError) as caught:
-        _run(lanes, persist_claim_audit=lambda audit: persisted.append(audit) or "claim-audit.json")
-    assert caught.value.failure_phase == "review"
-    assert caught.value.failure_kind == kind
-    assert persisted == []
-
-
-def test_engine_rejects_malformed_reviewer_json_before_claims() -> None:
-    lanes = _lanes([], ["not json at all"])
-    with pytest.raises(ResearchRunError) as caught:
-        _run(lanes)
-    assert caught.value.failure_kind == "invalid-json"
-
-
-def test_reviewer_without_claims_keeps_boolean_veto_behavior() -> None:
-    lanes = _lanes([], [_review(None, accepted=False, detail="nope"), _review(None, accepted=False, detail="nope")])
-    lanes.synthesizers[0].responses.append(f"Again {CITE}")
-    with pytest.raises(ResearchRunError) as caught:
-        _run(lanes)
-    assert caught.value.failure_kind == "review-rejected"
-    assert caught.value.detail == "nope"
-
-
-def test_resume_skips_review_only_when_claim_audit_matches_report() -> None:
-    findings = (_finding(),)
-    from brigade.research.types import CitationAudit, ReviewResult, SynthesisRecord
-
-    review = ReviewResult(accepted=True, detail="ok", rejected_claims=(), seat="luna", attempt_id="r1")
-    synthesis = SynthesisRecord(seat="luna", attempt_id="s1", requested_model=None, observed_model="x")
-    good = claim_audit_mod.derive_claim_audit(
-        report=REPORT,
-        synthesis_attempt_id="s1",
-        reviewer_seat="luna",
-        review_attempt_id="r1",
-        reviewer_accepted=True,
-        claims=(),
-    )
-    stale = claim_audit_mod.derive_claim_audit(
-        report="different report",
-        synthesis_attempt_id="s1",
-        reviewer_seat="luna",
-        review_attempt_id="r1",
-        reviewer_accepted=True,
-        claims=(),
-    )
-    base = dict(
-        plan="plan",
-        sources=(),
-        findings=findings,
-        report=REPORT,
-        audit=CitationAudit(accepted=True, citations=(), unresolved=()),
-        review=review,
-        synthesis=synthesis,
-    )
-    for audit, expect_review_calls in ((good, 0), (stale, 1), (None, 1)):
-        calls: list[tuple[str, str]] = []
-        lanes = _lanes(calls, [_review([{"span": [0, 6], "source_ids": [FIXTURE_SOURCE_ID], "result": "backed"}])])
-        engine = ResearchEngine(lanes=lanes, sources=[fixed_source_provider()], caps=Caps(max_rounds=1))
-        result = engine.run("q", resume=ResumeState(claim_audit=audit, **base))
-        assert [phase for phase, _ in calls].count("review") == expect_review_calls, audit
-        assert result.claim_audit is not None
-        assert result.claim_audit.report_digest == claim_audit_mod.text_digest(REPORT)
-
-
 # --- registry / resume_state / show ------------------------------------------
 
 
@@ -436,54 +266,3 @@ def test_registry_round_trips_claim_audit_with_digest_verification(tmp_path: Pat
     assert payload["schema"] == "brigade.research.claim-audit.v1"
     path.write_text(json.dumps({**payload, "accepted": False}), encoding="utf-8")
     assert registry.read_verified_artifact(tmp_path, run_id, ref) is None
-
-
-def test_resume_state_drops_review_without_matching_claim_audit(tmp_path: Path) -> None:
-    from brigade import research_cmd
-
-    state = research_cmd.resume_state(tmp_path, _seed_completed(tmp_path, with_claim_audit=True))
-    assert state.claim_audit is not None and state.review is not None and state.report is not None
-
-    state = research_cmd.resume_state(tmp_path, _seed_completed(tmp_path, with_claim_audit=False))
-    assert state.report is not None and state.audit is not None
-    assert state.claim_audit is None and state.review is None
-
-    state = research_cmd.resume_state(tmp_path, _seed_completed(tmp_path, with_claim_audit=True, stale=True))
-    assert state.report is not None
-    assert state.claim_audit is None and state.review is None
-
-
-def test_show_exposes_counts_without_records_and_reports_unavailable(tmp_path: Path, capsys, monkeypatch) -> None:
-    from brigade import research_cmd
-    from tests.test_research_cmd import patch_stub_lanes
-    from brigade.research_cmd import cli_resume, cli_show
-
-    patch_stub_lanes(monkeypatch)
-    run_id = _seed_completed(tmp_path, with_claim_audit=True)
-    assert cli_resume(target=tmp_path, run_id=run_id, overrides={}, json_output=True) == 0
-    capsys.readouterr()
-    assert cli_show(target=tmp_path, run_id=run_id, json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    claim = payload["claim_audit"]
-    assert claim["artifact"] == registry.CLAIM_AUDIT_ARTIFACT
-    assert claim["verification"] == "verified"
-    assert claim["accepted"] is True
-    assert claim["counts"]["total"] == 0
-    assert "claims" not in claim
-    assert payload["run"]["artifacts"]["claim_audit"] == registry.CLAIM_AUDIT_ARTIFACT
-    assert payload["artifact_verification"]["claim_audit"] == "verified"
-    assert cli_show(target=tmp_path, run_id=run_id, json_output=False) == 0
-    text = capsys.readouterr().out
-    assert "claim_audit: accepted (0 claims: backed=0, disputed=0, insufficient=0, skipped=0)" in text
-
-    # A legacy-shaped run has no claim audit and is not upgraded.
-    legacy_id = research_cmd.registry.create_run(tmp_path, question="q", run_id="legacy-claims", caps={})
-    assert cli_show(target=tmp_path, run_id=legacy_id, json_output=True) == 0
-    assert json.loads(capsys.readouterr().out)["claim_audit"] is None
-    assert cli_show(target=tmp_path, run_id=legacy_id, json_output=False) == 0
-    assert "claim_audit: unavailable" in capsys.readouterr().out
-
-
-def test_scripted_backend_fixture_still_accepts_plain_review() -> None:
-    backend = ScriptedBackend(seat="luna", phase="review", calls=[], responses=[_review(None)])
-    assert json.loads(backend.complete([{"role": "user", "content": ""}]))["accepted"] is True

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import cli, code_graph_background, completions, context_cmd, proc
+from brigade import cli, code_graph_background, completions, code_graph_delta, proc
 from brigade.cli.code import ENGINE_VERBS
 
 NEW_VERBS = sorted(set(ENGINE_VERBS) - {"sync", "context", "impact"})
@@ -27,7 +27,7 @@ def _patch_engine(monkeypatch, *, run_calls: list | None = None, stderr: str = "
         stdout = '{"ok": true}\n' if "--json" in args else "graphtrail-stdout\n"
         return proc.Result(0, stdout, stderr)
 
-    monkeypatch.setattr(context_cmd, "_graphtrail_bin", lambda: "/fake/graphtrail")
+    monkeypatch.setattr(code_graph_delta, "_graphtrail_bin", lambda: "/fake/graphtrail")
     monkeypatch.setattr(code_graph_background, "may_run_killable_foreground_sync", lambda *args: True)
     monkeypatch.setattr(proc, "run", fake_run)
 
@@ -302,7 +302,7 @@ def test_engine_usage_lines_are_rebranded_on_stdout(monkeypatch, capsys):
     def fake_run(args, timeout=30.0, **kwargs):
         return proc.Result(0, "Usage: brigade-code-graph callers [OPTIONS] <SYMBOL>\n", "")
 
-    monkeypatch.setattr(context_cmd, "_graphtrail_bin", lambda: "/fake/graphtrail")
+    monkeypatch.setattr(code_graph_delta, "_graphtrail_bin", lambda: "/fake/graphtrail")
     monkeypatch.setattr(proc, "run", fake_run)
 
     assert cli.main(["code", "callers", "x"]) == 0

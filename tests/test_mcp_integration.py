@@ -415,44 +415,9 @@ def test_mcp_station_registered_by_name_and_alias():
     assert registry.resolve("mcp") in registry.all_stations()
 
 
-def test_mcp_in_command_groups():
-    names = [name for _, names in cli.COMMAND_GROUPS for name in names]
-    assert "mcp" in names
-
-
-def test_mcp_cli_init_via_main(tmp_path):
-    assert cli.main(["mcp", "init", "--target", str(tmp_path), "--json"]) == 0
-    assert (tmp_path / ".brigade/mcp.json").is_file()
-
-
 def test_mcp_cli_requires_subcommand():
     with pytest.raises(SystemExit):
         cli.main(["mcp"])
-
-
-def test_mcp_cli_sync_args_with_leading_dash(tmp_path):
-    # --args is a single shlex string so leading-dash args (e.g. -y) parse cleanly.
-    assert cli.main(["mcp", "init", "--target", str(tmp_path), "--json"]) == 0
-    rc = cli.main(
-        [
-            "mcp",
-            "add",
-            "--target",
-            str(tmp_path),
-            "--name",
-            "gh",
-            "--command",
-            "npx",
-            "--args",
-            "-y @scope/pkg",
-            "--timeout",
-            "30",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    servers, _, _ = mcp_cmd.load_canonical(tmp_path)
-    assert servers["gh"].args == ("-y", "@scope/pkg")
 
 
 def test_mcp_station_doctor_reports_cleanly(tmp_path):

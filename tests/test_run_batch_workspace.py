@@ -12,7 +12,7 @@ import pytest
 
 from tests._home import set_home
 
-from brigade import run_batch_execute, run_batch_workspace as workspace, runguard
+from brigade import run_batch_workspace as workspace, runguard
 from brigade import run_tasks as tasks
 from tests import test_run_tasks as journal_support
 
@@ -291,25 +291,6 @@ def _binding(*, path_digest: str = "a" * 64) -> tasks.TaskWorkspaceBinding:
     return tasks.TaskWorkspaceBinding(
         base_sha="b" * 40, branch_digest="c" * 64, path_digest=path_digest, dev_ino_digest="d" * 64
     )
-
-
-def test_workspace_bound_fact_is_written_at_schema_version_three(task_run):
-    from brigade import run_journal, run_lifecycle
-
-    run_dir, workspace_dir = task_run
-    accepted(task_run)
-    binding = _binding()
-    result = tasks.record_workspace_binding(run_dir, workspace=workspace_dir, task_id="one", binding=binding)
-    assert result.workspace == binding and result.status == "queued"
-    assert result.handle.attempt_id is None and result.attempted is False
-    events = run_journal.read_journal_bounded(run_lifecycle._journal_path(run_dir)).events
-    bound = [event for event in events if event.event_type == "task.workspace-bound"]
-    assert [event.schema_version for event in bound] == [3]
-    assert bound[0].payload == {"task_id": "one", **vars(binding)}
-    assert all(event.schema_version == 2 for event in events if event.event_type != "task.workspace-bound")
-    assert tasks.read_tasks(run_dir)[0].workspace == binding
-    # A binding is custody, not a launch: the relaunch fence still sees nothing attempted.
-    assert run_batch_execute.retryable_before_launch(run_dir) is True
 
 
 def test_workspace_bound_replay_is_a_noop_and_a_conflict_refuses(task_run):

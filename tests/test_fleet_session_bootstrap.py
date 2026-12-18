@@ -9,9 +9,7 @@ import threading
 import pytest
 
 from brigade import agents, fleet_client, fleet_model_admission, fleet_policy, fleet_session_bootstrap
-from brigade.aboyeur import planning
 from brigade.fleet_client_policy import FleetPolicyClientError
-from brigade.roster import Agent
 
 
 DIGEST = "sha256:" + ("ab" * 32)
@@ -448,67 +446,6 @@ def test_enrolled_lease_denial_reports_trusted_identity_before_provider_launch(
     assert "fake-node-token" not in result.detail
     assert ctx.receipt_path is not None
     assert private.splitlines()[0] not in ctx.receipt_path.read_text()
-
-
-def test_codex_appserver_acks_before_run_turn(tmp_path, monkeypatch):
-    order = []
-    ctx = fleet_session_bootstrap.LaunchContext(
-        session_id="session-app",
-        consumer="brigade-run",
-        provider="openai",
-        model="model-hyphen-slug",
-        instance_id="codex",
-        version=4,
-        digest=DIGEST,
-        instructions=INSTRUCTIONS,
-        sources={},
-        loaded_at="2026-09-05T00:00:00Z",
-        receipt_path=tmp_path / "receipt.json",
-        selected={"seat": "seat-alpha", "provider": "openai", "model": "model-hyphen-slug", "instance_id": "codex"},
-        repo_identity=REPO,
-        context_hash=CONTEXT_HASH,
-    )
-
-    class _Turn:
-        text = "done"
-        ok = True
-        status = "completed"
-        thread_id = "thread-1"
-        detail = None
-        timed_out = False
-        output_limit_exceeded = False
-
-    class _Thread:
-        def run_turn(self, prompt, **kwargs):
-            order.append(("run_turn", prompt))
-            return _Turn()
-
-    class _Server:
-        def start_thread(self, **kwargs):
-            order.append(("start_thread", kwargs.get("model")))
-            return _Thread()
-
-    monkeypatch.setattr(
-        fleet_session_bootstrap.fleet_client_policy,
-        "acknowledge_session",
-        lambda **kwargs: order.append(("ack", kwargs["version"])) or _ack_body("session-app"),
-    )
-    _patch_launch_gate(monkeypatch)
-    with fleet_session_bootstrap.scoped_context(ctx):
-        result = planning._run_codex_appserver_worker(
-            _Server(),
-            Agent("coder", "codex", "code", model="model-hyphen-slug"),
-            "coder",
-            "do work",
-            timeout=5.0,
-            cwd=tmp_path,
-            read_only=False,
-            sandbox=None,
-            registry=None,
-        )
-    assert result.ok is True
-    assert [item[0] for item in order] == ["ack", "start_thread", "run_turn"]
-    assert INSTRUCTIONS in order[-1][1]
 
 
 def test_launcher_argv_keeps_prompt_as_one_argument(tmp_path, monkeypatch):

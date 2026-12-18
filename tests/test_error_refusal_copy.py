@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import center_cmd, cli, mcp_cmd, outcome_cmd, runbook_cmd, runguard, scrub, work_cmd
+from brigade import cli, mcp_cmd, outcome_cmd, runbook_cmd, runguard, scrub, work_cmd
 from brigade.operator_cmd import lifecycle as operator_lifecycle
 from brigade.work_cmd import edges as edges_mod
 from brigade.work_cmd.session import briefing as briefing_mod
@@ -139,35 +139,6 @@ def test_mcp_user_scope_stdio_gate_omits_allow_flag(tmp_path, monkeypatch, capsy
     _assert_no_bypass_tokens(json.dumps(payload.get("errors") or []))
 
 
-def test_center_actions_build_refuses_unreviewed_without_bypass_flag(tmp_path, capsys):
-    inbox = tmp_path / ".brigade" / "work" / "imports" / "inbox.jsonl"
-    inbox.parent.mkdir(parents=True)
-    inbox.write_text(
-        json.dumps(
-            {
-                "id": "import-high",
-                "text": "Fix high risk finding",
-                "kind": "task",
-                "source": "security-scan",
-                "status": "pending",
-                "priority": "high",
-                "metadata": {"source_fingerprint": "fp-high"},
-                "created_at": "2026-05-29T12:01:00+00:00",
-            },
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    assert center_cmd.report_build(target=tmp_path, json_output=True) == 0
-    report = json.loads(capsys.readouterr().out)
-
-    assert center_cmd.actions_build(target=tmp_path, report_id=report["report_id"], json_output=True) == 2
-    err = capsys.readouterr().err
-    assert "must be closed out as reviewed or deferred" in err
-    _assert_no_bypass_tokens(err)
-
-
 def test_outcome_ledger_corrupt_points_at_doctor_not_confirm_flag(tmp_path):
     path = tmp_path / "records.jsonl"
     path.write_text("{}\n", encoding="utf-8")
@@ -280,31 +251,3 @@ def test_runbook_approval_refusal_omits_approved_flag(tmp_path, capsys):
     assert "approved=true inside the runbook file is ignored" in err
     assert "brigade runbook run --help" in err
     _assert_no_bypass_tokens(err)
-
-
-def test_cli_open_children_and_mcp_init_contracts_via_main(tmp_path, monkeypatch, capsys):
-    """Smoke the argv path for two of the highest-traffic refusals."""
-    _init_git_repo(tmp_path)
-    monkeypatch.setattr(
-        work_cmd.helpers,
-        "_now",
-        lambda: datetime(2026, 8, 9, 16, 0, 0, tzinfo=timezone.utc),
-    )
-    parent = _add(tmp_path, "Epic")
-    child = _add(tmp_path, "Child")
-    assert (
-        add_dependency_edge(target=tmp_path, edge_type="parent-child", source=parent["id"], target_id=child["id"]) == 0
-    )
-    capsys.readouterr()
-    assert cli.main(["work", "task", "done", parent["id"], "--target", str(tmp_path), "--json"]) == 2
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["error"] == "parent has open children"
-    _assert_no_bypass_tokens(json.dumps(payload))
-
-    assert mcp_cmd.init(target=tmp_path, json_output=True) == 0
-    capsys.readouterr()
-    assert cli.main(["mcp", "init", "--target", str(tmp_path), "--json"]) == 3
-    mcp_payload = json.loads(capsys.readouterr().out)
-    assert mcp_payload["reason"] == "already_exists"
-    assert "leaving it unchanged" in mcp_payload["error"]
-    _assert_no_bypass_tokens(json.dumps(mcp_payload))
