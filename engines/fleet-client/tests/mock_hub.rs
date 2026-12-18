@@ -654,6 +654,47 @@ async fn a_post_is_never_redirected() {
 }
 
 #[tokio::test]
+async fn remote_cleartext_hubs_are_refused_on_every_route() {
+    let client = client("http://hub.example");
+    let empty_preference = serde_json::Map::new();
+
+    // Reads, including node administration with the admin token.
+    for error in [
+        client.fetch_status(false).await.unwrap_err(),
+        client.fetch_claims(false).await.unwrap_err(),
+        client.fetch_sessions(false).await.unwrap_err(),
+        client.fetch_nodes().await.unwrap_err(),
+        client.add_node("n-1", None).await.unwrap_err(),
+        client.revoke_node("n-1").await.unwrap_err(),
+        client.fetch_run_preference().await.unwrap_err(),
+        client
+            .put_run_preference(&empty_preference)
+            .await
+            .unwrap_err(),
+        client
+            .post_events(&json!({"type": "x", "node_id": NODE}))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error, FleetError::InsecureHub);
+    }
+
+    // Claims and non-cloud session writes travel through the same guard.
+    let decision = client
+        .acquire_claim("repo", Some("h"), &ClaimOptions::default())
+        .await;
+    assert_eq!(decision.reason, ClaimReason::HubUnavailable);
+    assert_eq!(
+        decision.detail.as_deref(),
+        Some("fleet hub URL must use https (http is allowed only for loopback)")
+    );
+    assert_eq!(
+        client.publish_session(&snapshot()).await.reason.as_deref(),
+        Some("FleetClientError")
+    );
+}
+
+#[tokio::test]
 async fn errors_and_debug_output_never_carry_a_credential() {
     let hub = MockHub::start(|_, request| {
         // A hostile hub echoes the credential it was sent.
@@ -1472,6 +1513,22 @@ mod messages {
                 json!({"action": "ack", "id": 8}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_remote_cleartext_message_hub_is_refused() {
+        let (_dir, env, authority) = home("http://hub.example");
+        let client = client("https://unused.example");
+        let error = client
+            .list_messages(&authority, &env, 0, false, 0, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error, FleetError::InsecureHub);
+        let error = client
+            .unread_count(&authority, &env, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error, FleetError::InsecureHub);
     }
 
     #[tokio::test]

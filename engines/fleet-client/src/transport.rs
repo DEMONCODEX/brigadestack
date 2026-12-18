@@ -126,15 +126,22 @@ fn is_loopback(host: &Host<&str>) -> bool {
     }
 }
 
-/// `_require_encrypted_or_loopback_hub`: refuse a cleartext remote hub before
-/// a bearer token is attached.
-pub fn require_encrypted_or_loopback(hub: &str) -> Result<()> {
-    let url = Url::parse(hub).map_err(|_| FleetError::InsecureHub)?;
+/// Refuse a cleartext remote URL before a bearer token is attached. This is the
+/// one guard every request passes through, so no route can send credentials
+/// over non-loopback HTTP.
+fn require_encrypted_or_loopback_url(url: &Url) -> Result<()> {
     match (url.scheme(), url.host()) {
         ("https", _) => Ok(()),
         ("http", Some(host)) if is_loopback(&host) => Ok(()),
         _ => Err(FleetError::InsecureHub),
     }
+}
+
+/// `_require_encrypted_or_loopback_hub`: refuse a cleartext remote hub before
+/// a bearer token is attached.
+pub fn require_encrypted_or_loopback(hub: &str) -> Result<()> {
+    let url = Url::parse(hub).map_err(|_| FleetError::InsecureHub)?;
+    require_encrypted_or_loopback_url(&url)
 }
 
 /// `_same_origin`: scheme, host and effective port, with default ports
@@ -197,6 +204,10 @@ impl Transport {
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
             .ok_or_else(|| FleetError::Config("fleet hub URL is not a valid http(s) URL".into()))?;
+        // Every route reaches the hub through here, so this is the last line
+        // of defence for a bearer token: refuse a cleartext remote origin
+        // before the Authorization header is built.
+        require_encrypted_or_loopback_url(&url)?;
         let mut authorization =
             HeaderValue::from_str(&format!("Bearer {}", request.token.expose())).map_err(|_| {
                 FleetError::Config("fleet token contains characters a header cannot carry".into())
@@ -297,6 +308,23 @@ mod tests {
                 require_encrypted_or_loopback(refused),
                 Err(FleetError::InsecureHub),
                 "{refused}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_refuses_remote_cleartext_before_connecting() {
+        let transport = Transport::new();
+        let token = crate::home::Secret::new("test-token");
+        for url in [
+            "http://hub.example/status",
+            "http://10.0.0.5:8765/nodes", // <!-- content-guard: allow private-ipv4 -->
+        ] {
+            let request = HubRequest::new(Method::GET, url.into(), &token, Duration::from_secs(1));
+            assert_eq!(
+                transport.send(request).await,
+                Err(FleetError::InsecureHub),
+                "{url}"
             );
         }
     }
