@@ -14,7 +14,7 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import context_cmd, engine_paths, proc
+from . import code_graph_delta, engine_paths, proc
 from .localio import utc_now_iso_z
 
 SCHEMA = "brigade.code-graph-export.v1"
@@ -50,7 +50,7 @@ def export_payload(
 ) -> dict[str, Any]:
     """Build the versioned export JSON contract for *target*."""
     target = target.expanduser().resolve()
-    binary = context_cmd._graphtrail_bin()
+    binary = code_graph_delta._graphtrail_bin()
     if binary is None:
         return _error_payload(target, "graphtrail is not installed; run `brigade setup`")
 

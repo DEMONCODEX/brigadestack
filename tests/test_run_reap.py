@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from tests._fifo import make_fifo
-from brigade import cli
 from brigade import doctor
 from brigade import dogfood_cmd
 from brigade import fleet_command_deck as deck
@@ -422,17 +421,6 @@ def test_terminal_concurrent_update_releases_the_claimed_lock(tmp_path, capsys, 
     assert json.loads((run_dir / "run.json").read_text())["status"] == "ok"
     assert not (repo / ".brigade" / "run.lock").exists()
     assert runguard.run_lock_state(repo, run_dir) == "absent"
-
-
-def test_runs_reap_cli_default_older_than_and_readable(tmp_path, capsys):
-    repo = _repo(tmp_path)
-    run_dir = _write_run(repo, "20260820-120000-cli0001")
-    _write_stale_lock(repo, run_dir)
-    assert cli.main(["runs", "reap", "--cwd", str(repo)]) == 0
-    out = capsys.readouterr().out
-    assert "reaped: 1" in out
-    assert "20260820-120000-cli0001" in out
-    assert json.loads((run_dir / "run.json").read_text())["status"] == "orphaned"
 
 
 def test_run_orphaned_is_terminal_across_contracts():

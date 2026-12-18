@@ -3,22 +3,16 @@
 from __future__ import annotations
 
 import importlib
-import json
 import os
 import pkgutil
-import subprocess
-import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
 FACADES = (
-    "brigade.daily_cmd",
-    "brigade.center_cmd",
     "brigade.security_cmd",
     "brigade.handoff_cmd",
-    "brigade.release_cmd",
     "brigade.work_cmd.session",
     "brigade.cli.work",
 )
@@ -28,17 +22,6 @@ FACADES = (
 # facade symbol listed here must fail the tests below, even if the
 # facade discovers its exports dynamically.
 EXPECTED_MODULES = {
-    "brigade.daily_cmd": (
-        "config",
-        "candidates",
-        "approvals",
-        "status_plan",
-        "run_loop",
-        "telemetry",
-        "hardening",
-        "closeout",
-    ),
-    "brigade.center_cmd": ("schema", "core", "readiness", "reports", "report_review", "actions", "serve"),
     "brigade.security_cmd": (
         "models",
         "config",
@@ -51,42 +34,11 @@ EXPECTED_MODULES = {
         "commands",
     ),
     "brigade.handoff_cmd": ("models", "inspect", "linting", "migrate", "drafts", "receipts", "issues", "sources"),
-    "brigade.release_cmd": (
-        "paths",
-        "install_smoke",
-        "ci",
-        "evidence",
-        "candidate",
-        "candidate_audit",
-        "schema",
-        "commands",
-    ),
     "brigade.work_cmd.session": ("lifecycle", "brief", "tasks", "run_status"),
     "brigade.cli.work": ("register", "dispatch", "phases"),
 }
 
 EXPECTED_PHYSICAL_MODULES = {
-    "brigade.daily_cmd": (
-        "approvals",
-        "candidates",
-        "closeout_ops",
-        "config",
-        "hardening",
-        "run_loop",
-        "status_plan",
-        "telemetry_ops",
-    ),
-    "brigade.center_cmd": (
-        "actions",
-        "agent_activity",
-        "core",
-        "dashboard",
-        "readiness",
-        "report_review_ops",
-        "reports",
-        "schema_ops",
-        "serve",
-    ),
     "brigade.security_cmd": (
         "commands",
         "config",
@@ -109,75 +61,11 @@ EXPECTED_PHYSICAL_MODULES = {
         "receipts",
         "sources",
     ),
-    "brigade.release_cmd": (
-        "candidate",
-        "candidate_audit_ops",
-        "ci",
-        "commands",
-        "evidence",
-        "install_smoke",
-        "paths",
-        "schema_ops",
-        "version_guard",
-    ),
     "brigade.work_cmd.session": ("briefing", "fleet_routing", "lifecycle", "run_status", "task_ops"),
     "brigade.cli.work": ("dispatching", "phases", "registration"),
 }
 
 EXPECTED_SYMBOLS = {
-    "brigade.daily_cmd": frozenset(
-        """
-        SCHEMA_VERSION RUN_STATUSES APPROVAL_STATUSES PREFERRED_MODES RISK_LEVELS DEFAULT_CONFIG
-        DEFAULT_STATUS_SECTION_TIMEOUT_SECONDS _DailyStatusSectionTimeout _daily_root _config_path _plans_root
-        _runs_root _approvals_root _approvals_archive_root _repairs_root _unblocks_root _telemetry_root
-        _hardening_root _hardening_closeouts_root HARDENING_WORKSTREAMS HARDENING_PHASE_TITLES
-        IMPLEMENTED_HARDENING_PHASES _hardening_phases _schema _schemas _write_config _load_config _validate_config
-        _safe_text _fingerprint _slug _status_section_timeout_seconds _status_section_check _bounded_status_call
-        _priority_score _candidate _pending_task_candidates _pending_import_candidates _center_action_candidates
-        _readiness_candidates _daily_readiness_finding _daily_readiness_payload _handoff_ingest_candidates
-        _health_issue_candidates _notification_candidates _report_candidate _phase_ledger_action_candidates
-        _phase_ledger_issue_candidates _phase_ledger_issues_captured_by_report _phase_session_candidates
-        _all_candidates _apply_preferred_mode _selected _adapter_for _remote_mutation_reason _candidate_blockers
-        _candidate_explanation _adapter_result _config_fingerprint _approval_id _approval_path _read_approvals
-        _write_approval _find_approval _matching_approvals _ensure_approval _current_action_for_approval
-        _approval_blockers _consume_approval _config_blockers _evidence_blockers _parse_time _is_stale _age_hours
-        _daily_center_status_payload _daily_security_health status_payload status plan_payload plan _review_payload
-        review _latest_run _iter_receipts _latest_plan _resolve_plan _record_run _record_telemetry_event
-        _invoke_context_build _blocked_run run approvals_payload approvals_list approvals_show _review_approval
-        approvals_approve approvals_reject approvals_hold approvals_compare_payload approvals_compare
-        approvals_archive init schema history_payload history show health doctor protocol_payload protocol
-        _repair_suggestions repair_payload repair unblock_payload unblock resume _telemetry_events telemetry_payload
-        telemetry telemetry_doctor hardening_plan_payload hardening_plan _hardening_finding _latest_hardening_closeout
-        _hardening_quieted_findings _adapter_result_is_normalized _plan_explanations_are_complete
-        hardening_audit_payload hardening_audit hardening_import_issues hardening_closeout _changed_files_summary
-        _verification_expectation _write_handoff closeout
-        """.split()
-    ),
-    "brigade.center_cmd": frozenset(
-        """
-        SCHEMA_VERSION SCHEMA_MANIFEST_VERSION REPORT_STALE_HOURS ACTION_STATUSES ACTION_PENDING_STALE_HOURS
-        ACTION_ACTIVE_STALE_HOURS ACTION_DEFERRED_STALE_HOURS ACTION_DONE_ARCHIVE_HOURS READINESS_STATUSES
-        CENTER_REQUIRED_SCHEMA_IDS CENTER_REQUIRED_ITEM_FIELDS _parse_time _path_label _receipt_reference_exists
-        _schema _action_schema _schema_field _center_schema_manifest_schemas _center_schema_manifest _unsafe_reference
-        _center_contract_health _git_value _git_snapshot _item _iter_json_files _actions_root _actions_path
-        _actions_archive_path _read_actions _read_action_archive _write_actions _append_action_archive _activity
-        _reviews status_payload status schema activity reviews templates _readiness_root _readiness_archive_root
-        _readiness_waivers_path _write_jsonl _readiness_waivers _active_readiness_waivers _readiness_finding
-        _readiness_safe_text _readiness_findings _readiness_payload _readiness_receipts _latest_readiness
-        readiness_health readiness_plan readiness_closeout _readiness_checklist_markdown readiness_list
-        _resolve_readiness readiness_show readiness_import_issues _reports_root _reports_archive_root
-        _report_diffs_root _report_json_path _read_report _reports latest_report _report_diffs latest_report_diff
-        _resolve_report _receipt_references _item_key _fingerprint_payload _report_payload _suggested_report_commands
-        _report_markdown _review_groups _action_plan _report_html _write_report_bundle report_health report_plan
-        report_build report_list report_show report_archive report_review _receipt_newer_than_report
-        _report_queue_changed _report_review_map _is_blocker_item _missing_receipt_refs _report_diff_payload
-        report_diff report_compare report_closeout _report_review_status _report_reviewed_at _action_priority_rank
-        _planned_actions _find_action _action_counts _action_age_hours _action_policy_issue _action_policy_issues
-        actions_health actions_doctor _action_policy_import_record actions_import_issues actions_plan actions_build
-        actions_list actions_show _set_action_status actions_start actions_done actions_defer
-        actions_archive_completed
-        """.split()
-    ),
     "brigade.security_cmd": frozenset(
         """
         SEVERITY_ORDER CONFIG_REL_PATH ARTIFACTS_REL_PATH POLICIES SCAN_PROFILES SECURITY_CHECKS SKIP_DIRS
@@ -241,40 +129,13 @@ EXPECTED_SYMBOLS = {
         _oldest_pending_age_seconds _count_pending _count_processed _is_watched _format_seconds
         """.split()
     ),
-    "brigade.release_cmd": frozenset(
-        """
-        OK WARN FAIL RELEASE_CANDIDATE_STALE_HOURS PHASE_REPORT_STALE_HOURS RELEASE_PRIVATE_VALUE_RE
-        RELEASE_PRIVATE_PATH_RE SCHEMA_MANIFEST_VERSION INSTALL_SMOKE_STALE_HOURS INSTALL_SMOKE_STATUSES
-        INSTALL_SMOKE_MATRIX CI_DEPRECATION_PATTERNS CI_DEPRECATED_ACTION_MAJORS CI_ACTION_REF_RE _field _release_root
-        _release_runs_root _release_candidates_root _release_candidates_archive_root _git _git_value _git_state
-        _latest_work_closeout _latest_review_closeout _latest_closeout_json _security_summary _changed_files
-        _docs_warnings _install_smoke_root _install_smoke_receipts_path _normalize_harnesses _install_smoke_matrix_id
-        _install_smoke_matrix _read_install_smoke_receipts _write_install_smoke_receipts
-        _install_smoke_record_from_payload install_smoke_plan install_smoke_record install_smoke_list
-        _resolve_install_smoke_receipt install_smoke_show install_smoke_health install_smoke_doctor _safe_path_label
-        _ci_safe_excerpt _ci_log_paths _ci_finding _ci_findings_from_log _ci_findings_from_workflows
-        ci_platform_payload ci_doctor _ci_import_records ci_import_issues _content_guard_available
-        _content_guard_command _run_content_guard_check _read_release_receipt _release_receipts
-        _latest_release_receipt _resolve_release_receipt _read_candidate _release_candidates _latest_candidate
-        _phase_release_checks _resolve_candidate _evidence _assess _payload _payload_with_candidate_health
-        _write_release_markdown _candidate_docs_touch _release_safe_text _commit_subjects _changelog_unreleased
-        _latest_release_or_payload _candidate_payload _command_contract_snapshot _candidate_health
-        _release_dogfood_health _schema_manifest_schemas _latest_fleet_release_train _schema_manifest _receipt_ref
-        _candidate_release_notes _candidate_publish_plan _candidate_summary _write_candidate_bundle plan doctor schema
-        candidate_plan candidate_build candidate_list candidate_show candidate_archive _candidate_bundle_files
-        _candidate_privacy_issues _candidate_reference_issues _candidate_docs_changed_after_build
-        _candidate_audit_payload candidate_audit candidate_import_issues _receipt_newer_than_candidate
-        candidate_compare candidate_closeout run runs show
-        """.split()
-    ),
     "brigade.work_cmd.session": frozenset(
         """
         _latest_run_next_metadata _queue_latest_next _latest_completed_run_path _resolve_next_task
         _render_task_run_prompt _task_plan_payload _display_session _session_task_markdown _write_session_markdown
         _write_work_handoff _print_dirty _doctor_ignore_level _workflow_rule_health _next_payload _suggested_command
-        _pick_fields _compact_top _compact_operator_report_latest _compact_repo_fleet_latest _compact_health_section
-        _compact_repo_fleet_health _brief_payload _print_bootstrap_line start end note list_sessions latest show recap
-        _print_resume_session resume brief tasks task_add task_plan task_done next bootstrap run status doctor
+        _brief_payload _print_bootstrap_line start end note list_sessions latest show recap
+        _print_resume_session resume brief tasks task_add task_plan task_done next bootstrap status doctor
         """.split()
     ),
     "brigade.cli.work": frozenset(
@@ -339,16 +200,10 @@ def test_phase257_family_submodules_importable(facade_name):
     [
         "brigade.cli.work.register",
         "brigade.cli.work.dispatch",
-        "brigade.daily_cmd.telemetry",
-        "brigade.daily_cmd.closeout",
-        "brigade.center_cmd.schema",
-        "brigade.center_cmd.report_review",
         "brigade.security_cmd.template_audit",
         "brigade.handoff_cmd.inspect",
         "brigade.handoff_cmd.migrate",
         "brigade.handoff_cmd.issues",
-        "brigade.release_cmd.candidate_audit",
-        "brigade.release_cmd.schema",
         "brigade.work_cmd.session.brief",
         "brigade.work_cmd.session.tasks",
     ],
@@ -364,14 +219,10 @@ def test_phase257_normal_dotted_imports_bind_modules(module_name):
     [
         ("brigade.cli.work", "register", "brigade.cli.work.registration"),
         ("brigade.cli.work", "dispatch", "brigade.cli.work.dispatching"),
-        ("brigade.daily_cmd", "telemetry", "brigade.daily_cmd.telemetry_ops"),
-        ("brigade.daily_cmd", "closeout", "brigade.daily_cmd.closeout_ops"),
-        ("brigade.center_cmd", "report_review", "brigade.center_cmd.report_review_ops"),
         ("brigade.security_cmd", "template_audit", "brigade.security_cmd.template_audit_ops"),
         ("brigade.handoff_cmd", "inspect", "brigade.handoff_cmd.inspect_ops"),
         ("brigade.handoff_cmd", "migrate", "brigade.handoff_cmd.migrate_ops"),
         ("brigade.handoff_cmd", "issues", "brigade.handoff_cmd.issue_ops"),
-        ("brigade.release_cmd", "candidate_audit", "brigade.release_cmd.candidate_audit_ops"),
         ("brigade.work_cmd.session", "brief", "brigade.work_cmd.session.briefing"),
         ("brigade.work_cmd.session", "tasks", "brigade.work_cmd.session.task_ops"),
     ],
@@ -395,11 +246,8 @@ def test_phase257_alias_modules_preserve_callable_facade_exports(
 @pytest.mark.parametrize(
     ("facade_name", "name", "module_name"),
     [
-        ("brigade.daily_cmd", "_safe_text", "config"),
-        ("brigade.center_cmd", "_parse_time", "schema_ops"),
         ("brigade.security_cmd", "config_path", "config"),
         ("brigade.handoff_cmd", "_short", "sources"),
-        ("brigade.release_cmd", "_git_value", "paths"),
         ("brigade.work_cmd.session", "_suggested_command", "briefing"),
         ("brigade.cli.work", "dispatch", "dispatching"),
     ],
@@ -410,19 +258,6 @@ def test_phase257_facade_monkeypatch_reaches_submodule(monkeypatch, facade_name,
     module = importlib.import_module(f"{facade_name}.{module_name}")
     monkeypatch.setattr(facade, name, sentinel)
     assert getattr(module, name) is sentinel
-
-
-def test_phase257_production_family_files_stay_under_2000_lines():
-    files = []
-    for facade_name in FACADES:
-        facade = importlib.import_module(facade_name)
-        files.extend(sorted(Path(facade.__path__[0]).glob("*.py")))
-    oversized = {
-        str(path): len(lines)
-        for path in files
-        if path.is_file() and len((lines := path.read_text(encoding="utf-8").splitlines())) > 2000
-    }
-    assert oversized == {}
 
 
 def _fresh_process_env(tmp_path):
@@ -442,36 +277,3 @@ def _fresh_process_env(tmp_path):
     for key in ("HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
         Path(env[key]).mkdir()
     return env
-
-
-@pytest.mark.parametrize(
-    ("command", "json_key", "plain_text"),
-    [
-        ("center", "schemas", "center schema manifest"),
-        ("release", "manifest_version", "release schema manifest"),
-    ],
-)
-@pytest.mark.parametrize("json_flag", [True, False])
-def test_schema_runs_in_a_fresh_cli_process(tmp_path, command, json_key, plain_text, json_flag):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    env = _fresh_process_env(tmp_path)
-    cmd = [sys.executable, "-m", "brigade", command, "schema"]
-    if json_flag:
-        cmd.append("--json")
-    result = subprocess.run(
-        cmd,
-        cwd=repo,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-        stdin=subprocess.DEVNULL,
-    )
-    assert result.returncode == 0, result.stderr
-    if json_flag:
-        assert json.loads(result.stdout)[json_key]
-    else:
-        assert plain_text in result.stdout

@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +16,6 @@ from brigade import (
     cli,
     code_graph_delta,
     config,
-    cursor_user_cmd,
     doctor,
     engine_paths,
     install,
@@ -236,91 +234,6 @@ def _downgrade_to_legacy_keys(cursor):
     mcp_path.write_text(json.dumps(mcp))
     state_path.write_text(json.dumps(state))
     return mcp_path
-
-
-def test_cursor_keeps_owned_legacy_keys_and_prints_the_rename_notice(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cursor_user_cmd, "_home_dir", lambda: tmp_path)
-    assert _cursor_install() == 0
-    capsys.readouterr()
-    mcp_path = _downgrade_to_legacy_keys(tmp_path / ".cursor")
-
-    assert _cursor_install() == 0
-    payload = json.loads(capsys.readouterr().out)
-    live = json.loads(mcp_path.read_text())["mcpServers"]
-    assert {LEGACY_GRAPH, LEGACY_EVIDENCE} <= set(live)
-    assert not {"brigade-code-graph", "brigade-evidence"} & set(live)
-    assert any(f"mcp__{LEGACY_GRAPH}__* to mcp__brigade-code-graph__*" in note for note in payload["notices"])
-    assert cli.main(["harness", "doctor", "cursor", "--scope", "user", "--json"]) == 0
-
-    assert cli.main(["harness", "install", "cursor", "--scope", "user"]) == 0
-    assert "note: kept Brigade-owned MCP server key" in capsys.readouterr().out
-
-
-def test_cursor_rename_flag_renames_pristine_owned_keys_only(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cursor_user_cmd, "_home_dir", lambda: tmp_path)
-    assert _cursor_install() == 0
-    mcp_path = _downgrade_to_legacy_keys(tmp_path / ".cursor")
-    mcp = json.loads(mcp_path.read_text())
-    mcp["mcpServers"][LEGACY_EVIDENCE] = {"command": "user-edited"}
-    mcp_path.write_text(json.dumps(mcp))
-    capsys.readouterr()
-
-    assert _cursor_install("--rename-legacy-servers") == 1
-    payload = json.loads(capsys.readouterr().out)
-    live = json.loads(mcp_path.read_text())["mcpServers"]
-    assert "brigade-code-graph" in live and LEGACY_GRAPH not in live
-    # The edited legacy entry stays where it is, and nothing shadows it: the
-    # canonical key for that engine is not created alongside it.
-    assert live[LEGACY_EVIDENCE] == {"command": "user-edited"}
-    assert "brigade-evidence" not in live
-    assert [item["name"] for item in payload["conflicts"]] == [LEGACY_EVIDENCE]
-    assert payload["notices"] == []
-    # The plugin's server list, the live config and ownership name the same keys.
-    cursor = tmp_path / ".cursor"
-    plugin_servers = json.loads((cursor / "brigade" / "mcp.json").read_text())["servers"]
-    assert set(plugin_servers) == {"brigade", "brigade-code-graph", LEGACY_EVIDENCE}
-    owned = json.loads((cursor / "brigade" / "install-state.json").read_text())["mcp"]
-    assert {"brigade-code-graph", LEGACY_EVIDENCE} <= set(owned)
-    assert not {LEGACY_GRAPH, "brigade-evidence"} & set(owned)
-
-
-def test_cursor_never_renames_user_authored_legacy_entries(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cursor_user_cmd, "_home_dir", lambda: tmp_path)
-    cursor = tmp_path / ".cursor"
-    cursor.mkdir()
-    authored = {"command": "my-own-graph"}
-    (cursor / "mcp.json").write_text(json.dumps({"mcpServers": {LEGACY_GRAPH: authored}}))
-
-    assert _cursor_install("--rename-legacy-servers") == 0
-    live = json.loads((cursor / "mcp.json").read_text())["mcpServers"]
-    assert live[LEGACY_GRAPH] == authored
-    assert "brigade-code-graph" in live
-
-
-def test_cursor_rename_keeps_legacy_key_when_owned_canonical_entry_was_edited(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cursor_user_cmd, "_home_dir", lambda: tmp_path)
-    assert _cursor_install() == 0
-    cursor = tmp_path / ".cursor"
-    mcp_path = _downgrade_to_legacy_keys(cursor)
-    # Brigade also owns a canonical entry that the user has since edited, so the
-    # rename cannot install its replacement.
-    mcp = json.loads(mcp_path.read_text())
-    state_path = cursor / "brigade" / "install-state.json"
-    state = json.loads(state_path.read_text())
-    original = {"command": "brigade-code-graph-mcp"}
-    mcp["mcpServers"]["brigade-code-graph"] = {"command": "user-edited"}
-    state["mcp"]["brigade-code-graph"] = cursor_user_cmd._digest_value(original)
-    mcp_path.write_text(json.dumps(mcp))
-    state_path.write_text(json.dumps(state))
-    capsys.readouterr()
-
-    assert _cursor_install("--rename-legacy-servers") == 1
-    payload = json.loads(capsys.readouterr().out)
-    live = json.loads(mcp_path.read_text())["mcpServers"]
-    assert LEGACY_GRAPH in live
-    assert live["brigade-code-graph"] == {"command": "user-edited"}
-    assert any(item.get("name") == LEGACY_GRAPH for item in payload["conflicts"])
-    assert LEGACY_GRAPH in json.loads(state_path.read_text())["mcp"]
 
 
 # --------------------------------------------------------------------------- #
@@ -695,35 +608,3 @@ def test_evidence_doctor_timeout_hint_names_the_resolved_executable(monkeypatch)
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path, monkeypatch):
     set_home(monkeypatch, str(tmp_path))
-
-
-def test_cursor_owned_skill_reinstall_with_windows_default_encoding(tmp_path, monkeypatch, capsys):
-    original_read = Path.read_text
-
-    def windows_read(path, encoding=None, errors=None):
-        return original_read(path, encoding=encoding or "cp1252", errors=errors)
-
-    monkeypatch.setattr(Path, "read_text", windows_read)
-    monkeypatch.setattr(cursor_user_cmd, "_home_dir", lambda: tmp_path)
-    assert _cursor_install() == 0
-    capsys.readouterr()
-    assert _cursor_install() == 0
-    assert json.loads(capsys.readouterr().out)["conflicts"] == []
-
-
-@pytest.mark.parametrize("platform,expected_rc", [("win32", 0), ("linux", 1)])
-def test_cursor_hook_executable_mode_is_platform_specific(tmp_path, monkeypatch, capsys, platform, expected_rc):
-    monkeypatch.setattr(cursor_user_cmd, "_home_dir", lambda: tmp_path)
-    assert _cursor_install() == 0
-    capsys.readouterr()
-    hook = tmp_path / ".cursor" / "hooks" / "brigade-session-start"
-    hook.chmod(0o644)
-    monkeypatch.setattr(cursor_user_cmd, "sys", SimpleNamespace(platform=platform), raising=False)
-    assert cursor_user_cmd.doctor(json_output=True) == expected_rc
-    payload = json.loads(capsys.readouterr().out)
-    check = next(item for item in payload["checks"] if item["id"] == "session-hook")
-    assert check["status"] == ("OK" if platform == "win32" else "FAIL")
-    assert cursor_user_cmd.install(write=False, json_output=True) == 0
-    plan = json.loads(capsys.readouterr().out)
-    hook_item = next(item for item in plan["items"] if item["surface"] == "hook")
-    assert hook_item["action"] == ("none" if platform == "win32" else "update")

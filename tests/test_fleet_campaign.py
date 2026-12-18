@@ -51,32 +51,6 @@ def invoke(target, bindings, *extra):
     )
 
 
-def test_cli_offline_selection_and_no_effects(tmp_path, capsys, monkeypatch):
-    from brigade import fleet_client, grokbot_jobs
-    from brigade.repos_cmd import actions_dispatch
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("preview crossed a write or live authority boundary")
-
-    monkeypatch.setattr(fleet_client, "load_fleet_config", forbidden)
-    monkeypatch.setattr(fleet_client, "repo_claim", forbidden)
-    monkeypatch.setattr(grokbot_jobs, "enqueue", forbidden, raising=False)
-    monkeypatch.setattr(actions_dispatch, "actions_dispatch_apply", forbidden)
-    monkeypatch.setattr(actions_dispatch, "_write_actions", forbidden)
-    path = fixture(tmp_path)
-    before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-    assert invoke(tmp_path, path, "--repos", "repo-b,repo-a,repo-a") == 0
-    result = json.loads(capsys.readouterr().out)
-    assert [m["repo_id"] for m in result["members"]] == ["repo-a", "repo-b"]
-    assert result["summary"] == {"total": 2, "unknown": 2, "terminal": 0, "done": False}
-    assert result["resume_candidates"] == ["repo-a", "repo-b"]
-    assert result["prior_comparison"] == "not_checked"
-    assert all(m["launch_safety"] == "unknown" for m in result["members"])
-    assert "private-repo" not in json.dumps(result)
-    assert str(tmp_path) not in json.dumps(result)
-    assert before == {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-
-
 def test_empty_health_command_refuses_without_effects_or_private_echo(tmp_path, capsys):
     path = fixture(tmp_path)
     config = tmp_path / ".brigade/repos.toml"

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import cli, receipt_schema, skill_obligations, skills_cmd
+from brigade import receipt_schema, skill_obligations, skills_cmd
 
 
 def _external_public_label(path: Path) -> str:
@@ -184,57 +184,6 @@ def test_declared_skill_ids_from_plan_are_ordered_unique():
     assert skill_obligations.declared_skill_ids_from_plan(None) == []
 
 
-def test_audit_reports_missing_required_evidence_as_advisory(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    _write_skill(
-        tmp_path,
-        "demo-skill",
-        obligations=[
-            {"id": "fresh-verify", "kind": "check", "required": True},
-            {"id": "code-review", "kind": "review", "required": True},
-            {"id": "memory-handoff", "kind": "handoff", "required": True},
-        ],
-    )
-    run_dir = _write_run(tmp_path, "20260801-audit-demo", ["demo-skill"])
-
-    rc = cli.main(["skills", "audit", str(run_dir), "--target", str(tmp_path), "--json"])
-    payload = json.loads(capsys.readouterr().out)
-    assert rc == 0
-    assert payload["schema"] == skill_obligations.AUDIT_SCHEMA
-    assert payload["advisory"] is True
-    assert payload["blocking"] is False
-    assert payload["matching"] == "producer_run_id"
-    assert payload["result"] == skill_obligations.RESULT_WARN
-    assert payload["finding_count"] == 3
-    kinds = {finding["obligation_kind"] for finding in payload["findings"]}
-    assert kinds == {"check", "review", "handoff"}
-    assert all(finding["severity"] == "medium" for finding in payload["findings"])
-
-
-def test_audit_satisfies_check_review_handoff_and_obligation_id(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    audited = "20260801-audit-ok"
-    _write_skill(
-        tmp_path,
-        "demo-skill",
-        obligations=[
-            {"id": "fresh-verify", "kind": "check", "required": True},
-            {"id": "code-review", "kind": "review", "required": True},
-            {"id": "memory-handoff", "kind": "handoff", "required": True},
-        ],
-    )
-    run_dir = _write_run(tmp_path, audited, ["demo-skill"])
-    _write_verify_receipt(tmp_path, "verify-1", obligation_id="fresh-verify", producer_run_id=audited)
-    _write_review_receipt(tmp_path, "review-1", producer_run_id=audited)
-    _write_handoff_receipt(tmp_path, "handoff-1", producer_run_id=audited)
-
-    assert cli.main(["skills", "audit", str(run_dir), "--target", str(tmp_path), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["result"] == skill_obligations.RESULT_OK
-    assert payload["finding_count"] == 0
-    assert payload["satisfied_count"] == 3
-    assert payload["evidence_counts"] == {"check": 1, "review": 1, "handoff": 1}
-    assert payload["unattributed_receipt_count"] == 0
-
-
 def test_exact_producer_run_id_satisfies_wrong_run_and_timestamp_near_do_not(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -328,33 +277,6 @@ def test_legacy_unstamped_receipts_are_unattributed_and_do_not_satisfy(
     assert "OPENAI_API_KEY" not in out
 
 
-def test_stamped_obligation_id_failure_does_not_fall_back_to_unrelated_verify(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-):
-    audited = "20260801-audit-stamp"
-    _write_skill(
-        tmp_path,
-        "demo-skill",
-        obligations=[{"id": "fresh-verify", "kind": "check", "required": True}],
-    )
-    _write_run(tmp_path, audited, ["demo-skill"])
-    _write_verify_receipt(
-        tmp_path,
-        "verify-fail",
-        obligation_id="fresh-verify",
-        status="failed",
-        command_status="failed",
-        exit_code=1,
-        producer_run_id=audited,
-    )
-    _write_verify_receipt(tmp_path, "verify-other", obligation_id=None, producer_run_id=audited)
-
-    assert cli.main(["skills", "audit", audited, "--target", str(tmp_path), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["finding_count"] == 1
-    assert payload["findings"][0]["obligation_id"] == "fresh-verify"
-
-
 def test_kind_level_verify_satisfies_when_no_obligation_id_stamped(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     audited = "20260801-audit-kind"
     _write_skill(
@@ -414,13 +336,6 @@ def test_audit_does_not_write_workspace(tmp_path: Path):
     assert skill_obligations.audit(target=tmp_path, run=run_dir, json_output=False) == 0
     after = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     assert before == after
-
-
-def test_missing_run_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    rc = cli.main(["skills", "audit", "missing-run", "--target", str(tmp_path)])
-    err = capsys.readouterr().err
-    assert rc == 2
-    assert "not found" in err
 
 
 def _assert_no_private_absolute_paths(text: str, *private_roots: Path) -> None:

@@ -62,8 +62,7 @@ from ..route_policy import (
     worker_skill_policy_constraint,
 )
 
-from . import run_io, planning, prompts, artifacts
-from . import orchestrator as _orchestrator_mod
+from . import run_io, prompts, artifacts
 
 
 CODE_GRAPH_HEADING = "## Code graph context (GraphTrail, read-only)"
@@ -275,9 +274,9 @@ def _truncate_on_line_boundary(text: str, limit: int = CODE_GRAPH_LIMIT) -> str:
 
 
 def _graphtrail_bin() -> str | None:
-    from .. import context_cmd
+    from .. import component_bins
 
-    return context_cmd._graphtrail_bin()
+    return component_bins.resolve("brigade-code-graph")
 
 
 def _code_graph_index(cwd: Path) -> Path | None:
@@ -575,7 +574,7 @@ def build_plan_prompt(
         worker_lines = "- no workers configured"
 
     note = f"\nCorrection needed: {corrective_note}\n" if corrective_note else ""
-    policy = f"\n\n{planning._read_only_rules()}\n" if read_only else ""
+    policy = f"\n\n{prompts._read_only_rules()}\n" if read_only else ""
     capability_rule = "- Assign only workers with read_only_capable=true.\n" if read_only else ""
     no_write_rule = f"\n{NO_PLAN_FILE_RULE}" if no_file_writes else ""
     route_section = ""

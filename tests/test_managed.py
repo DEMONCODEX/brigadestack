@@ -4,8 +4,6 @@ from pathlib import Path
 import pytest
 
 from brigade import managed, pantry_compat
-from brigade import station_manifest
-from brigade import stations_cmd
 from brigade.station import DoctorContext
 
 
@@ -1141,87 +1139,6 @@ def test_usage_tracker_declares_no_write_bounded_summary_contract():
     assert summary.max_chars == 4000
     assert summary.probe == ("usage-tracker", "export", "--help")
     assert summary.probe_contains == ("--since", "--summary-json", "--no-write")
-
-
-def test_representative_sidecar_manifest_contracts_match_managed_catalog(tmp_path):
-    manifests = [
-        {
-            "name": "usage-tracker",
-            "station": "tokens",
-            "summary": "local usage export",
-            "tools": [
-                {
-                    "name": "usage-tracker",
-                    "command": "usage-tracker",
-                    "install": ["pipx", "install", "git+https://github.com/escoffier-labs/usage-tracker"],
-                    "surfaces": [
-                        {
-                            "kind": "summary-json",
-                            "command": [
-                                "usage-tracker",
-                                "export",
-                                "--since",
-                                "30d",
-                                "--summary-json",
-                                "--no-write",
-                            ],
-                            "timeout_seconds": 30,
-                            "max_chars": 4000,
-                            "probe": ["usage-tracker", "export", "--help"],
-                            "probe_contains": ["--since", "--summary-json", "--no-write"],
-                        }
-                    ],
-                }
-            ],
-        },
-        {
-            "name": "agentpantry",
-            "station": "pantry",
-            "summary": "session synchronization",
-            "tools": [
-                {
-                    "name": "agentpantry",
-                    "command": "agentpantry",
-                    "install": [
-                        "go",
-                        "install",
-                        "github.com/escoffier-labs/agentpantry/cmd/agentpantry@latest",
-                    ],
-                    "surfaces": [
-                        {
-                            "kind": "doctor-json",
-                            "command": ["agentpantry", "doctor", "--json", "--no-net"],
-                            "read_only": False,
-                            "timeout_seconds": 10,
-                            "probe": ["agentpantry", "doctor", "--help"],
-                            "probe_contains": ["-json", "-no-net"],
-                        },
-                        {
-                            "kind": "summary-json",
-                            "command": ["agentpantry", "inventory", "--json"],
-                            "timeout_seconds": 10,
-                            "max_chars": 4000,
-                            "probe": ["agentpantry", "inventory", "--help"],
-                            "probe_contains": ["-json"],
-                        },
-                        {
-                            "kind": "verify-exit",
-                            "command": ["agentpantry", "version", "--json"],
-                            "timeout_seconds": 10,
-                        },
-                    ],
-                }
-            ],
-        },
-    ]
-    for index, payload in enumerate(manifests):
-        root = tmp_path / str(index)
-        root.mkdir()
-        payload = {"schema": station_manifest.SCHEMA, "lifecycle": "active", **payload}
-        (root / "station.json").write_text(json.dumps(payload))
-        manifest = station_manifest.load(str(root))
-        parity = stations_cmd._managed_parity(manifest, check_managed=True)
-        assert parity["status"] == "matched", parity
 
 
 def test_agent_notify_declares_skip_network_contract():

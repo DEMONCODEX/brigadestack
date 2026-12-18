@@ -407,58 +407,6 @@ def test_batch_is_status_neutral_and_preserves_next_authoritative_write(authorit
     assert tasks.read_task_batch(run_dir, request_id="batch-one") == batch
 
 
-def test_batch_replay_does_not_regrant_terminal_claim(task_run, monkeypatch):
-    """Descriptor operations and consumed result replay invoke no execution path."""
-    from brigade import fleet_t3_transport, run_control_journal, run_transport
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("descriptor membership invoked execution")
-
-    for module, name in (
-        (aboyeur, "plan"),
-        (aboyeur, "build_synth_prompt"),
-        (run_transport, "dispatch"),
-        (fleet_t3_transport.T3FleetClient, "submit"),
-        (run_control_journal, "execute_control_request"),
-    ):
-        monkeypatch.setattr(module, name, forbidden)
-    run_dir, workspace = task_run
-    batch = _accept(task_run)
-    handle = tasks.prepare_attempt(run_dir, workspace=workspace, task_id="one")
-    current = tasks.read_task_batch(run_dir, request_id="batch-one").members[0]
-    decision = tasks.claim_task_launch(
-        run_dir, workspace=workspace, handle=handle, expected_version=current.version, seat="worker", dispatch_attempt=1
-    )
-    assert decision.outcome == "granted"
-    completed = tasks.observe_task(
-        run_dir,
-        workspace=workspace,
-        handle=handle,
-        observation=tasks.TaskObservation("completed", containment="quiescent", provider_result_id="result-one"),
-    )
-    acknowledged = tasks.acknowledge_result(run_dir, workspace=workspace, task_id="one", result_id=completed.result_id)
-    path = run_dir / "events/lifecycle.jsonl"
-    before = path.read_bytes()
-    for replay in (_accept(task_run), tasks.read_task_batch(run_dir, request_id="batch-one")):
-        assert replay.members == (acknowledged, batch.members[1])
-        assert replay.batch_ref == batch.batch_ref
-        assert replay.members[0].launch_claim == tasks.TaskLaunchBinding("worker", 1)
-    assert (
-        tasks.acknowledge_result(run_dir, workspace=workspace, task_id="one", result_id=completed.result_id)
-        == acknowledged
-    )
-    terminal = tasks.claim_task_launch(
-        run_dir,
-        workspace=workspace,
-        handle=handle,
-        expected_version=acknowledged.version,
-        seat="worker",
-        dispatch_attempt=1,
-    )
-    assert terminal.outcome == "terminal" and terminal.task == acknowledged
-    assert path.read_bytes() == before
-
-
 @pytest.mark.parametrize("operation", ["read", "replay", "new"])
 def test_later_pair_cannot_hide_batch_without_preceding_checkpoint(task_run, operation):
     run_dir, workspace = task_run

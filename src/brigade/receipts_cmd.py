@@ -1755,7 +1755,7 @@ def _export_miseledger_fleet(
     new_only: bool,
     import_miseledger: bool,
 ) -> int:
-    from .repos_cmd import fleet as repo_fleet
+    from . import repo_fleet_config as repo_fleet
 
     entries, config_errors, config_loaded = repo_fleet._load_config(target)
     if not config_loaded:

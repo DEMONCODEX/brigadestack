@@ -6,7 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from brigade import friction_cmd, projects_cmd, scrub, security_cmd, skills_cmd
+from brigade import scrub, security_cmd, skills_cmd
 
 
 def test_security_suppress_and_unsuppress_json(tmp_path: Path, capsys):
@@ -20,38 +20,6 @@ def test_security_suppress_and_unsuppress_json(tmp_path: Path, capsys):
     unsuppressed = json.loads(capsys.readouterr().out)
     assert unsuppressed["fingerprint"] == fingerprint
     assert unsuppressed["suppressed_count"] == 0
-
-
-def test_projects_doctor_runs(tmp_path: Path, capsys):
-    rc = projects_cmd.doctor(target=tmp_path, json_output=True)
-    payload = json.loads(capsys.readouterr().out)
-    assert rc in (0, 1)
-    assert "issue_count" in payload
-    assert payload["target"].endswith(tmp_path.name)
-
-
-def test_friction_show_reads_latest(tmp_path: Path, capsys):
-    latest = tmp_path / ".brigade" / "friction" / "latest.json"
-    latest.parent.mkdir(parents=True)
-    latest.write_text(
-        json.dumps(
-            {
-                "generated_at": "2026-06-16T00:00:00Z",
-                "candidates": [
-                    {"text": "auth retries", "severity": "high", "workflow": "login"},
-                    {"text": "slow build", "severity": "low", "workflow": "ci"},
-                ],
-            }
-        )
-    )
-    assert friction_cmd.show(target=tmp_path, severity="high", json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["candidate_count"] == 1
-    assert payload["candidates"][0]["workflow"] == "login"
-
-
-def test_friction_show_errors_without_scan(tmp_path: Path):
-    assert friction_cmd.show(target=tmp_path, json_output=True) == 2
 
 
 def test_skills_uninstall_removes_installed(tmp_path: Path):

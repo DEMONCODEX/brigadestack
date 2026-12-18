@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from brigade import friction_cmd, localio, outcome_cmd, verify_trial, worker_failure
+from brigade import localio, outcome_cmd, verify_trial, worker_failure
 
 from tests.test_outcome_cmd import _write_run_receipt, _write_verify_receipt
 
@@ -333,78 +332,6 @@ def test_legacy_worker_result_maps_unknown_kind_at_read_time_without_mutation(tm
     # #712: unknown adapter kinds count against the seat at worker level (model-output domain).
     assert failure.domain.value == "model-output"
     assert path.read_bytes() == original_bytes
-
-
-def test_friction_adapter_failure_uses_failure_class_and_cause_code(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        friction_cmd,
-        "_now",
-        lambda: datetime(2026, 6, 11, 12, 0, 0, tzinfo=timezone.utc),
-    )
-    run = tmp_path / ".brigade" / "runs" / "r-timeout"
-    run.mkdir(parents=True)
-    (run / "worker-results.json").write_text(
-        json.dumps(
-            {
-                "results": [
-                    {
-                        "worker": "composer",
-                        "ok": False,
-                        "detail": "deadline exceeded",
-                        "transport": "direct",
-                        "timed_out": True,
-                        "failure_phase": "dispatch",
-                        "failure_kind": "timeout",
-                        "failure": {
-                            "schema": "brigade.worker_failure.v1",
-                            "class": "timeout",
-                            "domain": "infrastructure",
-                            "phase": "dispatch",
-                            "retry": "fallback",
-                            "detected_by": "legacy-failure-kind",
-                            "detail": "deadline exceeded",
-                            "cause_code": "timeout",
-                        },
-                    }
-                ]
-            }
-        )
-    )
-    run2 = tmp_path / ".brigade" / "runs" / "r-adapter"
-    run2.mkdir(parents=True)
-    (run2 / "worker-results.json").write_text(
-        json.dumps(
-            {
-                "results": [
-                    {
-                        "worker": "composer",
-                        "ok": False,
-                        "detail": "decode failure",
-                        "transport": "cursor-acpx",
-                        "failure_phase": "dispatch",
-                        "failure_kind": "decode-failure",
-                        "failure": {
-                            "schema": "brigade.worker_failure.v1",
-                            "class": "transport-unavailable",
-                            "domain": "infrastructure",
-                            "phase": "dispatch",
-                            "retry": "same-seat-once",
-                            "detected_by": "legacy-failure-kind",
-                            "detail": "decode failure",
-                            "cause_code": "decode-failure",
-                        },
-                    }
-                ]
-            }
-        )
-    )
-
-    families = friction_cmd._structured_families(tmp_path, None, since=datetime(2026, 1, 1, tzinfo=timezone.utc))
-    run_candidates = families["run"]
-    by_class = {item["error_class"]: item for item in run_candidates}
-
-    assert by_class["timeout"]["cause_code"] == "timeout"
-    assert by_class["transport-unavailable"]["cause_code"] == "decode-failure"
 
 
 def test_infra_run_ignores_unrelated_later_verify_receipt(tmp_path, capsys):

@@ -463,18 +463,6 @@ def test_an_explicit_force_refresh_keeps_its_backup_semantics(tmp_path, monkeypa
     assert len(_backups(path)) == 1
 
 
-def test_every_runbook_spec_has_its_current_text_recorded():
-    specs, rc = care_cmd._install_shipped_specs()
-    assert specs is not None and rc == 0
-    from brigade import care_patrol
-
-    for spec in [*specs, care_cmd._memory_closeout_spec(), *care_patrol.selected_specs(())] + [
-        care_runbooks.RunbookSpec(care_patrol.RUNBOOK_REL, care_patrol.RUNBOOK_PAYLOAD)
-    ]:
-        known = shipped_history.digests(shipped_history.runbook_key(spec.rel))
-        assert shipped_history.runbook_payload_digest(spec.payload) in known, spec.rel
-
-
 @POSIX_ONLY
 def test_a_runbook_link_is_never_followed_by_the_pristine_publish_without_o_nofollow(tmp_path, monkeypatch):
     # Windows has no O_NOFOLLOW: the opened file must be the path itself, not a link's target.

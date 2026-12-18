@@ -1725,8 +1725,6 @@ Release readiness commands:
 
 Release readiness is a local publish gate. It reviews latest work closeout, verification, code review closeout, scanner sweep state, security health, handoff draft health, content-guard results, install smoke receipts, git state, and docs/changelog/roadmap touch warnings. It never pushes, tags, creates releases, comments remotely, or mutates remotes.
 
-See [`docs/release-readiness.md`](release-readiness.md) for the receipt contract and local-only boundary.
-See [`docs/release-candidates.md`](release-candidates.md) for the candidate bundle files and manual-only publish plan.
 
 ### Memory And Bootstrap Health
 

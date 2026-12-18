@@ -8,7 +8,7 @@ from datetime import timedelta
 
 import pytest
 
-from brigade import cli, localio, run_journal, runguard, runs_patrol
+from brigade import localio, run_journal, runguard, runs_patrol
 from tests.test_run_reap import JOURNAL_REQUESTED, NOW, _repo, _write_run, _write_stale_lock
 from tests.test_runs_patrol import _ledger
 
@@ -380,12 +380,6 @@ def test_escalation_cooldown_cap_and_fleet_message_idempotence(tmp_path, monkeyp
     assert len(sent) == 2
     assert sent[0]["client_id"] != sent[1]["client_id"]
     assert all(item["recipient"] == "operator" for item in sent)
-
-
-def test_apply_validates_options_before_writing(tmp_path, capsys):
-    assert cli.main(["runs", "patrol", "--target", str(tmp_path), "--apply", "interrupt"]) == 2
-    assert "unknown action" in capsys.readouterr().err
-    assert not (tmp_path / ".brigade").exists()
 
 
 def test_apply_refuses_unwritable_receipt_before_mutation(tmp_path, monkeypatch, capsys):

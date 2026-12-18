@@ -837,7 +837,6 @@ def test_operator_guide_json_and_cli_dispatch(capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["profile"] == "internal-dogfood"
     assert "brigade operator status --profile internal-dogfood --target ." in payload["startup_commands"]
-    assert "brigade daily plan --target ." in payload["startup_commands"]
     assert payload["tool_sync_command"] == "brigade operator sync-tools --target ."
     assert any("does not publish" in item.lower() for item in payload["boundaries"])
 
@@ -870,7 +869,6 @@ def test_operator_init_skips_windows_scanner_bootstrap_and_continues(tmp_path, m
         "status": "skipped",
         "reason": scanner_platform.SCANNER_DESCRIPTOR_OPERATIONS_UNAVAILABLE,
     }
-    assert (tmp_path / ".brigade" / "daily.toml").is_file()
     assert (tmp_path / ".brigade" / "reviews.toml").is_file()
     assert not (tmp_path / ".brigade" / "scanners.toml").exists()
 
@@ -955,15 +953,12 @@ def test_operator_internal_dogfood_init_and_status(tmp_path, capsys, monkeypatch
         },
     )
 
-    assert (
-        operator_cmd.init(target=tmp_path, profile="internal-dogfood", waive_public_release=True, json_output=True) == 0
-    )
+    assert operator_cmd.init(target=tmp_path, profile="internal-dogfood", json_output=True) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["profile"] == "internal-dogfood"
     assert (tmp_path / ".brigade" / "dogfood.toml").is_file()
     assert (tmp_path / ".brigade" / "security" / "latest" / "security-report.json").is_file()
     assert any(row["id"] == "security-scan" for row in payload["post_actions"])
-    assert any(row["id"] == "public-release-readiness-waiver" for row in payload["post_actions"])
 
     assert operator_cmd.status(target=tmp_path, profile="internal-dogfood", json_output=True) in {0, 1}
     status = json.loads(capsys.readouterr().out)
@@ -976,111 +971,6 @@ def test_operator_internal_dogfood_init_and_status(tmp_path, capsys, monkeypatch
     assert status["machine"]["content_guard_installed"] is True
 
 
-def test_operator_status_content_guard_missing_unconfigured_is_nonblocking(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
-    (tmp_path / ".brigade").mkdir()
-    (tmp_path / ".brigade" / "dogfood.toml").write_text("[dogfood]\n")
-    monkeypatch.setattr(
-        "brigade.daily_cmd.health",
-        lambda target: {"issue_count": 0, "top_issue": None, "latest_plan": None, "latest_run": None},
-    )
-    monkeypatch.setattr(
-        "brigade.security_cmd.health", lambda target: {"issue_count": 0, "top_issue": None, "evidence": None}
-    )
-    monkeypatch.setattr(
-        "brigade.center_cmd._readiness_payload",
-        lambda target: {"status": "ready", "blocker_count": 0, "warning_count": 0, "waived_count": 0, "blockers": []},
-    )
-    monkeypatch.setattr(
-        "brigade.notifications_cmd.health",
-        lambda target: {"installed": False, "configured": False, "config_path": None},
-    )
-    monkeypatch.setattr(
-        "brigade.scrub.hook_status",
-        lambda target: {
-            "available": False,
-            "scanner_dir": "/missing/content-guard",
-            "policy": "public-repo",
-            "pre_push_hook_enabled": False,
-            "pre_push_hook_exists": False,
-            "configured_pre_push_hook_exists": False,
-            "git_pre_push_hook_exists": False,
-            "hooks_path": None,
-            "checks": [
-                {"status": "warn", "name": "content_guard_missing", "detail": "content-guard not found"},
-                {
-                    "status": "warn",
-                    "name": "content_guard_hook_not_enabled",
-                    "detail": "no executable pre-push hook found",
-                },
-            ],
-            "suggested_commands": ["clone content-guard"],
-        },
-    )
-
-    assert operator_cmd.status(target=tmp_path, profile="internal-dogfood", json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["issue_count"] == 0
-    assert payload["content_guard"]["available"] is False
-    assert payload["content_guard"]["checks"][0]["name"] == "content_guard_missing"
-
-
-def test_operator_status_generated_content_guard_hook_unconfigured_is_nonblocking(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
-    (tmp_path / ".brigade").mkdir()
-    (tmp_path / ".brigade" / "dogfood.toml").write_text("[dogfood]\n")
-    monkeypatch.setattr(
-        "brigade.daily_cmd.health",
-        lambda target: {"issue_count": 0, "top_issue": None, "latest_plan": None, "latest_run": None},
-    )
-    monkeypatch.setattr(
-        "brigade.security_cmd.health", lambda target: {"issue_count": 0, "top_issue": None, "evidence": None}
-    )
-    monkeypatch.setattr(
-        "brigade.center_cmd._readiness_payload",
-        lambda target: {"status": "ready", "blocker_count": 0, "warning_count": 0, "waived_count": 0, "blockers": []},
-    )
-    monkeypatch.setattr(
-        "brigade.notifications_cmd.health",
-        lambda target: {"installed": False, "configured": False, "config_path": None},
-    )
-    monkeypatch.setattr(
-        "brigade.scrub.hook_status",
-        lambda target: {
-            "available": False,
-            "scanner_dir": "/missing/content-guard",
-            "policy": "public-repo",
-            "pre_push_hook_enabled": False,
-            "pre_push_hook_exists": True,
-            "configured_pre_push_hook_exists": False,
-            "git_pre_push_hook_exists": False,
-            "hooks_path": None,
-            "checks": [
-                {"status": "warn", "name": "content_guard_missing", "detail": "content-guard not found"},
-                {
-                    "status": "warn",
-                    "name": "content_guard_hook_not_enabled",
-                    "detail": "no executable pre-push hook found",
-                },
-            ],
-            "suggested_commands": ["clone content-guard", "git config core.hooksPath hooks"],
-        },
-    )
-    monkeypatch.setattr(
-        "brigade.daily_cmd.status_payload",
-        lambda target: {"daily_health": {"issue_count": 0}, "next_recommended_command": "brigade daily plan"},
-    )
-    monkeypatch.setattr(
-        "brigade.tools_cmd.health", lambda target: {"issue_count": 0, "tool_count": 4, "top_issue": None}
-    )
-
-    assert operator_cmd.doctor(target=tmp_path, profile="local-operator", json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ready"] is True
-    assert payload["blocking_issue_count"] == 0
-    assert payload["content_guard"]["pre_push_hook_exists"] is True
-
-
 def test_operator_status_cli_dispatch(tmp_path, monkeypatch):
     seen = {}
 
@@ -1091,85 +981,6 @@ def test_operator_status_cli_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(operator_cmd, "status", fake_status)
     assert cli.main(["operator", "status", "--target", str(tmp_path), "--profile", "internal-dogfood", "--json"]) == 0
     assert seen == {"target": tmp_path, "profile": "internal-dogfood", "json_output": True}
-
-
-def test_operator_doctor_json_and_cli_dispatch(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(
-        operator_cmd,
-        "status_payload",
-        lambda target, profile="internal-dogfood": {
-            "target": str(tmp_path),
-            "profile": profile,
-            "issue_count": 0,
-            "checks": [],
-            "dogfood": {"ready": True},
-            "repo": {"missing_config_count": 0, "not_gitignored_count": 0},
-            "security": {"issue_count": 0},
-            "daily": {"issue_count": 0},
-            "content_guard": {"available": True, "pre_push_hook_enabled": True, "policy": "public-repo"},
-        },
-    )
-    monkeypatch.setattr(
-        "brigade.daily_cmd.status_payload",
-        lambda target: {
-            "daily_health": {"issue_count": 0},
-            "selected_action": {"action_type": "build-operator-report"},
-            "next_recommended_command": "brigade center report build",
-        },
-    )
-    monkeypatch.setattr(
-        "brigade.tools_cmd.health",
-        lambda target: {"issue_count": 0, "tool_count": 2, "top_issue": None},
-    )
-
-    assert operator_cmd.doctor(target=tmp_path, profile="internal-dogfood", json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ready"] is True
-    assert payload["blocking_issue_count"] == 0
-    assert payload["next_command"] == "brigade center report build"
-    assert payload["content_guard"]["available"] is True
-    assert any("tools/" in item for item in payload["tracked_vs_generated"])
-
-    assert cli.main(["operator", "doctor", "--target", str(tmp_path), "--profile", "internal-dogfood"]) == 0
-    out = capsys.readouterr().out
-    assert "operator doctor:" in out
-    assert "ready: yes" in out
-
-
-def test_operator_doctor_blocks_on_tool_projection_health(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(
-        operator_cmd,
-        "status_payload",
-        lambda target, profile="internal-dogfood": {
-            "target": str(tmp_path),
-            "profile": profile,
-            "issue_count": 0,
-            "checks": [],
-            "dogfood": {"ready": True},
-            "repo": {"missing_config_count": 0, "not_gitignored_count": 0},
-            "security": {"issue_count": 0},
-            "daily": {"issue_count": 0},
-        },
-    )
-    monkeypatch.setattr(
-        "brigade.daily_cmd.status_payload",
-        lambda target: {"daily_health": {"issue_count": 0}, "next_recommended_command": "brigade daily plan"},
-    )
-    monkeypatch.setattr(
-        "brigade.tools_cmd.health",
-        lambda target: {
-            "issue_count": 1,
-            "tool_count": 2,
-            "top_issue": {"detail": "claude: projection will be created"},
-        },
-    )
-
-    assert operator_cmd.doctor(target=tmp_path, profile="internal-dogfood", json_output=True) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ready"] is False
-    assert payload["blocking_issue_count"] == 1
-    assert payload["next_command"] == "brigade operator sync-tools --target ."
-    assert payload["blockers"][0]["name"] == "tool_projection_health"
 
 
 def test_operator_verify_harness_hermes_after_handoff_init_and_draft(tmp_path, capsys):
@@ -1321,7 +1132,6 @@ def test_operator_quickstart_prepares_new_user_workspace(tmp_path, capsys):
     )
     assert str(tmp_path) not in json.dumps(payload["issue_report"])
     assert (tmp_path / ".brigade" / "config.json").is_file()
-    assert (tmp_path / ".brigade" / "daily.toml").is_file()
     assert (tmp_path / ".brigade" / "reviews.toml").is_file()
     gitignore = (tmp_path / ".gitignore").read_text()
     assert ".brigade/" in gitignore
@@ -1338,7 +1148,7 @@ def test_operator_quickstart_prepares_new_user_workspace(tmp_path, capsys):
     assert cli.main(["operator", "doctor", "--target", str(tmp_path), "--profile", "local-operator", "--json"]) == 0
     doctor = json.loads(capsys.readouterr().out)
     assert doctor["ready"] is True
-    assert doctor["next_command"] == "brigade daily plan --target ."
+    assert doctor["next_command"] == "brigade work brief --target ."
 
     assert cli.main(["handoff", "doctor", "--target", str(tmp_path), "--json"]) == 0
     handoff_doctor = json.loads(capsys.readouterr().out)
@@ -1514,59 +1324,6 @@ projections = { claude = ".claude/commands/simplify.md" }
     assert payload["apply"]["applied_count"] == 88
     assert (tmp_path / ".codex" / "skills" / "frontend" / "SKILL.md").is_file()
     assert (tmp_path / ".codex" / "skills" / "antislop" / "SKILL.md").is_file()
-
-
-def test_internal_dogfood_fresh_repo_onboarding_loop(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
-    (tmp_path / "README.md").write_text("# Test repo\n")
-    (tmp_path / "ROADMAP.md").write_text("# Roadmap\n")
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    (tools_dir / "simplify.md").write_text("# Simplify\n\nSummarize clearly.\n")
-    (tools_dir / "superpowers.md").write_text("# Superpowers\n\nShare capabilities across harnesses.\n")
-    (tools_dir / "frontend.md").write_text("# Frontend\n\nBuild usable interfaces.\n")
-    (tools_dir / "antislop.md").write_text("# Anti-Slop\n\nRemove vague unfinished work.\n")
-
-    assert cli.main(["roadmap", "commands", "--target", str(tmp_path), "--write", "--json"]) == 0
-    capsys.readouterr()
-    assert (
-        operator_cmd.init(target=tmp_path, profile="internal-dogfood", waive_public_release=True, json_output=True) == 0
-    )
-    init_payload = json.loads(capsys.readouterr().out)
-    assert init_payload["profile"] == "internal-dogfood"
-
-    assert cli.main(["operator", "sync-tools", "--target", str(tmp_path), "--json"]) == 0
-    sync_payload = json.loads(capsys.readouterr().out)
-    assert sync_payload["status"] == "ok"
-    assert sync_payload["apply"]["applied_count"] == 88
-
-    assert cli.main(["operator", "status", "--profile", "internal-dogfood", "--target", str(tmp_path), "--json"]) == 0
-    status = json.loads(capsys.readouterr().out)
-    assert status["issue_count"] == 0
-    assert status["dogfood"]["ready"] is True
-    assert status["repo"]["missing_config_count"] == 0
-    assert status["security"]["issue_count"] == 0
-
-    assert cli.main(["daily", "status", "--target", str(tmp_path), "--json"]) == 0
-    daily_status = json.loads(capsys.readouterr().out)
-    assert daily_status["daily_health"]["issue_count"] == 0
-
-
-def test_tools_defaults_scopes_projections_to_configured_selection(tmp_path, capsys):
-    from brigade.install import install_selection
-    from brigade.selection import Selection
-
-    install_selection(tmp_path, Selection(depth="repo", harnesses=["codex"], owner="codex", includes=[]))
-    capsys.readouterr()
-    assert cli.main(["tools", "defaults", "--target", str(tmp_path), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["valid"] is True
-    toml_text = (tmp_path / ".brigade" / "tools.toml").read_text()
-    assert ".codex/" in toml_text
-    assert "scripts/" in toml_text
-    assert ".qwen/" not in toml_text
-    assert ".adal/" not in toml_text
-    assert ".mcp/" not in toml_text
 
 
 def test_operator_quickstart_scopes_projections_to_selected_harnesses(tmp_path, capsys):

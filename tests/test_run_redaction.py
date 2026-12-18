@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import cli, run_checkpoint, run_events, run_journal, run_projector, run_redaction, run_shadow
+from brigade import run_checkpoint, run_events, run_journal, run_projector, run_redaction, run_shadow
 from tests.support import PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, assert_private_mode
 
 RUN_ID = "20260730-190000-redact"
@@ -393,18 +393,6 @@ def test_redaction_refuses_directory_fsync_probe_before_lock_or_mutation(
 
     assert _artifact_snapshot(run_dir) == before
     assert not (tmp_path / "workspace" / ".brigade" / "run.lock").exists()
-
-
-def test_unsupported_platform_does_not_break_redaction_cli_help(monkeypatch, capsys):
-    monkeypatch.setattr(run_redaction, "_PLATFORM_NAME", "nt")
-
-    with pytest.raises(SystemExit) as raised:
-        cli.main(["runs", "redact", "--help"])
-
-    assert raised.value.code == 0
-    help_text = capsys.readouterr().out
-    assert "usage: brigade runs redact" in help_text
-    assert "Closed incident reason code" in help_text
 
 
 def test_cleanup_refuses_unsupported_platform_before_lock_or_mutation(tmp_path, monkeypatch):

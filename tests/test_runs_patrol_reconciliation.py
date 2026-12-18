@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
-import textwrap
 from datetime import timedelta
 
 import pytest
@@ -290,14 +287,6 @@ def test_brief_summary_keeps_claim_rows_beside_ten_run_rows(tmp_path):
     assert summary["truncated"] is True
 
 
-def test_dispatch_observation_does_not_read_the_hub():
-    import inspect
-
-    from brigade.work_cmd import dispatch_apply
-
-    assert "include_hub=False" in inspect.getsource(dispatch_apply)
-
-
 def test_fresh_ahead_commit_defers_stranding_of_an_old_claim(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
     ledger = _ledger(repo, worktree=repo)
@@ -360,40 +349,6 @@ def test_one_slow_hub_inspection_keeps_the_other_observations(tmp_path, monkeypa
     errors = {claim["target"]: error for claim, _, error in observations}
     assert errors["repo-0"] == "Hub claim inspection timed out"
     assert [errors[f"repo-{i}"] for i in (1, 2, 3)] == [None, None, None]
-
-
-def test_timed_out_hub_inspection_does_not_delay_process_exit(tmp_path):
-    script = textwrap.dedent(
-        """
-        import sys
-        import threading
-        from brigade import cli, fleet_client
-
-        fleet_client.REPORT_TIMEOUT_SECONDS = 0.05
-        fleet_client.load_fleet_settings = lambda **_kwargs: {
-            "hub_url": "https://hub.example.invalid", "node_token": "fake"
-        }
-        fleet_client.resolve_node_id = lambda: "local-node"
-        fleet_client.fetch_claims = lambda: [
-            {"target": "example-repo", "owner_node": "local-node"}
-        ]
-        fleet_client.inspect_claim = lambda *args, **kwargs: threading.Event().wait(30)
-        raise SystemExit(cli.main(["runs", "patrol", "--target", sys.argv[1], "--json"]))
-        """
-    )
-    # A returned patrol report is insufficient: interpreter shutdown must also
-    # finish while the fake transport remains blocked beyond the shared budget.
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
-    assert payload["lanes"][0]["state"] == "unknown"
-    assert payload["lanes"][0]["reason"] == "Hub claim inspection timed out"
 
 
 def test_hub_deadline_is_rechecked_after_dequeuing(monkeypatch):

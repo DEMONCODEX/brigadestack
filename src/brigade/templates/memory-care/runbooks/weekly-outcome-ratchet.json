@@ -1,6 +1,6 @@
 {
   "id": "weekly-outcome-ratchet",
-  "description": "Weekly outcome rank and reconcile, followed by installed skill drift and instruction staleness checks. The checks report findings and the staleness check files inbox cleanup requests. Run from the repo or workspace root: brigade runbook run --approved .brigade/memory-care/runbooks/weekly-outcome-ratchet.json",
+  "description": "Weekly outcome rank and reconcile, followed by an instruction staleness check. The check reports findings and files inbox cleanup requests. Run from the repo or workspace root: brigade runbook run --approved .brigade/memory-care/runbooks/weekly-outcome-ratchet.json",
   "allowed_commands": [
     "brigade"
   ],
@@ -12,10 +12,6 @@
     {
       "id": "reconcile",
       "run": "brigade outcome reconcile --target . --report --proposals"
-    },
-    {
-      "id": "skill-drift",
-      "run": "brigade skills fleet drift --target . --report"
     },
     {
       "id": "instruction-staleness",

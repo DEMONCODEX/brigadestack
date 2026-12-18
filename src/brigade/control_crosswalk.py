@@ -1022,7 +1022,7 @@ def _workspace_scope(obs: control_readiness.ArtifactObservation, ctx: _Context, 
 
 def _evaluate_governance_inventory_exists(ctx: _Context) -> _Discovery:
     """EC-07: governance inventory with the inventory schema."""
-    from .governance_inventory import INVENTORY_SCHEMA
+    INVENTORY_SCHEMA = "brigade.governance_inventory.v1"
 
     out = _Discovery()
     for path in (

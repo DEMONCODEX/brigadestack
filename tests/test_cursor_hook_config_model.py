@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 
 from brigade import cli, cursor_user_cmd, fleet_client, localio
-from tests._home import set_home
 
 EVENTS = cursor_user_cmd._MANAGED_HOOK_EVENTS
 PROJECT = cursor_user_cmd._hook_entry(scope="project")
@@ -585,37 +584,3 @@ USER_ROWS = [
     pytest.param({"hooks": None}, "conflict", id="versionless-hooks-null"),
     pytest.param('{"version": 1, "hooks": {', "conflict", id="malformed"),
 ]
-
-
-@pytest.mark.parametrize("route", ["install", "sync"])
-@pytest.mark.parametrize(("initial", "outcome"), USER_ROWS)
-def test_user_scope_hook_document_validation(tmp_path, monkeypatch, capsys, route, initial, outcome):
-    """r4344204939 P1: existing user hook documents are validated and migrated, not extended in place."""
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    set_home(monkeypatch, str(home))
-    monkeypatch.setenv("BRIGADE_NO_UPDATE_CHECK", "1")
-    path = _seed(home, initial)
-    path = home / ".cursor" / "hooks.json"
-    before = path.read_bytes()
-    workspace = _wire(tmp_path / "workspace", ["cursor"])
-    if route == "install":
-        command = ["harness", "install", "cursor", "--scope", "user", "--write", "--json"]
-    else:
-        command = ["harness", "sync", "--target", "cursor", "--scope", "user", "--workspace", str(workspace)]
-        command += ["--write", "--adopt", "--json"]
-
-    rc = cli.main(command)
-    capsys.readouterr()
-
-    if outcome == "conflict":
-        assert rc == 1
-        assert path.read_bytes() == before
-        return
-    assert rc == 0
-    doc = json.loads(path.read_text())
-    assert doc["version"] == (initial.get("version", 1) if isinstance(initial, dict) else 1)
-    for event, entries in initial["hooks"].items():
-        assert doc["hooks"][event][: len(entries)] == entries
-    assert all(LEGACY in doc["hooks"][event] for event in EVENTS)

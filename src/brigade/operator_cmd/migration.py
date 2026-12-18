@@ -124,7 +124,7 @@ def migration_doctor(*, target: Path, json_output: bool = False) -> int:
         "blocking_issue_count": payload["gaps"]["blocking_count"],
         "remaining_issue_count": payload["gaps"]["remaining_count"],
         "issues": payload["gaps"]["items"],
-        "next_command": payload["next_commands"][0] if payload["next_commands"] else "brigade daily status --target .",
+        "next_command": payload["next_commands"][0] if payload["next_commands"] else "brigade work brief --target .",
         "privacy": payload["privacy"],
         "summary": {
             "surface_record_count": payload["surfaces"]["record_count"],
@@ -386,7 +386,7 @@ def _operator_migration_gaps(
                 "severity": "remaining",
                 "name": "operator_migration_imports_pending",
                 "detail": f"{pending} operator migration import(s) are pending promotion, dismissal, or deferral",
-                "suggested_next_command": "brigade daily status --target .",
+                "suggested_next_command": "brigade work brief --target .",
             }
         )
     needs_owner = 0
@@ -420,7 +420,7 @@ def _operator_migration_next_commands(gaps: dict[str, Any]) -> list[str]:
             command = gap.get("suggested_next_command")
             if isinstance(command, str) and command not in commands:
                 commands.append(command)
-    return commands or ["brigade daily status --target ."]
+    return commands or ["brigade work brief --target ."]
 
 
 def _operator_migration_import_records(payload: dict[str, Any]) -> list[dict[str, Any]]:

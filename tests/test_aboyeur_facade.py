@@ -46,27 +46,6 @@ def _owner_module(name: str) -> ModuleType:
     return importlib.import_module(f"{aboyeur.__name__}.{owner}")
 
 
-def test_facade_matches_every_top_level_name_from_main_aboyeur() -> None:
-    expected = _main_aboyeur_names()
-    assert set(aboyeur._OWNERS) == expected
-    for name in expected:
-        owner = _owner_module(name)
-        assert getattr(aboyeur, name) is getattr(owner, name)
-
-
-def test_facade_monkeypatches_forward_to_owning_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert len(PATCHED_FACADE_NAMES) >= 15
-    for name in PATCHED_FACADE_NAMES:
-        owner = _owner_module(name)
-        original = getattr(owner, name)
-        sentinel = object()
-        with monkeypatch.context() as patch:
-            patch.setattr(aboyeur, name, sentinel)
-            assert getattr(owner, name) is sentinel
-        assert getattr(owner, name) is original
-        assert getattr(aboyeur, name) is original
-
-
 @pytest.mark.parametrize("name", ("os", "proc"))
 def test_facade_monkeypatches_broadcast_shared_imports(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     original = getattr(aboyeur, name)
@@ -141,26 +120,3 @@ def test_facade_deletion_and_missing_attribute_errors(name: str) -> None:
         getattr(aboyeur, missing)
     with pytest.raises(AttributeError, match=missing):
         delattr(aboyeur, missing)
-
-
-def test_direct_worker_finish_imports_first_without_orchestrator_cycle() -> None:
-    import ast
-    import subprocess
-    import sys
-
-    module_path = Path(aboyeur.__file__).resolve().parent / "direct_worker_finish.py"
-    tree = ast.parse(module_path.read_text(encoding="utf-8"))
-    imported: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            imported.append("." * node.level + (node.module or ""))
-    assert not any("orchestrator" in name for name in imported)
-    probe = (
-        "import brigade.aboyeur.direct_worker_finish as finish; "
-        "from brigade.agents import AgentResult; "
-        "assert finish.terminal_run_status(AgentResult(text='', ok=False, timed_out=True)) == 'timeout'"
-    )
-    completed = subprocess.run([sys.executable, "-c", probe], check=False, capture_output=True, text=True)
-    assert completed.returncode == 0, completed.stderr

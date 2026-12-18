@@ -104,7 +104,6 @@ ignore_missing_imports = true
 module = [
     "brigade.cli.run",
     "brigade.doctor",
-    "brigade.learn_cmd",
     "brigade.mcp_adapters",
     "brigade.mcp_cmd",
     "brigade.mcp_server",

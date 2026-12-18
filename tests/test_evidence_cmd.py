@@ -68,7 +68,7 @@ def test_evidence_status_distinguishes_explicit_execution_from_review_only_plans
 
 
 def test_code_run_relays_child_stderr_unchanged(monkeypatch, capsys):
-    monkeypatch.setattr(code_cmd.context_cmd, "_graphtrail_bin", lambda: "/x/graphtrail")
+    monkeypatch.setattr(code_cmd.code_graph_delta, "_graphtrail_bin", lambda: "/x/graphtrail")
     monkeypatch.setattr(code_cmd.proc, "run", lambda *_, **__: code_cmd.proc.Result(7, "", "graph warning\\n"))
 
     assert code_cmd.run("impact", ["brigade.cli.main"]) == 7

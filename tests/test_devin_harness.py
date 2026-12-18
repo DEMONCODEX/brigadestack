@@ -444,57 +444,6 @@ def test_mcp_devin_prune_blocks_entry_with_preserved_fields(tmp_path, monkeypatc
     assert live["disabledTools"] == ["noisy-tool"]
 
 
-def test_harness_uninstall_blocks_devin_entry_with_preserved_fields(tmp_path, monkeypatch, capsys):
-    from brigade import harness_profile_cmd, mcp_native_auth
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    assert mcp_cmd.init(target=workspace, json_output=True) == 0
-    assert (
-        mcp_cmd.add(
-            target=workspace,
-            name="brigade",
-            command="brigade",
-            args=["memory", "serve-mcp", "--stdio", "--target", "."],
-            timeout=60,
-            targets=["devin"],
-            json_output=True,
-        )
-        == 0
-    )
-    capsys.readouterr()
-    assert (
-        harness_profile_cmd.sync(
-            harness="devin",
-            workspace=workspace,
-            home=home,
-            write=True,
-            allow_global_stdio=True,
-            json_output=True,
-        )
-        == 0
-    )
-    capsys.readouterr()
-
-    config = home / ".config" / "devin" / "mcp_config.json"
-    doc = json.loads(config.read_text())
-    doc["mcpServers"]["brigade"]["disabledTools"] = ["noisy-tool"]
-    config.write_text(json.dumps(doc, indent=2) + "\n")
-
-    capsys.readouterr()
-    assert (
-        harness_profile_cmd.uninstall(harness="devin", workspace=workspace, home=home, write=True, json_output=True)
-        == 1
-    )
-    payload = json.loads(capsys.readouterr().out)
-    result = payload["results"][0]
-    assert result["status"] == "incomplete" and result["incomplete"] is True
-    rows = {item["name"]: item for item in result["items"] if item.get("surface") == "mcp" and item.get("name")}
-    assert (rows["brigade"]["status"], rows["brigade"]["reason"]) == ("blocked", mcp_native_auth.REMOVAL_BLOCKED)
-    live = json.loads(config.read_text())["mcpServers"]["brigade"]
-    assert live["disabledTools"] == ["noisy-tool"]
-
-
 def test_mcp_devin_malformed_native_refuses_without_secret_leak(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(mcp_cmd, "_configured_harnesses", lambda _target: {"devin"})
     assert mcp_cmd.init(target=tmp_path, json_output=True) == 0

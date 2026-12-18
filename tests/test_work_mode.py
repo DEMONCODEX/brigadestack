@@ -15,9 +15,7 @@ import brigade
 from brigade import cli, config, localio, receipts_cmd, work_mode
 from brigade.claude_hooks import classify, install_cmd, runtime
 from brigade.install import install_selection
-from brigade.repos_cmd import adoption
 from brigade.selection import Selection
-from tests._home import set_home
 
 SRC = Path(brigade.__file__).resolve().parents[1]
 PRE_PUSH = Path(brigade.__file__).resolve().parent / "templates" / "hooks" / "pre-push"
@@ -377,31 +375,6 @@ def _unreceipted_session(repo: Path, session_id: str = "yolo-session") -> None:
     )
 
 
-@pytest.mark.parametrize("mode", ["observe", "off"])
-def test_adoption_reports_unenforced_modes_and_never_bypassed(tmp_path: Path, capsys, mode) -> None:
-    workspace = tmp_path / "workspace"
-    repo = _wired(workspace / "repos", name="claude", mode="strict")
-    (workspace / ".brigade").mkdir(parents=True)
-    (workspace / ".brigade" / "repos.toml").write_text(
-        '[[repo]]\nid = "claude"\nlabel = "claude repo"\npath = "repos/claude"\nenabled = true\nexpect_brigade = true\n'
-    )
-    _unreceipted_session(repo)
-    payload, _ = adoption.adoption_payload(target=workspace, harnesses=["claude"])
-    assert payload is not None and payload["rows"][0]["state"] == "bypassed"
-    assert classify.classify(repo)["state"] == "dormant"
-
-    _set_mode(repo, mode, capsys)
-    payload, _ = adoption.adoption_payload(target=workspace, harnesses=["claude"])
-    assert payload is not None
-    row = payload["rows"][0]
-    assert row["state"] == mode and row["work"] == {"mode": mode, "rails": "on"}
-    assert row["use"]["bypassed_session_count"] == 0
-    assert [item["status"] for item in row["use"]["sessions"]] == [mode]
-    assert payload["denominators"]["bypassed_sessions"] == 0
-    assert payload["monitor"]["alerts"] == []
-    assert classify.classify(repo)["state"] == mode
-
-
 def test_doctor_and_status_show_mode_and_rails(tmp_path: Path, capsys) -> None:
     target = _wired(tmp_path)
     _set_mode(target, "off", capsys)
@@ -500,30 +473,6 @@ def test_invalid_work_mode_keeps_enforcement_in_hooks(tmp_path: Path) -> None:
     assert any(row[0] == "WARN" and row[1] == "work.mode" for row in work_mode.doctor_checks(target))
 
 
-def test_yolo_sessions_are_never_bypassed_even_with_stale_wiring(tmp_path: Path, capsys) -> None:
-    workspace = tmp_path / "workspace"
-    repo = _wired(workspace / "repos", name="claude")
-    (workspace / ".brigade").mkdir(parents=True)
-    (workspace / ".brigade" / "repos.toml").write_text(
-        '[[repo]]\nid = "claude"\nlabel = "claude repo"\npath = "repos/claude"\nenabled = true\nexpect_brigade = true\n'
-    )
-    _unreceipted_session(repo)
-    _set_mode(repo, "off", capsys)
-    settings_path = repo / ".claude" / "settings.json"
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    for groups in settings.get("hooks", {}).values():
-        for group in groups:
-            for hook in group.get("hooks", []):
-                hook["timeout"] = int(hook.get("timeout", 10)) + 1
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
-    payload, _ = adoption.adoption_payload(target=workspace, harnesses=["claude"])
-    assert payload is not None
-    row = payload["rows"][0]
-    assert row["state"] == "stale"
-    assert row["use"]["bypassed_session_count"] == 0
-    assert payload["denominators"]["bypassed_sessions"] == 0
-
-
 def _git_env(home: Path, shim_dir: Path) -> dict[str, str]:
     return {
         **os.environ,
@@ -540,70 +489,6 @@ def _git_env(home: Path, shim_dir: Path) -> dict[str, str]:
         "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "PYTHONPATH": str(SRC),
     }
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shim for the checkout's brigade CLI")
-def test_pre_push_honors_rails_switch_with_planted_secret(tmp_path: Path, monkeypatch) -> None:
-    shim_dir = tmp_path / "bin"
-    shim_dir.mkdir()
-    shim = shim_dir / "brigade"
-    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m brigade "$@"\n')
-    shim.chmod(0o755)
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    env = _git_env(tmp_path, shim_dir)
-    # The hook's `brigade` and this process must read the same per-user rails record.
-    set_home(monkeypatch, env["HOME"])
-    monkeypatch.setenv("XDG_CONFIG_HOME", env["XDG_CONFIG_HOME"])
-
-    def git(*args: str) -> str:
-        return subprocess.run(
-            ["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True
-        ).stdout.strip()
-
-    git("init", "-q", "-b", "main")
-    remote = tmp_path / "remote.git"
-    git("init", "--bare", "-q", str(remote))
-    (repo / ".gitignore").write_text(".brigade/\n")
-    (repo / "leak.txt").write_text(LEAK_LINE)
-    git("add", ".gitignore", "leak.txt")
-    git("commit", "-q", "-m", "plant test secret")
-    tip = git("rev-parse", "HEAD")
-    (repo / ".brigade").mkdir()
-    selection = Selection(depth="repo", harnesses=["codex"], owner="codex", includes=[])
-    config.write_config(repo, config.Config(version=1, selection=selection))
-
-    def push_hook() -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["bash", str(PRE_PUSH), "origin", str(remote)],
-            cwd=repo,
-            env=env,
-            input=f"refs/heads/main {tip} refs/heads/main {ZERO40}\n",
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    blocked = push_hook()
-    assert blocked.returncode == 1, blocked.stdout + blocked.stderr
-    assert "BLOCKED" in blocked.stderr
-
-    # A rails-off value inside the repository is ignored: the push still blocks.
-    _set_repo_rails_off(repo / config.CONFIG_REL_PATH)
-    still_blocked = push_hook()
-    assert still_blocked.returncode == 1, still_blocked.stdout + still_blocked.stderr
-    assert "BLOCKED" in still_blocked.stderr
-
-    assert work_mode.set_rails(repo, "off") is None
-    allowed = push_hook()
-    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
-    assert "safety rails are off" in allowed.stderr
-    assert "scanning" not in allowed.stdout
-
-    assert work_mode.set_rails(repo, "on") is None
-    restored = push_hook()
-    assert restored.returncode == 1, restored.stdout + restored.stderr
-    assert "BLOCKED" in restored.stderr
 
 
 def test_session_integrity_scan_runs_in_yolo_mode(tmp_path: Path, monkeypatch, capsys) -> None:

@@ -6,64 +6,13 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Event, get_ident
 
-import pytest
 
-from brigade import aboyeur, agents, cli, outcome, outcome_cmd
+from brigade import outcome, outcome_cmd
 from brigade import run_cassette_store as store
 from tests.test_run_cassette import _documents, _record
 from tests.test_run_cassette import auto_recording as auto_recording
-from tests.test_run_worktree import _git_repo
-
-
-@pytest.mark.parametrize("mode,classes", [("off", set()), ("metadata-only", {"scrubbed", "public-metadata"})])
-def test_worktree_uses_coordinator_recording_policy(tmp_path, monkeypatch, mode, classes):
-    repo = _git_repo(tmp_path)
-    (repo / ".brigade" / "config.json").write_text(
-        json.dumps({"version": 1, "depth": "repo", "harnesses": ["codex"], "run": {"record": mode}})
-    )
-    seen = []
-
-    def worker(*args, **kwargs):
-        cwd = kwargs["cwd"]
-        assert cwd != repo
-        assert not (cwd / ".brigade" / "config.json").exists()
-        (cwd / "tracked.txt").write_text("worker change\n")
-        seen.append(cwd)
-        return agents.AgentResult(text="private-worktree-answer", ok=True, transport="exec")
-
-    def no_control_socket(self):
-        raise aboyeur.run_control.ControlError("control socket unavailable under test")
-
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
-    monkeypatch.setattr(agents, "run_agent", worker)
-    monkeypatch.setattr(aboyeur.run_control.ControlServer, "start", no_control_socket)
-    run = tmp_path / "custom-runs" / mode
-    assert (
-        cli.main(
-            [
-                "run",
-                "inspect task",
-                "--cwd",
-                str(repo),
-                "--output-dir",
-                str(run),
-                "--worktree",
-                "--worker",
-                "coder",
-                "--no-code-graph",
-                "--no-route",
-            ]
-        )
-        == 0
-    )
-    assert len(seen) == 1
-    assert {d["privacy_class"] for d in _documents(run)} == classes
-    assert "private-worktree-answer" not in json.dumps(_documents(run))
-    if mode == "off":
-        assert not (run / "events" / "cassettes").exists()
 
 
 def test_retention_waits_for_inflight_outcome_pin(tmp_path, monkeypatch):

@@ -763,27 +763,6 @@ def test_work_review_cli(tmp_path, monkeypatch):
     ]
 
 
-def test_review_defaults_brigade_commands_parse(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("BRIGADE_EXTRAS", "1")
-    assert work_cmd.review_init(target=tmp_path, update_gitignore=False) == 0
-    capsys.readouterr()
-    assert work_cmd.review_plan(target=tmp_path, json_output=True) == 0
-    planned = json.loads(capsys.readouterr().out)["planned"]
-
-    parser = cli._build_parser()
-    checked = 0
-    for reviewer in planned:
-        argv = reviewer["argv"]
-        if not argv or argv[0] != "brigade":
-            continue
-        checked += 1
-        try:
-            parser.parse_args(argv[1:])
-        except SystemExit as exc:
-            raise AssertionError(f"{reviewer['id']} starter does not parse: {reviewer['command']}") from exc
-    assert checked >= 1
-
-
 def _write_review_command(target: Path, command_toml: str) -> None:
     config = target / ".brigade" / "reviews.toml"
     config.parent.mkdir(exist_ok=True)

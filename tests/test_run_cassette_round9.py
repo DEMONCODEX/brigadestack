@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from brigade import cli, run_cassette, run_dirfd
+from brigade import run_cassette, run_dirfd
 from brigade import run_cassette_store as store
 from tests.test_run_cassette import _documents, _record
 from tests.test_run_cassette import auto_recording as auto_recording
@@ -156,19 +156,6 @@ def test_purge_accepts_current_directory_with_valid_metadata(tmp_path, monkeypat
     monkeypatch.chdir(run)
     assert run_cassette.purge_cli(".", cwd=run) == 0
     assert not _documents(run)
-
-
-def test_purge_bare_name_uses_explicit_workspace_not_process_directory(tmp_path, monkeypatch):
-    workspace = tmp_path / "workspace"
-    intended = _run(workspace / ".brigade" / "runs" / "current")
-    unrelated = _run(tmp_path / "elsewhere" / "current")
-    before = _documents(unrelated)
-    monkeypatch.chdir(unrelated.parent)
-
-    assert cli.main(["runs", "cassette", "purge", "current", "--cwd", str(workspace)]) == 0
-
-    assert not _documents(intended)
-    assert _documents(unrelated) == before
 
 
 def test_run_inventory_byte_cap_refuses_retention_and_latest_purge(tmp_path, monkeypatch, capsys):

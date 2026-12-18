@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from brigade import cli
-from brigade import dogfood_cmd
 from brigade import memory_cmd
 from brigade import runbook_cmd
 from brigade import work_cmd
@@ -550,56 +549,6 @@ def test_memory_care_imports_dedupe_and_respect_dismissed(tmp_path, monkeypatch,
     payload = json.loads(capsys.readouterr().out)
     assert payload["created"] == 0
     assert payload["skipped_dismissed"] == 1
-
-
-def test_memory_care_promoted_task_reaches_work_run_acceptance(tmp_path, monkeypatch, capsys):
-    artifacts_dir = tmp_path / ".brigade" / "runs"
-    dogfood_cmd.init(target=tmp_path, artifacts_dir=artifacts_dir)
-    monkeypatch.setattr(memory_cmd, "_today", lambda: date(2026, 5, 28))
-    times = iter(
-        [
-            datetime(2026, 5, 28, 12, 0, tzinfo=timezone.utc),
-            datetime(2026, 5, 28, 12, 1, tzinfo=timezone.utc),
-            datetime(2026, 5, 28, 12, 2, tzinfo=timezone.utc),
-            datetime(2026, 5, 28, 12, 3, tzinfo=timezone.utc),
-            datetime(2026, 5, 28, 12, 4, tzinfo=timezone.utc),
-            datetime(2026, 5, 28, 12, 5, tzinfo=timezone.utc),
-        ]
-    )
-    monkeypatch.setattr(work_cmd.helpers, "_now", lambda: next(times))
-    cards = tmp_path / "memory" / "cards"
-    _write_card(
-        cards / "stale.md",
-        {
-            "topic": "stale",
-            "last_reviewed": "2026-01-01",
-            "fresh_until": "2026-12-01",
-            "confidence": "high",
-            "evidence": ["README.md"],
-        },
-    )
-    (tmp_path / "MEMORY.md").write_text("- [stale](memory/cards/stale.md)\n")
-    assert memory_cmd.scan(target=tmp_path) == 0
-    assert memory_cmd.import_issues(target=tmp_path) == 0
-    assert work_cmd.import_promote(target=tmp_path, all_matching=True, source="memory-care", kind="task") == 0
-    capsys.readouterr()
-    seen = {}
-
-    def fake_dogfood_run(task, **kwargs):
-        seen["task"] = task
-        run_dir = kwargs["output_dir"]
-        run_dir.mkdir(parents=True)
-        (run_dir / "run.json").write_text(
-            json.dumps({"started_at": "2026-05-28T12:10:00Z", "status": "ok", "task": task})
-        )
-        (run_dir / "final.txt").write_text("Done.\n")
-        return 0
-
-    monkeypatch.setattr(dogfood_cmd, "run", fake_dogfood_run)
-
-    assert work_cmd.run(None, target=tmp_path, output_dir=artifacts_dir / "new", handoff=False) == 0
-    assert "Refresh memory card memory/cards/stale.md" in seen["task"]
-    assert "Review `memory/cards/stale.md` against current source evidence." in seen["task"]
 
 
 def test_memory_care_cli(tmp_path, monkeypatch):

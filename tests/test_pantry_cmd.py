@@ -1,6 +1,6 @@
 import json
 
-from brigade import center_cmd, pantry_cmd, pantry_compat, work_cmd
+from brigade import pantry_cmd, pantry_compat
 
 
 def test_pantry_status_reports_uninstalled(monkeypatch, tmp_path):
@@ -181,48 +181,6 @@ def test_expiry_alert_send_invokes_agent_notify(monkeypatch):
     assert calls[1][0][0:4] == ["agentpantry", "inventory", "--json", "--expiry-days"]
     assert calls[2][0][0:4] == ["agent-notify", "send", "--profile", "agent-stop"]
     assert "example.com/sid" in calls[2][0][4]
-
-
-def test_work_brief_includes_pantry_health(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        pantry_cmd, "status_payload", lambda target: {"installed": False, "summary": "pantry test summary"}
-    )
-
-    payload = work_cmd._brief_payload(tmp_path)
-
-    assert payload["pantry"]["summary"] == "pantry test summary"
-
-
-def test_work_brief_surfaces_pantry_policy_rejection_without_leak(monkeypatch, tmp_path, capsys):
-    from brigade import runs_patrol
-
-    _pantry_installed(monkeypatch)
-    # The patrol summary shells out to git through the same runner this test fakes.
-    monkeypatch.setattr(runs_patrol, "brief_summary", lambda target: {"counts": {}, "truncated": False})
-
-    def fake_run(args, **kw):
-        assert args == ["agentpantry", "version", "--json"]
-        return pantry_cmd.proc.Result(code=0, stdout='{"version": "dev"}', stderr="")
-
-    monkeypatch.setattr(pantry_cmd.proc, "run", fake_run)
-
-    assert work_cmd.brief(target=tmp_path) == 0
-    out = capsys.readouterr().out
-    pantry_line = next(line for line in out.splitlines() if line.startswith("pantry: "))
-    assert "agentpantry build rejected by version policy" in pantry_line
-    assert pantry_compat.released_floor_label() in pantry_line
-    assert "unparsable" not in pantry_line
-    assert "dev" not in pantry_line
-
-
-def test_center_status_includes_pantry_health(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        pantry_cmd, "status_payload", lambda target: {"installed": False, "summary": "pantry center summary"}
-    )
-
-    payload = center_cmd.status_payload(tmp_path)
-
-    assert payload["pantry"]["summary"] == "pantry center summary"
 
 
 def _pantry_installed(monkeypatch):

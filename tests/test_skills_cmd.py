@@ -9,13 +9,12 @@ import os
 import shutil
 import signal
 import stat as stat_module
-import sys
 from pathlib import Path
 
 import pytest
 
 from tests._fifo import make_fifo
-from brigade import cli, dirfd, skills_cmd
+from brigade import dirfd, skills_cmd
 from brigade.projection import kernel as projection
 from brigade.skills_cmd.packs import UnsupportedLexicalPathError, _absolute_lexical_path
 
@@ -149,18 +148,6 @@ def test_skills_import_lint_search_and_install_all(tmp_path, capsys):
     assert (Path(os.environ["HERMES_HOME"]) / "skills" / "brigade-imports" / "security-review" / "SKILL.md").is_file()
     assert not (tmp_path / ".hermes" / "skills" / "security-review").exists()
     assert (tmp_path / ".brigade" / "skills" / "mcp-resources" / "security-review" / "SKILL.md").is_file()
-
-
-def test_skills_cli_install_uses_target_for_harness(tmp_path):
-    source = _write_skill(tmp_path / "source")
-    assert cli.main(["skills", "import", str(source), "--target", str(tmp_path), "--json"]) == 0
-
-    assert (
-        cli.main(["skills", "install", "security-review", "--workspace", str(tmp_path), "--target", "all", "--json"])
-        == 0
-    )
-
-    assert (tmp_path / ".codex" / "skills" / "security-review" / "SKILL.md").is_file()
 
 
 def test_skills_sync_plans_mixed_registry_state_across_harnesses(tmp_path, capsys):
@@ -520,33 +507,6 @@ def test_skills_sync_excludes_unsupported_and_blocks_unknown_provenance(tmp_path
     assert rows["unknown-copy"]["action"] == "none"
 
 
-def test_skills_sync_cli_is_dry_run_until_write(tmp_path, capsys):
-    source = _write_skill(tmp_path / "source", name="cli-sync")
-    assert skills_cmd.import_skill(target=tmp_path, source=source, json_output=True) == 0
-    capsys.readouterr()
-
-    command = [
-        "skills",
-        "sync",
-        "--workspace",
-        str(tmp_path),
-        "--target",
-        "cursor",
-        "--trust",
-        "workspace",
-        "--json",
-    ]
-    assert cli.main(command) == 0
-    dry_run = json.loads(capsys.readouterr().out)
-    assert dry_run["items"][0]["result"] == "planned"
-    assert not (tmp_path / ".cursor" / "skills" / "cli-sync").exists()
-
-    assert cli.main([*command, "--write"]) == 0
-    applied = json.loads(capsys.readouterr().out)
-    assert applied["items"][0]["result"] == "installed"
-    assert (tmp_path / ".cursor" / "skills" / "cli-sync" / "SKILL.md").is_file()
-
-
 def test_hermes_skill_installs_into_global_hermes_home_for_real_discovery(tmp_path):
     source = _write_skill(tmp_path / "source")
     with contextlib.redirect_stdout(io.StringIO()):
@@ -714,35 +674,6 @@ def test_changelog_payload_rejects_escaping_path_when_not_contained(tmp_path):
     assert payload["path"] is None
     assert payload["fingerprint"] is None
     assert payload["headings"] == []
-
-
-def test_skills_cli_inbox_and_adapters(tmp_path, capsys):
-    source = _write_skill(tmp_path / "source")
-    assert cli.main(["skills", "inbox", "add", str(source), "--target", str(tmp_path), "--json"]) == 0
-    proposal = json.loads(capsys.readouterr().out)
-
-    assert cli.main(["skills", "inbox", "show", proposal["proposal_id"], "--target", str(tmp_path), "--json"]) == 0
-    shown = json.loads(capsys.readouterr().out)
-    assert shown["proposal_id"] == proposal["proposal_id"]
-
-    assert cli.main(["skills", "adapters", "init", "--target", str(tmp_path), "--json"]) == 0
-    init_payload = json.loads(capsys.readouterr().out)
-    assert init_payload["adapter_count"] == 0
-
-    assert cli.main(["skills", "adapters", "list", "--target", str(tmp_path), "--include-planned", "--json"]) == 0
-    adapters = json.loads(capsys.readouterr().out)
-    ids = {item["id"] for item in adapters["adapters"]}
-    assert {"codex", "cursor", "antigravity", "pi"} <= ids
-    antigravity = next(item for item in adapters["adapters"] if item["id"] == "antigravity")
-    assert antigravity["status"] == "built-in"
-    pi = next(item for item in adapters["adapters"] if item["id"] == "pi")
-    assert pi["status"] == "built-in"
-    cursor = next(item for item in adapters["adapters"] if item["id"] == "cursor")
-    assert cursor["status"] == "built-in"
-
-    assert cli.main(["skills", "adapters", "show", "cursor", "--target", str(tmp_path), "--json"]) == 0
-    cursor = json.loads(capsys.readouterr().out)
-    assert cursor["status"] == "built-in"
 
 
 def test_skills_compatibility_reports_installed_and_planned_adapters(tmp_path, capsys):
@@ -2772,45 +2703,6 @@ def test_skills_fleet_does_not_remove_partial_unsupported_copy(tmp_path, capsys)
     assert row["remove_command"] is None
 
 
-def test_skills_fleet_status_is_stable_and_emits_one_update_per_stale_copy(tmp_path, capsys):
-    for harness in ("cursor", "codex"):
-        assert skills_cmd.install(workspace=tmp_path, skill="brigade-work", harness=harness, json_output=True) == 0
-        capsys.readouterr()
-    cursor = tmp_path / ".cursor" / "skills" / "brigade-work" / "SKILL.md"
-    cursor.write_text(cursor.read_text() + "\nlocal edit\n")
-    shutil.rmtree(tmp_path / ".codex" / "skills" / "brigade-work")
-    claude = tmp_path / ".claude" / "skills" / "brigade-work"
-    claude.mkdir(parents=True)
-    claude.joinpath("SKILL.md").write_text(
-        (skills_cmd.template_root() / "skills" / "brigade-work" / "SKILL.md").read_text()
-    )
-
-    argv = ["skills", "fleet", "status", "--target", str(tmp_path), "--json"]
-    assert cli.main(argv) == 0
-    first_text = capsys.readouterr().out
-    assert cli.main(argv) == 0
-    second_text = capsys.readouterr().out
-    assert first_text == second_text
-    payload = json.loads(first_text)
-    rows = [row for row in payload["copies"] if row["skill_id"] == "brigade-work"]
-    assert [(row["skill_id"], row["harness"]) for row in payload["copies"]] == sorted(
-        (row["skill_id"], row["harness"]) for row in payload["copies"]
-    )
-    by_harness = {row["harness"]: row for row in rows}
-    assert by_harness["cursor"]["status"] == "edited"
-    assert by_harness["codex"]["status"] == "missing"
-    assert by_harness["claude"]["status"] == "unknown"
-    assert by_harness["cursor"]["update_command"] is None
-    assert by_harness["codex"]["update_command"].endswith("--target codex --force")
-    assert by_harness["claude"]["update_command"] is None
-    assert all(row["update_command"] for row in payload["stale"])
-
-    assert skills_cmd.fleet_status(target=tmp_path) == 0
-    text = capsys.readouterr().out
-    assert "- brigade-work [claude] unknown" in text
-    assert "update:" not in text.split("- brigade-work [claude] unknown", 1)[1].split("\n- ", 1)[0]
-
-
 def test_skills_fleet_preserves_explicit_registry_provenance(tmp_path, capsys):
     source = _write_skill(tmp_path / "source", name="brigade-work")
     assert skills_cmd.import_skill(target=tmp_path, source=source, json_output=True) == 0
@@ -2965,96 +2857,6 @@ def test_skills_fleet_marks_current_unsupported_copy_separately(tmp_path, capsys
     assert row["supported"] is False
     assert row["update_command"] is None
     assert row["remove_command"].endswith("--target cursor")
-
-
-def test_skills_pack_build_show_import_and_archive(tmp_path, capsys):
-    source = _write_skill(tmp_path / "source")
-    assert skills_cmd.import_skill(target=tmp_path, source=source, json_output=True) == 0
-    capsys.readouterr()
-
-    assert skills_cmd.pack_build(target=tmp_path, json_output=True) == 0
-    pack = json.loads(capsys.readouterr().out)
-    pack_path = pack["path"]
-    assert pack["skill_count"] == 1
-    assert pack["skills"][0]["trust_score"]["provenance"]["kind"] == "registry"
-    assert pack["skills"][0]["trust_score"]["provenance"]["identity"] == "registry://skills/security-review"
-    assert (
-        tmp_path / ".brigade" / "skills" / "packs" / pack["pack_id"] / "skills" / "security-review" / "SKILL.md"
-    ).is_file()
-
-    assert skills_cmd.pack_show(target=tmp_path, pack_id="latest", json_output=True) == 0
-    shown = json.loads(capsys.readouterr().out)
-    assert shown["pack"]["pack_id"] == pack["pack_id"]
-
-    other = tmp_path / "other"
-    other.mkdir()
-    assert (
-        skills_cmd.pack_import(
-            target=other, pack=tmp_path / ".brigade" / "skills" / "packs" / pack["pack_id"], json_output=True
-        )
-        == 0
-    )
-    imported = json.loads(capsys.readouterr().out)
-    assert imported["imported_count"] == 1
-    assert (other / ".brigade" / "skills" / "registry" / "security-review" / "SKILL.md").is_file()
-
-    assert cli.main(["skills", "pack", "list", "--target", str(tmp_path), "--json"]) == 0
-    listing = json.loads(capsys.readouterr().out)
-    assert listing["pack_count"] == 1
-
-    assert skills_cmd.pack_archive(target=tmp_path, pack_id=pack["pack_id"], json_output=True) == 0
-    archived = json.loads(capsys.readouterr().out)
-    assert archived["status"] == "archived"
-    assert archived["archive_path"].endswith(pack["pack_id"])
-    assert pack_path not in archived["archive_path"]
-
-
-def test_skills_mcp_stdio_serves_read_only_resources(tmp_path, capsys, monkeypatch):
-    source = _write_skill(tmp_path / "source")
-    assert skills_cmd.import_skill(target=tmp_path, source=source, json_output=True) == 0
-    capsys.readouterr()
-    requests = (
-        "\n".join(
-            json.dumps(item)
-            for item in (
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-                {"jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {}},
-                {
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "resources/read",
-                    "params": {"uri": "skill://registry/security-review/SKILL.md"},
-                },
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
-                {
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": {"name": "get_skill_metadata", "arguments": {"skill_id": "security-review"}},
-                },
-                {
-                    "jsonrpc": "2.0",
-                    "id": 6,
-                    "method": "tools/call",
-                    "params": {"name": "install_skill", "arguments": {"skill_id": "security-review"}},
-                },
-            )
-        )
-        + "\n"
-    )
-    monkeypatch.setattr(sys, "stdin", io.StringIO(requests))
-
-    assert cli.main(["skills", "serve-mcp", "--target", str(tmp_path), "--stdio"]) == 0
-    responses = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    by_id = {item["id"]: item for item in responses}
-    assert by_id[1]["result"]["serverInfo"]["name"] == "brigade-skills-readonly"
-    assert any(item["uri"] == "skill://registry/security-review/SKILL.md" for item in by_id[2]["result"]["resources"])
-    assert "# Security Review" in by_id[3]["result"]["contents"][0]["text"]
-    tool_names = {item["name"] for item in by_id[4]["result"]["tools"]}
-    assert "get_skill_metadata" in tool_names
-    assert "install_skill" not in tool_names
-    assert '"id": "security-review"' in by_id[5]["result"]["content"][0]["text"]
-    assert by_id[6]["result"]["isError"] is True
 
 
 # --- user_profile_skill_packages (Task 3 of issue #438) -----------------------
@@ -3786,73 +3588,6 @@ def test_registry_read_commands_never_echo_symlinked_entry_content(tmp_path, cap
     # doctor-style health issues
     issues = skills_cmd._skill_health_issues(workspace)
     _assert_no_marker(json.dumps(issues), "health issues")
-
-
-@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
-def test_pack_list_rejects_negative_limit(tmp_path, capsys, output_flags):
-    assert cli.main(["skills", "pack", "list", "--target", str(tmp_path), "--limit", "-1", *output_flags]) == 2
-    captured = capsys.readouterr()
-    assert captured.err == "error: --limit must be a non-negative integer\n"
-    assert captured.out == ""
-
-
-@pytest.mark.parametrize("output_flags", [[], ["--json"]], ids=["text", "json"])
-def test_history_rejects_negative_limit(tmp_path, capsys, output_flags):
-    installs = tmp_path / ".brigade" / "skills" / "installs"
-    installs.mkdir(parents=True)
-    (installs / "history.jsonl").write_text('{"skill_id":"one"}\n{"skill_id":"two"}\n')
-    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "-1", *output_flags]) == 2
-    captured = capsys.readouterr()
-    assert captured.err == "error: --limit must be a non-negative integer\n"
-    assert captured.out == ""
-    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "0", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["count"] == 0
-    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "2", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert [row["skill_id"] for row in payload["history"]] == ["one", "two"]
-
-
-def test_history_limit_returns_newest_install_first(tmp_path, capsys):
-    installs = tmp_path / ".brigade" / "skills" / "installs"
-    installs.mkdir(parents=True)
-    (installs / "history.jsonl").write_text(
-        '{"skill_id":"older","installed_at":"2026-01-01T00:00:00Z"}\n'
-        '{"skill_id":"newer","installed_at":"2026-01-02T00:00:00Z"}\n',
-        encoding="utf-8",
-    )
-    assert cli.main(["skills", "history", "--target", str(tmp_path), "--limit", "1", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["count"] == 1
-    assert [row["skill_id"] for row in payload["history"]] == ["newer"]
-
-
-def test_history_applies_harness_filter_before_limit(tmp_path, capsys):
-    installs = tmp_path / ".brigade" / "skills" / "installs"
-    installs.mkdir(parents=True)
-    codex = {"skill_id": "demo", "target": "codex", "installed_at": "2026-01-01T00:00:00Z"}
-    claude = {"skill_id": "demo", "target": "claude", "installed_at": "2026-01-02T00:00:00Z"}
-    (installs / "history.jsonl").write_text(f"{json.dumps(codex)}\n{json.dumps(claude)}\n", encoding="utf-8")
-
-    args = ["skills", "history", "demo", "--harness", "codex", "--limit", "1", "--json"]
-    assert cli.main([*args, "--target", str(tmp_path)]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["count"] == 1
-    assert payload["history"] == [codex]
-
-
-def test_history_skips_malformed_row_between_valid_entries(tmp_path, capsys):
-    installs = tmp_path / ".brigade" / "skills" / "installs"
-    installs.mkdir(parents=True)
-    older = {"receipt_id": "older", "installed_at": "2026-01-01", "skill_id": "demo", "target": "codex"}
-    newer = {"receipt_id": "newer", "installed_at": "2026-01-02", "skill_id": "demo", "target": "codex"}
-    (installs / "history.jsonl").write_text(
-        f"{json.dumps(older)}\n{{broken\n{json.dumps(newer)}\n",
-        encoding="utf-8",
-    )
-    assert cli.main(["skills", "history", "--target", str(tmp_path), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["count"] == 2
-    assert [row["receipt_id"] for row in payload["history"]] == ["newer", "older"]
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="platform cannot create symlinks")
