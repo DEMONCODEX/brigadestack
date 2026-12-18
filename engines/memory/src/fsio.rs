@@ -45,8 +45,11 @@ pub fn resolve(path: &Path) -> PathBuf {
 /// languages must spell them the same way.
 fn canonical(path: &Path) -> io::Result<PathBuf> {
     let found = fs::canonicalize(path)?;
+    // The plain spelling is used only when it names the same file: a name
+    // ending in a space or a dot is reachable through the prefix alone.
     if cfg!(windows)
         && let Some(plain) = found.to_str().and_then(without_verbatim_prefix)
+        && fs::canonicalize(&plain).is_ok_and(|again| again == found)
     {
         return Ok(PathBuf::from(plain));
     }
