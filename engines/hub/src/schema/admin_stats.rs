@@ -164,11 +164,17 @@ fn parse_date_ymd(s: &str) -> Result<(i64, i64, i64), ()> {
     Ok((year, month, day))
 }
 
-/// Exact `%Y-%m-%dT%H:%M:%SZ` validation, returning days since epoch for the UTC date.
+/// Exact `%Y-%m-%dT%H:%M:%SZ` validation (case-insensitive for `T`/`Z`, matching
+/// Python `datetime.strptime`), returning days since epoch for the UTC date.
 fn parse_stamp(value: &Value) -> Result<i64, ()> {
     let s = value.as_str().ok_or(())?;
     let b = s.as_bytes();
-    if b.len() != 20 || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+    if b.len() != 20
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+        || !matches!(b[19], b'Z' | b'z')
+    {
         return Err(());
     }
     let (year, month, day) = parse_date_ymd(&s[0..10])?;
@@ -611,9 +617,10 @@ fn store_weeks(conn: &Connection, value: &Map<String, Value>) -> Result<(), Stri
         let mut downloads = Map::new();
         downloads.insert("pypi".into(), Value::Null);
         downloads.insert("npm".into(), Value::Null);
+        let canonical_taken_at = taken_at.to_ascii_uppercase();
         let mut payload = Map::new();
         payload.insert("schema".into(), Value::String(SCHEMA.into()));
-        payload.insert("taken_at".into(), Value::String(taken_at.into()));
+        payload.insert("taken_at".into(), Value::String(canonical_taken_at));
         payload.insert(
             "source_set".into(),
             Value::Array(vec![Value::String("d1".into())]),

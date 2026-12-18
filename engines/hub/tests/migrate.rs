@@ -555,7 +555,7 @@ def insert(snap_id, taken_at, source_set, schema, payload_json, digest):
         (snap_id, taken_at, json.dumps(source_set), schema, payload_json, digest),
     )
 
-# 1. Valid v1 snapshot with partial 2026-W01
+# 1. Valid v1 snapshot with lowercase t/z timestamp and partial 2026-W01
 w1_partial = {
     "week": "2026-W01", "partial": True,
     "active_sources": 20, "retained_2d_sources": 12, "retained_3d_sources": 6,
@@ -564,7 +564,7 @@ w1_partial = {
 }
 v1 = {
     "schema": stats.LEGACY_SCHEMA,
-    "taken_at": "2026-01-03T12:00:00Z",
+    "taken_at": "2026-01-03t12:00:00z",
     "source_set": ["d1"],
     "weeks": [w1_partial],
     "daily": [],
