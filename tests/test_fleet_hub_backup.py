@@ -914,11 +914,13 @@ def test_restore_current_v51_copy_skips_init_db(tmp_path, monkeypatch):
 
 
 def test_restore_legacy_copy_falls_back_to_init_db(tmp_path, monkeypatch):
+    from contextlib import closing
+
     from brigade import fleet_hub_engine
 
     db = _populated(tmp_path)
     copy = _copy(tmp_path, db)
-    with sqlite3.connect(copy) as conn:
+    with closing(sqlite3.connect(copy)) as conn:
         conn.execute("PRAGMA user_version=49")
         conn.commit()
     target = tmp_path / "restored-legacy.db"
@@ -934,16 +936,18 @@ def test_restore_legacy_copy_falls_back_to_init_db(tmp_path, monkeypatch):
     report = backup.restore(copy, target, ledgers=_ledgers(tmp_path), now=T0)
     assert len(calls) == 1
     assert report["claims_ended"] == 2
-    with sqlite3.connect(target) as conn:
+    with closing(sqlite3.connect(target)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
 
 
 def test_restore_legacy_copy_uses_rust_ensure_schema_without_init_db(tmp_path, monkeypatch):
+    from contextlib import closing
+
     from brigade import fleet_hub_engine
 
     db = _populated(tmp_path)
     copy = _copy(tmp_path, db)
-    with sqlite3.connect(copy) as conn:
+    with closing(sqlite3.connect(copy)) as conn:
         conn.execute("PRAGMA user_version=49")
         conn.commit()
     target = tmp_path / "restored-rust.db"
@@ -951,7 +955,7 @@ def test_restore_legacy_copy_uses_rust_ensure_schema_without_init_db(tmp_path, m
 
     def fake_rust_ensure(staging_path, **_kwargs):
         rust_calls.append(Path(staging_path))
-        with sqlite3.connect(staging_path) as conn:
+        with closing(sqlite3.connect(staging_path)) as conn:
             conn.execute(f"PRAGMA user_version={fleet_hub.SCHEMA_VERSION}")
             conn.commit()
         return {"ok": True, "action": "migrated", "from_version": 49, "user_version": fleet_hub.SCHEMA_VERSION}
@@ -964,16 +968,18 @@ def test_restore_legacy_copy_uses_rust_ensure_schema_without_init_db(tmp_path, m
     report = backup.restore(copy, target, ledgers=_ledgers(tmp_path), now=T0)
     assert len(rust_calls) == 1
     assert report["claims_ended"] == 2
-    with sqlite3.connect(target) as conn:
+    with closing(sqlite3.connect(target)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
 
 
 def test_restore_legacy_copy_fails_closed_when_rust_ensure_refuses(tmp_path, monkeypatch):
+    from contextlib import closing
+
     from brigade import fleet_hub_engine
 
     db = _populated(tmp_path)
     copy = _copy(tmp_path, db)
-    with sqlite3.connect(copy) as conn:
+    with closing(sqlite3.connect(copy)) as conn:
         conn.execute("PRAGMA user_version=49")
         conn.commit()
     target = tmp_path / "restored-refused.db"
