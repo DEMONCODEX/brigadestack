@@ -16,8 +16,9 @@ One subsystem per new library crate under `engines/<subsystem>` speaking
 existing on-disk formats; a single integrator owns
 `engines/brigade/src/main.rs` and CLI wiring.
 
-- A port adds `engines/<subsystem>` to the root `Cargo.toml` members and puts
-  its logic, tests and argument types there. It reads and writes the files the
+- A port creates `engines/<subsystem>` and puts its logic, tests and argument
+  types there. The root `Cargo.toml` members glob `engines/*` picks the crate
+  up, so ports do not edit it. It reads and writes the files the
   Python implementation does, so both CLIs work on one workspace.
 - The integrator wires it in: a dependency in this crate's `Cargo.toml`, the
   verb's arguments in `src/cli.rs` in place of `Unported`, and a match arm in
@@ -35,8 +36,11 @@ existing on-disk formats; a single integrator owns
 
 ## Workspace
 
-The root `Cargo.toml` is one workspace over this crate and the four engines
+The root `Cargo.toml` is one workspace over every crate directly under
+`engines/` (members glob `engines/*`): this crate and the four engines
 (`brigade-guard`, `code-graph`, `hub`, `verify`), with one root `Cargo.lock`.
+A directory under `engines/` without a `Cargo.toml` must be in `exclude`, as
+the Go `evidence-ledger` is, or cargo fails to load the workspace.
 From the repository root:
 
 ```sh
