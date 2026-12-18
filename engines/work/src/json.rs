@@ -409,6 +409,40 @@ fn str_repr(text: &str) -> String {
     out
 }
 
+/// Python rounds an exact halfway case to the even digit; Rust's shortest
+/// formatting rounds it up. When the value sits exactly between two candidates
+/// of the shortest length and both read back as the same float, pick the even
+/// one, as `repr` does.
+fn tie_to_even(magnitude: f64, digits: String) -> String {
+    // Two candidates of one length can both round-trip only near full precision.
+    if digits.len() < 15 {
+        return digits;
+    }
+    // A double's exact decimal expansion has at most 767 significant digits.
+    let exact = format!("{magnitude:.800e}");
+    let (mantissa, exponent) = exact
+        .split_once('e')
+        .expect("LowerExp always has an exponent");
+    let expansion: String = mantissa.chars().filter(|ch| *ch != '.').collect();
+    let expansion = expansion.trim_end_matches('0');
+    if expansion.len() != digits.len() + 1 || !expansion.ends_with('5') {
+        return digits;
+    }
+    let lower = &expansion[..digits.len()];
+    let last_is_even = lower
+        .bytes()
+        .last()
+        .is_some_and(|digit| (digit - b'0') % 2 == 0);
+    if !last_is_even || lower == digits {
+        return digits;
+    }
+    let candidate = format!("{}.{}e{exponent}", &lower[..1], &lower[1..]);
+    match candidate.parse::<f64>() {
+        Ok(parsed) if parsed == magnitude => lower.to_string(),
+        _ => digits,
+    }
+}
+
 /// `float.__repr__`, with the spelling of the non-finite values chosen by the caller.
 fn float_repr(number: f64, inf: &str, neg_inf: &str, nan: &str) -> String {
     if number.is_nan() {
@@ -432,6 +466,7 @@ fn float_repr(number: f64, inf: &str, neg_inf: &str, nan: &str) -> String {
         .expect("LowerExp always has an exponent");
     let exponent: i32 = exponent.parse().expect("LowerExp exponent is an integer");
     let digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
+    let digits = tie_to_even(number.abs(), digits);
     let sign = if number < 0.0 { "-" } else { "" };
     if (-4..16).contains(&exponent) {
         let body = if exponent < 0 {
@@ -843,6 +878,9 @@ mod tests {
     #[test]
     fn floats_render_like_python_repr() {
         let cases: &[(f64, &str)] = &[
+            // Exact halfway cases round to the even digit, as in Python.
+            (0.500_007_629_394_531_25, "0.5000076293945312"),
+            (1.000_015_258_789_062_5, "1.0000152587890625"),
             (1.0, "1.0"),
             (0.1, "0.1"),
             (1.5, "1.5"),
