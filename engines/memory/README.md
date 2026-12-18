@@ -71,6 +71,12 @@ Recall caps the query at 256 characters and the result at 5 matches.
 - `DraftQueue::checks` omits `handoff_draft_missing_source_import` and
   `handoff_draft_changed_source_fingerprint`, which cross-check `work`
   imports.
+- Lint checks a no-card handoff's target document itself. Python first asks
+  `instruction_overflow.route` whether ingest would send the append to an
+  overflow card under `memory/cards/instructions/`, and reports that card's
+  problem instead. The instruction inventory behind that routing is not
+  ported, so Rust refuses a symlinked `USER.md` that Python would route, and
+  does not see a blocked overflow card.
 - The content guard option of `handoff draft` and the prompt-injection scan
   of a preference replacement are not ported.
 
