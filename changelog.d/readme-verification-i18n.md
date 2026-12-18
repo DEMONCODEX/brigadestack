@@ -1,0 +1,1 @@
+- Refocus `README.md` on verification receipts, local gates, code graph, session coordination, and the unified Rust engine direction, removing the oversized hero banner and adding 7 localized README copies under `docs/i18n/` (`zh-CN`, `ja`, `ko`, `es`, `fr`, `de`, `pt-BR`).
