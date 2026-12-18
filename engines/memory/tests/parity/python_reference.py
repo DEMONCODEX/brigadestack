@@ -16,11 +16,21 @@ result. Nothing here writes outside the paths it is given.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 FIXTURES = ("evals/memory-retrieval", "evals/memory-retrieval/identifiers")
+
+
+def match_key(path: str, card_id: str) -> str:
+    """A digest of one match's path and card id.
+
+    The recorded fixture holds digests, not names, so the corpus's card names
+    are not repeated in a second tracked file.
+    """
+    return hashlib.sha256(f"{path}\n{card_id}".encode()).hexdigest()[:16]
 
 
 def retrieval(repo: Path) -> dict:
@@ -37,9 +47,8 @@ def retrieval(repo: Path) -> dict:
                 {
                     "id": query["id"],
                     "query": query["query"],
-                    "gold": query["gold"],
                     "match_count": payload["match_count"],
-                    "matches": [[m["path"], m["card_id"], m["score"]] for m in payload["matches"]],
+                    "matches": [[match_key(m["path"], m["card_id"]), m["score"]] for m in payload["matches"]],
                 }
             )
         out[fixture] = rows

@@ -11,6 +11,7 @@
 use brigade_memory::handoff::{self, DraftRequest};
 use brigade_memory::{recall, search, search_log};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -57,6 +58,15 @@ fn reference(python: &Path, home: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// A digest of one match's path and card id, as `python_reference.py` records it.
+fn match_key(path: &str, card_id: &str) -> String {
+    let digest = Sha256::digest(format!("{path}\n{card_id}"));
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn rust_retrieval() -> Value {
     let mut out = serde_json::Map::new();
     for fixture in FIXTURES {
@@ -73,9 +83,8 @@ fn rust_retrieval() -> Value {
                 json!({
                     "id": query["id"],
                     "query": text,
-                    "gold": query["gold"],
                     "match_count": payload.match_count,
-                    "matches": payload.matches.iter().map(|m| json!([m.path, m.card_id, m.score])).collect::<Vec<_>>(),
+                    "matches": payload.matches.iter().map(|m| json!([match_key(&m.path, &m.card_id), m.score])).collect::<Vec<_>>(),
                 })
             })
             .collect();

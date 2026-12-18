@@ -1,997 +1,764 @@
 {
  "evals/memory-retrieval": [
   {
-   "gold": [
-    "restic-backup-schedule"
-   ],
    "id": "q-exact-restic",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/restic-backup-schedule.md",
-     "restic-backup-schedule",
+     "2a458f59ea7a4818",
      17.451
     ]
    ],
    "query": "restic snapshot prune"
   },
   {
-   "gold": [
-    "mcp-sync-ownership"
-   ],
    "id": "q-exact-mcp-sync",
    "match_count": 3,
    "matches": [
     [
-     "memory/cards/mcp-sync-ownership.md",
-     "mcp-sync-ownership",
+     "85e389308148c217",
      21.1943
     ],
     [
-     "memory/cards/managed-instruction-blocks.md",
-     "managed-instruction-blocks",
+     "e9a6ee85cc0729b3",
      5.1673
     ],
     [
-     "memory/cards/version-sync-triple.md",
-     "version-sync-triple",
+     "0950f72553c75cb3",
      4.8168
     ]
    ],
    "query": "mcp sync ownership managed"
   },
   {
-   "gold": [
-    "work-ready-queue"
-   ],
    "id": "q-exact-work-ready",
    "match_count": 3,
    "matches": [
     [
-     "memory/cards/work-ready-queue.md",
-     "work-ready-queue",
+     "7e54497e7735ff5b",
      21.3565
     ],
     [
-     "memory/cards/miseledger-evidence.md",
-     "miseledger-evidence",
+     "91cce8017f318c59",
      3.94
     ],
     [
-     "memory/cards/daily-care-pass.md",
-     "daily-care-pass",
+     "79e8f44b82e6ae0e",
      2.5652
     ]
    ],
    "query": "work ready blockers edges"
   },
   {
-   "gold": [
-    "version-sync-triple"
-   ],
    "id": "q-exact-version-sync",
    "match_count": 7,
    "matches": [
     [
-     "memory/cards/version-sync-triple.md",
-     "version-sync-triple",
+     "0950f72553c75cb3",
      18.1815
     ],
     [
-     "memory/cards/mcp-sync-ownership.md",
-     "mcp-sync-ownership",
+     "85e389308148c217",
      5.3781
     ],
     [
-     "memory/cards/daily-care-pass.md",
-     "daily-care-pass",
+     "79e8f44b82e6ae0e",
      3.9512
     ],
     [
-     "memory/cards/ingest-sweep-runbook.md",
-     "ingest-sweep-runbook",
+     "1b517ea520312d6e",
      2.5796
     ],
     [
-     "memory/cards/receipt-schema-stability.md",
-     "receipt-schema-stability",
+     "494785521e184c43",
      2.3424
     ]
    ],
    "query": "version sync pyproject template"
   },
   {
-   "gold": [
-    "ci-coverage-floor"
-   ],
    "id": "q-exact-coverage",
    "match_count": 7,
    "matches": [
     [
-     "memory/cards/ci-coverage-floor.md",
-     "ci-coverage-floor",
+     "46bb119a9ebb8194",
      19.4308
     ],
     [
-     "memory/cards/loopback-dashboard-floor.md",
-     "loopback-dashboard-floor",
+     "b720c042f4e488a9",
      4.5044
     ],
     [
-     "memory/cards/windows-native-acceptance.md",
-     "windows-native-acceptance",
+     "4278798a5af9039c",
      2.4585
     ],
     [
-     "memory/cards/version-sync-triple.md",
-     "version-sync-triple",
+     "0950f72553c75cb3",
      1.9199
     ],
     [
-     "memory/cards/restic-backup-schedule.md",
-     "restic-backup-schedule",
+     "2a458f59ea7a4818",
      1.9093
     ]
    ],
    "query": "coverage floor pytest verify"
   },
   {
-   "gold": [
-    "oauth-refresh-rotation"
-   ],
    "id": "q-para-auth-expires",
    "match_count": 8,
    "matches": [
     [
-     "memory/cards/oauth-refresh-rotation.md",
-     "oauth-refresh-rotation",
+     "62a01bf90bf32472",
      14.488
     ],
     [
-     "memory/cards/standalone-chunk-lint.md",
-     "standalone-chunk-lint",
+     "1eaaeb4d48561d16",
      2.5231
     ],
     [
-     "memory/cards/archive-candidate-threshold.md",
-     "archive-candidate-threshold",
+     "4787394d3ffc2f36",
      2.5197
     ],
     [
-     "memory/cards/handoff-inbox-triage.md",
-     "handoff-inbox-triage",
+     "5449af97c4f80f01",
      2.4429
     ],
     [
-     "memory/cards/command-inventory-drift.md",
-     "command-inventory-drift",
+     "5210300121dfa539",
      1.9199
     ]
    ],
    "query": "login session credential went stale"
   },
   {
-   "gold": [
-    "api-key-vault-rotation"
-   ],
    "id": "q-para-secret-rotate",
    "match_count": 33,
    "matches": [
     [
-     "memory/cards/content-guard-prepush.md",
-     "content-guard-prepush",
+     "e019b4f04d8dd479",
      9.1955
     ],
     [
-     "memory/cards/oauth-refresh-rotation.md",
-     "oauth-refresh-rotation",
+     "62a01bf90bf32472",
      9.1321
     ],
     [
-     "memory/cards/api-key-vault-rotation.md",
-     "api-key-vault-rotation",
+     "545649a338599eb4",
      5.5953
     ],
     [
-     "memory/cards/zero-runtime-deps.md",
-     "zero-runtime-deps",
+     "7186a950b5fda153",
      4.7877
     ],
     [
-     "memory/cards/temp-target-smoke.md",
-     "temp-target-smoke",
+     "346ab2e6c326bda6",
      3.7851
     ]
    ],
    "query": "replace live production credentials on a schedule"
   },
   {
-   "gold": [
-    "restic-backup-schedule"
-   ],
    "id": "q-para-disk-safety",
    "match_count": 11,
    "matches": [
     [
-     "memory/cards/cold-start-probe.md",
-     "cold-start-probe",
+     "bbdd7ee27ed8950a",
      4.2955
     ],
     [
-     "memory/cards/station-binary-pins.md",
-     "station-binary-pins",
+     "1d20ac8029392584",
      1.8119
     ],
     [
-     "memory/cards/ingest-sweep-runbook.md",
-     "ingest-sweep-runbook",
+     "1b517ea520312d6e",
      1.8051
     ],
     [
-     "memory/cards/managed-instruction-blocks.md",
-     "managed-instruction-blocks",
+     "e9a6ee85cc0729b3",
      1.7781
     ],
     [
-     "memory/cards/openclaw-ollama-bridge.md",
-     "openclaw-ollama-bridge",
+     "deb5322b34a7e259",
      1.752
     ]
    ],
    "query": "overnight filesystem mirror for disaster recovery"
   },
   {
-   "gold": [
-    "mcp-sync-ownership"
-   ],
    "id": "q-para-server-merge",
    "match_count": 18,
    "matches": [
     [
-     "memory/cards/pantry-tool-catalog.md",
-     "pantry-tool-catalog",
+     "f64b2a53e791be00",
      6.6859
     ],
     [
-     "memory/cards/doctor-agent-mode.md",
-     "doctor-agent-mode",
+     "1b4fa6b58d1cf448",
      3.4294
     ],
     [
-     "memory/cards/openclaw-ollama-bridge.md",
-     "openclaw-ollama-bridge",
+     "deb5322b34a7e259",
      3.3192
     ],
     [
-     "memory/cards/api-key-vault-rotation.md",
-     "api-key-vault-rotation",
+     "545649a338599eb4",
      3.2158
     ],
     [
-     "memory/cards/mcp-sync-ownership.md",
-     "mcp-sync-ownership",
+     "85e389308148c217",
      3.1665
     ]
    ],
    "query": "who wins when two agents edit tool servers"
   },
   {
-   "gold": [
-    "memory-card-budget"
-   ],
    "id": "q-para-card-too-long",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/memory-card-budget.md",
-     "memory-card-budget",
+     "ca6b52d005c21da3",
      7.9847
     ],
     [
-     "memory/cards/handoff-inbox-triage.md",
-     "handoff-inbox-triage",
+     "5449af97c4f80f01",
      2.7769
     ]
    ],
    "query": "knowledge snippet ballooned past useful size"
   },
   {
-   "gold": [
-    "handoff-inbox-triage"
-   ],
    "id": "q-para-stuck-notes",
    "match_count": 11,
    "matches": [
     [
-     "memory/cards/handoff-inbox-triage.md",
-     "handoff-inbox-triage",
+     "5449af97c4f80f01",
      5.5661
     ],
     [
-     "memory/cards/ingest-sweep-runbook.md",
-     "ingest-sweep-runbook",
+     "1b517ea520312d6e",
      4.7374
     ],
     [
-     "memory/cards/station-binary-pins.md",
-     "station-binary-pins",
+     "1d20ac8029392584",
      1.8119
     ],
     [
-     "memory/cards/managed-instruction-blocks.md",
-     "managed-instruction-blocks",
+     "e9a6ee85cc0729b3",
      1.7781
     ],
     [
-     "memory/cards/openclaw-ollama-bridge.md",
-     "openclaw-ollama-bridge",
+     "deb5322b34a7e259",
      1.752
     ]
    ],
    "query": "ambiguous transfer writeups parked for judgment"
   },
   {
-   "gold": [
-    "work-ready-queue"
-   ],
    "id": "q-para-next-task",
    "match_count": 30,
    "matches": [
     [
-     "memory/cards/cold-start-probe.md",
-     "cold-start-probe",
+     "bbdd7ee27ed8950a",
      6.9384
     ],
     [
-     "memory/cards/skill-promotion-gate.md",
-     "skill-promotion-gate",
+     "777ad79bb47ebbc0",
      5.2427
     ],
     [
-     "memory/cards/outcome-capability-fingerprint.md",
-     "outcome-capability-fingerprint",
+     "941aa5d227c0c06f",
      3.9639
     ],
     [
-     "memory/cards/oauth-refresh-rotation.md",
-     "oauth-refresh-rotation",
+     "62a01bf90bf32472",
      2.7483
     ],
     [
-     "memory/cards/weekly-outcome-ratchet.md",
-     "weekly-outcome-ratchet",
+     "4ba6e11b5ad3da24",
      2.6697
     ]
    ],
    "query": "which ticket can a worker claim without waiting"
   },
   {
-   "gold": [
-    "content-guard-prepush"
-   ],
    "id": "q-para-leak-block",
    "match_count": 10,
    "matches": [
     [
-     "memory/cards/content-guard-prepush.md",
-     "content-guard-prepush",
+     "e019b4f04d8dd479",
      10.893
     ],
     [
-     "memory/cards/hook-output-contract.md",
-     "hook-output-contract",
+     "0dc9dc17b8a97e40",
      3.1992
     ],
     [
-     "memory/cards/command-inventory-drift.md",
-     "command-inventory-drift",
+     "5210300121dfa539",
      2.0685
     ],
     [
-     "memory/cards/untrusted-input-scrub.md",
-     "untrusted-input-scrub",
+     "4515966bbd4cf685",
      2.0607
     ],
     [
-     "memory/cards/cold-start-probe.md",
-     "cold-start-probe",
+     "bbdd7ee27ed8950a",
      1.9233
     ]
    ],
    "query": "stop mailing addresses from leaving via git"
   },
   {
-   "gold": [
-    "graphtrail-brief-pack"
-   ],
    "id": "q-para-brief-miss",
    "match_count": 37,
    "matches": [
     [
-     "memory/cards/untrusted-input-scrub.md",
-     "untrusted-input-scrub",
+     "4515966bbd4cf685",
      4.662
     ],
     [
-     "memory/cards/reinforcement-dedup-intent.md",
-     "reinforcement-dedup-intent",
+     "2e2ad42330dd939c",
      3.3787
     ],
     [
-     "memory/cards/windows-native-acceptance.md",
-     "windows-native-acceptance",
+     "4278798a5af9039c",
      0.2201
     ],
     [
-     "memory/cards/mcp-sync-ownership.md",
-     "mcp-sync-ownership",
+     "85e389308148c217",
      0.2158
     ],
     [
-     "memory/cards/roster-worktree-fallback.md",
-     "roster-worktree-fallback",
+     "ad34c0dd85c4a6c0",
      0.2077
     ]
    ],
    "query": "did the structural map overlook touched paths"
   },
   {
-   "gold": [
-    "miseledger-evidence"
-   ],
    "id": "q-para-proof-import",
    "match_count": 37,
    "matches": [
     [
-     "memory/cards/miseledger-evidence.md",
-     "miseledger-evidence",
+     "91cce8017f318c59",
      9.0198
     ],
     [
-     "memory/cards/hook-output-contract.md",
-     "hook-output-contract",
+     "0dc9dc17b8a97e40",
      3.9033
     ],
     [
-     "memory/cards/graphtrail-brief-pack.md",
-     "graphtrail-brief-pack",
+     "967a9fbfe0509feb",
      3.9006
     ],
     [
-     "memory/cards/receipt-schema-stability.md",
-     "receipt-schema-stability",
+     "494785521e184c43",
      3.6303
     ],
     [
-     "memory/cards/outcome-capability-fingerprint.md",
-     "outcome-capability-fingerprint",
+     "941aa5d227c0c06f",
      3.3453
     ]
    ],
    "query": "fold cited proof artifacts into the assignment context"
   },
   {
-   "gold": [
-    "doctor-agent-mode"
-   ],
    "id": "q-para-quiet-doctor",
    "match_count": 16,
    "matches": [
     [
-     "memory/cards/doctor-agent-mode.md",
-     "doctor-agent-mode",
+     "1b4fa6b58d1cf448",
      9.5143
     ],
     [
-     "memory/cards/ci-coverage-floor.md",
-     "ci-coverage-floor",
+     "46bb119a9ebb8194",
      4.5332
     ],
     [
-     "memory/cards/windows-native-acceptance.md",
-     "windows-native-acceptance",
+     "4278798a5af9039c",
      3.2581
     ],
     [
-     "memory/cards/outcome-capability-fingerprint.md",
-     "outcome-capability-fingerprint",
+     "941aa5d227c0c06f",
      2.5383
     ],
     [
-     "memory/cards/memory-card-budget.md",
-     "memory-card-budget",
+     "ca6b52d005c21da3",
      2.529
     ]
    ],
    "query": "omit green findings so operators see only failures"
   },
   {
-   "gold": [
-    "hook-output-contract"
-   ],
    "id": "q-para-hook-spam",
    "match_count": 11,
    "matches": [
     [
-     "memory/cards/hook-output-contract.md",
-     "hook-output-contract",
+     "0dc9dc17b8a97e40",
      9.6283
     ],
     [
-     "memory/cards/loopback-dashboard-floor.md",
-     "loopback-dashboard-floor",
+     "b720c042f4e488a9",
      4.5044
     ],
     [
-     "memory/cards/graphtrail-brief-pack.md",
-     "graphtrail-brief-pack",
+     "967a9fbfe0509feb",
      3.7438
     ],
     [
-     "memory/cards/outcome-capability-fingerprint.md",
-     "outcome-capability-fingerprint",
+     "941aa5d227c0c06f",
      3.1623
     ],
     [
-     "memory/cards/miseledger-evidence.md",
-     "miseledger-evidence",
+     "91cce8017f318c59",
      2.831
     ]
    ],
    "query": "trim startup context spam after host compaction"
   },
   {
-   "gold": [
-    "managed-instruction-blocks"
-   ],
    "id": "q-para-stale-guidance",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/untrusted-input-scrub.md",
-     "untrusted-input-scrub",
+     "4515966bbd4cf685",
      4.662
     ],
     [
-     "memory/cards/mcp-sync-ownership.md",
-     "mcp-sync-ownership",
+     "85e389308148c217",
      3.1665
     ]
    ],
    "query": "spot obsolete pasted rules inside other projects"
   },
   {
-   "gold": [
-    "roster-worktree-fallback"
-   ],
    "id": "q-para-seat-inherit",
    "match_count": 10,
    "matches": [
     [
-     "memory/cards/roster-worktree-fallback.md",
-     "roster-worktree-fallback",
+     "ad34c0dd85c4a6c0",
      18.008
     ],
     [
-     "memory/cards/reinforcement-dedup-intent.md",
-     "reinforcement-dedup-intent",
+     "2e2ad42330dd939c",
      3.7993
     ],
     [
-     "memory/cards/oauth-refresh-rotation.md",
-     "oauth-refresh-rotation",
+     "62a01bf90bf32472",
      3.1504
     ],
     [
-     "memory/cards/cold-start-probe.md",
-     "cold-start-probe",
+     "bbdd7ee27ed8950a",
      2.9061
     ],
     [
-     "memory/cards/work-ready-queue.md",
-     "work-ready-queue",
+     "7e54497e7735ff5b",
      2.7917
     ]
    ],
    "query": "fresh linked tree should reuse parent model seats"
   },
   {
-   "gold": [
-    "run-lock-wait-queue"
-   ],
    "id": "q-para-fair-wait",
    "match_count": 17,
    "matches": [
     [
-     "memory/cards/managed-instruction-blocks.md",
-     "managed-instruction-blocks",
+     "e9a6ee85cc0729b3",
      1.3554
     ],
     [
-     "memory/cards/loopback-dashboard-floor.md",
-     "loopback-dashboard-floor",
+     "b720c042f4e488a9",
      1.2089
     ],
     [
-     "memory/cards/pantry-tool-catalog.md",
-     "pantry-tool-catalog",
+     "f64b2a53e791be00",
      1.182
     ],
     [
-     "memory/cards/ci-coverage-floor.md",
-     "ci-coverage-floor",
+     "46bb119a9ebb8194",
      1.1521
     ],
     [
-     "memory/cards/graphtrail-brief-pack.md",
-     "graphtrail-brief-pack",
+     "967a9fbfe0509feb",
      1.148
     ]
    ],
    "query": "avoid arbitrary deadline while another execution is busy"
   },
   {
-   "gold": [
-    "ci-coverage-floor"
-   ],
    "id": "q-abbr-ci",
    "match_count": 6,
    "matches": [
     [
-     "memory/cards/ci-coverage-floor.md",
-     "ci-coverage-floor",
+     "46bb119a9ebb8194",
      10.0619
     ],
     [
-     "memory/cards/windows-native-acceptance.md",
-     "windows-native-acceptance",
+     "4278798a5af9039c",
      6.2449
     ],
     [
-     "memory/cards/skill-promotion-gate.md",
-     "skill-promotion-gate",
+     "777ad79bb47ebbc0",
      3.8738
     ],
     [
-     "memory/cards/work-ready-queue.md",
-     "work-ready-queue",
+     "7e54497e7735ff5b",
      2.4559
     ],
     [
-     "memory/cards/version-sync-triple.md",
-     "version-sync-triple",
+     "0950f72553c75cb3",
      2.3033
     ]
    ],
    "query": "CI coverage gate"
   },
   {
-   "gold": [
-    "loopback-dashboard-floor"
-   ],
    "id": "q-abbr-ui",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/loopback-dashboard-floor.md",
-     "loopback-dashboard-floor",
+     "b720c042f4e488a9",
      16.5583
     ]
    ],
    "query": "UI CSP loopback"
   },
   {
-   "gold": [
-    "archive-candidate-threshold"
-   ],
    "id": "q-abbr-ttl",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/archive-candidate-threshold.md",
-     "archive-candidate-threshold",
+     "4787394d3ffc2f36",
      16.0218
     ]
    ],
    "query": "TTL archive candidates"
   },
   {
-   "gold": [
-    "zero-runtime-deps"
-   ],
    "id": "q-abbr-deps",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/zero-runtime-deps.md",
-     "zero-runtime-deps",
+     "7186a950b5fda153",
      18.9124
     ],
     [
-     "memory/cards/skill-promotion-gate.md",
-     "skill-promotion-gate",
+     "777ad79bb47ebbc0",
      2.8066
     ]
    ],
    "query": "zero deps PyPI pact"
   },
   {
-   "gold": [
-    "beads-tracker-pin"
-   ],
    "id": "q-abbr-bd",
    "match_count": 5,
    "matches": [
     [
-     "memory/cards/beads-tracker-pin.md",
-     "beads-tracker-pin",
+     "7ec70380ea510d0e",
      13.2728
     ],
     [
-     "memory/cards/version-sync-triple.md",
-     "version-sync-triple",
+     "0950f72553c75cb3",
      4.1018
     ],
     [
-     "memory/cards/station-binary-pins.md",
-     "station-binary-pins",
+     "1d20ac8029392584",
      3.9871
     ],
     [
-     "memory/cards/receipt-schema-stability.md",
-     "receipt-schema-stability",
+     "494785521e184c43",
      2.3424
     ],
     [
-     "memory/cards/managed-instruction-blocks.md",
-     "managed-instruction-blocks",
+     "e9a6ee85cc0729b3",
      2.2654
     ]
    ],
    "query": "bd version pin"
   },
   {
-   "gold": [
-    "openclaw-ollama-bridge",
-    "label-free-recall-signal"
-   ],
    "id": "q-xtag-embeddings",
    "match_count": 20,
    "matches": [
     [
-     "memory/cards/openclaw-ollama-bridge.md",
-     "openclaw-ollama-bridge",
+     "deb5322b34a7e259",
      7.7684
     ],
     [
-     "memory/cards/memory-card-budget.md",
-     "memory-card-budget",
+     "ca6b52d005c21da3",
      5.9061
     ],
     [
-     "memory/cards/ingest-sweep-runbook.md",
-     "ingest-sweep-runbook",
+     "1b517ea520312d6e",
      4.2171
     ],
     [
-     "memory/cards/label-free-recall-signal.md",
-     "label-free-recall-signal",
+     "f8f957ca0f056a16",
      4.1147
     ],
     [
-     "memory/cards/research-playwright-lane.md",
-     "research-playwright-lane",
+     "7285956e0a8c1584",
      3.3572
     ]
    ],
    "query": "local vector search for cards"
   },
   {
-   "gold": [
-    "daily-care-pass",
-    "ingest-sweep-runbook"
-   ],
    "id": "q-xtag-schedule",
    "match_count": 16,
    "matches": [
     [
-     "memory/cards/openclaw-ollama-bridge.md",
-     "openclaw-ollama-bridge",
+     "deb5322b34a7e259",
      4.4355
     ],
     [
-     "memory/cards/ingest-sweep-runbook.md",
-     "ingest-sweep-runbook",
+     "1b517ea520312d6e",
      3.8814
     ],
     [
-     "memory/cards/label-free-recall-signal.md",
-     "label-free-recall-signal",
+     "f8f957ca0f056a16",
      3.4255
     ],
     [
-     "memory/cards/handoff-inbox-triage.md",
-     "handoff-inbox-triage",
+     "5449af97c4f80f01",
      3.1908
     ],
     [
-     "memory/cards/memory-card-budget.md",
-     "memory-card-budget",
+     "ca6b52d005c21da3",
      2.6792
     ]
    ],
    "query": "cron recipes for memory maintenance"
   },
   {
-   "gold": [
-    "skill-promotion-gate"
-   ],
    "id": "q-xtag-promote",
    "match_count": 40,
    "matches": [
     [
-     "memory/cards/skill-promotion-gate.md",
-     "skill-promotion-gate",
+     "777ad79bb47ebbc0",
      6.0337
     ],
     [
-     "memory/cards/mcp-sync-ownership.md",
-     "mcp-sync-ownership",
+     "85e389308148c217",
      3.3918
     ],
     [
-     "memory/cards/graphtrail-brief-pack.md",
-     "graphtrail-brief-pack",
+     "967a9fbfe0509feb",
      3.2789
     ],
     [
-     "memory/cards/miseledger-evidence.md",
-     "miseledger-evidence",
+     "91cce8017f318c59",
      3.2719
     ],
     [
-     "memory/cards/openclaw-ollama-bridge.md",
-     "openclaw-ollama-bridge",
+     "deb5322b34a7e259",
      3.1002
     ]
    ],
    "query": "graduate a local workaround into the fleet skillpack"
   },
   {
-   "gold": [
-    "station-binary-pins"
-   ],
    "id": "q-xtag-engines",
    "match_count": 37,
    "matches": [
     [
-     "memory/cards/station-binary-pins.md",
-     "station-binary-pins",
+     "1d20ac8029392584",
      8.9487
     ],
     [
-     "memory/cards/graphtrail-brief-pack.md",
-     "graphtrail-brief-pack",
+     "967a9fbfe0509feb",
      7.5967
     ],
     [
-     "memory/cards/beads-tracker-pin.md",
-     "beads-tracker-pin",
+     "7ec70380ea510d0e",
      5.5092
     ],
     [
-     "memory/cards/managed-instruction-blocks.md",
-     "managed-instruction-blocks",
+     "e9a6ee85cc0729b3",
      5.2666
     ],
     [
-     "memory/cards/skill-promotion-gate.md",
-     "skill-promotion-gate",
+     "777ad79bb47ebbc0",
      3.6612
     ]
    ],
    "query": "hash-pin the code graph binary"
   },
   {
-   "gold": [
-    "standalone-chunk-lint"
-   ],
    "id": "q-xtag-deixis",
    "match_count": 14,
    "matches": [
     [
-     "memory/cards/handoff-inbox-triage.md",
-     "handoff-inbox-triage",
+     "5449af97c4f80f01",
      6.6263
     ],
     [
-     "memory/cards/standalone-chunk-lint.md",
-     "standalone-chunk-lint",
+     "1eaaeb4d48561d16",
      6.5326
     ],
     [
-     "memory/cards/memory-card-budget.md",
-     "memory-card-budget",
+     "ca6b52d005c21da3",
      5.4898
     ],
     [
-     "memory/cards/reinforcement-dedup-intent.md",
-     "reinforcement-dedup-intent",
+     "2e2ad42330dd939c",
      2.9686
     ],
     [
-     "memory/cards/api-key-vault-rotation.md",
-     "api-key-vault-rotation",
+     "545649a338599eb4",
      1.9681
     ]
    ],
    "query": "ban vague pronouns in durable facts"
   },
   {
-   "gold": [
-    "reinforcement-dedup-intent"
-   ],
    "id": "q-xtag-dupes",
    "match_count": 13,
    "matches": [
     [
-     "memory/cards/reinforcement-dedup-intent.md",
-     "reinforcement-dedup-intent",
+     "2e2ad42330dd939c",
      12.1147
     ],
     [
-     "memory/cards/run-lock-wait-queue.md",
-     "run-lock-wait-queue",
+     "b8d9ddac53fe130f",
      6.4805
     ],
     [
-     "memory/cards/weekly-outcome-ratchet.md",
-     "weekly-outcome-ratchet",
+     "4ba6e11b5ad3da24",
      5.1831
     ],
     [
-     "memory/cards/daily-care-pass.md",
-     "daily-care-pass",
+     "79e8f44b82e6ae0e",
      4.6593
     ],
     [
-     "memory/cards/memory-card-budget.md",
-     "memory-card-budget",
+     "ca6b52d005c21da3",
      3.5615
     ]
    ],
    "query": "strengthen existing card instead of cloning it"
   },
   {
-   "gold": [
-    "research-playwright-lane"
-   ],
    "id": "q-xtag-browser",
    "match_count": 5,
    "matches": [
     [
-     "memory/cards/research-playwright-lane.md",
-     "research-playwright-lane",
+     "7285956e0a8c1584",
      12.17
     ],
     [
-     "memory/cards/version-sync-triple.md",
-     "version-sync-triple",
+     "0950f72553c75cb3",
      4.6796
     ],
     [
-     "memory/cards/openclaw-ollama-bridge.md",
-     "openclaw-ollama-bridge",
+     "deb5322b34a7e259",
      3.045
     ],
     [
-     "memory/cards/zero-runtime-deps.md",
-     "zero-runtime-deps",
+     "7186a950b5fda153",
      2.2531
     ],
     [
-     "memory/cards/beads-tracker-pin.md",
-     "beads-tracker-pin",
+     "7ec70380ea510d0e",
      2.1479
     ]
    ],
@@ -1000,953 +767,718 @@
  ],
  "evals/memory-retrieval/identifiers": [
   {
-   "gold": [
-    "quillmote-ribbon-reader"
-   ],
    "id": "q-snake-ribbon-reader-split",
    "match_count": 10,
    "matches": [
     [
-     "memory/cards/quillmote-intake-log.md",
-     "quillmote-intake-log",
+     "6ea314b5972bfe5f",
      12.1076
     ],
     [
-     "memory/cards/quillmote-ribbon-sorting.md",
-     "quillmote-ribbon-sorting",
+     "a3208f693bd572b9",
      6.9647
     ],
     [
-     "memory/cards/quillmote-ribbon-receipt.md",
-     "quillmote-ribbon-receipt",
+     "db5adc6825432ce3",
      6.9101
     ],
     [
-     "memory/cards/quillmote-ribbon-reader.md",
-     "quillmote-ribbon-reader",
+     "a162097a9ed37e5b",
      4.8773
     ],
     [
-     "memory/cards/quillmote-clasp-inspection.md",
-     "quillmote-clasp-inspection",
+     "3600ab2d5e72498a",
      3.1963
     ]
    ],
    "query": "intake parse ribbon extras"
   },
   {
-   "gold": [
-    "quillmote-ribbon-reader"
-   ],
    "id": "q-snake-ribbon-reader-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-ribbon-reader.md",
-     "quillmote-ribbon-reader",
+     "a162097a9ed37e5b",
      4.2306
     ]
    ],
    "query": "_parse_ribbon_extras"
   },
   {
-   "gold": [
-    "quillmote-glaze-tint"
-   ],
    "id": "q-snake-glaze-tint-split",
    "match_count": 3,
    "matches": [
     [
-     "memory/cards/quillmote-glaze-samples.md",
-     "quillmote-glaze-samples",
+     "aae1c19cc7d588cf",
      14.5846
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      6.9256
     ],
     [
-     "memory/cards/quillmote-tray-wash.md",
-     "quillmote-tray-wash",
+     "dc51282b1c1c1eea",
      3.2984
     ]
    ],
    "query": "resolve glaze tint"
   },
   {
-   "gold": [
-    "quillmote-glaze-tint"
-   ],
    "id": "q-snake-glaze-tint-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-glaze-tint.md",
-     "quillmote-glaze-tint",
+     "97fdc130bf09013a",
      4.1741
     ]
    ],
    "query": "_resolve_glaze_tint"
   },
   {
-   "gold": [
-    "quillmote-echo-allowance"
-   ],
    "id": "q-camel-echo-allowance-split",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-lantern-rota.md",
-     "quillmote-lantern-rota",
+     "996f23d94001d4d1",
      12.0455
     ],
     [
-     "memory/cards/quillmote-lantern-drill.md",
-     "quillmote-lantern-drill",
+     "845926e9bc3cad22",
      9.3133
     ]
    ],
    "query": "lantern retry budget"
   },
   {
-   "gold": [
-    "quillmote-echo-allowance"
-   ],
    "id": "q-camel-echo-allowance-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-echo-allowance.md",
-     "quillmote-echo-allowance",
+     "8c41639bdbadd490",
      4.2021
     ]
    ],
    "query": "lanternRetryBudget"
   },
   {
-   "gold": [
-    "quillmote-spool-warming"
-   ],
    "id": "q-camel-spool-warming-split",
    "match_count": 23,
    "matches": [
     [
-     "memory/cards/quillmote-spool-trays.md",
-     "quillmote-spool-trays",
+     "e6b72b17e2255d4b",
      15.462
     ],
     [
-     "memory/cards/quillmote-mote-sketch.md",
-     "quillmote-mote-sketch",
+     "43cc1f0540f0c02a",
      4.6215
     ],
     [
-     "memory/cards/quillmote-glimmer-fault.md",
-     "quillmote-glimmer-fault",
+     "9a687d63c8782e0c",
      1.53
     ],
     [
-     "memory/cards/quillmote-sieve-labels.md",
-     "quillmote-sieve-labels",
+     "9e4cc4ac4cfecbcf",
      1.5108
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      1.4179
     ]
    ],
    "query": "tray warm spool batch"
   },
   {
-   "gold": [
-    "quillmote-spool-warming"
-   ],
    "id": "q-camel-spool-warming-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-spool-warming.md",
-     "quillmote-spool-warming",
+     "2737b4c6aaa761e9",
      4.1464
     ]
    ],
    "query": "warmSpoolBatch"
   },
   {
-   "gold": [
-    "quillmote-flake-preview"
-   ],
    "id": "q-flag-flake-preview-literal",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-flake-preview.md",
-     "quillmote-flake-preview",
+     "ca7ec330a8c2f215",
      14.8932
     ],
     [
-     "memory/cards/quillmote-flake-audit.md",
-     "quillmote-flake-audit",
+     "c9e23a596b218178",
      14.3892
     ]
    ],
    "query": "--preview-flake-sweep"
   },
   {
-   "gold": [
-    "quillmote-flake-preview"
-   ],
    "id": "q-flag-flake-preview-plain",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-flake-preview.md",
-     "quillmote-flake-preview",
+     "ca7ec330a8c2f215",
      14.8932
     ],
     [
-     "memory/cards/quillmote-flake-audit.md",
-     "quillmote-flake-audit",
+     "c9e23a596b218178",
      14.3892
     ]
    ],
    "query": "preview flake sweep"
   },
   {
-   "gold": [
-    "quillmote-tuft-stamp"
-   ],
    "id": "q-flag-tuft-stamp-literal",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-tuft-stamp.md",
-     "quillmote-tuft-stamp",
+     "12fa8c312acce1d3",
      14.2341
     ],
     [
-     "memory/cards/quillmote-tuft-label.md",
-     "quillmote-tuft-label",
+     "28a605c6136638e6",
      12.6247
     ]
    ],
    "query": "--skip-tuft-stamp"
   },
   {
-   "gold": [
-    "quillmote-tuft-stamp"
-   ],
    "id": "q-flag-tuft-stamp-plain",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-tuft-stamp.md",
-     "quillmote-tuft-stamp",
+     "12fa8c312acce1d3",
      14.2341
     ],
     [
-     "memory/cards/quillmote-tuft-label.md",
-     "quillmote-tuft-label",
+     "28a605c6136638e6",
      12.6247
     ]
    ],
    "query": "skip tuft stamp"
   },
   {
-   "gold": [
-    "quillmote-mote-store"
-   ],
    "id": "q-envvar-mote-store-split",
    "match_count": 46,
    "matches": [
     [
-     "memory/cards/quillmote-mote-sketch.md",
-     "quillmote-mote-sketch",
+     "43cc1f0540f0c02a",
      10.3003
     ],
     [
-     "memory/cards/quillmote-petal-drain.md",
-     "quillmote-petal-drain",
+     "0535b9e44109bad5",
      0.1595
     ],
     [
-     "memory/cards/quillmote-shuttle-backoff.md",
-     "quillmote-shuttle-backoff",
+     "d2be73d7e918fe33",
      0.155
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      0.1447
     ],
     [
-     "memory/cards/quillmote-glaze-samples.md",
-     "quillmote-glaze-samples",
+     "aae1c19cc7d588cf",
      0.1441
     ]
    ],
    "query": "quillmote mote cache dir"
   },
   {
-   "gold": [
-    "quillmote-mote-store"
-   ],
    "id": "q-envvar-mote-store-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-mote-store.md",
-     "quillmote-mote-store",
+     "447d02e08ac137f2",
      4.4728
     ]
    ],
    "query": "QUILLMOTE_MOTE_CACHE_DIR"
   },
   {
-   "gold": [
-    "quillmote-mist-window"
-   ],
    "id": "q-envvar-mist-window-split",
    "match_count": 47,
    "matches": [
     [
-     "memory/cards/quillmote-mist-calendar.md",
-     "quillmote-mist-calendar",
+     "ce1d7fd20e481502",
      18.8805
     ],
     [
-     "memory/cards/quillmote-mist-window.md",
-     "quillmote-mist-window",
+     "6858adc2afaaeb78",
      5.8037
     ],
     [
-     "memory/cards/quillmote-pawl-position.md",
-     "quillmote-pawl-position",
+     "43e786a80326d514",
      2.8928
     ],
     [
-     "memory/cards/quillmote-petal-drain.md",
-     "quillmote-petal-drain",
+     "0535b9e44109bad5",
      0.1595
     ],
     [
-     "memory/cards/quillmote-shuttle-backoff.md",
-     "quillmote-shuttle-backoff",
+     "d2be73d7e918fe33",
      0.155
     ]
    ],
    "query": "sprayer quillmote mist pause ticks"
   },
   {
-   "gold": [
-    "quillmote-mist-window"
-   ],
    "id": "q-envvar-mist-window-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-mist-window.md",
-     "quillmote-mist-window",
+     "6858adc2afaaeb78",
      4.1741
     ]
    ],
    "query": "QUILLMOTE_MIST_PAUSE_TICKS"
   },
   {
-   "gold": [
-    "quillmote-clasp-fault"
-   ],
    "id": "q-errcode-clasp-fault-code",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-clasp-fault.md",
-     "quillmote-clasp-fault",
+     "25d273e2b50d7cb9",
      4.0654
     ]
    ],
    "query": "QMCLASP4172"
   },
   {
-   "gold": [
-    "quillmote-clasp-fault"
-   ],
    "id": "q-errcode-clasp-fault-context",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-clasp-fault.md",
-     "quillmote-clasp-fault",
+     "25d273e2b50d7cb9",
      15.5893
     ],
     [
-     "memory/cards/quillmote-clasp-inspection.md",
-     "quillmote-clasp-inspection",
+     "3600ab2d5e72498a",
      10.6511
     ]
    ],
    "query": "archive clasp QMCLASP4172"
   },
   {
-   "gold": [
-    "quillmote-glimmer-fault"
-   ],
    "id": "q-errcode-glimmer-fault-code",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-glimmer-fault.md",
-     "quillmote-glimmer-fault",
+     "9a687d63c8782e0c",
      4.119
     ]
    ],
    "query": "-68472"
   },
   {
-   "gold": [
-    "quillmote-glimmer-fault"
-   ],
    "id": "q-errcode-glimmer-fault-context",
    "match_count": 22,
    "matches": [
     [
-     "memory/cards/quillmote-glimmer-fault.md",
-     "quillmote-glimmer-fault",
+     "9a687d63c8782e0c",
      11.083
     ],
     [
-     "memory/cards/quillmote-sieve-labels.md",
-     "quillmote-sieve-labels",
+     "9e4cc4ac4cfecbcf",
      7.0783
     ],
     [
-     "memory/cards/quillmote-spool-trays.md",
-     "quillmote-spool-trays",
+     "e6b72b17e2255d4b",
      1.543
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      1.4179
     ],
     [
-     "memory/cards/quillmote-pawl-position.md",
-     "quillmote-pawl-position",
+     "43e786a80326d514",
      1.3354
     ]
    ],
    "query": "glimmer tray -68472"
   },
   {
-   "gold": [
-    "quillmote-shuttle-backoff"
-   ],
    "id": "q-dotted-shuttle-backoff-literal",
    "match_count": 46,
    "matches": [
     [
-     "memory/cards/quillmote-shuttle-backoff.md",
-     "quillmote-shuttle-backoff",
+     "d2be73d7e918fe33",
      15.2946
     ],
     [
-     "memory/cards/quillmote-shuttle-notes.md",
-     "quillmote-shuttle-notes",
+     "648c3043571e499c",
      12.965
     ],
     [
-     "memory/cards/quillmote-petal-drain.md",
-     "quillmote-petal-drain",
+     "0535b9e44109bad5",
      0.1595
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      0.1447
     ],
     [
-     "memory/cards/quillmote-glaze-samples.md",
-     "quillmote-glaze-samples",
+     "aae1c19cc7d588cf",
      0.1441
     ]
    ],
    "query": "quillmote.shuttle.replay.backoff"
   },
   {
-   "gold": [
-    "quillmote-shuttle-backoff"
-   ],
    "id": "q-dotted-shuttle-backoff-plain",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-shuttle-backoff.md",
-     "quillmote-shuttle-backoff",
+     "d2be73d7e918fe33",
      15.1396
     ],
     [
-     "memory/cards/quillmote-shuttle-notes.md",
-     "quillmote-shuttle-notes",
+     "648c3043571e499c",
      12.8253
     ]
    ],
    "query": "shuttle replay backoff"
   },
   {
-   "gold": [
-    "quillmote-petal-drain"
-   ],
    "id": "q-dotted-petal-drain-literal",
    "match_count": 46,
    "matches": [
     [
-     "memory/cards/quillmote-petal-drain.md",
-     "quillmote-petal-drain",
+     "0535b9e44109bad5",
      13.1424
     ],
     [
-     "memory/cards/quillmote-petal-sort.md",
-     "quillmote-petal-sort",
+     "14e113b9f30e0561",
      12.8829
     ],
     [
-     "memory/cards/quillmote-shuttle-backoff.md",
-     "quillmote-shuttle-backoff",
+     "d2be73d7e918fe33",
      0.155
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      0.1447
     ],
     [
-     "memory/cards/quillmote-glaze-samples.md",
-     "quillmote-glaze-samples",
+     "aae1c19cc7d588cf",
      0.1441
     ]
    ],
    "query": "quillmote.petal.drain.step"
   },
   {
-   "gold": [
-    "quillmote-petal-drain"
-   ],
    "id": "q-dotted-petal-drain-plain",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-petal-drain.md",
-     "quillmote-petal-drain",
+     "0535b9e44109bad5",
      12.9829
     ],
     [
-     "memory/cards/quillmote-petal-sort.md",
-     "quillmote-petal-sort",
+     "14e113b9f30e0561",
      12.7414
     ]
    ],
    "query": "petal drain step"
   },
   {
-   "gold": [
-    "quillmote-velvet-detent"
-   ],
    "id": "q-title-velvet-detent-phrase",
    "match_count": 3,
    "matches": [
     [
-     "memory/cards/quillmote-carriage-cleanup.md",
-     "quillmote-carriage-cleanup",
+     "ad85b30eba0d7761",
      7.9938
     ],
     [
-     "memory/cards/quillmote-velvet-detent.md",
-     "quillmote-velvet-detent",
+     "e05db150bd608e93",
      6.9496
     ],
     [
-     "memory/cards/quillmote-crease-review.md",
-     "quillmote-crease-review",
+     "7a2b23872db441df",
      4.4019
     ]
    ],
    "query": "velvet detent"
   },
   {
-   "gold": [
-    "quillmote-pearl-index"
-   ],
    "id": "q-title-pearl-index-phrase",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-tray-wash.md",
-     "quillmote-tray-wash",
+     "dc51282b1c1c1eea",
      9.013
     ],
     [
-     "memory/cards/quillmote-pearl-index.md",
-     "quillmote-pearl-index",
+     "49c861a7005d1119",
      7.627
     ]
    ],
    "query": "pearl gauge"
   },
   {
-   "gold": [
-    "quillmote-crease-alignment"
-   ],
    "id": "q-snake-crease-alignment-split",
    "match_count": 4,
    "matches": [
     [
-     "memory/cards/quillmote-crease-review.md",
-     "quillmote-crease-review",
+     "7a2b23872db441df",
      6.6139
     ],
     [
-     "memory/cards/quillmote-velvet-detent.md",
-     "quillmote-velvet-detent",
+     "e05db150bd608e93",
      5.9384
     ],
     [
-     "memory/cards/quillmote-carriage-cleanup.md",
-     "quillmote-carriage-cleanup",
+     "ad85b30eba0d7761",
      2.6955
     ],
     [
-     "memory/cards/quillmote-comb-spacing.md",
-     "quillmote-comb-spacing",
+     "2de835f3b22cd334",
      2.3892
     ]
    ],
    "query": "square perch crease"
   },
   {
-   "gold": [
-    "quillmote-crease-alignment"
-   ],
    "id": "q-snake-crease-alignment-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-crease-alignment.md",
-     "quillmote-crease-alignment",
+     "80d2022297477e41",
      3.8643
     ]
    ],
    "query": "_square_perch_crease"
   },
   {
-   "gold": [
-    "quillmote-coating-settle"
-   ],
    "id": "q-snake-coating-settle-split",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-glaze-tint.md",
-     "quillmote-glaze-tint",
+     "97fdc130bf09013a",
      5.4278
     ]
    ],
    "query": "settle lichen coat"
   },
   {
-   "gold": [
-    "quillmote-coating-settle"
-   ],
    "id": "q-snake-coating-settle-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-coating-settle.md",
-     "quillmote-coating-settle",
+     "d3123cc14cf51e17",
      3.8884
     ]
    ],
    "query": "_settle_lichen_coat"
   },
   {
-   "gold": [
-    "quillmote-sleeve-tally"
-   ],
    "id": "q-camel-sleeve-tally-split",
    "match_count": 10,
    "matches": [
     [
-     "memory/cards/quillmote-rehearsal-review.md",
-     "quillmote-rehearsal-review",
+     "e277a8f7293e66c9",
      13.8217
     ],
     [
-     "memory/cards/quillmote-sleeve-tally.md",
-     "quillmote-sleeve-tally",
+     "528e21c94544a5b6",
      3.5392
     ],
     [
-     "memory/cards/quillmote-mist-window.md",
-     "quillmote-mist-window",
+     "6858adc2afaaeb78",
      2.9505
     ],
     [
-     "memory/cards/quillmote-flake-audit.md",
-     "quillmote-flake-audit",
+     "c9e23a596b218178",
      2.8737
     ],
     [
-     "memory/cards/quillmote-guide-rehearsal.md",
-     "quillmote-guide-rehearsal",
+     "78fe5683162faabb",
      2.8079
     ]
    ],
    "query": "rehearsal freeze pouch count"
   },
   {
-   "gold": [
-    "quillmote-sleeve-tally"
-   ],
    "id": "q-camel-sleeve-tally-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-sleeve-tally.md",
-     "quillmote-sleeve-tally",
+     "528e21c94544a5b6",
      3.9623
     ]
    ],
    "query": "freezePouchCount"
   },
   {
-   "gold": [
-    "quillmote-rail-check"
-   ],
    "id": "q-camel-rail-check-split",
    "match_count": 0,
    "matches": [],
    "query": "seat loom pointer"
   },
   {
-   "gold": [
-    "quillmote-rail-check"
-   ],
    "id": "q-camel-rail-check-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-rail-check.md",
-     "quillmote-rail-check",
+     "da9929fa2e53d538",
      4.0921
     ]
    ],
    "query": "seatLoomPointer"
   },
   {
-   "gold": [
-    "quillmote-stamp-recovery"
-   ],
    "id": "q-camel-stamp-recovery-split",
    "match_count": 0,
    "matches": [],
    "query": "restore tassel imprint"
   },
   {
-   "gold": [
-    "quillmote-stamp-recovery"
-   ],
    "id": "q-camel-stamp-recovery-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-stamp-recovery.md",
-     "quillmote-stamp-recovery",
+     "3d90201a2cb9e617",
      4.0921
     ]
    ],
    "query": "restoreTasselImprint"
   },
   {
-   "gold": [
-    "quillmote-cord-spacing"
-   ],
    "id": "q-envvar-cord-spacing-split",
    "match_count": 47,
    "matches": [
     [
-     "memory/cards/quillmote-cutting-register.md",
-     "quillmote-cutting-register",
+     "694131709c8e504b",
      17.3546
     ],
     [
-     "memory/cards/quillmote-cord-spacing.md",
-     "quillmote-cord-spacing",
+     "2e1bcf1542456de6",
      5.0285
     ],
     [
-     "memory/cards/quillmote-petal-drain.md",
-     "quillmote-petal-drain",
+     "0535b9e44109bad5",
      0.1595
     ],
     [
-     "memory/cards/quillmote-shuttle-backoff.md",
-     "quillmote-shuttle-backoff",
+     "d2be73d7e918fe33",
      0.155
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      0.1447
     ]
    ],
    "query": "calibration quillmote cord trim gap"
   },
   {
-   "gold": [
-    "quillmote-cord-spacing"
-   ],
    "id": "q-envvar-cord-spacing-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-cord-spacing.md",
-     "quillmote-cord-spacing",
+     "2e1bcf1542456de6",
      3.9623
     ]
    ],
    "query": "QUILLMOTE_CORD_TRIM_GAP"
   },
   {
-   "gold": [
-    "quillmote-tray-marking"
-   ],
    "id": "q-envvar-tray-marking-split",
    "match_count": 46,
    "matches": [
     [
-     "memory/cards/quillmote-glaze-tint.md",
-     "quillmote-glaze-tint",
+     "97fdc130bf09013a",
      4.2947
     ],
     [
-     "memory/cards/quillmote-glaze-samples.md",
-     "quillmote-glaze-samples",
+     "aae1c19cc7d588cf",
      3.9302
     ],
     [
-     "memory/cards/quillmote-coating-settle.md",
-     "quillmote-coating-settle",
+     "d3123cc14cf51e17",
      3.7021
     ],
     [
-     "memory/cards/quillmote-palette-staging.md",
-     "quillmote-palette-staging",
+     "e0b2cce954ee7a71",
      3.0972
     ],
     [
-     "memory/cards/quillmote-petal-drain.md",
-     "quillmote-petal-drain",
+     "0535b9e44109bad5",
      0.1595
     ]
    ],
    "query": "quillmote swatch tab offset"
   },
   {
-   "gold": [
-    "quillmote-tray-marking"
-   ],
    "id": "q-envvar-tray-marking-joined",
    "match_count": 1,
    "matches": [
     [
-     "memory/cards/quillmote-tray-marking.md",
-     "quillmote-tray-marking",
+     "e104b7e6b1843b29",
      3.8643
     ]
    ],
    "query": "QUILLMOTE_SWATCH_TAB_OFFSET"
   },
   {
-   "gold": [
-    "quillmote-saffron-setting"
-   ],
    "id": "q-title-saffron-setting-phrase",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-press-handover.md",
-     "quillmote-press-handover",
+     "0c6acfaeff644315",
      8.893
     ],
     [
-     "memory/cards/quillmote-saffron-setting.md",
-     "quillmote-saffron-setting",
+     "3a7d53ccfb3d9f61",
      7.7655
     ]
    ],
    "query": "saffron latch"
   },
   {
-   "gold": [
-    "quillmote-comb-spacing"
-   ],
    "id": "q-title-comb-spacing-phrase",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-sieve-retro.md",
-     "quillmote-sieve-retro",
+     "c5b2ed5a7fa17b65",
      8.9676
     ],
     [
-     "memory/cards/quillmote-comb-spacing.md",
-     "quillmote-comb-spacing",
+     "2de835f3b22cd334",
      7.6543
     ]
    ],
    "query": "cinder comb"
   },
   {
-   "gold": [
-    "quillmote-pawl-position"
-   ],
    "id": "q-title-pawl-position-phrase",
    "match_count": 2,
    "matches": [
     [
-     "memory/cards/quillmote-drum-closeout.md",
-     "quillmote-drum-closeout",
+     "6f8d1e27ef2d28bd",
      8.9827
     ],
     [
-     "memory/cards/quillmote-pawl-position.md",
-     "quillmote-pawl-position",
+     "43e786a80326d514",
      7.8224
     ]
    ],
    "query": "satin pawl"
   },
   {
-   "gold": [
-    "quillmote-rail-position"
-   ],
    "id": "q-title-rail-position-phrase",
    "match_count": 3,
    "matches": [
     [
-     "memory/cards/quillmote-guide-rehearsal.md",
-     "quillmote-guide-rehearsal",
+     "78fe5683162faabb",
      8.3413
     ],
     [
-     "memory/cards/quillmote-rail-position.md",
-     "quillmote-rail-position",
+     "28f53c3ef706978a",
      7.0753
     ],
     [
-     "memory/cards/quillmote-carriage-cleanup.md",
-     "quillmote-carriage-cleanup",
+     "ad85b30eba0d7761",
      1.7473
     ]
    ],
