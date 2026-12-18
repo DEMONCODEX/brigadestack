@@ -439,6 +439,13 @@ pub fn build_draft(request: &DraftRequest) -> Result<DraftPayload> {
         expected_sha: &sha,
         superseded_preference: request.superseded_preference,
     });
+    // Readers stop at this size, so a larger draft could never be linted or ingested.
+    if text.len() as u64 > fsio::MAX_HANDOFF_BYTES {
+        return Err(Error::DraftRefused(vec![format!(
+            "handoff draft is larger than {} bytes",
+            fsio::MAX_HANDOFF_BYTES
+        )]));
+    }
     let mut context = LintContext {
         workspace: Some(&workspace),
         ..Default::default()
@@ -599,6 +606,19 @@ mod tests {
             build_draft(&request),
             Err(Error::Invalid(m)) if m == "--action must be one of: create-card, update-card, no-card; --content or --content-file is required"
         ));
+    }
+
+    #[test]
+    fn refuses_a_draft_no_reader_could_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(fsio::MAX_HANDOFF_BYTES as usize);
+        let mut request = DraftRequest::new(dir.path(), "T", "S");
+        request.content = Some(&big);
+        assert!(matches!(
+            build_draft(&request),
+            Err(Error::DraftRefused(p)) if p == ["handoff draft is larger than 1048576 bytes"]
+        ));
+        assert!(!dir.path().join(".codex").exists());
     }
 
     #[test]
