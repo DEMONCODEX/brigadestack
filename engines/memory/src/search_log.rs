@@ -90,11 +90,18 @@ fn top_aliases<M: LoggedMatch>(matches: &[M]) -> Vec<String> {
 pub fn read_entries(target: &Path) -> Vec<Map<String, Value>> {
     read_entries_at(&search_log_path(target))
 }
+/// A log over the state cap keeps its newest entries: the tail is read and
+/// the line the cut falls in is dropped.
 fn read_entries_at(path: &Path) -> Vec<Map<String, Value>> {
-    match fsio::read_bounded(path, fsio::MAX_STATE_BYTES) {
-        Ok(data) => pyjson::jsonl_objects(&String::from_utf8_lossy(&data)),
-        Err(_) => Vec::new(),
-    }
+    let Ok((data, cut)) = fsio::read_tail(path, fsio::MAX_STATE_BYTES) else {
+        return Vec::new();
+    };
+    let start = match (cut, data.iter().position(|byte| *byte == b'\n')) {
+        (false, _) => 0,
+        (true, Some(newline)) => newline + 1,
+        (true, None) => data.len(),
+    };
+    pyjson::jsonl_objects(&String::from_utf8_lossy(&data[start..]))
 }
 
 /// Append one entry to the capped log under the shared lock; fail-open.
@@ -443,6 +450,29 @@ pub fn search_recall_status(target: &Path) -> RecallStatus {
 mod tests {
     use super::*;
     use crate::search::SearchMatch;
+
+    #[test]
+    fn an_oversized_log_keeps_its_newest_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = search_log_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let pad = "x".repeat(1024 * 1024);
+        let lines: String = (0..18)
+            .map(|n| format!("{{\"n\":{n},\"pad\":\"{pad}\"}}\n"))
+            .collect();
+        std::fs::write(&path, lines).unwrap();
+        let mut entry = Map::new();
+        entry.insert("n".into(), Value::from(99));
+        append_entry(dir.path(), entry);
+        let kept: Vec<i64> = read_entries(dir.path())
+            .iter()
+            .filter_map(|e| e["n"].as_i64())
+            .collect();
+        assert_eq!(
+            kept,
+            [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 99]
+        );
+    }
 
     fn hit(card_id: &str, aliases: &[&str]) -> SearchMatch {
         SearchMatch {

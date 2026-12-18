@@ -20,12 +20,12 @@ pub fn resolve(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    if let Ok(found) = fs::canonicalize(&absolute) {
+    if let Ok(found) = canonical(&absolute) {
         return found;
     }
     let mut existing = absolute.clone();
     let mut rest = Vec::new();
-    while fs::canonicalize(&existing).is_err() {
+    while canonical(&existing).is_err() {
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name.to_os_string());
@@ -34,11 +34,33 @@ pub fn resolve(path: &Path) -> PathBuf {
             _ => return lexical(&absolute),
         }
     }
-    let mut out = fs::canonicalize(&existing).unwrap_or(existing);
+    let mut out = canonical(&existing).unwrap_or(existing);
     for name in rest.into_iter().rev() {
         out.push(name);
     }
     lexical(&out)
+}
+/// `fs::canonicalize` without the Windows extended-length prefix, which
+/// `Path.resolve()` never returns. Paths are hashed and printed, so both
+/// languages must spell them the same way.
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    let found = fs::canonicalize(path)?;
+    if cfg!(windows)
+        && let Some(plain) = found.to_str().and_then(without_verbatim_prefix)
+    {
+        return Ok(PathBuf::from(plain));
+    }
+    Ok(found)
+}
+/// `\\?\C:\x` as `C:\x` and `\\?\UNC\host\share` as `\\host\share`.
+fn without_verbatim_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    let bytes = rest.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        .then(|| rest.to_string())
 }
 fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -103,6 +125,20 @@ pub fn read_bounded(path: &Path, limit: u64) -> std::result::Result<Vec<u8>, Rea
         return Err(ReadError::TooLarge);
     }
     Ok(data)
+}
+
+/// The last `limit` bytes of a file, and whether earlier bytes were left out.
+pub fn read_tail(path: &Path, limit: u64) -> io::Result<(Vec<u8>, bool)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let cut = size > limit;
+    if cut {
+        file.seek(SeekFrom::Start(size - limit))?;
+    }
+    let mut data = Vec::new();
+    file.take(limit).read_to_end(&mut data)?;
+    Ok((data, cut))
 }
 
 /// Text as `Path.read_text(encoding="utf-8", errors="replace")` returns it:
@@ -253,6 +289,29 @@ fn try_lock(file: &File) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prefixes_are_dropped() {
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\C:\a\b").as_deref(),
+            Some(r"C:\a\b")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\host\share\x").as_deref(),
+            Some(r"\\host\share\x")
+        );
+        assert_eq!(without_verbatim_prefix(r"\\?\Volume{1}\x"), None);
+        assert_eq!(without_verbatim_prefix("/home/x"), None);
+    }
+
+    #[test]
+    fn tail_reads_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        fs::write(&path, "abcdef").unwrap();
+        assert_eq!(read_tail(&path, 4).unwrap(), (b"cdef".to_vec(), true));
+        assert_eq!(read_tail(&path, 6).unwrap(), (b"abcdef".to_vec(), false));
+    }
 
     #[test]
     fn bounded_read_refuses_a_longer_file() {
