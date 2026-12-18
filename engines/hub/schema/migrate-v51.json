@@ -1,0 +1,409 @@
+{
+  "actions": {
+    "post_column_statements": [
+      "CREATE INDEX IF NOT EXISTS agent_actions_queue ON agent_actions(node_id, status, created_at)",
+      "CREATE TABLE IF NOT EXISTS action_events (action_id TEXT NOT NULL, generation INTEGER NOT NULL, event_id TEXT NOT NULL, document TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(action_id, generation, event_id))"
+    ],
+    "pre_column_statements": [
+      "CREATE TABLE IF NOT EXISTS action_operator_grants (grant_id TEXT PRIMARY KEY, login TEXT UNIQUE NOT NULL, scopes TEXT NOT NULL, revoked_at REAL)",
+      "CREATE TABLE IF NOT EXISTS action_broker_grants (node_id TEXT PRIMARY KEY, targets TEXT NOT NULL, subjects TEXT NOT NULL, revoked_at REAL)",
+      "CREATE TABLE IF NOT EXISTS action_sessions (credential_digest TEXT PRIMARY KEY, csrf_digest TEXT NOT NULL, grant_id TEXT NOT NULL, login TEXT NOT NULL, expires_at REAL NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS action_targets (target_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, document TEXT NOT NULL, expires_at REAL NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS action_target_identities (target_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, identity TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS agent_actions (action_id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, client_id TEXT NOT NULL, request_digest TEXT NOT NULL, document TEXT NOT NULL, node_id TEXT NOT NULL, target_id TEXT NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL, claim_until REAL, started_at REAL, created_at REAL NOT NULL, expires_at REAL NOT NULL, destination_ref TEXT, delivery TEXT NOT NULL DEFAULT 'none', verification TEXT NOT NULL DEFAULT 'pending', UNIQUE(grant_id, client_id))"
+    ]
+  },
+  "additive_indexes": [
+    "CREATE INDEX IF NOT EXISTS claims_owner_expiry ON claims (owner_node, expires_at)",
+    "CREATE INDEX IF NOT EXISTS events_node_received ON events (node_id, received_at)",
+    "CREATE INDEX IF NOT EXISTS interactive_sessions_active_expiry ON interactive_sessions (expires_at) WHERE state = 'active'",
+    "CREATE INDEX IF NOT EXISTS interactive_sessions_active_provider ON interactive_sessions (node_id, harness, session_id, checkout_path, expires_at) WHERE state = 'active'",
+    "CREATE INDEX IF NOT EXISTS interactive_sessions_active_observer ON interactive_sessions (node_id, harness, CAST(json_extract(provider_link_json, '$.harness') AS TEXT), CAST(json_extract(provider_link_json, '$.session_id') AS TEXT), checkout_path, expires_at) WHERE state = 'active' AND provider_link_json IS NOT NULL"
+  ],
+  "admin_stats": {
+    "snapshots_statements": [
+      "CREATE TABLE IF NOT EXISTS admin_stats_snapshots (\n        snapshot_id TEXT PRIMARY KEY, taken_at TEXT NOT NULL, source_set TEXT NOT NULL,\n        schema TEXT NOT NULL, payload_json TEXT NOT NULL, digest TEXT NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS admin_stats_taken_at ON admin_stats_snapshots(taken_at)"
+    ],
+    "weeks_schema": "CREATE TABLE IF NOT EXISTS admin_stats_weeks (\n        week TEXT PRIMARY KEY, partial INTEGER NOT NULL, taken_at TEXT NOT NULL,\n        payload_json TEXT NOT NULL)"
+  },
+  "audit_statements": [
+    "CREATE TABLE IF NOT EXISTS fleet_audit_log (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,\n        subject TEXT NOT NULL, detail TEXT NOT NULL)",
+    "CREATE TRIGGER IF NOT EXISTS fleet_audit_log_no_update\n        BEFORE UPDATE ON fleet_audit_log BEGIN\n        SELECT RAISE(ABORT, 'audit log is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS fleet_audit_log_no_delete\n        BEFORE DELETE ON fleet_audit_log BEGIN\n        SELECT RAISE(ABORT, 'audit log is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS fleet_audit_log_no_replace\n        BEFORE INSERT ON fleet_audit_log\n        WHEN EXISTS (SELECT 1 FROM fleet_audit_log WHERE id=NEW.id) BEGIN\n        SELECT RAISE(ABORT, 'audit log is append-only'); END"
+  ],
+  "ci_statements": [
+    "CREATE TABLE IF NOT EXISTS ci_runs (repo TEXT NOT NULL, object_id INTEGER NOT NULL, attempt INTEGER NOT NULL, updated_at TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(repo, object_id, attempt))",
+    "CREATE TABLE IF NOT EXISTS ci_check_runs (repo TEXT NOT NULL, kind TEXT NOT NULL, object_id INTEGER NOT NULL, attempt INTEGER NOT NULL, updated_at TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(repo, kind, object_id, attempt))",
+    "CREATE TABLE IF NOT EXISTS ci_repo_state (repo TEXT PRIMARY KEY, visibility TEXT NOT NULL DEFAULT 'unknown', snapshot TEXT, observed_at TEXT, last_event_received TEXT, last_reconciled TEXT, refresh_requested TEXT)",
+    "CREATE TABLE IF NOT EXISTS ci_invalidations (repo TEXT NOT NULL, head TEXT NOT NULL, received_at TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(repo, head))",
+    "CREATE TABLE IF NOT EXISTS ci_relay_watermarks (repo TEXT NOT NULL, relay TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(repo, relay))",
+    "CREATE TABLE IF NOT EXISTS ci_local_gates (repo TEXT NOT NULL, node_id TEXT NOT NULL, run_id TEXT NOT NULL, head_sha TEXT NOT NULL, receipt_digest TEXT NOT NULL, command_digest TEXT NOT NULL, result TEXT NOT NULL, scoreable INTEGER NOT NULL, observed_at TEXT NOT NULL, PRIMARY KEY(repo, node_id, run_id))",
+    "CREATE INDEX IF NOT EXISTS ci_local_gates_recent ON ci_local_gates(repo, observed_at DESC)"
+  ],
+  "claim_fences_schema": "CREATE TABLE claim_fences (\n    target TEXT NOT NULL PRIMARY KEY,\n    generation INTEGER NOT NULL\n        CHECK (typeof(generation) = 'integer' AND generation >= 1 AND generation <= 9223372036854775807)\n)",
+  "claim_retired_indexes": [
+    "CREATE INDEX claim_retired_holders_age ON claim_retired_holders (retired_at)",
+    "CREATE INDEX claim_retired_holders_node_age ON claim_retired_holders (owner_node, retired_at)"
+  ],
+  "claim_retired_schema": "CREATE TABLE claim_retired_holders (\n    target TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    holder_token TEXT NOT NULL,\n    generation INTEGER NOT NULL\n        CHECK (typeof(generation) = 'integer' AND generation >= 1 AND generation <= 9223372036854775807),\n    retired_at REAL NOT NULL CHECK (typeof(retired_at) IN ('integer', 'real') AND retired_at >= 0 AND retired_at <= 1.7976931348623157e308),\n    PRIMARY KEY (target, owner_node, holder_token)\n)",
+  "claims_additive_columns": [
+    [
+      "harness",
+      "TEXT"
+    ],
+    [
+      "role",
+      "TEXT"
+    ],
+    [
+      "job",
+      "TEXT"
+    ],
+    [
+      "session",
+      "TEXT"
+    ],
+    [
+      "lock_token",
+      "TEXT"
+    ],
+    [
+      "lock_acquired_at",
+      "TEXT"
+    ],
+    [
+      "lock_run_dir",
+      "TEXT"
+    ]
+  ],
+  "claims_schema": "CREATE TABLE IF NOT EXISTS claims (\n    target TEXT NOT NULL PRIMARY KEY,\n    owner_node TEXT NOT NULL,\n    owner_conductor TEXT,\n    harness TEXT,\n    role TEXT,\n    job TEXT,\n    session TEXT,\n    holder_token TEXT NOT NULL,\n    acquired_at TEXT NOT NULL,\n    renewed_at TEXT NOT NULL,\n    ttl_seconds INTEGER NOT NULL,\n    expires_at REAL NOT NULL,\n    lock_token TEXT,\n    lock_acquired_at TEXT,\n    lock_run_dir TEXT\n);",
+  "cloud_provider_aliases": [
+    [
+      "claude-cloud",
+      "claude"
+    ],
+    [
+      "codex-cloud",
+      "codex"
+    ],
+    [
+      "cursor-cloud",
+      "cursor"
+    ],
+    [
+      "grokbot-cloud",
+      "grok-bot"
+    ]
+  ],
+  "core_lease_indexes": [
+    "CREATE INDEX IF NOT EXISTS cloud_leases_active ON cloud_leases (provider, expires_at)",
+    "CREATE INDEX IF NOT EXISTS model_leases_active ON model_leases (seat, expires_at)"
+  ],
+  "core_tables_and_indexes": [
+    "CREATE INDEX IF NOT EXISTS events_run_seq ON events (node_id, run_id, sequence)",
+    "CREATE INDEX IF NOT EXISTS events_received_at ON events (received_at)",
+    "CREATE INDEX IF NOT EXISTS events_grokbot_run_seq ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+    "CREATE TABLE IF NOT EXISTS nodes (\n    node_id TEXT NOT NULL PRIMARY KEY,\n    token_sha256 TEXT NOT NULL UNIQUE,\n    label TEXT,\n    created_at TEXT NOT NULL,\n    revoked_at TEXT\n);",
+    "CREATE TABLE IF NOT EXISTS fleet_master_roster_revisions (\n    revision INTEGER PRIMARY KEY CHECK (revision BETWEEN 1 AND 9007199254740991),\n    document TEXT NOT NULL,\n    digest TEXT NOT NULL,\n    published_by TEXT NOT NULL,\n    published_at TEXT NOT NULL\n);",
+    "CREATE TABLE IF NOT EXISTS cloud_leases (\n    lease_id TEXT NOT NULL PRIMARY KEY,\n    provider TEXT NOT NULL,\n    provider_task_id TEXT,\n    repo TEXT,\n    label TEXT,\n    prompt_hash TEXT,\n    owner_node TEXT NOT NULL,\n    owner_conductor TEXT,\n    holder_token TEXT NOT NULL,\n    state TEXT NOT NULL,\n    admitted_at TEXT NOT NULL,\n    renewed_at TEXT NOT NULL,\n    ttl_seconds INTEGER NOT NULL,\n    expires_at REAL NOT NULL,\n    artifact_ref TEXT,\n    released_at TEXT\n);",
+    "CREATE TABLE IF NOT EXISTS cloud_provider_state (\n    provider TEXT NOT NULL PRIMARY KEY,\n    enabled INTEGER NOT NULL,\n    limit_count INTEGER NOT NULL,\n    hosted INTEGER NOT NULL,\n    circuit_state TEXT NOT NULL,\n    reason TEXT,\n    subscription_pool TEXT,\n    reset_at TEXT,\n    expires_at TEXT,\n    updated_at TEXT NOT NULL\n);",
+    "CREATE TABLE IF NOT EXISTS cloud_global_state (\n    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),\n    limit_count INTEGER NOT NULL CHECK (limit_count BETWEEN 0 AND 64)\n);",
+    "CREATE TABLE IF NOT EXISTS model_leases (\n    lease_id TEXT NOT NULL PRIMARY KEY,\n    seat TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    holder_token TEXT NOT NULL,\n    acquired_at TEXT NOT NULL,\n    expires_at REAL NOT NULL,\n    released_at TEXT\n);"
+  ],
+  "delegation_statements": [
+    "CREATE TABLE IF NOT EXISTS fleet_policy_delegations (\n            delegation_id TEXT NOT NULL PRIMARY KEY,\n            parent_request_id TEXT NOT NULL,\n            origin_node TEXT NOT NULL,\n            decision_id TEXT NOT NULL,\n            reservation_id TEXT NOT NULL,\n            session_id TEXT NOT NULL,\n            consumer TEXT NOT NULL,\n            adapter TEXT NOT NULL,\n            repo_identity TEXT NOT NULL,\n            seat TEXT NOT NULL,\n            workload TEXT NOT NULL,\n            policy_version INTEGER NOT NULL,\n            policy_digest TEXT NOT NULL,\n            target_machine TEXT NOT NULL,\n            target_node TEXT NOT NULL,\n            source_revision TEXT NOT NULL,\n            parent_metadata TEXT,\n            created_at TEXT NOT NULL,\n            expires_at TEXT NOT NULL,\n            document TEXT NOT NULL\n        )",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_delegation_parent_origin\n        ON fleet_policy_delegations (origin_node, parent_request_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_delegation_decision\n        ON fleet_policy_delegations (decision_id)"
+  ],
+  "enrollment_statements": [
+    "CREATE TABLE IF NOT EXISTS dashboard_enrollment_codes (code_digest TEXT PRIMARY KEY, label TEXT, issued_at REAL NOT NULL, expires_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS dashboard_sessions (session_id TEXT PRIMARY KEY, credential_digest TEXT NOT NULL UNIQUE, label TEXT, scope TEXT NOT NULL CHECK(scope = 'read-only'), created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL)"
+  ],
+  "events_additive_columns": [
+    [
+      "exit_status",
+      "INTEGER"
+    ],
+    [
+      "capability_fingerprint",
+      "TEXT"
+    ],
+    [
+      "repo_identity",
+      "TEXT"
+    ],
+    [
+      "context",
+      "TEXT"
+    ]
+  ],
+  "events_schema": "CREATE TABLE IF NOT EXISTS events (\n    node_id TEXT NOT NULL,\n    run_id TEXT NOT NULL,\n    sequence INTEGER NOT NULL,\n    digest TEXT NOT NULL,\n    repo TEXT,\n    seat TEXT,\n    harness TEXT,\n    state TEXT NOT NULL,\n    ts TEXT NOT NULL,\n    exit_status INTEGER,\n    capability_fingerprint TEXT,\n    repo_identity TEXT,\n    context TEXT,\n    received_at TEXT NOT NULL,\n    PRIMARY KEY (node_id, run_id, sequence, digest)\n);",
+  "findings_statements": [
+    "CREATE TABLE IF NOT EXISTS fleet_findings (\n        finding_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE,\n        kind TEXT NOT NULL, first_seen REAL NOT NULL,\n        state TEXT NOT NULL CHECK(state IN ('open','reported','resolved')),\n        report_ref TEXT, reservation_id TEXT, generation INTEGER NOT NULL DEFAULT 0,\n        holder TEXT, expires_at REAL,\n        CHECK(generation >= 0))",
+    "CREATE TABLE IF NOT EXISTS fleet_finding_grants (\n        principal_id TEXT PRIMARY KEY, granted_at REAL NOT NULL, enrollment_epoch TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS fleet_findings_open ON fleet_findings(state,first_seen)"
+  ],
+  "grokbot_job_additive_columns": [
+    [
+      "queue_ttl_seconds",
+      "INTEGER"
+    ],
+    [
+      "lease_token_digest",
+      "TEXT"
+    ],
+    [
+      "lease_generation",
+      "INTEGER"
+    ],
+    [
+      "queue_id",
+      "TEXT"
+    ]
+  ],
+  "grokbot_operation_additive_columns": [
+    [
+      "actor_node_id",
+      "TEXT"
+    ],
+    [
+      "queue_id",
+      "TEXT"
+    ],
+    [
+      "queue_owner_node_id",
+      "TEXT"
+    ]
+  ],
+  "grokbot_schema": "CREATE TABLE IF NOT EXISTS grokbot_jobs (\n    job_id TEXT NOT NULL PRIMARY KEY,\n    role TEXT NOT NULL,\n    repository TEXT NOT NULL,\n    label TEXT NOT NULL,\n    task_digest TEXT NOT NULL,\n    idempotency_key_hash TEXT NOT NULL UNIQUE,\n    state TEXT NOT NULL,\n    item_revision INTEGER NOT NULL,\n    sequence INTEGER NOT NULL,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    queued_at TEXT NOT NULL,\n    timeout_seconds INTEGER NOT NULL,\n    queue_ttl_seconds INTEGER,\n    artifact_kind TEXT NOT NULL,\n    private_snapshot_id TEXT,\n    claimed_at TEXT,\n    lease_token_digest TEXT,\n    lease_generation INTEGER,\n    lease_expires_at TEXT,\n    cancel_requested_at TEXT,\n    artifact_ref TEXT,\n    artifact_digest TEXT,\n    artifact_size INTEGER,\n    owner_node TEXT,\n    claimant_node TEXT,\n    claimant_worker TEXT,\n    queue_id TEXT\n);\nCREATE INDEX IF NOT EXISTS grokbot_jobs_state ON grokbot_jobs (state, updated_at);\nCREATE INDEX IF NOT EXISTS grokbot_jobs_role ON grokbot_jobs (role, state);\nCREATE INDEX IF NOT EXISTS grokbot_jobs_queue ON grokbot_jobs (queue_id, role, state);\nCREATE TABLE IF NOT EXISTS grokbot_actor_policy (\n    node_id TEXT NOT NULL PRIMARY KEY,\n    queue_owner_node_id TEXT NOT NULL,\n    queue_id TEXT NOT NULL,\n    actor_kind TEXT NOT NULL,\n    role TEXT,\n    enabled INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS grokbot_operations (\n    job_id TEXT NOT NULL,\n    operation_id TEXT NOT NULL,\n    action TEXT NOT NULL,\n    request_digest TEXT NOT NULL,\n    result_revision INTEGER NOT NULL,\n    result_state TEXT NOT NULL,\n    result_json TEXT NOT NULL,\n    timestamp TEXT NOT NULL,\n    actor_node_id TEXT,\n    queue_id TEXT,\n    queue_owner_node_id TEXT,\n    PRIMARY KEY (job_id, operation_id)\n);",
+  "max_claim_targets": 100000,
+  "messages": {
+    "grants_schema": "CREATE TABLE IF NOT EXISTS fleet_message_send_grants (\n        principal_id TEXT NOT NULL, pattern TEXT NOT NULL, created_at TEXT NOT NULL,\n        PRIMARY KEY(principal_id, pattern))",
+    "indexes": [
+      "CREATE INDEX IF NOT EXISTS fleet_messages_sender ON fleet_messages (sender, id)",
+      "CREATE INDEX IF NOT EXISTS fleet_messages_inbox ON fleet_messages (recipient, id)",
+      "CREATE INDEX IF NOT EXISTS fleet_messages_unacked_recipient ON fleet_messages (recipient) WHERE acked_at IS NULL",
+      "CREATE INDEX IF NOT EXISTS fleet_messages_sealed_acked ON fleet_messages (acked_at,id) WHERE content_state='sealed'",
+      "CREATE INDEX IF NOT EXISTS fleet_messages_created_at ON fleet_messages (created_at)",
+      "CREATE INDEX IF NOT EXISTS fleet_messages_reply_to ON fleet_messages (reply_to)",
+      "CREATE INDEX IF NOT EXISTS fleet_message_sends_sender_received ON fleet_message_sends (sender, received_at)",
+      "CREATE INDEX IF NOT EXISTS fleet_message_sends_received ON fleet_message_sends (received_at)",
+      "CREATE UNIQUE INDEX IF NOT EXISTS fleet_messages_sender_client ON fleet_messages (sender, client_id)"
+    ],
+    "principal_schema": "CREATE TABLE IF NOT EXISTS fleet_message_principals (\n    principal_id TEXT PRIMARY KEY,\n    name TEXT NOT NULL UNIQUE,\n    label TEXT NOT NULL,\n    token_hash TEXT NOT NULL UNIQUE,\n    created_at TEXT NOT NULL,\n    revoked_at TEXT,\n    enrollment_id TEXT\n)",
+    "sender_daily_window_seconds": 86400,
+    "sends_schema": "CREATE TABLE IF NOT EXISTS fleet_message_sends (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            sender TEXT NOT NULL, client_id TEXT NOT NULL, received_at TEXT NOT NULL\n        )",
+    "table_schema": "CREATE TABLE IF NOT EXISTS fleet_messages (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            sender TEXT NOT NULL,\n            recipient TEXT NOT NULL,\n            subject TEXT NOT NULL,\n            body TEXT NOT NULL,\n            reference TEXT,\n            priority TEXT NOT NULL,\n            client_id TEXT NOT NULL,\n            payload_hash TEXT NOT NULL,\n            reply_to INTEGER REFERENCES fleet_messages(id),\n            is_reply INTEGER NOT NULL DEFAULT 0,\n            created_at TEXT NOT NULL,\n            received_at TEXT NOT NULL,\n            acked_at TEXT,\n            acked_by TEXT\n        )"
+  },
+  "model_policy_schema": "CREATE TABLE IF NOT EXISTS model_policy (\n    seat TEXT NOT NULL PRIMARY KEY,\n    provider TEXT NOT NULL,\n    model TEXT NOT NULL,\n    reasoning TEXT NOT NULL DEFAULT 'none',\n    enabled INTEGER NOT NULL,\n    limit_count INTEGER,\n    brigade_cli TEXT NOT NULL DEFAULT '',\n    brigade_model TEXT NOT NULL DEFAULT '',\n    t3_instance_id TEXT NOT NULL DEFAULT '',\n    t3_service_tier TEXT NOT NULL DEFAULT '',\n    t3_model TEXT NOT NULL DEFAULT '',\n    notes TEXT,\n    updated_at TEXT NOT NULL\n);",
+  "model_roster": {
+    "consumers": [
+      "brigade-run",
+      "t3-fleet"
+    ],
+    "lease_linkage_columns": [
+      [
+        "provider",
+        "provider TEXT"
+      ],
+      [
+        "model",
+        "model TEXT"
+      ],
+      [
+        "launch_model",
+        "launch_model TEXT"
+      ],
+      [
+        "account_id",
+        "account_id TEXT"
+      ],
+      [
+        "pool",
+        "pool TEXT"
+      ],
+      [
+        "decision_id",
+        "decision_id TEXT"
+      ],
+      [
+        "session_id",
+        "session_id TEXT"
+      ],
+      [
+        "consumer",
+        "consumer TEXT"
+      ],
+      [
+        "context_hash",
+        "context_hash TEXT"
+      ],
+      [
+        "request_id",
+        "request_id TEXT"
+      ],
+      [
+        "policy_digest",
+        "policy_digest TEXT"
+      ],
+      [
+        "policy_version",
+        "policy_version INTEGER"
+      ]
+    ],
+    "permanent_retired_families": [
+      [
+        "openai",
+        "gpt-5.4"
+      ],
+      [
+        "openai",
+        "gpt-5.5"
+      ]
+    ],
+    "permanent_retired_reason": "permanently-retired",
+    "roster_columns": [
+      [
+        "reasoning",
+        "reasoning TEXT NOT NULL DEFAULT 'none'"
+      ],
+      [
+        "brigade_cli",
+        "brigade_cli TEXT NOT NULL DEFAULT ''"
+      ],
+      [
+        "brigade_model",
+        "brigade_model TEXT NOT NULL DEFAULT ''"
+      ],
+      [
+        "t3_instance_id",
+        "t3_instance_id TEXT NOT NULL DEFAULT ''"
+      ],
+      [
+        "t3_service_tier",
+        "t3_service_tier TEXT NOT NULL DEFAULT ''"
+      ],
+      [
+        "t3_model",
+        "t3_model TEXT NOT NULL DEFAULT ''"
+      ]
+    ],
+    "schemas": [
+      "CREATE TABLE IF NOT EXISTS model_roster_meta (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    revision INTEGER NOT NULL,\n    updated_at TEXT NOT NULL,\n    updated_by TEXT\n);",
+      "CREATE TABLE IF NOT EXISTS model_consumer_defaults (\n    consumer TEXT NOT NULL PRIMARY KEY,\n    seat TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n);",
+      "CREATE TABLE IF NOT EXISTS retired_models (\n    provider TEXT NOT NULL,\n    family TEXT NOT NULL,\n    match_kind TEXT NOT NULL,\n    permanent INTEGER NOT NULL,\n    reason_code TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    PRIMARY KEY (provider, family)\n);",
+      "CREATE TABLE IF NOT EXISTS model_admission_audit (\n    node_id TEXT NOT NULL,\n    request_id TEXT NOT NULL,\n    phase TEXT NOT NULL,\n    consumer TEXT NOT NULL,\n    source TEXT NOT NULL,\n    roster_revision INTEGER NOT NULL,\n    roster_digest TEXT NOT NULL,\n    seat TEXT,\n    provider TEXT,\n    model TEXT,\n    reasoning TEXT,\n    consumer_binding TEXT,\n    request_digest TEXT NOT NULL,\n    decision TEXT NOT NULL,\n    expires_at TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    PRIMARY KEY (node_id, request_id, phase)\n);",
+      "CREATE TABLE IF NOT EXISTS model_launch_proofs (\n    node_id TEXT NOT NULL,\n    consumer TEXT NOT NULL,\n    policy_session_id TEXT NOT NULL,\n    proof_key TEXT NOT NULL,\n    request_id TEXT NOT NULL,\n    request_digest TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    PRIMARY KEY (node_id, consumer, policy_session_id, proof_key)\n);"
+    ]
+  },
+  "policy": {
+    "empty_document_digest": "sha256:4c315a59a18e2654d2db552e7cb91fb679f8eae4bd32f1585d303acc7b8c00fb",
+    "empty_document_json": "{\"consumers\":{},\"defaults\":{},\"machines\":{},\"repositories\":{},\"routing\":{\"enabled\":false,\"inventory_collectors\":{},\"quota_pools\":{},\"quota_reserve_percent\":4,\"reservation_ttl_seconds\":300,\"telemetry_ttl_seconds\":300,\"workload_requirements\":{}},\"schema\":\"brigade.fleet_policy.v1\",\"seats\":{}}",
+    "policy_schema": "brigade.fleet_policy.v1",
+    "revision_columns": "revision, schema, digest, document, actor, reason, created_at, parent_revision",
+    "statements": [
+      "CREATE TABLE IF NOT EXISTS fleet_policy_revisions (\n    revision INTEGER PRIMARY KEY,\n    schema TEXT NOT NULL,\n    digest TEXT NOT NULL,\n    document TEXT NOT NULL,\n    actor TEXT NOT NULL,\n    reason TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    parent_revision INTEGER\n);",
+      "CREATE TABLE IF NOT EXISTS fleet_policy_meta (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    current_revision INTEGER NOT NULL,\n    updated_at TEXT NOT NULL,\n    updated_by TEXT\n);",
+      "CREATE TABLE IF NOT EXISTS fleet_policy_sessions (\n    session_id TEXT NOT NULL PRIMARY KEY,\n    consumer TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    repo_identity TEXT,\n    revision INTEGER,\n    digest TEXT,\n    source TEXT NOT NULL,\n    loaded_at TEXT NOT NULL,\n    refresh_state TEXT NOT NULL DEFAULT 'none',\n    refresh_requested_at TEXT,\n    refresh_updated_at TEXT,\n    refresh_detail TEXT,\n    updated_at TEXT NOT NULL\n);",
+      "CREATE TABLE IF NOT EXISTS fleet_policy_pending (\n    pending_key TEXT NOT NULL PRIMARY KEY,\n    session_id TEXT NOT NULL,\n    consumer TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    repo_identity TEXT,\n    origin TEXT NOT NULL,\n    revision INTEGER NOT NULL,\n    digest TEXT NOT NULL,\n    overrides TEXT,\n    override_reason TEXT,\n    effective TEXT NOT NULL,\n    sources TEXT NOT NULL,\n    selected TEXT,\n    instructions TEXT,\n    context_hash TEXT,\n    source TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n);",
+      "CREATE TABLE IF NOT EXISTS fleet_policy_acknowledged (\n    receipt_key TEXT NOT NULL PRIMARY KEY,\n    external_session_id TEXT NOT NULL,\n    consumer TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    repo_identity TEXT,\n    origin TEXT NOT NULL,\n    revision INTEGER NOT NULL,\n    digest TEXT NOT NULL,\n    source TEXT NOT NULL,\n    effective TEXT NOT NULL,\n    sources TEXT NOT NULL,\n    selected TEXT,\n    overrides TEXT,\n    override_reason TEXT,\n    context_hash TEXT,\n    loaded_at TEXT NOT NULL,\n    acknowledged_at TEXT NOT NULL\n);",
+      "CREATE TABLE IF NOT EXISTS fleet_policy_acknowledged_history (\n    history_id INTEGER PRIMARY KEY AUTOINCREMENT,\n    receipt_key TEXT NOT NULL,\n    external_session_id TEXT NOT NULL,\n    consumer TEXT NOT NULL,\n    owner_node TEXT NOT NULL,\n    repo_identity TEXT,\n    origin TEXT NOT NULL,\n    revision INTEGER NOT NULL,\n    digest TEXT NOT NULL,\n    source TEXT NOT NULL,\n    effective TEXT NOT NULL,\n    sources TEXT NOT NULL,\n    selected TEXT,\n    overrides TEXT,\n    override_reason TEXT,\n    context_hash TEXT,\n    loaded_at TEXT NOT NULL,\n    acknowledged_at TEXT NOT NULL\n);",
+      "CREATE INDEX IF NOT EXISTS fleet_policy_sessions_revision ON fleet_policy_sessions (revision)",
+      "CREATE INDEX IF NOT EXISTS fleet_policy_pending_session ON fleet_policy_pending (session_id, consumer)",
+      "CREATE INDEX IF NOT EXISTS fleet_policy_ack_history_key ON fleet_policy_acknowledged_history (receipt_key, revision)",
+      "CREATE INDEX IF NOT EXISTS fleet_policy_ack_ext_session ON fleet_policy_acknowledged (external_session_id, consumer)"
+    ]
+  },
+  "routing_statements": [
+    "CREATE TABLE IF NOT EXISTS fleet_quota_observations (\n    observation_id TEXT NOT NULL PRIMARY KEY,\n    account_id TEXT NOT NULL,\n    pool_id TEXT NOT NULL,\n    provider TEXT NOT NULL,\n    source TEXT NOT NULL,\n    source_ref TEXT,\n    collected_at TEXT NOT NULL,\n    provider_time TEXT,\n    expires_at TEXT,\n    status TEXT NOT NULL,\n    digest TEXT NOT NULL,\n    document TEXT NOT NULL,\n    raw TEXT NOT NULL,\n    overrides_observation_id TEXT,\n    reason TEXT,\n    created_at TEXT NOT NULL\n);",
+    "CREATE TABLE IF NOT EXISTS fleet_quota_meta (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    version INTEGER NOT NULL,\n    updated_at TEXT NOT NULL\n);",
+    "CREATE INDEX IF NOT EXISTS fleet_quota_observations_pool ON fleet_quota_observations (pool_id, account_id)",
+    "CREATE TABLE IF NOT EXISTS fleet_machine_telemetry (\n    node_id TEXT NOT NULL PRIMARY KEY,\n    machine TEXT,\n    observed_at TEXT NOT NULL,\n    ttl_seconds INTEGER NOT NULL,\n    status TEXT NOT NULL,\n    load REAL,\n    running TEXT NOT NULL,\n    active_claims TEXT NOT NULL,\n    usable_seats TEXT NOT NULL,\n    credential_state TEXT NOT NULL,\n    observed_id TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    memory_pressure REAL,\n    swap_pressure REAL\n);",
+    "CREATE TABLE IF NOT EXISTS fleet_route_decisions (\n    decision_id TEXT NOT NULL PRIMARY KEY,\n    request_key TEXT NOT NULL UNIQUE,\n    request_digest TEXT NOT NULL,\n    admission_generation INTEGER NOT NULL DEFAULT 0,\n    policy_version INTEGER NOT NULL,\n    policy_digest TEXT NOT NULL,\n    origin TEXT,\n    origin_node TEXT NOT NULL,\n    session_id TEXT NOT NULL,\n    consumer TEXT,\n    repo_identity TEXT,\n    workload TEXT,\n    work_id TEXT,\n    selected_machine TEXT,\n    selected_seat TEXT,\n    reservation_id TEXT,\n    reason TEXT,\n    override_reason TEXT,\n    request_document TEXT,\n    document TEXT NOT NULL,\n    created_at TEXT NOT NULL\n);",
+    "CREATE TABLE IF NOT EXISTS fleet_reservations (\n    reservation_id TEXT NOT NULL PRIMARY KEY,\n    decision_id TEXT NOT NULL,\n    session_id TEXT NOT NULL,\n    machine TEXT NOT NULL,\n    seat TEXT NOT NULL,\n    node_id TEXT NOT NULL,\n    origin_node TEXT NOT NULL,\n    state TEXT NOT NULL,\n    accepted INTEGER NOT NULL DEFAULT 0,\n    expires_at TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n);",
+    "CREATE TABLE IF NOT EXISTS fleet_dispatch_intents (\n    decision_id TEXT NOT NULL PRIMARY KEY,\n    reservation_id TEXT NOT NULL,\n    session_id TEXT NOT NULL,\n    origin_node TEXT NOT NULL,\n    target_node TEXT NOT NULL,\n    state TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n);",
+    "CREATE INDEX IF NOT EXISTS fleet_reservations_machine ON fleet_reservations (machine, state)",
+    "CREATE INDEX IF NOT EXISTS fleet_reservations_node ON fleet_reservations (node_id, state)"
+  ],
+  "run_preference_additive_columns": [
+    "research",
+    "security",
+    "scout"
+  ],
+  "run_preference_schema": "CREATE TABLE IF NOT EXISTS run_preference (\n    id INTEGER PRIMARY KEY CHECK (id = 1),\n    impl TEXT,\n    review TEXT,\n    orchestrator TEXT,\n    research TEXT,\n    security TEXT,\n    scout TEXT,\n    notes TEXT,\n    updated_at TEXT NOT NULL,\n    updated_by TEXT\n);",
+  "sessions_additive_columns": [
+    "cloud_context_json",
+    "provider_link_json",
+    "rex_metadata_json"
+  ],
+  "sessions_schema": "CREATE TABLE IF NOT EXISTS interactive_sessions (\n    node_id TEXT NOT NULL,\n    harness TEXT NOT NULL,\n    session_id TEXT NOT NULL,\n    repo_identity TEXT NOT NULL,\n    identity_scope TEXT NOT NULL,\n    repo_label TEXT NOT NULL,\n    checkout_path TEXT NOT NULL,\n    branch TEXT,\n    dirty_paths_json TEXT NOT NULL,\n    dirty_truncated INTEGER NOT NULL,\n    state TEXT NOT NULL,\n    started_at TEXT NOT NULL,\n    heartbeat_at TEXT NOT NULL,\n    ended_at TEXT,\n    ttl_seconds INTEGER NOT NULL,\n    expires_at REAL NOT NULL,\n    PRIMARY KEY (node_id, harness, session_id, repo_identity)\n);",
+  "telemetry_additive_columns": [
+    [
+      "memory_pressure",
+      "REAL"
+    ],
+    [
+      "swap_pressure",
+      "REAL"
+    ]
+  ],
+  "user_version": 51,
+  "worklore": {
+    "adapter_import_key_retention": 500,
+    "adapter_sync_event_retention": 200,
+    "adapter_sync_event_types": [
+      "sync-observed",
+      "sync-stale"
+    ],
+    "import_link_types": [
+      "brigade",
+      "github"
+    ],
+    "index_statements": [
+      "CREATE INDEX IF NOT EXISTS work_items_status ON work_items (status)",
+      "CREATE INDEX IF NOT EXISTS work_items_burn ON work_items (burn_eligible)",
+      "CREATE INDEX IF NOT EXISTS work_items_ready_at ON work_items (ready_at)",
+      "CREATE INDEX IF NOT EXISTS work_events_work_id ON work_events (work_id)",
+      "CREATE INDEX IF NOT EXISTS work_events_event_work ON work_events (event_id, work_id)",
+      "CREATE INDEX IF NOT EXISTS work_events_seq ON work_events (seq)",
+      "CREATE INDEX IF NOT EXISTS work_events_work_seq ON work_events (work_id, seq)",
+      "CREATE INDEX IF NOT EXISTS work_links_external ON work_links (link_type, external_key)",
+      "CREATE INDEX IF NOT EXISTS work_links_work_id ON work_links (work_id)",
+      "CREATE INDEX IF NOT EXISTS work_links_work_order ON work_links (work_id, synced_at, link_id)",
+      "CREATE INDEX IF NOT EXISTS work_links_work_policy_order ON work_links (work_id, source_policy, synced_at, link_id)",
+      "CREATE INDEX IF NOT EXISTS work_links_work_policy_type_stale ON work_links (work_id, source_policy, link_type, stale_at)",
+      "CREATE INDEX IF NOT EXISTS work_links_work_policy_type_order ON work_links (work_id, source_policy, link_type, synced_at, link_id)",
+      "CREATE INDEX IF NOT EXISTS work_links_adapter ON work_links (adapter_id)",
+      "CREATE INDEX IF NOT EXISTS work_links_owner ON work_links (owner_node)",
+      "CREATE INDEX IF NOT EXISTS work_import_keys_adapter ON work_import_keys (adapter_id, received_at)",
+      "CREATE INDEX IF NOT EXISTS work_import_keys_owner ON work_import_keys (owner_node, received_at)",
+      "CREATE INDEX IF NOT EXISTS work_events_adapter_retention ON work_events (work_id, actor_type, event_type, seq)",
+      "CREATE INDEX IF NOT EXISTS work_events_adapter_event_work_seq ON work_events (actor_type, event_type, work_id, seq)",
+      "CREATE INDEX IF NOT EXISTS work_events_attempt_work_seq ON work_events (work_id, event_type, seq)",
+      "CREATE INDEX IF NOT EXISTS work_events_attempt_identity ON work_events (work_id, event_type, node_id, run_id)",
+      "CREATE INDEX IF NOT EXISTS work_events_execution_identity ON work_events (node_id, run_id) WHERE event_type = 'execution-linked'",
+      "CREATE INDEX IF NOT EXISTS work_items_created_order ON work_items (created_at, work_id)",
+      "CREATE INDEX IF NOT EXISTS work_events_recent ON work_events (occurred_at DESC, seq DESC)",
+      "CREATE INDEX IF NOT EXISTS work_links_work_type ON work_links (work_id, link_type, synced_at)",
+      "CREATE INDEX IF NOT EXISTS work_items_burn_order ON work_items (burn_rank, (spend_by IS NULL OR spend_by = ''), (COALESCE(spend_by, '')), (COALESCE(ready_at, '')), work_id)"
+    ],
+    "owner_import_key_retention": 5000,
+    "reconcile_version": 2,
+    "schema_statements": [
+      "CREATE TABLE IF NOT EXISTS work_items (\n        work_id TEXT PRIMARY KEY,\n        title TEXT NOT NULL,\n        description TEXT,\n        kind TEXT NOT NULL,\n        scope TEXT,\n        status TEXT NOT NULL,\n        priority TEXT NOT NULL,\n        burn_eligible INTEGER NOT NULL,\n        burn_rank INTEGER NOT NULL,\n        token_appetite TEXT NOT NULL,\n        execution_mode TEXT NOT NULL,\n        acceptance_json TEXT NOT NULL,\n        blocker TEXT,\n        review_after TEXT,\n        spend_by TEXT,\n        ready_at TEXT,\n        attempt_count INTEGER NOT NULL,\n        version INTEGER NOT NULL,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL,\n        archived_at TEXT\n    )",
+      "CREATE TABLE IF NOT EXISTS work_links (\n        link_id TEXT PRIMARY KEY,\n        work_id TEXT NOT NULL,\n        link_type TEXT NOT NULL,\n        external_key TEXT NOT NULL,\n        display_ref TEXT,\n        url TEXT,\n        external_state TEXT,\n        external_updated_at TEXT,\n        source_policy TEXT NOT NULL,\n        source_acceptance_json TEXT NOT NULL,\n        synced_at TEXT NOT NULL,\n        stale_at TEXT,\n        adapter_id TEXT,\n        owner_node TEXT,\n        source_version TEXT,\n        FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE RESTRICT,\n        UNIQUE (link_type, external_key)\n    )",
+      "CREATE TABLE IF NOT EXISTS work_events (\n        work_id TEXT NOT NULL,\n        event_id TEXT NOT NULL,\n        event_type TEXT NOT NULL,\n        from_status TEXT,\n        to_status TEXT,\n        actor_type TEXT NOT NULL,\n        actor_id TEXT,\n        node_id TEXT,\n        run_id TEXT,\n        detail_json TEXT NOT NULL,\n        occurred_at TEXT NOT NULL,\n        received_at TEXT NOT NULL,\n        seq INTEGER NOT NULL DEFAULT 0,\n        PRIMARY KEY (work_id, event_id),\n        FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE RESTRICT\n    )",
+      "CREATE TABLE IF NOT EXISTS work_sync_cursors (\n        adapter_id TEXT PRIMARY KEY,\n        source_type TEXT NOT NULL,\n        owner_node TEXT NOT NULL,\n        cursor TEXT,\n        last_success_at TEXT,\n        last_error_code TEXT,\n        updated_at TEXT NOT NULL\n    )",
+      "CREATE TABLE IF NOT EXISTS work_import_keys (\n        adapter_id TEXT NOT NULL,\n        idempotency_key TEXT NOT NULL,\n        fingerprint TEXT NOT NULL,\n        created INTEGER NOT NULL,\n        updated INTEGER NOT NULL,\n        unchanged INTEGER NOT NULL DEFAULT 0,\n        refused INTEGER NOT NULL DEFAULT 0,\n        received_at TEXT NOT NULL,\n        owner_node TEXT,\n        PRIMARY KEY (adapter_id, idempotency_key)\n    )",
+      "CREATE TABLE IF NOT EXISTS work_schema_meta (\n        key TEXT PRIMARY KEY,\n        value TEXT NOT NULL\n    )",
+      "CREATE TABLE IF NOT EXISTS work_create_keys (\n        actor_id TEXT NOT NULL,\n        idempotency_key TEXT NOT NULL,\n        fingerprint TEXT NOT NULL,\n        work_id TEXT NOT NULL,\n        received_at TEXT NOT NULL,\n        PRIMARY KEY (actor_id, idempotency_key),\n        FOREIGN KEY (work_id) REFERENCES work_items(work_id) ON DELETE RESTRICT\n    )"
+    ]
+  },
+  "worklore_campaigns_statements": [
+    "CREATE TABLE IF NOT EXISTS work_campaigns (\n        campaign_key TEXT PRIMARY KEY,\n        work_id TEXT NOT NULL UNIQUE REFERENCES work_items(work_id) ON DELETE RESTRICT,\n        created_at TEXT NOT NULL,\n        created_by TEXT NOT NULL\n    )",
+    "CREATE TABLE IF NOT EXISTS work_campaign_members (\n        campaign_key TEXT NOT NULL REFERENCES work_campaigns(campaign_key) ON DELETE RESTRICT,\n        repo TEXT NOT NULL,\n        work_id TEXT NOT NULL UNIQUE REFERENCES work_items(work_id) ON DELETE RESTRICT,\n        override TEXT NOT NULL DEFAULT '',\n        spec_fingerprint TEXT NOT NULL,\n        created_at TEXT NOT NULL,\n        PRIMARY KEY (campaign_key, repo)\n    )",
+    "CREATE INDEX IF NOT EXISTS work_campaigns_created ON work_campaigns (created_at, campaign_key)"
+  ]
+}

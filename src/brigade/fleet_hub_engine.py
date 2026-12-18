@@ -8,13 +8,13 @@ Python hub, so it is the instant rollback.
 `brigade-hub` takes the port, starts the Python hub as its managed loopback
 upstream and keeps every flag `fleet serve` already has. This module:
 
-1. classifies the database schema without schema or row writes. Fresh and
-   current-v51 databases are delegated to `brigade-hub`, whose Rust schema owner
-   creates, validates, or applies same-version additive repairs; a newer or
-   invalid `user_version` stops startup before anything binds. Only legacy
-   pre-v51 databases use the Python `init_db` migration fallback. The managed
-   Python upstream verifies the Rust schema handoff read-only and skips its
-   own `init_db` call;
+1. classifies the database schema without schema or row writes. Fresh,
+   current-v51, and supported pre-v51 legacy databases are all delegated to
+   `brigade-hub`, whose Rust schema owner creates, migrates, validates, or
+   applies same-version additive repairs; a newer or invalid `user_version`
+   stops startup before anything binds. The managed Python upstream verifies
+   the Rust schema handoff read-only and refuses to start if Rust did not
+   produce a valid current v51 WAL database;
 2. finds the `brigade-hub` binary that `brigade setup --component brigade-hub`
    installed (or one named with `--hub-binary` and `--hub-sha256`) and checks
    its SHA-256 against the recorded checksum before running it;
@@ -373,10 +373,11 @@ def schema_state(db_path: Path) -> tuple[str, int]:
 
 
 def prepare_schema(db_path: Path) -> str:
-    """Route schema readiness to Rust, or migrate a legacy pre-v51 database with Python.
+    """Classify the database and delegate schema readiness to `brigade-hub`.
 
-    The returned line names the path that served the database so operators can
-    see whether Rust owned schema readiness or Python's legacy fallback ran.
+    Fresh creation, pre-v51 historical migration, and current-v51 validation/
+    additive repair are all owned by the Rust schema owner in `brigade-hub`.
+    A newer or invalid ``user_version`` is refused here before the binary runs.
     """
     from . import fleet_hub
 
@@ -391,11 +392,9 @@ def prepare_schema(db_path: Path) -> str:
             f"{ENGINE_LOG} schema current v{version}: delegated to brigade-hub (Rust validates "
             "schema, applies additive repairs, and ensures WAL; Python init_db skipped)"
         )
-    conn = fleet_hub.init_db(db_path)
-    conn.close()
     return (
-        f"{ENGINE_LOG} schema legacy v{version}: Python fleet_hub.init_db fallback migrated "
-        f"it to v{fleet_hub.SCHEMA_VERSION}"
+        f"{ENGINE_LOG} schema legacy v{version}: delegated to brigade-hub (Rust migrates "
+        f"v{version} to canonical v{fleet_hub.SCHEMA_VERSION}; Python init_db skipped)"
     )
 
 

@@ -381,3 +381,14 @@ def test_gate_still_refuses_different_production_schema(tmp_path: Path, old: str
         conn.close()
     required = json.loads(lockstep["REQUIRED"].read_text(encoding="utf-8"))
     assert not lockstep["compatible"](actual, required)
+
+
+def test_migrate_contract_matches_python_and_catches_drift(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    lockstep = runpy.run_path(str(LOCKSTEP))
+    recorded = json.loads(lockstep["MIGRATE_CONTRACT"].read_text(encoding="utf-8"))
+    assert recorded == lockstep["migrate_contract"]()
+    assert recorded["user_version"] == fleet_hub.SCHEMA_VERSION
+    monkeypatch.setattr(fleet_hub, "SCHEMA_VERSION", fleet_hub.SCHEMA_VERSION + 1)
+    assert recorded != lockstep["migrate_contract"]()
