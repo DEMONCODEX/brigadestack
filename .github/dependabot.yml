@@ -1,6 +1,6 @@
 # Dependabot version updates. Major bumps stay ungrouped so they can be reviewed alone.
-# Cargo is scoped to /engines/code-graph and /engines/verify; the benchmark fixture Cargo.toml under
-# engines/code-graph/benchmarks is not a workspace member and is not listed.
+# Cargo is scoped to the workspace root: every Rust engine and the CLI crate share one
+# Cargo.lock there (#3644). Per-engine directories no longer own separate lockfiles.
 version: 2
 updates:
   - package-ecosystem: pip
@@ -21,7 +21,7 @@ updates:
           - patch
 
   - package-ecosystem: cargo
-    directory: /engines/code-graph
+    directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
@@ -41,23 +41,6 @@ updates:
       - dependency-name: ignore
         versions:
           - ">=0.4.30"
-
-  - package-ecosystem: cargo
-    directory: /engines/verify
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    labels:
-      - dependencies
-    commit-message:
-      prefix: "chore(deps)"
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
-        update-types:
-          - minor
-          - patch
 
   - package-ecosystem: gomod
     directory: /stations/notify
