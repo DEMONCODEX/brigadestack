@@ -484,13 +484,206 @@ fn legacy_migration_secures_file_and_sidecar_permissions() {
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(fixture).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let wal = dir.join("hub.db-wal");
+    let shm = dir.join("hub.db-shm");
+    // Hold a reader open so SQLite keeps the -wal and -shm sidecars present across migration.
+    let holder = Connection::open(&path).unwrap();
+    holder
+        .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert!(wal.exists() && shm.exists(), "WAL sidecars must exist");
+    for file in [&path, &wal, &shm] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     assert_eq!(
         ownership::ensure(&path, None).unwrap(),
         ownership::Ensured::Migrated(40)
     );
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "migrated db file must be tightened to 0600");
+    assert!(
+        wal.exists() && shm.exists(),
+        "WAL sidecars must still exist while holder is open"
+    );
+    for (label, file) in [("db", &path), ("wal", &wal), ("shm", &shm)] {
+        let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "migrated {label} file must be tightened to 0600"
+        );
+    }
+    drop(holder);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_v35_admin_stats_weeks_backfill_matches_python() {
+    let dir = temp_dir("admin-stats-v35");
+    let base = dir.join("base.db");
+    let fixture34 = include_str!("../schema/upgrade-fixtures/schema-34.sql");
+    {
+        let conn = Connection::open(&base).unwrap();
+        conn.execute_batch(fixture34).unwrap();
+        // Legacy v35 layout: admin_stats_snapshots exists with rows, admin_stats_weeks does not.
+        conn.execute_batch(
+            "CREATE TABLE admin_stats_snapshots (
+                snapshot_id TEXT PRIMARY KEY, taken_at TEXT NOT NULL, source_set TEXT NOT NULL,
+                schema TEXT NOT NULL, payload_json TEXT NOT NULL, digest TEXT NOT NULL);
+             CREATE INDEX admin_stats_taken_at ON admin_stats_snapshots(taken_at);
+             PRAGMA user_version = 35;",
+        )
+        .unwrap();
+    }
+
+    // Seed valid v1/v2 snapshots (with partial vs final and taken_at precedence) plus invalid payloads
+    // using Python's fleet_admin_stats.snapshot helper so digests are genuine.
+    let output = Command::new(python_exe())
+        .env(
+            "PYTHONPATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../src"),
+        )
+        .args([
+            "-c",
+            r#"import json, sqlite3, sys
+from datetime import datetime, timezone
+from brigade import fleet_admin_stats as stats
+
+conn = sqlite3.connect(sys.argv[1])
+def insert(snap_id, taken_at, source_set, schema, payload_json, digest):
+    conn.execute(
+        "INSERT INTO admin_stats_snapshots VALUES (?, ?, ?, ?, ?, ?)",
+        (snap_id, taken_at, json.dumps(source_set), schema, payload_json, digest),
+    )
+
+# 1. Valid v1 snapshot with partial 2026-W01
+w1_partial = {
+    "week": "2026-W01", "partial": True,
+    "active_sources": 20, "retained_2d_sources": 12, "retained_3d_sources": 6,
+    "versions": [{"version": "0.30.0", "active_sources": 20}],
+    "upgrades": [],
+}
+v1 = {
+    "schema": stats.LEGACY_SCHEMA,
+    "taken_at": "2026-01-03T12:00:00Z",
+    "source_set": ["d1"],
+    "weeks": [w1_partial],
+    "daily": [],
+    "downloads": {"pypi": None, "npm": None},
+}
+v1["digest"] = v1["snapshot_id"] = stats._digest(v1)
+stats.validate(v1)
+insert(v1["snapshot_id"], v1["taken_at"], v1["source_set"], v1["schema"], json.dumps(v1), v1["digest"])
+
+# 2. Valid v2 snapshot finalizing 2026-W01 (must beat partial) + older partial 2026-W02
+w1_final = {
+    "week": "2026-W01", "partial": False,
+    "active_sources": 30, "retained_2d_sources": 20, "retained_3d_sources": 10,
+    "versions": [{"version": "0.30.0", "active_sources": 20}, {"version": "0.30.1", "active_sources": 10}],
+    "upgrades": [{"from_version": "0.30.0", "to_version": "0.30.1", "active_sources": 5}],
+}
+w2_old = {
+    "week": "2026-W02", "partial": True,
+    "active_sources": 15, "retained_2d_sources": 10, "retained_3d_sources": 5,
+    "versions": [{"version": "0.30.1", "active_sources": 15}],
+    "upgrades": [],
+}
+s2 = stats.snapshot(
+    taken_at=datetime(2026, 1, 12, 12, 0, 0, tzinfo=timezone.utc),
+    source_set=["d1", "worker", "downloads", "cloudflare"],
+    weeks=[w1_final, w2_old],
+    daily=[{"day": "2026-01-12", "worker_requests": 100, "worker_errors": 0}],
+    downloads={"pypi": 50, "npm": 10},
+    cloudflare={
+        "collected_at": "2026-01-12T12:00:00Z", "credential": "available",
+        "worker_version": "1.2.3", "worker_published_at": "2026-01-10T00:00:00Z",
+        "repository_head": "abc1234", "d1_rows": 42, "last_purge": None,
+        "requests_24h": 100, "errors_24h": 0,
+    },
+)
+insert(s2["snapshot_id"], s2["taken_at"], s2["source_set"], s2["schema"], json.dumps(s2), s2["digest"])
+
+# 3. Newer v2 snapshot: newer partial 2026-W02 (must beat older partial) + newer partial 2026-W01 (must NOT beat final)
+w2_new = {
+    "week": "2026-W02", "partial": True,
+    "active_sources": 25, "retained_2d_sources": 15, "retained_3d_sources": 10,
+    "versions": [{"version": "0.30.1", "active_sources": 25}],
+    "upgrades": [],
+}
+s3 = stats.snapshot(
+    taken_at=datetime(2026, 1, 13, 12, 0, 0, tzinfo=timezone.utc),
+    source_set=["d1"],
+    weeks=[w1_partial, w2_new],
+    daily=[],
+    downloads={"pypi": None, "npm": None},
+)
+insert(s3["snapshot_id"], s3["taken_at"], s3["source_set"], s3["schema"], json.dumps(s3), s3["digest"])
+
+# 4. Invalid rows that must be skipped silently (malformed JSON, tampered digest, unsuppressed count)
+insert("bad-json", "2026-01-14T00:00:00Z", ["d1"], stats.SCHEMA, "{not-json", "bad-json")
+bad_digest = dict(s3, digest="0" * 64, snapshot_id="0" * 64)
+insert("bad-digest", "2026-01-14T00:00:00Z", ["d1"], stats.SCHEMA, json.dumps(bad_digest), "0" * 64)
+bad_week = {
+    "week": "2026-W03", "partial": True,
+    "active_sources": 20, "retained_2d_sources": 18, "retained_3d_sources": 10,
+    "versions": [], "upgrades": [],
+}
+bad_supp = {
+    "schema": stats.SCHEMA,
+    "taken_at": "2026-01-15T12:00:00Z",
+    "source_set": ["d1"],
+    "weeks": [bad_week],
+    "daily": [],
+    "downloads": {"pypi": None, "npm": None},
+    "cloudflare": None,
+}
+bad_supp["digest"] = bad_supp["snapshot_id"] = stats._digest(bad_supp)
+insert(bad_supp["snapshot_id"], bad_supp["taken_at"], ["d1"], stats.SCHEMA, json.dumps(bad_supp), bad_supp["digest"])
+conn.commit()
+conn.close()
+"#,
+            base.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "seed admin_stats failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let py_path = dir.join("py.db");
+    let rs_path = dir.join("rs.db");
+    std::fs::copy(&base, &py_path).unwrap();
+    std::fs::copy(&base, &rs_path).unwrap();
+
+    python_init_db(&py_path);
+    assert_eq!(
+        ownership::ensure(&rs_path, None).unwrap(),
+        ownership::Ensured::Migrated(35)
+    );
+
+    let py = Connection::open(&py_path).unwrap();
+    let rs = Connection::open(&rs_path).unwrap();
+    assert_eq!(
+        schema::snapshot(&rs).unwrap(),
+        schema::snapshot(&py).unwrap()
+    );
+    let rs_weeks = row_values(
+        &rs,
+        "SELECT week, partial, taken_at, payload_json FROM admin_stats_weeks ORDER BY week",
+    );
+    let py_weeks = row_values(
+        &py,
+        "SELECT week, partial, taken_at, payload_json FROM admin_stats_weeks ORDER BY week",
+    );
+    assert_eq!(
+        rs_weeks.len(),
+        2,
+        "expected exactly 2 valid weeks (2026-W01 final + 2026-W02 newer partial)"
+    );
+    assert_eq!(
+        rs_weeks, py_weeks,
+        "Rust admin_stats_weeks backfill must match Python byte-for-byte"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

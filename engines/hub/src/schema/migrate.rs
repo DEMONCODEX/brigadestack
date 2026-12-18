@@ -394,19 +394,7 @@ pub(crate) fn migrate_legacy(conn: &Connection, clock: Option<&str>) -> Result<(
     conn.execute_batch(&c.admin_stats.weeks_schema)
         .map_err(|e| format!("admin_stats_weeks schema: {e}"))?;
     if new_history {
-        let has_snapshots: Option<i64> = conn
-            .query_row("SELECT 1 FROM admin_stats_snapshots LIMIT 1", [], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(|e| e.to_string())?;
-        if has_snapshots.is_some() {
-            return Err(
-                "legacy admin_stats_snapshots has rows without admin_stats_weeks; \
-                 run once with --engine python to backfill weekly history"
-                    .into(),
-            );
-        }
+        super::admin_stats::backfill_weeks(conn)?;
     }
 
     // 22. fleet_hub_actions
@@ -1081,7 +1069,7 @@ fn migrate_messages(conn: &Connection, m: &MessagesContract, now_us: i64) -> Res
 }
 
 fn fresh_epoch(existing: &[Option<&str>]) -> Result<String, String> {
-    loop {
+    for _ in 0..4 {
         let mut bytes = [0u8; 24];
         crate::platform::random_bytes(&mut bytes)
             .map_err(|e| format!("generate principal epoch: {e}"))?;
@@ -1090,6 +1078,7 @@ fn fresh_epoch(existing: &[Option<&str>]) -> Result<String, String> {
             return Ok(candidate);
         }
     }
+    Err("could not generate distinct principal epoch after 4 attempts".into())
 }
 
 /// SHA-256 of Python's `json.dumps(list(fields), ensure_ascii=False).encode()`.
