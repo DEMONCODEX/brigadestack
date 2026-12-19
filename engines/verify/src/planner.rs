@@ -103,7 +103,7 @@ pub enum SelectionSource {
 }
 
 impl SelectionSource {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Dynamic => "dynamic",
             Self::Ownership => "ownership",
@@ -179,7 +179,7 @@ pub fn canary_seed(seed: Option<&str>, changed_files: &BTreeSet<String>) -> Stri
     derived
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
     pub nodeid: String,
     pub sources: Vec<SelectionSource>,
@@ -204,7 +204,7 @@ pub struct PlanInput {
     pub ownership: Vec<OwnershipRule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub changed_files: Vec<String>,
     pub selected: Vec<Selection>,
