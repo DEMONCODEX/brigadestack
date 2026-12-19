@@ -118,10 +118,10 @@ pub fn session_request_body(
     if let Some(context) = &snapshot.cloud_context {
         body.insert("cloud_context".into(), json!(context));
     }
-    if snapshot.harness == "t3"
-        && let Some(link) = &snapshot.provider_link
-    {
-        body.insert("provider_link".into(), json!(link));
+    if snapshot.harness == "t3" {
+        if let Some(link) = &snapshot.provider_link {
+            body.insert("provider_link".into(), json!(link));
+        }
     }
     if let Some(rex) = &snapshot.rex_metadata {
         body.extend(rex.clone());

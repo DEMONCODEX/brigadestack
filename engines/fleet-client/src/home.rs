@@ -416,15 +416,19 @@ pub fn load_fleet_settings(env: &Env, request: SettingsRequest) -> Result<FleetS
         settings.hub_url = section.hub_url.as_deref().unwrap_or("").trim().to_string();
     }
     let named = |file: &Option<String>| file.clone().filter(|f| !f.trim().is_empty());
-    if need_admin && let Some(file) = named(&section.token_file) {
-        match read_token_file(env, &file, &config_path) {
-            Ok(token) => settings.admin_token = token,
-            Err(_) if request.optional_admin => {}
-            Err(e) => return Err(e),
+    if need_admin {
+        if let Some(file) = named(&section.token_file) {
+            match read_token_file(env, &file, &config_path) {
+                Ok(token) => settings.admin_token = token,
+                Err(_) if request.optional_admin => {}
+                Err(e) => return Err(e),
+            }
         }
     }
-    if need_node && let Some(file) = named(&section.node_token_file) {
-        settings.node_token = read_token_file(env, &file, &config_path)?;
+    if need_node {
+        if let Some(file) = named(&section.node_token_file) {
+            settings.node_token = read_token_file(env, &file, &config_path)?;
+        }
     }
     Ok(settings)
 }

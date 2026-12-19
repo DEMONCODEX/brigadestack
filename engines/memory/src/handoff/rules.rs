@@ -295,10 +295,10 @@ pub fn frontmatter_card_id(text: &str) -> Option<String> {
             if hub_valid_card_id(candidate) {
                 return Some(candidate.to_string());
             }
-            if let Some(minted) = valid_card_id(candidate)
-                && hub_valid_card_id(&minted)
-            {
-                return Some(minted);
+            if let Some(minted) = valid_card_id(candidate) {
+                if hub_valid_card_id(&minted) {
+                    return Some(minted);
+                }
             }
         }
     }
@@ -406,10 +406,10 @@ pub fn card_state_problems(
 ) -> (Vec<String>, Vec<String>) {
     let (mut errors, mut warnings) = (Vec::new(), Vec::new());
     let sha = py_lower(py_trim(expected_sha));
-    if action == "update-card"
-        && let Some(problem) = expected_sha_format_problem(&sha)
-    {
-        errors.push(problem);
+    if action == "update-card" {
+        if let Some(problem) = expected_sha_format_problem(&sha) {
+            errors.push(problem);
+        }
     }
     if !safe_card_name(target_card) {
         return (errors, warnings);

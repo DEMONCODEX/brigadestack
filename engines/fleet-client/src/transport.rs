@@ -247,11 +247,13 @@ impl Transport {
             if request.method == Method::GET
                 && matches!(status, 301 | 302 | 303 | 307 | 308)
                 && hop < MAX_REDIRECTS
-                && let Some(next) = location
-                && same_origin(&url, &next)
             {
-                url = next;
-                continue;
+                if let Some(next) = location {
+                    if same_origin(&url, &next) {
+                        url = next;
+                        continue;
+                    }
+                }
             }
             let body = Limited::new(response.into_body(), request.limit)
                 .collect()

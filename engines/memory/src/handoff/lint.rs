@@ -181,10 +181,10 @@ pub fn inbox_update_targets(inbox: &Path) -> BTreeSet<String> {
             continue;
         };
         let canonical = canonicalize(&parse_sections(&text));
-        if canonical.errors.is_empty()
-            && let Some(name) = update_target(&canonical.sections)
-        {
-            targets.insert(name);
+        if canonical.errors.is_empty() {
+            if let Some(name) = update_target(&canonical.sections) {
+                targets.insert(name);
+            }
         }
     }
     targets
@@ -224,14 +224,13 @@ fn index_cards(cards_root: &Path) -> Vec<IndexedCard> {
             }
             if path.is_dir() {
                 walk(&path, &child, depth + 1, out);
-            } else if name.ends_with(".md")
-                && path.is_file()
-                && let Ok(data) = fsio::read_bounded(&path, fsio::MAX_CARD_BYTES)
-            {
-                out.push(IndexedCard {
-                    rel: child,
-                    text: fsio::decode_replace(&data),
-                });
+            } else if name.ends_with(".md") && path.is_file() {
+                if let Ok(data) = fsio::read_bounded(&path, fsio::MAX_CARD_BYTES) {
+                    out.push(IndexedCard {
+                        rel: child,
+                        text: fsio::decode_replace(&data),
+                    });
+                }
             }
         }
     }
@@ -419,10 +418,10 @@ fn lint_no_card_action(
         errors.push("Suggested document content must not contain level-2 markdown headings".into());
     } else if sections.contains("Superseded preference") {
         errors.extend(replacement_lines(sections).err());
-    } else if routes
-        && let Some(document) = document.filter(|document| safe_document_target(document))
-    {
-        errors.extend(document_destination_problem(&document, workspace));
+    } else if routes {
+        if let Some(document) = document.filter(|document| safe_document_target(document)) {
+            errors.extend(document_destination_problem(&document, workspace));
+        }
     }
     for prohibited in [
         "Target card",
@@ -529,13 +528,13 @@ pub fn lint_text(text: &str, path: Option<&Path>, context: &mut LintContext) -> 
     let action = sections
         .first_line("Recommended memory action")
         .map(|line| casefold(&line));
-    if let Some(action) = &action
-        && !HANDOFF_ACTIONS.contains(&action.as_str())
-    {
-        errors.push(format!(
-            "Recommended memory action must be one of: {}",
-            HANDOFF_ACTIONS.join(", ")
-        ));
+    if let Some(action) = &action {
+        if !HANDOFF_ACTIONS.contains(&action.as_str()) {
+            errors.push(format!(
+                "Recommended memory action must be one of: {}",
+                HANDOFF_ACTIONS.join(", ")
+            ));
+        }
     }
     match action.as_deref() {
         Some(card) if CARD_ACTIONS.contains(&card) => {
@@ -561,18 +560,18 @@ pub fn lint_text(text: &str, path: Option<&Path>, context: &mut LintContext) -> 
             ));
         }
     }
-    if let Some(workspace) = context.workspace
-        && action.as_deref() == Some(NO_CARD_ACTION)
-    {
-        let title = sections.value("Title");
-        if !title.is_empty()
-            && let Some(rel) = overlap_card(
-                &title,
-                &sections.value("Durable facts"),
-                &index_cards(&workspace.join(CARDS_RELATIVE)),
-            )
-        {
-            warnings.push(format!("matches existing card {rel}; consider update-card"));
+    if let Some(workspace) = context.workspace {
+        if action.as_deref() == Some(NO_CARD_ACTION) {
+            let title = sections.value("Title");
+            if !title.is_empty() {
+                if let Some(rel) = overlap_card(
+                    &title,
+                    &sections.value("Durable facts"),
+                    &index_cards(&workspace.join(CARDS_RELATIVE)),
+                ) {
+                    warnings.push(format!("matches existing card {rel}; consider update-card"));
+                }
+            }
         }
     }
     let readability = scan_standalone_readability(text);

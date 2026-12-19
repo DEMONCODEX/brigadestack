@@ -197,10 +197,10 @@ pub fn scan_standalone_readability(text: &str) -> Vec<ReadabilityFinding> {
         };
         let unmarked = LIST_MARKER.replace(&scan, "");
         let opening = unmarked.trim_start_matches(crate::pytext::py_space);
-        if earliest(&DEICTIC, opening, true).is_none()
-            && let Some(found) = BARE_PRONOUN.captures(opening)
-        {
-            push("bare-pronoun", &found[1]);
+        if earliest(&DEICTIC, opening, true).is_none() {
+            if let Some(found) = BARE_PRONOUN.captures(opening) {
+                push("bare-pronoun", &found[1]);
+            }
         }
         if let Some(found) = earliest(&DEICTIC, &scan, false) {
             push("deictic", found);
