@@ -40,19 +40,36 @@ remains an optional future adapter and is not a core dependency.
    with SHA-256 digests and an optional local HMAC signature. Output prints
    `TRUST BOUNDARY:` and `ASSUMPTIONS:` before `STATUS:`.
 
-4. Inspect results:
+4. Inspect results and health:
 
    ```bash
    brigade proof show latest --target .
    brigade proof runs --target . --json
+   brigade proof doctor --target .
    brigade receipts verify --target .
    ```
+
+   `proof doctor` checks policy validity/tracking, gitignore hygiene, locked
+   spec/build-config/policy files against a trusted base ref, toolchain pins
+   (use `--offline` to skip version probes), and receipt freshness. When a proof
+   policy is present, `brigade doctor`, `brigade work doctor`, and
+   `brigade work closeout` surface the same findings; workspaces without a
+   policy see no extra checks or closeout blockers.
 
 5. Gate a PR or closeout:
 
    ```bash
    brigade proof gate --target .
    brigade proof gate --target . --verify-fresh --format markdown
+   brigade proof gate --target . --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
+   ```
+
+   `--summary-out` atomically writes the markdown trust summary even when the
+   gate fails. Install the safe GitHub Actions PR gate template (read-only
+   permissions, full-history checkout, no Cargo `target/` cache):
+
+   ```bash
+   brigade proof ci-init --target .
    ```
 
    The gate fails closed unless every required target has a fresh `PROVED`
@@ -101,6 +118,5 @@ The bundled `proof-engineer` skill enforces:
 - No custom proof assistant or kernel inside Brigade.
 - No Lean 4 adapter yet; no Rattle/AnTT in core.
 - No vacuity/body-break sanity mutation command yet (Phase 4).
-- No `brigade proof doctor` / `brigade work closeout` hook yet (Phase 3).
 - Bounded checks can still be vacuous or disconnected; treat specs as review
   artifacts and surface assumptions loudly.

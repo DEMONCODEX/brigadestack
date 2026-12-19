@@ -1,0 +1,112 @@
+# Proof gate: run Brigade's Kani proof gate on every pull request.
+#
+# Security posture:
+# - pull_request only (never a privileged target event), with read-only contents.
+# - No pull-request metadata is interpolated into run: scripts; the base ref
+#   travels through an environment variable and is validated before use.
+# - The Cargo build tree is never cached; only the cargo registry/git and Kani
+#   setup directories are, so every gate run builds from a clean tree.
+name: Proof Gate
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proof-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proof-gate:
+    name: Proof gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v7
+        with:
+          # The policy lock compares locked files against the base ref, which
+          # needs the base branch history, not just the merge commit.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Brigade
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+
+      - name: Read proof toolchain pins
+        id: pins
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path(".brigade/proof-policy.json")
+          if not path.is_file():
+              raise SystemExit("missing .brigade/proof-policy.json")
+          checker = json.loads(path.read_text(encoding="utf-8"))["checker"]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+              handle.write(f"kani={checker['pinned_version']}\n")
+              handle.write(f"rust={checker['rust_toolchain_version']}\n")
+          PY
+
+      - name: Install pinned Rust toolchain
+        env:
+          RUST_VERSION: ${{ steps.pins.outputs.rust }}
+        run: |
+          rustup toolchain install "${RUST_VERSION}" --profile minimal
+          rustup default "${RUST_VERSION}"
+
+      - name: Cache cargo registry and Kani
+        uses: actions/cache@v4
+        with:
+          # Deliberately excludes the Cargo build tree: a stale one can hide
+          # build-config and macro bugs from the gate.
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.kani
+          key: proof-${{ runner.os }}-rust-${{ steps.pins.outputs.rust }}-kani-${{ steps.pins.outputs.kani }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            proof-${{ runner.os }}-rust-${{ steps.pins.outputs.rust }}-kani-${{ steps.pins.outputs.kani }}-
+
+      - name: Install pinned Kani
+        env:
+          KANI_VERSION: ${{ steps.pins.outputs.kani }}
+        run: |
+          cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          cargo kani setup
+
+      - name: Proof gate
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          case "${BASE_REF}" in
+            ""|*[!A-Za-z0-9._/-]*)
+              echo "invalid base ref: ${BASE_REF}" >&2
+              exit 2
+              ;;
+          esac
+          brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify proof receipts
+        if: always()
+        run: brigade receipts verify --target .
+
+      - name: Upload proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-evidence
+          path: .brigade/proof/runs/
+          if-no-files-found: ignore
+          retention-days: 14

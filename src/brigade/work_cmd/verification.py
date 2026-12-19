@@ -29,6 +29,7 @@ from .. import (
     receipt_signing,
 )
 from .. import install_provenance, verification_contract, verify_manifest, verify_manifest_git, verify_trial
+from ..proof import doctor as proof_doctor
 from ..agent_identity import stamp_verify_identity as _stamp_harness_session
 from ..claude_hooks import producer_session as hook_producer
 from ..verify_command import split_verify_command
@@ -1298,6 +1299,7 @@ def _verification_evidence_payload(target: Path, session: tuple[Path, dict[str, 
     sweep_health = scanners_mod._scanner_sweep_health(target)
     review_health = reviews_mod._review_health(target)
     handoff_drafts = handoff_cmd.draft_queue_payload(target)
+    proof_evidence = proof_doctor.closeout_evidence(target)
     return {
         "target": str(target),
         "session": session_info,
@@ -1329,6 +1331,7 @@ def _verification_evidence_payload(target: Path, session: tuple[Path, dict[str, 
             "top_issue": handoff_drafts.get("top_issue"),
             "latest_ingest_run": handoff_drafts.get("latest_ingest_run"),
         },
+        **({"proof": proof_evidence} if proof_evidence is not None else {}),
     }
 
 
@@ -1821,6 +1824,7 @@ def _work_closeout_payload(target: Path, session_id: str, *, write: bool = False
         blockers.append(f"code review has unresolved finding(s): {code_review.get('unresolved_finding_count')}")
     if int(handoff_drafts.get("issue_count") or 0) > 0:
         blockers.append(f"handoff draft queue has issue(s): {handoff_drafts.get('issue_count')}")
+    blockers.extend(proof_doctor.closeout_blockers(evidence))
     now = helpers._now()
     closeout_id = f"{now.strftime('%Y%m%d-%H%M%S')}-work-closeout-{uuid4().hex[:6]}"
     closeout = {
@@ -1847,6 +1851,7 @@ def _work_closeout_payload(target: Path, session_id: str, *, write: bool = False
         "code_review": code_review,
         "handoff_drafts": handoff_drafts,
         "blockers": blockers,
+        **({"proof": evidence["proof"]} if "proof" in evidence else {}),
     }
     if write:
         path = _work_closeout_path(target, closeout_id)

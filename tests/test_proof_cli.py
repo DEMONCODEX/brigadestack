@@ -259,6 +259,71 @@ def test_proof_gate_markdown_and_verify_fresh(tmp_path, monkeypatch, capsys):
     assert "`bounded_code`" in out
 
 
+def test_gate_markdown_formats_trust_boundary_note_bounds_stubs_and_failures(tmp_path, monkeypatch, capsys):
+    root = _repo(tmp_path)
+    failed_code = cli.main(["proof", "gate", "--target", str(root), "--format", "markdown"])
+    failed_out = capsys.readouterr().out
+    assert failed_code == 1
+    assert "### Failures" in failed_out
+    assert "missing_receipt: t1" in failed_out
+    assert "{'" not in failed_out
+    assert failed_out.index("**Trust Boundary:**") < failed_out.index("| Target |")
+    assert failed_out.index("**Trust Boundary Note:**") < failed_out.index("| Target |")
+    assert "| Cache Mode |" in failed_out
+    assert "axioms: none" in failed_out
+
+    monkeypatch.setattr(kani, "check_target", _fake_check())
+    assert cli.main(["proof", "check", "t1", "--target", str(root)]) == 0
+    capsys.readouterr()
+    code = cli.main(["proof", "gate", "--target", str(root), "--format", "markdown"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "**Trust Boundary Note:** Bounded Kani checks on real Rust code." in out
+    assert "`kani`" in out
+    assert "pinned `0.61.0`" in out
+    assert "Rust `1.86.0`" in out
+    assert "solver `cadical`" in out
+    assert "incremental" in out
+    assert "unwind 6 [attribute] at proofs/balance.rs:2" in out
+    assert "{'" not in out
+
+
+def test_gate_summary_out_writes_markdown_on_failure(tmp_path, capsys):
+    root = _repo(tmp_path)
+    summary_path = tmp_path / "summary" / "proof.md"
+    code = cli.main(
+        ["proof", "gate", "--target", str(root), "--format", "markdown", "--summary-out", str(summary_path)]
+    )
+    assert code == 1
+    assert "missing_receipt: t1" in capsys.readouterr().out
+    text = summary_path.read_text(encoding="utf-8")
+    assert text.startswith("## Proof Gate\n")
+    assert "**Trust Boundary:** `bounded_code`" in text
+    assert "### Failures" in text
+    assert "missing_receipt: t1" in text
+
+
+def test_proof_ci_init_and_template_audit(tmp_path, capsys):
+    target = tmp_path / "repo"
+    target.mkdir()
+    assert cli.main(["proof", "ci-init", "--target", str(target)]) == 0
+    workflow = target / ".github" / "workflows" / "proof-gate.yml"
+    text = workflow.read_text(encoding="utf-8")
+    assert "fetch-depth: 0" in text
+    assert "permissions:\n  contents: read\n" in text
+    assert "pull_request_target" not in text
+    assert "target/" not in text
+    # Refuses overwrite without --force, preserves local edits.
+    workflow.write_text("local edit\n", encoding="utf-8")
+    assert cli.main(["proof", "ci-init", "--target", str(target)]) == 1
+    assert "already exists" in capsys.readouterr().err
+    assert workflow.read_text(encoding="utf-8") == "local edit\n"
+    assert cli.main(["proof", "ci-init", "--target", str(target), "--force"]) == 0
+    assert workflow.read_text(encoding="utf-8") == text
+    # Reject a destination that escapes the target.
+    assert cli.main(["proof", "ci-init", "--target", str(target), "--out", "../escape.yml"]) == 2
+
+
 def test_proof_handoff_validator():
     payload = {
         "target_id": "t1",
