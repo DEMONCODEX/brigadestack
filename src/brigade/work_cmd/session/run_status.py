@@ -244,6 +244,7 @@ def doctor(*, target: Path) -> int:
         security_cmd,
         tools_cmd,
     )
+    from ...proof import doctor as proof_doctor
 
     target = target.expanduser().resolve()
     failures = 0
@@ -639,6 +640,12 @@ def doctor(*, target: Path) -> int:
             "latest_next",
             helpers._short(next_step) if next_step else "none",
         )
+
+    if proof_doctor.policy_present(effective_target):
+        for status, name, detail in proof_doctor.doctor_checks(effective_target, probe_toolchain=False):
+            if status == constants.FAIL:
+                failures += 1
+            helpers._doctor_line(status, name, detail)
 
     if failures:
         helpers._doctor_line(constants.FAIL, "ready", f"{failures} blocker{'s' if failures != 1 else ''}")

@@ -39,7 +39,7 @@ These groups follow the order in `brigade --help`.
 - `brigade node`: 1 command path(s)
 - `brigade operator`: 21 command path(s)
 - `brigade outcome`: 15 command path(s)
-- `brigade proof`: 6 command path(s)
+- `brigade proof`: 7 command path(s)
 - `brigade receipts`: 19 command path(s)
 - `brigade run`: 44 command path(s)
 - `brigade runbook`: 5 command path(s)
@@ -338,6 +338,7 @@ These groups follow the order in `brigade --help`.
 - `brigade proof challenge`
 - `brigade proof check`
 - `brigade proof ci-init`
+- `brigade proof doctor`
 - `brigade proof gate`
 - `brigade proof runs`
 - `brigade proof show`

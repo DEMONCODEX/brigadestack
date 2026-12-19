@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .. import outcome, outcome_cmd, runguard
+from .. import outcome, outcome_cmd
 from ..proof import challenge as proof_challenge
+from ..proof import doctor as proof_doctor
 from ..proof import policy as proof_policy
 from ..proof import receipt as proof_receipt
 from ..proof import summary as proof_summary
@@ -77,6 +78,15 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_challenge.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_challenge.set_defaults(func=dispatch)
 
+    p_doctor = proof_sub.add_parser("doctor", help="Check proof policy, locks, toolchain pins, and receipt freshness.")
+    p_doctor.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
+    p_doctor.add_argument("--policy-base", default=None, help="Git base ref for locked spec/config comparison.")
+    p_doctor.add_argument(
+        "--offline", action="store_true", help="Skip cargo kani/rustc version probes (static toolchain check only)."
+    )
+    p_doctor.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    p_doctor.set_defaults(func=dispatch)
+
     p_ci_init = proof_sub.add_parser("ci-init", help="Install the proof-gate GitHub Actions workflow template.")
     p_ci_init.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
     p_ci_init.add_argument(
@@ -101,6 +111,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return _cmd_runs(args)
     if args.proof_command == "challenge":
         return _cmd_challenge(args)
+    if args.proof_command == "doctor":
+        return _cmd_doctor(args)
     if args.proof_command == "ci-init":
         return _cmd_ci_init(args)
     args._brigade_parser.error(f"unknown proof command: {args.proof_command}")
@@ -153,24 +165,7 @@ def _assumption_summary(doc: dict[str, Any]) -> str:
 
 
 def _resolve_policy_base(target: Path, explicit: str | None) -> str:
-    if explicit:
-        if explicit in {"HEAD", "@"}:
-            raise proof_policy.ProofPolicyError("refusing --policy-base HEAD; use a trusted base branch/commit")
-        return explicit
-    candidates: list[str] = []
-    sym = runguard._git(target, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-    if sym.code == 0 and sym.stdout.strip():
-        candidates.append(sym.stdout.strip().removeprefix("refs/remotes/"))
-    candidates.extend(["origin/main", "origin/master"])
-    current = runguard._git(target, "branch", "--show-current").stdout.strip()
-    for local in ("main", "master"):
-        if local != current:
-            candidates.append(local)
-    for ref in candidates:
-        probe = runguard._git(target, "rev-parse", "--verify", "--quiet", ref)
-        if probe.code == 0:
-            return ref
-    raise proof_policy.ProofPolicyError("no trusted policy base ref found; pass --policy-base <ref>")
+    return proof_doctor.resolve_policy_base(target, explicit)
 
 
 def _lock_violations_for_check(
@@ -636,3 +631,44 @@ def _cmd_ci_init(args: argparse.Namespace) -> int:
         return 1
     print(f"workflow: {shown} ({result['status']})")
     return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    target = _resolve_target(args.target)
+    if target is None:
+        return 2
+    checks = proof_doctor.doctor_checks(
+        target,
+        policy_base=args.policy_base,
+        probe_toolchain=not args.offline,
+    )
+    counts = {"OK": 0, "WARN": 0, "MANUAL": 0, "FAIL": 0}
+    for status, _name, _detail in checks:
+        counts[status] = counts.get(status, 0) + 1
+    summary = {
+        "total": len(checks),
+        "ok": counts["OK"],
+        "warn": counts["WARN"],
+        "manual": counts["MANUAL"],
+        "failed": counts["FAIL"],
+    }
+    ready = summary["failed"] == 0
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "target": str(target),
+                    "policy_present": proof_doctor.policy_present(target),
+                    "checks": [{"status": status, "name": name, "detail": detail} for status, name, detail in checks],
+                    "summary": summary,
+                    "ready": ready,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if ready else 1
+    for status, name, detail in checks:
+        print(f"[{status}] {name}: {detail}")
+    print(f"proof doctor: {summary['total']} checks, {summary['failed']} failed")
+    return 0 if ready else 1
