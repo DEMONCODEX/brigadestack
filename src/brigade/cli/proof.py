@@ -627,7 +627,7 @@ def _cmd_ci_init(args: argparse.Namespace) -> int:
     except ValueError:
         shown = destination
     if not result["written"]:
-        print(f"error: workflow already exists (use --force to overwrite): {shown}", file=sys.stderr)
+        print(f"error: workflow already exists: {shown}", file=sys.stderr)
         return 1
     print(f"workflow: {shown} ({result['status']})")
     return 0
