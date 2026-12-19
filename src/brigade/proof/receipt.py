@@ -124,8 +124,10 @@ def _check_enforcement_lists(payload: dict[str, Any]) -> None:
             raise ProofReceiptError("proof receipt sanity_failures entries must be strings")
         if is_proved and value:
             raise ProofReceiptError(f"proof receipt {field} must be empty when status is PROVED")
-        if is_sanity_pass and field == "sanity_failures" and value:
-            raise ProofReceiptError("proof receipt sanity_failures must be empty when status is SANITY_PASS")
+        if is_sanity_pass and value:
+            if field == "sanity_failures":
+                raise ProofReceiptError("proof receipt sanity_failures must be empty when status is SANITY_PASS")
+            raise ProofReceiptError(f"proof receipt {field} must be empty when status is SANITY_PASS")
     if "checks_summary" in payload:
         checks_summary = payload["checks_summary"]
         if not isinstance(checks_summary, dict):
@@ -180,10 +182,10 @@ def _check_sanity_fields(payload: dict[str, Any]) -> None:
         if not isinstance(reach, dict) or reach.get("status") != "pass":
             raise ProofReceiptError("status SANITY_PASS requires sanity.reachability.status 'pass'")
         false_control = sanity.get("false_control")
-        if isinstance(false_control, dict) and false_control.get("status") not in ("pass", "skipped"):
+        if not isinstance(false_control, dict) or false_control.get("status") not in ("pass", "skipped"):
             raise ProofReceiptError("status SANITY_PASS requires sanity.false_control.status 'pass' or 'skipped'")
         body_break = sanity.get("body_break")
-        if isinstance(body_break, dict) and body_break.get("status") not in ("pass", "skipped"):
+        if not isinstance(body_break, dict) or body_break.get("status") not in ("pass", "skipped"):
             raise ProofReceiptError("status SANITY_PASS requires sanity.body_break.status 'pass' or 'skipped'")
 
 
@@ -557,7 +559,11 @@ def receipt_kind(payload: Mapping[str, Any]) -> str:
     """Return a receipt's kind, defaulting to ``'check'`` for older receipts."""
     kind = payload.get("receipt_kind")
     if isinstance(kind, str) and kind:
+        if payload.get("status") in ("SANITY_PASS", "SANITY_FAIL") and kind != "sanity":
+            return "sanity"
         return kind
+    if payload.get("status") in ("SANITY_PASS", "SANITY_FAIL"):
+        return "sanity"
     return "check"
 
 

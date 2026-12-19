@@ -2150,7 +2150,7 @@ tracked authority (see the Proof Engineering epic).
 | `target_id` | string | yes | Obligation / harness id from `required_targets` |
 | `harness`, `package` | string | no | Checker-native harness path and Cargo package |
 | `status` | string | yes | Closed: `PROVED`, `UNPROVED`, `TIMEOUT`, `POLICY_VIOLATION`, `SPEC_CHALLENGE`, `SANITY_PASS`, `SANITY_FAIL` |
-| `receipt_kind` | string | no | Closed: `check`, `challenge`, `sanity`. Defaults to `check` when omitted for backward compatibility; `brigade proof gate`, `proof doctor`, and `work closeout` exclude `sanity` receipts so they never shadow `PROVED` check receipts |
+| `receipt_kind` | string | no | Closed: `check`, `challenge`, `sanity`. Defaults to `check` when omitted for legacy receipts; `SANITY_PASS`/`SANITY_FAIL` are treated as `sanity` even if omitted. `brigade proof gate`, `proof doctor`, and `work closeout` exclude `sanity` receipts so they never shadow `PROVED` check receipts |
 | `harness_result` | string | no | Closed: `successful`, `failed`, `undetermined` (checker-native outcome; `undetermined` never maps to `PROVED`) |
 | `trust_boundary` | string | yes | Closed: `bounded_code`, `abstract_model`, `deductive_code`, `verified_binary`. `build_receipt` defaults it to `bounded_code` |
 | `trust_boundary_note` | string | no | Plain-language scope of what `PROVED` means here |
