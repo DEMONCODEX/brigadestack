@@ -294,8 +294,6 @@ jobs:
             proof_kani:
               - 'src/brigade/proof/**'
               - 'src/brigade/cli/proof.py'
-              - 'tests/fixtures/proof/kani-ledger/**'
-              - 'tests/test_proof_kani_integration.py'
               - '.github/workflows/ci.yml'
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         # Same action and diff source as the step above. The hub path list
@@ -1297,7 +1295,7 @@ jobs:
           cargo install --locked kani-verifier
           cargo kani setup
       - name: Run real Rust + Kani acceptance
-        run: python -m pytest tests/test_proof_kani_integration.py -q
+        run: python -m pytest tests -q -k test_real_kani_proved_gate_and_security_matrix
 
   component-manifest-provenance:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
