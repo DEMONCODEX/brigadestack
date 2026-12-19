@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+use brigade_code_graph::extractors::common::hex_hash;
 use brigade_code_graph::store::{init_schema, open_db, sync_repo};
-use sha2::{Digest, Sha256};
 
 fn engine() -> &'static str {
     env!("CARGO_BIN_EXE_brigade-code-graph")
@@ -83,10 +83,9 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, (usize, String)> {
                 stack.push(path);
             } else {
                 let bytes = fs::read(&path).unwrap();
-                let digest = Sha256::digest(&bytes);
                 out.insert(
                     path.strip_prefix(root).unwrap().to_path_buf(),
-                    (bytes.len(), format!("{digest:x}")),
+                    (bytes.len(), hex_hash(&bytes)),
                 );
             }
         }
