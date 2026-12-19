@@ -913,8 +913,7 @@ def test_rust_workspace_jobs_run_from_the_workspace_root():
     assert "toolchain: 1.85.0" in msrv
     assert (
         "cargo check --locked --all-targets --all-features "
-        "-p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard"
-        in msrv
+        "-p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard" in msrv
     )
 
 
