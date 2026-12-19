@@ -172,11 +172,10 @@ pub fn parse_manifest(raw: &str) -> Option<Manifest> {
         let Some(path) = path.as_str().filter(|p| allowed.contains(p)) else {
             continue;
         };
-        if let Some(symbol) = symbol.as_str()
-            && symbol.chars().count() <= 128
-            && symbol.split('.').all(is_identifier)
-        {
-            hints.insert(card_id.to_string(), (path.to_string(), symbol.to_string()));
+        if let Some(symbol) = symbol.as_str() {
+            if symbol.chars().count() <= 128 && symbol.split('.').all(is_identifier) {
+                hints.insert(card_id.to_string(), (path.to_string(), symbol.to_string()));
+            }
         }
     }
     Some(Manifest {

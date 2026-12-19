@@ -222,15 +222,15 @@ pub fn canonicalize(sections: &Sections) -> Canonical {
             out.sections.set(raw, body);
             continue;
         };
-        if let Some((_, prior)) = owners.iter().find(|(name, _)| *name == canonical)
-            && prior != raw
-        {
-            out.errors.push(format!(
-                "ambiguous section headings for {canonical}: {}, {}",
-                py_repr(prior),
-                py_repr(raw)
-            ));
-            continue;
+        if let Some((_, prior)) = owners.iter().find(|(name, _)| *name == canonical) {
+            if prior != raw {
+                out.errors.push(format!(
+                    "ambiguous section headings for {canonical}: {}, {}",
+                    py_repr(prior),
+                    py_repr(raw)
+                ));
+                continue;
+            }
         }
         owners.retain(|(name, _)| *name != canonical);
         owners.push((canonical, raw));
@@ -280,13 +280,15 @@ pub fn expected_order() -> String {
 pub fn order_messages(sections: &Sections) -> (Vec<String>, Vec<String>) {
     let mut indices: Vec<usize> = Vec::new();
     for (raw, _) in &sections.0 {
-        if let Some(canonical) = resolve_canonical(raw)
-            && let Some(index) = CANONICAL_HEADINGS
+        if let Some(canonical) = resolve_canonical(raw) {
+            if let Some(index) = CANONICAL_HEADINGS
                 .iter()
                 .position(|name| *name == canonical)
-            && !indices.contains(&index)
-        {
-            indices.push(index);
+            {
+                if !indices.contains(&index) {
+                    indices.push(index);
+                }
+            }
         }
     }
     if indices.len() < 2 || indices.is_sorted() {

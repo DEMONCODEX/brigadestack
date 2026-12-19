@@ -31,6 +31,7 @@ jobs:
       code_graph: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.code_graph }}
       evidence_ledger: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.evidence_ledger }}
       verify_engine: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.verify_engine }}
+      rust_workspace: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.rust_workspace }}
       notify: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.notify }}
       fleet_hub_container: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.fleet_hub_container }}
       # Fail closed: only exactly 'false' skips the hub suite. Merge groups take
@@ -269,6 +270,16 @@ jobs:
             verify_engine:
               - 'engines/verify/**'
               - '.github/workflows/ci.yml'
+            rust_workspace:
+              - 'engines/brigade/**'
+              - 'engines/brigade-guard/**'
+              - 'engines/work/**'
+              - 'engines/memory/**'
+              - 'engines/fleet-client/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/ci.yml'
             notify:
               - 'stations/notify/**'
               - 'src/brigade/templates/components/manifest-v1.json'
@@ -447,6 +458,43 @@ jobs:
           workspaces: engines/verify
       - name: Test locked default features
         run: cargo test --locked
+
+  rust-workspace:
+    name: rust workspace (stable)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_workspace == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test workspace crates
+        run: cargo test --locked -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard
+
+  rust-workspace-msrv:
+    name: rust workspace MSRV (Rust 1.85)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_workspace == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.85.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Check locked workspace crates on Rust 1.85
+        run: cargo check --locked --all-targets --all-features -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard
 
   engine-rename-installer:
     needs: changes
@@ -1110,6 +1158,8 @@ jobs:
       - verify-engine-msrv
       - verify-engine-build-and-test
       - verify-engine-windows
+      - rust-workspace
+      - rust-workspace-msrv
       - component-manifest-provenance
       - engine-rename-installer
       - content-guard
@@ -1140,7 +1190,10 @@ jobs:
               "verify-engine-msrv", "verify-engine-build-and-test",
               "verify-engine-windows",
           }
-          mandatory = code_graph_jobs | verify_engine_jobs | {
+          rust_workspace_jobs = {
+              "rust-workspace", "rust-workspace-msrv",
+          }
+          mandatory = code_graph_jobs | verify_engine_jobs | rust_workspace_jobs | {
               "changes", "lint", "test", "test-shards", "coverage",
               "cosign-integration", "fleet-hub-container", "hub-rust", "component-manifest-provenance", "engine-rename-installer",
               "content-guard", "repo-metadata", "changelog-fragments", "ledger-recompute", "install-from-source",
@@ -1158,7 +1211,7 @@ jobs:
           if docs_flag not in {"true", "false"}:
               errors.append("changes: required success, got missing/invalid docs classification")
           docs_only = changes.get("result") == "success" and docs_flag == "true"
-          docs_skips = code_graph_jobs | verify_engine_jobs | {
+          docs_skips = code_graph_jobs | verify_engine_jobs | rust_workspace_jobs | {
               "lint", "test", "test-shards", "coverage", "cosign-integration",
               "fleet-hub-container", "hub-rust", "component-manifest-provenance", "engine-rename-installer", "install-from-source",
               "quickstart-smoke", "windows-native-acceptance",
@@ -1187,6 +1240,11 @@ jobs:
               and changes.get("outputs", {}).get("verify_engine") == "false"
               and os.environ["EVENT_NAME"] in {"pull_request", "push"}
           )
+          rust_workspace_skip_allowed = (
+              changes.get("result") == "success"
+              and changes.get("outputs", {}).get("rust_workspace") == "false"
+              and os.environ["EVENT_NAME"] in {"pull_request", "push"}
+          )
           for name in sorted(mandatory):
               result = needs.get(name, {}).get("result")
               if docs_only and name in docs_skips and result == "skipped":
@@ -1198,6 +1256,8 @@ jobs:
               if name in code_graph_jobs and result == "skipped" and code_graph_skip_allowed:
                   continue
               if name in verify_engine_jobs and result == "skipped" and verify_engine_skip_allowed:
+                  continue
+              if name in rust_workspace_jobs and result == "skipped" and rust_workspace_skip_allowed:
                   continue
               if result != "success":
                   errors.append(f"{name}: required success, got {result!r}")

@@ -177,10 +177,10 @@ pub fn normalize_query(query: &str) -> String {
         return normalized;
     }
     let mut bounded: String = chars[..RECALL_QUERY_MAX_CHARS].iter().collect();
-    if chars[RECALL_QUERY_MAX_CHARS] != ' '
-        && let Some(cut) = bounded.rfind(' ')
-    {
-        bounded.truncate(cut);
+    if chars[RECALL_QUERY_MAX_CHARS] != ' ' {
+        if let Some(cut) = bounded.rfind(' ') {
+            bounded.truncate(cut);
+        }
     }
     py_trim(&bounded).to_string()
 }

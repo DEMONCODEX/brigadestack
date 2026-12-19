@@ -103,13 +103,13 @@ fn string_list(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    if let Some(allowed) = allowed
-        && values.iter().any(|v| !allowed.contains(&v.as_str()))
-    {
-        return Err(invalid(format!(
-            "{field} entries must be one of: {}",
-            allowed.join(", ")
-        )));
+    if let Some(allowed) = allowed {
+        if values.iter().any(|v| !allowed.contains(&v.as_str())) {
+            return Err(invalid(format!(
+                "{field} entries must be one of: {}",
+                allowed.join(", ")
+            )));
+        }
     }
     Ok(values)
 }
