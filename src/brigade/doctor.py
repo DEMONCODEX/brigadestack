@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 from .budgets import (
     MEMORY_CARE_SCAN_STALE_DAYS,
 )
-from . import config, engine_paths, localio, memory_read_recorder_doctor, publish_doctor
+from . import config, engine_paths, localio, memory_read_recorder_doctor, proof, publish_doctor
 from . import doctor_instruction_chain as codex_chain
 from .selection import WRITER_INBOXES
 from .station import CheckResult, CheckScope, CheckStatus, DoctorContext
@@ -120,7 +120,7 @@ def core_station_checks(ctx: DoctorContext) -> List[CheckResult]:
     checks.append(_check_run_lineage(ctx.target))
     checks.extend(_check_outcome_loop(ctx))
     checks.extend(_check_directory_authority(ctx.target))
-    checks.extend(_check_proof(ctx.target))
+    checks.extend(proof.core_station_checks(ctx.target))
     return checks
 
 
@@ -209,15 +209,6 @@ def _outcome_ledger_stale_finding(
         f"outcome ledger empty for {age_days} days (threshold {stale_days}); "
         'run `brigade work verify run --target . --command "<test>" --capture auto`',
     )
-
-
-def _check_proof(target: Path) -> List[CheckResult]:
-    """Proof-engineering checks, silent unless a proof policy exists."""
-    from .proof import doctor as proof_doctor
-
-    if not proof_doctor.policy_present(target):
-        return []
-    return proof_doctor.doctor_checks(target, probe_toolchain=False)
 
 
 def _check_directory_authority(target: Path) -> List[CheckResult]:
