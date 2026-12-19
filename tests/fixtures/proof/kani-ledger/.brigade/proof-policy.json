@@ -34,6 +34,7 @@
       "package": "ledger",
       "spec_file": "src/kani_proofs.rs",
       "unwind_bound": {"mode": "auto"},
+      "sanity": {"body_target": "src/ledger.rs::transfer"},
       "allowed_stubs": [],
       "allowed_assumptions": [
         "src/kani_proofs.rs:amount <= balance",
