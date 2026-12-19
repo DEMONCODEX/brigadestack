@@ -14,7 +14,7 @@ import argparse
 COMMAND_GROUPS: list[tuple[str, list[str]]] = [
     ("Start", ["version", "init", "doctor", "status", "work", "handoff", "ingest", "memory"]),
     ("Memory and receipts", ["handoff-template", "receipts", "evidence", "outcome"]),
-    ("Operator", ["operator", "care", "runbook", "code", "search", "tokens"]),
+    ("Operator", ["operator", "care", "runbook", "proof", "code", "search", "tokens"]),
     ("Security", ["security", "guard"]),
     ("Fleet", ["fleet", "node", "hub", "run"]),
     ("Shell", ["setup", "update", "completions"]),

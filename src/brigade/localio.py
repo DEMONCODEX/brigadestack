@@ -22,6 +22,7 @@ from typing import Any
 
 TREE_FINGERPRINT_EVIDENCE_PATHS = (
     ".brigade/work/verify-runs",
+    ".brigade/proof",
     ".brigade/work/verify-required",
     ".brigade/work/evidence-import-state.json",
     ".brigade/work/evidence-import-state.lock",

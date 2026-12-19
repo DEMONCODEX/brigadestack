@@ -1,0 +1,106 @@
+# Proof Engineering pack
+
+Brigade's Proof Engineering pack is an optional high-assurance layer around external
+proof checkers. Brigade does not prove programs itself; it locks claims and build
+configuration, records checker-native receipts, gates stale or policy-violating
+results, and gives agents a disciplined loop for proof work.
+
+The first supported checker is **Rust + Kani** (bounded model checking, trust
+boundary `bounded_code`). Lean 4 is planned as a second checker; Rattle/AnTT
+remains an optional future adapter and is not a core dependency.
+
+## Quick start
+
+1. Commit a tracked `.brigade/proof-policy.json` in a Rust repo. It pins:
+
+   - checker name/version, Rust toolchain and `rust-toolchain.toml`;
+   - locked `spec_globs` (proof harness files) and `build_config_globs`
+     (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`, `build.rs`);
+   - editable `impl_globs`;
+   - `required_targets` (harness IDs, package, spec file, unwind bounds, allowed
+     stubs/assumptions);
+   - required/forbidden Kani flags and budget limits.
+
+   `.brigade/proof-policy.json` must be Git-tracked. `.brigade/proof/` is local
+   runtime evidence and stays ignored.
+
+2. Install the skill for your harnesses:
+
+   ```bash
+   brigade skills install proof-engineer --target all
+   ```
+
+3. Check one harness (or omit the target ID to check all required harnesses):
+
+   ```bash
+   brigade proof check balance_never_underflows --target .
+   ```
+
+   The receipt is written under `.brigade/proof/runs/<run-id>/receipt.json`
+   with SHA-256 digests and an optional local HMAC signature. Output prints
+   `TRUST BOUNDARY:` and `ASSUMPTIONS:` before `STATUS:`.
+
+4. Inspect results:
+
+   ```bash
+   brigade proof show latest --target .
+   brigade proof runs --target . --json
+   brigade receipts verify --target .
+   ```
+
+5. Gate a PR or closeout:
+
+   ```bash
+   brigade proof gate --target .
+   brigade proof gate --target . --verify-fresh --format markdown
+   ```
+
+   The gate fails closed unless every required target has a fresh `PROVED`
+   receipt matching the current Git tree, policy/spec/build-config/impl digests,
+   and receipt integrity. Editing a locked harness or config is a
+   `POLICY_VIOLATION`. Editing implementation code invalidates prior receipts
+   until the target is checked again.
+
+6. Challenge a broken or overly restrictive locked harness instead of editing it:
+
+   ```bash
+   brigade proof challenge balance_never_underflows \
+     --summary "Harness rejects a valid zero-fee transfer" \
+     --witness-cmd "cargo test --lib test_zero_fee_transfer" \
+     --target .
+   ```
+
+   This records a `SPEC_CHALLENGE` receipt (witness output logs included), drafts
+   a structured handoff, leaves locked files untouched, and blocks the gate
+   until a human reviews and re-pins the policy/harness.
+
+## Honest trust boundary
+
+Kani is bounded model checking. In the default `bounded_code` tier, `PROVED`
+means Kani found no failed/undetermined/unreachable check within the declared
+unwind bounds, stubs, assumptions, and solver result, with required checks
+enabled. It is not a proof about unbounded inputs, production I/O or runtime
+environment beyond those assumptions. Receipts surface observed bounds, stubs,
+assumptions and any policy violations.
+
+## Agent protocol
+
+The bundled `proof-engineer` skill enforces:
+
+- edit only `impl_globs`, never `spec_globs`, `build_config_globs`, or the policy;
+- never add `#[cfg(kani)]`, `kani::assume`, `kani::any`, `#[kani::stub]`,
+  reduced `#[kani::unwind]` bounds, or permissive flags to force a pass;
+- verify through `brigade proof check`, respect budgets, stop on caps;
+- emit `SPEC_CHALLENGE` with witness evidence when a harness looks wrong;
+- on `UNPROVED`/`TIMEOUT`, emit a structured handoff with `target_id`,
+  `repro_cmd`, `failed_checks_or_goals`, `observed_bounds_and_assumptions`,
+  `tried_fixes_and_failures`, and `next_hypothesis`.
+
+## Limits of v1
+
+- No custom proof assistant or kernel inside Brigade.
+- No Lean 4 adapter yet; no Rattle/AnTT in core.
+- No vacuity/body-break sanity mutation command yet (Phase 4).
+- No `brigade proof doctor` / `brigade work closeout` hook yet (Phase 3).
+- Bounded checks can still be vacuous or disconnected; treat specs as review
+  artifacts and surface assumptions loudly.

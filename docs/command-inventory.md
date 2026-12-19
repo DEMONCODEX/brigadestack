@@ -16,7 +16,7 @@ These groups follow the order in `brigade --help`.
 
 - **Start**: `version`, `init`, `doctor`, `status`, `work`, `handoff`, `ingest`, `memory`
 - **Memory and receipts**: `handoff-template`, `receipts`, `evidence`, `outcome`
-- **Operator**: `operator`, `care`, `runbook`, `code`, `search`, `tokens`
+- **Operator**: `operator`, `care`, `runbook`, `proof`, `code`, `search`, `tokens`
 - **Security**: `security`, `guard`
 - **Fleet**: `fleet`, `node`, `hub`, `run`
 - **Shell**: `setup`, `update`, `completions`
@@ -39,6 +39,7 @@ These groups follow the order in `brigade --help`.
 - `brigade node`: 1 command path(s)
 - `brigade operator`: 21 command path(s)
 - `brigade outcome`: 15 command path(s)
+- `brigade proof`: 5 command path(s)
 - `brigade receipts`: 19 command path(s)
 - `brigade run`: 44 command path(s)
 - `brigade runbook`: 5 command path(s)
@@ -334,6 +335,11 @@ These groups follow the order in `brigade --help`.
 - `brigade outcome record`
 - `brigade outcome repair`
 - `brigade outcome score`
+- `brigade proof challenge`
+- `brigade proof check`
+- `brigade proof gate`
+- `brigade proof runs`
+- `brigade proof show`
 - `brigade receipts agent-change-policy init`
 - `brigade receipts attestation-keygen`
 - `brigade receipts export agent-change`

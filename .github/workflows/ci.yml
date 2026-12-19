@@ -34,6 +34,7 @@ jobs:
       rust_workspace: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.rust_workspace }}
       notify: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.notify }}
       fleet_hub_container: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.fleet_hub_container }}
+      proof_kani: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.proof_kani }}
       # Fail closed: only exactly 'false' skips the hub suite. Merge groups take
       # it from the trusted selector loaded from main (hub_merge_group);
       # pull requests and pushes from the hub_filter step. docs/adaptive-ci.
@@ -289,6 +290,10 @@ jobs:
               - '.dockerignore'
               - 'ops/fleet-hub/**'
               - 'tests/fleet_hub_container_smoke.py'
+              - '.github/workflows/ci.yml'
+            proof_kani:
+              - 'src/brigade/proof/**'
+              - 'src/brigade/cli/proof.py'
               - '.github/workflows/ci.yml'
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         # Same action and diff source as the step above. The hub path list
@@ -1265,6 +1270,32 @@ jobs:
               raise SystemExit("\n".join(errors))
           print("All protected CI jobs and dependencies satisfied the shadow policy")
           PY
+
+  proof-kani-acceptance:
+    name: Proof Kani acceptance (Rust + Kani)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.proof_kani == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Brigade
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Install fixture Rust toolchain
+        run: rustup toolchain install 1.86.0 --profile minimal
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run real Rust + Kani acceptance
+        run: python -m pytest tests -q -k test_real_kani_proved_gate_and_security_matrix
 
   component-manifest-provenance:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' }}

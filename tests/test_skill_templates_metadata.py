@@ -17,6 +17,7 @@ BUNDLED_TEMPLATES = (
     "fleet-hub-upgrade",
     "t3-governed-delegation",
     "orca-governed-delegation",
+    "proof-engineer",
 )
 
 

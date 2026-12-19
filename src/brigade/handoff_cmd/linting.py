@@ -430,6 +430,16 @@ def lint_text(
                 f"matches existing card {matched.relative_to(workspace / CARDS_RELATIVE).as_posix()}; consider update-card"
             )
 
+    proof_signal = bool(
+        re.search(r"(?i)\b(UNPROVED|TIMEOUT|SPEC_CHALLENGE)\b", text)
+        or re.search(r"(?i)\b(?:brigade proof|proof receipt|harness_result)\b", text)
+        or re.search(r"(?i)\bkani\b[^.\n]{0,80}\b(?:failed|timed out|timeout|stalled|verification)\b", text)
+    )
+    if proof_signal:
+        from ..proof.challenge import validate_proof_handoff_text
+
+        errors.extend(validate_proof_handoff_text(text))
+
     readability = scan_standalone_readability(text)
     warnings.extend(_readability_warning(finding) for finding in readability)
 
