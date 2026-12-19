@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import re
 import shutil
 import subprocess
@@ -38,6 +37,15 @@ def _version(text: str) -> str:
     return match.group(1)
 
 
+def _real_home() -> Path:
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return Path.home()
+
+
 def _kani_home() -> Path | None:
     configured = os.environ.get("KANI_HOME")
     if configured and Path(configured).is_dir():
@@ -45,10 +53,7 @@ def _kani_home() -> Path | None:
     current = Path.home() / ".kani"
     if current.is_dir():
         return current
-    try:
-        real = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".kani"
-    except (KeyError, OSError):
-        return None
+    real = _real_home() / ".kani"
     return real if real.is_dir() else None
 
 
@@ -80,13 +85,6 @@ def _kani_version(root: Path) -> str | None:
     if result.returncode != 0:
         return None
     return result.stdout.strip() or result.stderr.strip()
-
-
-def _real_home() -> Path:
-    try:
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
-    except (KeyError, OSError):
-        return Path.home()
 
 
 def _rustc_env() -> dict[str, str]:

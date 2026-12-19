@@ -151,6 +151,7 @@ ingest               no feature file yet
 memory               no feature file yet
 node                 no feature file yet
 operator             no feature file yet
+proof                no feature file yet; proof engineering pack and Kani acceptance job tracked in #3657
 outcome              no feature file yet
 receipts             no feature file yet
 runbook              no feature file yet; extras surface
