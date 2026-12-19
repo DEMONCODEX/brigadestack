@@ -733,6 +733,85 @@ enum GateAction {
     /// report, and optionally store a gate receipt. Exit codes: 0 pass,
     /// 4 fail, 5 indeterminate, 1 invalid input/receipt error.
     Run(GateRunArgs),
+    /// Work-verify cutover commands: Rust-authoritative required-test
+    /// planning and run orchestration for `brigade work verify`.
+    Work(WorkGateArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkGateArgs {
+    #[command(subcommand)]
+    action: WorkGateAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkGateAction {
+    /// Plan the required local tests (port of the Python required planner):
+    /// base-pinned config/planner, head snapshot, validated selection, and
+    /// the `.brigade/work/verify-required/` record. Exit codes: 0 planned,
+    /// 1 error, 3 unconfigured.
+    Required(WorkRequiredArgs),
+    /// Decide reuse, execute the commands, and stamp required-check gating
+    /// for one `brigade work verify run`. Reads a JSON request
+    /// (`brigade.verify_work_run.v1` request shape) and prints the decision
+    /// report. Exit code is the receipt rc (0 clean, 75 busy, 124 timeout,
+    /// otherwise the first failing exit code).
+    Run(WorkRunArgs),
+    /// Stamp required-check gating for one receipt JSON and print the stamp.
+    Stamp(WorkStampArgs),
+    /// Decide whether an older passing receipt may be reused and print the
+    /// decision (`ReuseRequest` JSON in, `ReuseDecision` JSON out).
+    Reuse(WorkReuseArgs),
+    /// Re-check one already-selected receipt against the current policy and
+    /// tree, printing its reusable gating stamp or null.
+    PolicyMatch(WorkPolicyMatchArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkPolicyMatchArgs {
+    /// Repository root.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Current tree fingerprint (computed by the engine when absent).
+    #[arg(long)]
+    tree: Option<String>,
+    /// Receipt JSON file; `-` reads stdin.
+    #[arg(long, default_value = "-")]
+    receipt: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct WorkStampArgs {
+    /// Repository root.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Receipt JSON file; `-` reads stdin.
+    #[arg(long, default_value = "-")]
+    receipt: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct WorkReuseArgs {
+    /// JSON request file; `-` reads stdin.
+    #[arg(long, default_value = "-")]
+    request: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct WorkRequiredArgs {
+    /// Repository root.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Plan against the live working tree instead of HEAD.
+    #[arg(long)]
+    worktree: bool,
+}
+
+#[derive(Debug, Args)]
+struct WorkRunArgs {
+    /// JSON request file; `-` reads stdin.
+    #[arg(long, value_name = "PATH")]
+    request: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -794,6 +873,11 @@ struct GateRunArgs {
     /// PYTHONHASHSEED value for the scrubbed environment (default 0).
     #[arg(long)]
     pythonhashseed: Option<String>,
+    /// JSON object of environment variables applied to the child instead of
+    /// the scrubbed allowlist. `-` reads stdin. Used by the work-verify
+    /// compatibility path until the hermetic cutover.
+    #[arg(long = "env-file", value_name = "PATH")]
+    env_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1046,6 +1130,25 @@ fn gate_action(action: &GateAction) -> Result<()> {
                 brigade_verify_engine::build_gate_plan(p, extra_commands)
             };
             gate_plan.validate()?;
+            let env_override = match &args.env_file {
+                None => None,
+                Some(path) => {
+                    let text = read_stdin_or_file(path)?;
+                    let value: serde_json::Value =
+                        serde_json::from_str(&text).context("parsing --env-file JSON")?;
+                    let map = value
+                        .as_object()
+                        .context("--env-file must be a JSON object of string values")?;
+                    let mut env = std::collections::BTreeMap::new();
+                    for (key, value) in map {
+                        let value = value.as_str().with_context(|| {
+                            format!("--env-file value for {key:?} must be a string")
+                        })?;
+                        env.insert(key.clone(), value.to_string());
+                    }
+                    Some(env)
+                }
+            };
             let options = brigade_verify_engine::GateOptions {
                 root: args.root.clone(),
                 default_timeout_s: args.timeout_s,
@@ -1055,6 +1158,7 @@ fn gate_action(action: &GateAction) -> Result<()> {
                     ..Default::default()
                 },
                 caller_env: brigade_verify_engine::process_env(),
+                env_override,
             };
             let report = brigade_verify_engine::execute_gate(&gate_plan, &options)?;
             if let (Some(id), Some(head)) = (&args.id, &args.head) {
@@ -1067,8 +1171,74 @@ fn gate_action(action: &GateAction) -> Result<()> {
                 VerdictKind::Indeterminate => std::process::exit(5),
             }
         }
+        GateAction::Work(args) => match &args.action {
+            WorkGateAction::Required(args) => {
+                let mut options = brigade_verify_engine::RequiredPlanOptions::new(&args.root);
+                options.worktree = args.worktree;
+                options.deadline_secs = if args.worktree {
+                    Some(brigade_verify_engine::work_plan::PLANNER_TIMEOUT_SECS)
+                } else {
+                    None
+                };
+                let payload = brigade_verify_engine::plan_required(&options);
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                let code = payload.exit_code();
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            WorkGateAction::Run(args) => {
+                let text = if args.request.as_os_str() == "-" {
+                    let mut text = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                    text
+                } else {
+                    std::fs::read_to_string(&args.request)
+                        .with_context(|| format!("reading {}", args.request.display()))?
+                };
+                let request: brigade_verify_engine::WorkRunRequest =
+                    serde_json::from_str(&text).context("parsing work run request")?;
+                let report = brigade_verify_engine::work_run(&request)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if report.rc != 0 {
+                    std::process::exit(report.rc);
+                }
+            }
+            WorkGateAction::Stamp(args) => {
+                let text = read_stdin_or_file(&args.receipt)?;
+                let mut receipt: brigade_verify_engine::ReceiptView =
+                    serde_json::from_str(&text).context("parsing receipt JSON")?;
+                let stamp = brigade_verify_engine::stamp_gating(&args.root, &mut receipt);
+                println!("{}", serde_json::to_string_pretty(&stamp)?);
+            }
+            WorkGateAction::Reuse(args) => {
+                let text = read_stdin_or_file(&args.request)?;
+                let request: brigade_verify_engine::ReuseRequest =
+                    serde_json::from_str(&text).context("parsing reuse request JSON")?;
+                let decision = brigade_verify_engine::select_reuse_receipt(&request);
+                println!("{}", serde_json::to_string_pretty(&decision)?);
+            }
+            WorkGateAction::PolicyMatch(args) => {
+                let text = read_stdin_or_file(&args.receipt)?;
+                let receipt: brigade_verify_engine::ReceiptView =
+                    serde_json::from_str(&text).context("parsing receipt JSON")?;
+                let stamp =
+                    brigade_verify_engine::reuse_gating(&args.root, &receipt, args.tree.as_deref());
+                println!("{}", serde_json::to_string_pretty(&stamp)?);
+            }
+        },
     }
     Ok(())
+}
+
+fn read_stdin_or_file(path: &Path) -> Result<String> {
+    if path.as_os_str() == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        Ok(text)
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    }
 }
 
 fn now_unix() -> i64 {

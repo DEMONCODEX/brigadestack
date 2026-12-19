@@ -21,7 +21,7 @@ from brigade import localio
 from brigade import receipts_cmd
 from brigade import verify_manifest_git
 from brigade import work_cmd
-from brigade.work_cmd import verification, verify_gate, verify_receipt_details, verify_runtime
+from brigade.work_cmd import verification, verify_commands, verify_gate, verify_receipt_details, verify_runtime
 
 from tests.work_cmd_test_helpers import (
     _write_json,
@@ -1441,7 +1441,7 @@ def test_windows_script_execution_argv_hosts_shebang_and_native_suffixes(tmp_pat
     fake_bash = tmp_path / "bash.exe"
     fake_bash.write_text("")
     monkeypatch.setattr(
-        verification,
+        verify_commands,
         "_windows_resolve_interpreter",
         lambda token: str(fake_bash) if token in {"bash", "/bin/bash"} else None,
     )
@@ -1462,7 +1462,7 @@ def test_windows_script_execution_argv_hosts_shebang_and_native_suffixes(tmp_pat
             return str(fake_pwsh)
         return None
 
-    monkeypatch.setattr(verification.shutil, "which", which)
+    monkeypatch.setattr(verify_commands.shutil, "which", which)
     assert verification._windows_script_execution_argv(ps1, ["a"]) == [
         str(fake_pwsh),
         "-NoProfile",
@@ -1489,15 +1489,15 @@ def test_verify_execution_argv_expands_shebang_only_on_windows(tmp_path, monkeyp
     fake_bash = tmp_path / "bash.exe"
     fake_bash.write_text("")
     monkeypatch.setattr(
-        verification,
+        verify_commands,
         "_windows_resolve_interpreter",
         lambda token: str(fake_bash) if token == "bash" else None,
     )
 
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: False)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: False)
     assert verification._verify_execution_argv(["./scripts/check.sh"], target) == [str(script)]
 
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: True)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: True)
     assert verification._verify_execution_argv(["./scripts/check.sh", "x"], target) == [
         str(fake_bash),
         str(script),
@@ -1508,12 +1508,12 @@ def test_verify_execution_argv_expands_shebang_only_on_windows(tmp_path, monkeyp
 def test_high_risk_command_message_is_platform_aware(monkeypatch):
     from brigade.work_cmd import verification
 
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: False)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: False)
     posix_msg = verification._high_risk_command_message("bash")
     assert "chmod +x" in posix_msg
     assert "./scripts/check.sh" in posix_msg
 
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: True)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: True)
     win_msg = verification._high_risk_command_message("bash")
     assert "python script.py" in win_msg
     assert ".ps1" in win_msg
@@ -1523,7 +1523,7 @@ def test_high_risk_command_message_is_platform_aware(monkeypatch):
 def test_verification_split_command_preserves_windows_backslash_paths(monkeypatch):
     from brigade.work_cmd import verification
 
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: True)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: True)
     assert verification._verification_split_command(r".\scripts\check.ps1") == [r".\scripts\check.ps1"]
     assert verification._verification_split_command(r"C:\repo\scripts\check.ps1") == [r"C:\repo\scripts\check.ps1"]
     assert verification._verification_split_command(r'".\scripts\with spaces\check.ps1"') == [
@@ -1534,7 +1534,7 @@ def test_verification_split_command_preserves_windows_backslash_paths(monkeypatc
 def test_verification_split_command_keeps_posix_shlex_behavior(monkeypatch):
     from brigade.work_cmd import verification
 
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: False)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: False)
     assert verification._verification_split_command("./scripts/check.sh") == ["./scripts/check.sh"]
     assert verification._verification_split_command('python3 -c "print(1)"') == ["python3", "-c", "print(1)"]
 
@@ -1543,7 +1543,7 @@ def test_verification_shell_meta_allows_literal_backslashes(monkeypatch):
     from brigade.work_cmd import verification
 
     for is_windows in (True, False):
-        monkeypatch.setattr(verification, "_verification_is_windows", lambda w=is_windows: w)
+        monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda w=is_windows: w)
         assert verification._verification_shell_meta_re().search(r".\scripts\check.ps1") is None
         assert verification._verification_shell_meta_re().search(r"[\d]+") is None
         assert verification._verification_shell_meta_re().search(r"foo\bar") is None
@@ -1554,7 +1554,7 @@ def test_verification_shell_meta_allows_literal_backslashes(monkeypatch):
 def test_verify_parse_command_allows_posix_literal_backslash_arguments(tmp_path, monkeypatch):
     from brigade.work_cmd import verification
 
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: False)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: False)
     command = r'python3 -c "re.match(r\"\\d+\", \"123\")"'
     expected_argv = ["python3", "-c", r're.match(r"\d+", "123")']
 
@@ -1574,7 +1574,7 @@ def test_verify_parse_command_treats_windows_backslash_tokens_as_paths(tmp_path,
 
     target = tmp_path / "repo"
     target.mkdir()
-    monkeypatch.setattr(verification, "_verification_is_windows", lambda: True)
+    monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: True)
 
     for command in (
         r".\scripts\check.ps1",
@@ -2915,7 +2915,11 @@ def test_work_verify_run_terminalizes_keyboard_interrupt(tmp_path, capsys, monke
     child_processes: list[subprocess.Popen[bytes]] = []
 
     def interrupted_child_runner(execution_argv, *, cwd, env, timeout):
-        popen_kwargs = verify_mod.verify_runtime._verify_child_popen_kwargs()
+        popen_kwargs = (
+            {"start_new_session": True}
+            if os.name == "posix"
+            else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        )
         process = subprocess.Popen(
             execution_argv,
             cwd=cwd,
@@ -2927,7 +2931,9 @@ def test_work_verify_run_terminalizes_keyboard_interrupt(tmp_path, capsys, monke
             **popen_kwargs,
         )
         child_processes.append(process)
-        verify_mod.verify_runtime.proc._terminate_processes((process,), terminate_grace=0.5, kill_grace=0.5)
+        from brigade import proc
+
+        proc._terminate_processes((process,), terminate_grace=0.5, kill_grace=0.5)
         return verify_mod.verify_runtime._VERIFY_INTERRUPTED_COMMAND_STATUS, None, "partial-out", ""
 
     monkeypatch.setattr(verify_mod.verify_runtime, "_run_verify_child_process", interrupted_child_runner)
@@ -2988,43 +2994,6 @@ def test_work_verify_run_canceled_status_is_neutral_not_a_regression_signal(tmp_
     failed_record = json.loads(capsys.readouterr().out)["record"]
     assert failed_record["signal_value"] == -1
     assert verify_mod.verify_runtime._VERIFY_CANCELED_RECEIPT_STATUS != failed_receipt["status"]
-
-
-def test_run_verify_child_process_catches_keyboard_interrupt(tmp_path, monkeypatch):
-    from brigade.work_cmd import verification as verify_mod
-
-    real_popen = verify_mod.verify_runtime.subprocess.Popen
-    child_processes: list[subprocess.Popen[bytes]] = []
-
-    def interrupting_popen(*args, **kwargs):
-        argv = args[0] if args else kwargs.get("args", [])
-        argv0 = ""
-        if isinstance(argv, (list, tuple)) and argv:
-            argv0 = os.path.basename(str(argv[0])).lower()
-        if argv0 in ("taskkill", "taskkill.exe"):
-            return real_popen(*args, **kwargs)
-        process = real_popen(*args, **kwargs)
-        child_processes.append(process)
-
-        def communicate(*communicate_args, **communicate_kwargs):
-            raise KeyboardInterrupt
-
-        process.communicate = communicate  # type: ignore[method-assign]
-        return process
-
-    monkeypatch.setattr(verify_mod.verify_runtime.subprocess, "Popen", interrupting_popen)
-
-    status, exit_code, stdout, stderr = verify_mod.verify_runtime._run_verify_child_process(
-        [sys.executable, "-c", "import time; time.sleep(3600)"],
-        cwd=tmp_path,
-        env=os.environ.copy(),
-        timeout=30,
-    )
-
-    assert status == verify_mod.verify_runtime._VERIFY_INTERRUPTED_COMMAND_STATUS
-    assert exit_code is None
-    assert child_processes
-    assert all(process.poll() is not None for process in child_processes)
 
 
 def test_work_verify_run_cli_passes_graphtrail_timeout_override(tmp_path, monkeypatch):
@@ -6239,3 +6208,90 @@ def test_resolve_verify_receipt_rejects_empty_run_id(tmp_target):
 
     assert receipt is None
     assert error == "verification run id cannot be empty"
+
+
+def test_work_verify_run_applies_inline_env_assignments(tmp_path, capsys):
+    from brigade.work_cmd import verification
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "show_env.py").write_text(
+        "import os\nprint(os.environ.get('BRIGADE_INLINE_MARKER', 'missing'))\n", encoding="utf-8"
+    )
+    assert (
+        verification.verify_run(
+            target=tmp_path,
+            commands=[f"BRIGADE_INLINE_MARKER=present {sys.executable} show_env.py"],
+            timeout=30,
+            json_output=True,
+        )
+        == 0
+    )
+    command = json.loads(capsys.readouterr().out)["commands"][0]
+    assert command["env"] == ["BRIGADE_INLINE_MARKER"]
+    assert command["stdout_summary"] == "present"
+
+
+def test_engine_timeout_maps_to_timed_out(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine, verify_runtime
+
+    def timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired("brigade-verify", 1)
+
+    monkeypatch.setattr(verify_engine, "run_gate", timeout)
+    status, exit_code, _, stderr = verify_runtime._run_verify_child_process(
+        ["true"], cwd=tmp_path, env={}, timeout=1
+    )
+    assert (status, exit_code) == ("timed_out", None)
+    assert stderr
+
+
+def test_engine_keyboard_interrupt_maps_to_interrupted(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine, verify_runtime
+
+    def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(verify_engine, "run_gate", interrupted)
+    status, exit_code, _, _ = verify_runtime._run_verify_child_process(
+        ["true"], cwd=tmp_path, env={}, timeout=1
+    )
+    assert (status, exit_code) == ("interrupted", None)
+
+
+def test_terminate_asks_the_engine_for_sigterm_before_sigkill(monkeypatch):
+    import signal
+
+    from brigade.work_cmd import verify_engine
+
+    calls = []
+
+    class FakeProcess:
+        pid = 4242
+
+        def wait(self, timeout=None):
+            calls.append(("wait", timeout))
+            raise subprocess.TimeoutExpired("brigade-verify", timeout)
+
+    monkeypatch.setattr(verify_engine.os, "name", "posix")
+    monkeypatch.setattr(
+        verify_engine.os, "killpg", lambda pid, signum: calls.append(("kill", pid, signum))
+    )
+    verify_engine._terminate(FakeProcess())
+    assert calls[0] == ("kill", 4242, signal.SIGTERM)
+    assert calls[1] == ("wait", 2)
+    assert calls[-1] == ("kill", 4242, signal.SIGKILL)
+
+
+def test_run_engine_timeout_terminates_the_engine(tmp_path, monkeypatch):
+    import time
+
+    from brigade.work_cmd import verify_engine
+
+    engine = tmp_path / "brigade-verify"
+    engine.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+    engine.chmod(0o755)
+    monkeypatch.setenv(verify_engine.ENGINE_ENV, str(engine))
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        verify_engine.run_engine(tmp_path, ["gate", "run"], timeout=0.5)
+    assert time.monotonic() - started < 10

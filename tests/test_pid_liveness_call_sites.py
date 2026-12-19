@@ -7,7 +7,6 @@ import pytest
 
 from brigade import nt_process, update_cmd
 from brigade.tools_cmd import runtimes
-from brigade.work_cmd import verify_reaper
 
 
 def _forbid_kill(pid: int, signal: int) -> None:
@@ -19,9 +18,8 @@ def _forbid_kill(pid: int, signal: int) -> None:
     [
         (lambda: update_cmd._pid_alive(4242), True),
         (lambda: runtimes._process_alive(4242), True),
-        (lambda: [process.pid for process in verify_reaper._survivor_mocks({4242})], [4242]),
     ],
-    ids=["update-lock", "tool-runtime", "verify-reaper"],
+    ids=["update-lock", "tool-runtime"],
 )
 def test_windows_call_sites_use_nt_process(monkeypatch, probe, expected):
     calls: list[int] = []
@@ -81,19 +79,4 @@ def test_runtime_pid_alive_keeps_posix_errors_inactive(monkeypatch, error):
     monkeypatch.setattr(os, "kill", kill)
 
     assert runtimes._process_alive(4242) is False
-    assert calls == [(4242, 0)]
-
-
-@pytest.mark.parametrize("error", [ProcessLookupError(), PermissionError(), OSError(errno.EIO, "probe failed")])
-def test_reaper_survivors_keep_posix_errors_inactive(monkeypatch, error):
-    calls: list[tuple[int, int]] = []
-
-    def kill(pid: int, signal: int) -> None:
-        calls.append((pid, signal))
-        raise error
-
-    monkeypatch.setattr(os, "name", "posix")
-    monkeypatch.setattr(os, "kill", kill)
-
-    assert verify_reaper._survivor_mocks({4242}) == []
     assert calls == [(4242, 0)]

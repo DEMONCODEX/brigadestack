@@ -13,35 +13,12 @@ from typing import Any
 from .. import localio, receipt_schema, runguard, verify_manifest_git
 from . import helpers
 
-_OUTCOMES = ("passed", "failed", "errors", "skipped", "xfailed", "xpassed", "deselected")
-# Outcomes that mean a test was actually run or reported, as opposed to left out.
-_RAN = ("passed", "failed", "errors", "skipped", "xfailed", "xpassed")
-_LABEL = r"passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|rerun|subtests (?:passed|failed|skipped|xfailed|xpassed)"
-_ITEM = rf"\d+ (?:{_LABEL})"
-_DURATION = r" in \d+(?:\.\d+)?s(?: \([^)]*\))?"
-# pytest's terminal summary line, with or without the ``===`` rule that -q drops.
-_SUMMARY = re.compile(rf"^(?:=+ )?(?P<body>{_ITEM}(?:, {_ITEM})*){_DURATION}(?: =+)?$")
-_NO_TESTS = re.compile(rf"^(?:=+ )?no tests ran{_DURATION}(?: =+)?$")
-# The full gate prints one combined line for all shards (scripts/verify_parallel.py).
-_AGGREGATE = re.compile(rf"^Aggregate: (?P<body>{_ITEM}(?:, {_ITEM})*)$")
-_COUNT = re.compile(rf"(?P<count>\d+) (?P<name>{_LABEL})")
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
-
 _ENV_VALUE_LIMIT = 2048
 BUSY_EXIT_CODE = 75
 # The full-gate slot lock prints this line when every slot is taken. Exit 75
 # alone is not enough: any tool may use that code for an ordinary failure.
+# (The Rust gate decides busy status; ownership checks still read the marker.)
 BUSY_MARKER = "brigade-verify: busy"
-
-
-def is_busy_exit(exit_code: int | None, *streams: str) -> bool:
-    """Return whether a command reported a busy verification slot.
-
-    Both output streams are checked, because a wrapper may merge them.
-    """
-    return exit_code == BUSY_EXIT_CODE and any(
-        line.strip() == BUSY_MARKER for stream in streams for line in stream.splitlines()
-    )
 
 
 def inherited_test_env(environ: Mapping[str, str] | None = None, *, include_py: bool = False) -> dict[str, Any]:
@@ -55,34 +32,6 @@ def inherited_test_env(environ: Mapping[str, str] | None = None, *, include_py: 
             # Kept verbatim so a reader can see what changed pytest's behavior, but bounded.
             result[name] = source[name][:_ENV_VALUE_LIMIT]
     return result
-
-
-def pytest_outcomes(stdout: str) -> dict[str, int | bool] | None:
-    """Parse pytest's terminal summary line from complete captured stdout.
-
-    Only a line shaped like the summary counts, read from the end of the
-    output. Other tools print similar phrases ("Found 3 errors in 2 files"),
-    and a test may print "no tests ran" itself.
-    """
-    for raw in reversed(stdout.splitlines()):
-        # pytest colors the summary when asked to, even when its output is captured.
-        line = _ANSI.sub("", raw).strip()
-        if _NO_TESTS.match(line):
-            return {**dict.fromkeys(_OUTCOMES, 0), "no_tests_ran": True}
-        match = _SUMMARY.match(line) or _AGGREGATE.match(line)
-        if match is None:
-            continue
-        counts = dict.fromkeys(_OUTCOMES, 0)
-        for item in _COUNT.finditer(match.group("body")):
-            name = item.group("name")
-            if name == "error":
-                name = "errors"
-            elif name == "subtests failed":
-                name = "failed"
-            if name in counts:
-                counts[name] += int(item.group("count"))
-        return {**counts, "no_tests_ran": sum(counts[name] for name in _RAN) == 0}
-    return None
 
 
 def _passed(record: object) -> bool:

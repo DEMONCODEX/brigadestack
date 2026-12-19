@@ -16,7 +16,7 @@ import pytest
 
 from brigade import code_graph_delta, localio, receipt_signing, verify_manifest_git
 from brigade.cli import main
-from brigade.work_cmd import push_gate_hook, verification, verify_gate, verify_push, verify_required, verify_runtime
+from brigade.work_cmd import push_gate_hook, verification, verify_engine, verify_gate, verify_push, verify_required, verify_runtime
 
 from tests.test_pre_push_hook import HELPER_TIMEOUT_SECONDS, _hook_shell
 from tests.test_verify_gate import DECLARATION, PREFIX, SELECTOR, _declaration, _git
@@ -209,7 +209,8 @@ def test_writer_graph_output_preserves_exact_tree_evidence(push_repo, capsys, mo
     before = localio.file_sha256(path)
     _commit(push_repo)
     assert _tree(push_repo) == receipt["tree_fingerprint"]
-    assert _single(push_repo, capsys)[1]["status"] == "ok"
+    _code, _result = _single(push_repo, capsys)
+    assert _result["status"] == "ok", _result
     code, [result] = _check(push_repo, capsys, "--ref", base)
     assert (code, result["status"]) == (0, "ok")
     assert localio.file_sha256(path) == before
@@ -756,7 +757,7 @@ def test_push_check_never_starts_the_planner(push_repo, capsys, monkeypatch, cas
     def unexpected(*args, **kwargs):
         pytest.fail("push-check started the test planner")
 
-    monkeypatch.setattr(verify_required, "plan_snapshot", unexpected)
+    monkeypatch.setattr(verify_engine, "plan_required", unexpected)
     if case == "merge":
         _merged_push(push_repo, "older")
         expected = (1, "rejected")
@@ -789,7 +790,7 @@ def test_only_offline_git_is_called(push_repo, capsys, monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", process)
     monkeypatch.setattr(localio, "tree_fingerprint", unexpected)
-    monkeypatch.setattr(verify_required, "plan_snapshot", unexpected)
+    monkeypatch.setattr(verify_engine, "plan_required", unexpected)
     monkeypatch.setattr(verify_runtime, "_run_verify_child_process", unexpected)
     assert _single(push_repo, capsys)[0] == 0
     assert set(commands) == {"rev-parse", "remote", "symbolic-ref", "merge-base", "ls-tree", "cat-file"}

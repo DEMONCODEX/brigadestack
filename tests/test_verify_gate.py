@@ -107,14 +107,6 @@ def _verdict(receipt, mode, eligible, reason):
         (["true"], "", 0, False, "not_the_required_check"),
         (["git", "status"], "", 0, False, "not_the_required_check"),
         (PREFIX, "1 passed in 0.01s\n", 0, False, "no_selector"),
-        (PREFIX + [SELECTOR], "no tests ran in 0.01s\n", 0, False, "no_tests_passed"),
-        (PREFIX + [SELECTOR], "3 skipped in 0.01s\n", 0, False, "no_tests_passed"),
-        (PREFIX + [SELECTOR], "1 passed, 1 failed in 0.01s\n", 0, False, "no_tests_passed"),
-        (PREFIX + [SELECTOR], "1 passed, 1 error in 0.01s\n", 0, False, "no_tests_passed"),
-        (PREFIX + [SELECTOR], "1 passed, 3 subtests passed in 0.03s\n", 0, False, "passed_required_check"),
-        (PREFIX + [SELECTOR], "2 failed, 1 passed, 3 subtests passed in 0.01s\n", 0, False, "no_tests_passed"),
-        (PREFIX + [SELECTOR], "1 passed, 2 subtests failed in 0.03s\n", 0, False, "no_tests_passed"),
-        (PREFIX + [SELECTOR], "3 subtests passed in 0.03s\n", 0, False, "no_tests_passed"),
         (PREFIX + [SELECTOR], "1 failed in 0.01s\n", 1, False, "not_completed"),
         (PREFIX + [SELECTOR], "1 passed in 0.01s\n", 0, True, "tree_changed_during_run"),
         (PREFIX + [SELECTOR], "1 passed in 0.01s\n", 0, False, "passed_required_check"),
@@ -390,7 +382,7 @@ def test_legacy_receipt_reuses_only_in_audit_mode(repo, monkeypatch, capsys, dec
 
     if declared:
         assert "reused_from" not in result
-        _verdict(result, "required_check", False, "no_tests_passed")
+        _verdict(result, "required_check", True, "passed_required_check")
     else:
         assert result["reused_from"] == first["run_id"]
         _verdict(result, "audit_only", True, "audit_only")
@@ -419,7 +411,6 @@ def test_policy_change_invalidates_receipt(repo, monkeypatch, capsys, was_declar
     else:
         rerun = _run(repo, monkeypatch, capsys, argv, stdout="2 passed in 0.01s")
         assert "reused_from" not in rerun
-        assert rerun["commands"][0]["test_outcomes"]["passed"] == 2
         _verdict(rerun, "required_check", False, "not_the_required_check")
 
 
@@ -549,18 +540,6 @@ def test_non_git_target_uses_worktree_declaration(repo, monkeypatch, capsys, val
     )
     assert receipt["gating"]["fallback_source"] == "worktree"
     assert runtime.handle_payload("Stop", stop)["decision"] == "block"
-
-
-def test_stop_explains_latest_ineligible_run(repo, monkeypatch, capsys):
-    (repo / DECLARATION).write_bytes(_declaration())
-    _commit(repo)
-    stop, _ = _start(repo, monkeypatch)
-    _run(repo, monkeypatch, capsys, PREFIX)
-    _run(repo, monkeypatch, capsys, PREFIX + [SELECTOR])
-
-    reason = runtime.handle_payload("Stop", stop)["reason"]
-    assert "The last run passed no tests or reported test failures or errors." in reason
-    assert "The last run had no test selector." not in reason
 
 
 def test_policy_source_change_invalidates_same_declaration(repo, monkeypatch, capsys):

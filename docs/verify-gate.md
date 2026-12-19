@@ -72,10 +72,14 @@ skips the check for that target. Stop includes the timeout detail if another che
 At least one recorded command must start with the exact `argv_prefix`.
 The prefix cannot contain backticks, line breaks, or control characters.
 `needs_arguments` requires at least one argument after the prefix.
-`needs_passed_tests` requires a pytest summary with at least one passed test,
-zero failed, zero errors, and `no_tests_ran` false. Stop prints a suggested
-`--argv-json` invocation for a POSIX shell. When a recent run was stamped
-ineligible, Stop can explain why that run did not count.
+`needs_passed_tests` requires passing evidence: a per-nodeid event stream
+with at least one pass and no failure, error, skip-only, or missing selected
+nodeid, or (when the command emits no event stream) a completed command with
+exit zero. Brigade no longer parses pytest's stdout summary. Legacy receipts
+that already carry parsed `test_outcomes` keep their recorded counts, so old
+receipts stay readable. Stop prints a suggested `--argv-json` invocation for
+a POSIX shell. When a recent run was stamped ineligible, Stop can explain why
+that run did not count.
 
 This repository opts in to plan coverage. Other repositories can set
 `needs_plan_coverage` to `true` to require the tests selected for the change.
@@ -97,6 +101,14 @@ untracked files that Git does not ignore. Preview the plan with
 `brigade work verify required --worktree --json`, then pass its complete
 `run_argv` array to one `brigade work verify run`.
 
+Both commands are thin callers of the Rust `brigade-verify` engine
+(`engines/verify`, `gate work`): the engine splits the base, runs the
+planner, validates its selection, executes the command, enforces the
+timeout, and computes the receipt's gating stamp. Python keeps the receipt
+directory, identity snapshot, capture/outcome recording, code-graph delta,
+and signing. `BRIGADE_VERIFY_BIN` points at the engine when it is not on
+`PATH` or in a `target/{debug,release}` build directory.
+
 A one-file source edit took about two and a half seconds to plan in a
 local benchmark. Previewing and then verifying computes the plan twice.
 You can skip the preview and run your focused tests directly. If the run
@@ -112,9 +124,12 @@ Put extra pytest options such as `-p xdist -n 4` after the command prefix and
 before any `--` separator or test path. The repository planner's command keeps
 that separator. Stop and closeout print the prefix followed directly by the
 planned paths.
-The command must report at least one pass and zero failures, errors, or
-deselections. Setting `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, or `PYTHONPATH`
-in the environment or on the command prevents it from contributing.
+The command must succeed and must not use an option that narrows collection
+(`-k`, `-m`, `--deselect`, `--ignore`, `--lf`, and similar). Legacy receipts
+with recorded outcomes must also report at least one pass and zero failures,
+errors, or deselections. Setting `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, or
+`PYTHONPATH` in the environment or on the command prevents it from
+contributing.
 
 The basic declared check still applies if the plan is full, selects every
 discovered test file, selects more than 20 files, or has no planner configured.

@@ -69,6 +69,11 @@ pub struct CommandSpec {
     /// `{events}` in any argument is replaced with the per-command JSONL
     /// events path.
     pub argv: Vec<String>,
+    /// Extra environment entries applied on top of the base environment
+    /// (for example `FOO=bar` prefixes the caller parsed out of a command
+    /// string). Names are reported on the command report; values never are.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Optional expected/associated nodeids recorded for audit. These do
     /// not fabricate per-nodeid evidence when the command emits no events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,6 +118,12 @@ impl CommandSpec {
         }
         if let Some(cwd) = &self.cwd {
             validate_repo_path(cwd).context("validating command cwd")?;
+        }
+        for (name, value) in &self.env {
+            if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0')
+            {
+                bail!("command env entries must be non-empty NUL-free NAME=value pairs");
+            }
         }
         Ok(())
     }
@@ -166,6 +177,11 @@ pub struct GateOptions {
     /// Caller environment used only for allowlisted platform keys inside
     /// [`build_scrubbed_env`] (e.g. `SystemRoot` on Windows).
     pub caller_env: BTreeMap<String, String>,
+    /// Explicit caller-supplied child environment. When set, the engine does
+    /// not scrub: it applies exactly this map (the work-verify compatibility
+    /// mode until the hermetic cutover). The report records the resulting
+    /// fingerprint. `None` keeps the scrubbed allowlist.
+    pub env_override: Option<BTreeMap<String, String>>,
 }
 
 impl GateOptions {
@@ -175,6 +191,7 @@ impl GateOptions {
             default_timeout_s: DEFAULT_COMMAND_TIMEOUT_SECS,
             env_spec: EnvSpec::default(),
             caller_env: crate::hermetic::process_env(),
+            env_override: None,
         }
     }
 }
@@ -211,6 +228,33 @@ impl CommandStatus {
     }
 }
 
+/// Per-command outcome counts derived from the shared JSONL protocol fold
+/// (or carried from legacy receipt evidence). `no_tests_ran` is true when no
+/// terminal event exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestOutcomes {
+    pub passed: u64,
+    pub failed: u64,
+    pub errors: u64,
+    pub skipped: u64,
+    pub no_tests_ran: bool,
+}
+
+impl TestOutcomes {
+    /// Build counts from one parsed batch using the same aggregate fold as
+    /// `evaluate`/`summarize`; conflicted nodeids land in no bucket.
+    pub fn from_batch(batch: &Batch) -> Self {
+        let summary = batch.summarize();
+        Self {
+            passed: summary.passed_nodeids.len() as u64,
+            failed: summary.failed_nodeids.len() as u64,
+            errors: summary.error_nodeids.len() as u64,
+            skipped: summary.skipped_nodeids.len() as u64,
+            no_tests_ran: summary.terminal_nodeids.is_empty(),
+        }
+    }
+}
+
 /// One executed command as recorded in the report/receipt payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandReport {
@@ -218,6 +262,9 @@ pub struct CommandReport {
     /// Sanitized original argv (placeholders preserved, secret-looking
     /// values redacted).
     pub argv: Vec<String>,
+    /// Sorted names of extra environment entries used by this command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodeids: Vec<String>,
     pub status: CommandStatus,
@@ -226,9 +273,15 @@ pub struct CommandReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
     pub timed_out: bool,
+    /// The process exited 75 with the full-gate busy marker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     pub emits_events: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_count: Option<usize>,
+    /// Per-nodeid outcome counts folded from this command's event stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_outcomes: Option<TestOutcomes>,
     pub duration_ms: u64,
     pub stdout: String,
     pub stdout_truncated: bool,
@@ -667,6 +720,7 @@ fn parse_command_spec_value(value: &Value, source: &str) -> Result<CommandSpec> 
             CommandSpec {
                 id: None,
                 argv,
+                env: BTreeMap::new(),
                 nodeids: Vec::new(),
                 timeout_s: None,
                 cwd: None,
@@ -702,6 +756,88 @@ fn effective_command_ids(commands: &[CommandSpec]) -> Result<Vec<String>> {
 struct CommandOutcome {
     report: CommandReport,
     batch: Option<Batch>,
+}
+
+/// Records termination signals so the wait loop can kill the command's whole
+/// process group before the engine itself exits. Without this, a SIGTERM
+/// from the caller would kill only `brigade-verify` and orphan the test tree.
+#[cfg(unix)]
+struct SignalGuard {
+    previous: Vec<(libc::c_int, libc::sighandler_t)>,
+}
+
+#[cfg(unix)]
+static RECEIVED_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn record_signal(signum: libc::c_int) {
+    RECEIVED_SIGNAL.store(signum, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+impl SignalGuard {
+    fn install() -> Self {
+        RECEIVED_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut previous = Vec::new();
+        for signum in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores into an atomic.
+            let prior =
+                unsafe { libc::signal(signum, record_signal as *const () as libc::sighandler_t) };
+            previous.push((signum, prior));
+        }
+        Self { previous }
+    }
+
+    fn received(&self) -> Option<libc::c_int> {
+        let signum = RECEIVED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+        (signum != 0).then_some(signum)
+    }
+
+    /// Restore the default disposition and re-deliver the signal so the
+    /// engine's own exit status still reports the interruption.
+    fn reraise(mut self, signum: libc::c_int) -> ! {
+        for (signal, previous) in self.previous.drain(..) {
+            // SAFETY: restoring the handlers captured by install.
+            unsafe {
+                libc::signal(signal, previous);
+            }
+        }
+        // SAFETY: raising a signal with its default disposition terminates.
+        unsafe {
+            libc::raise(signum);
+        }
+        std::process::exit(128 + signum);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for (signum, previous) in self.previous.drain(..) {
+            // SAFETY: restoring the handlers captured by install.
+            unsafe {
+                libc::signal(signum, previous);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SignalGuard;
+
+#[cfg(not(unix))]
+impl SignalGuard {
+    fn install() -> Self {
+        Self
+    }
+
+    fn received(&self) -> Option<i32> {
+        None
+    }
+
+    fn reraise(self, signum: i32) -> ! {
+        std::process::exit(128 + signum)
+    }
 }
 
 fn execute_command(
@@ -744,13 +880,16 @@ fn execute_command(
         CommandReport {
             id: effective_id.to_string(),
             argv: reported_argv.clone(),
+            env_names: spec.env.keys().cloned().collect(),
             nodeids: spec.nodeids.clone(),
             status,
             exit_code,
             signal,
             timed_out,
+            busy: is_busy_exit(exit_code, &stdout, &stderr),
             emits_events,
             event_count,
+            test_outcomes: None,
             duration_ms,
             stdout,
             stdout_truncated,
@@ -791,6 +930,7 @@ fn execute_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     env.apply(&mut command);
+    command.envs(&spec.env);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -825,6 +965,7 @@ fn execute_command(
         }
     };
     let pid = child.id();
+    let signals = SignalGuard::install();
     let stdout_reader = child.stdout.take().map(|stdout| {
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
@@ -848,6 +989,14 @@ fn execute_command(
     let mut wait_error: Option<String> = None;
     let mut child_reaped = false;
     loop {
+        if let Some(signum) = signals.received() {
+            // Kill the command's process group and descendants first, then
+            // report the interruption like a signal-driven exit.
+            kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            signals.reraise(signum);
+        }
         // On Linux, detect exit without reaping so the child's PID (and
         // process group id) stays reserved while descendants may still
         // hold the output pipes open.
@@ -917,6 +1066,12 @@ fn execute_command(
                 }
             }
         }
+    }
+    // A signal that arrived after the wait loop still owns cleanup: the
+    // command group must not outlive the engine.
+    if let Some(signum) = signals.received() {
+        kill_process_group(pid);
+        signals.reraise(signum);
     }
     let output_error = stdout_error.is_some() || stderr_error.is_some();
     let stdout = redact_secrets(&sanitize_output(&stdout_bytes, stdout_truncated), &secrets);
@@ -1111,24 +1266,38 @@ fn execute_command(
         },
         Ok(batch) => {
             let event_count = batch.events.len();
+            let mut report = make_report(
+                CommandStatus::Passed,
+                exit_code,
+                signal,
+                false,
+                Some(event_count),
+                duration_ms,
+                stdout,
+                stdout_truncated,
+                stderr,
+                stderr_truncated,
+                error,
+            );
+            report.test_outcomes = Some(TestOutcomes::from_batch(&batch));
             CommandOutcome {
-                report: make_report(
-                    CommandStatus::Passed,
-                    exit_code,
-                    signal,
-                    false,
-                    Some(event_count),
-                    duration_ms,
-                    stdout,
-                    stdout_truncated,
-                    stderr,
-                    stderr_truncated,
-                    error,
-                ),
+                report,
                 batch: Some(batch),
             }
         }
     }
+}
+
+/// The full-gate slot lock prints this exact marker when every slot is taken.
+/// Exit 75 alone is not enough: any tool may use that code for an ordinary
+/// failure.
+pub const BUSY_MARKER: &str = "brigade-verify: busy";
+
+fn is_busy_exit(exit_code: Option<i32>, stdout: &str, stderr: &str) -> bool {
+    exit_code == Some(75)
+        && [stdout, stderr]
+            .into_iter()
+            .any(|stream| stream.lines().any(|line| line.trim() == BUSY_MARKER))
 }
 
 fn resolve_command_cwd(root: &Path, cwd: Option<&str>) -> Result<PathBuf> {
@@ -1214,7 +1383,7 @@ fn collect_reader(
 }
 
 #[cfg(target_os = "linux")]
-fn child_has_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
+pub(crate) fn child_has_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
     let raw = i32::try_from(pid)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid child pid"))?;
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1238,11 +1407,25 @@ fn child_has_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
     }
 }
 
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         if let Ok(raw) = i32::try_from(pid) {
             if raw > 0 {
+                // Reap descendants that left the child's process group (for
+                // example under `timeout`, which puts its child in a fresh
+                // group) before signaling the group itself. The child is not
+                // reaped yet, so its /proc tree is still complete.
+                #[cfg(target_os = "linux")]
+                for descendant in descendant_pids(pid).into_iter().rev() {
+                    if let Ok(raw_descendant) = i32::try_from(descendant) {
+                        // SAFETY: plain SIGKILL to one pid; a reused pid is
+                        // bounded by the un-reaped child's lifetime.
+                        unsafe {
+                            libc::kill(raw_descendant, libc::SIGKILL);
+                        }
+                    }
+                }
                 // SAFETY: `kill` is called with a negative pid to signal the
                 // child's process group (created with process_group(0)); a
                 // failure (already exited / no such group) is ignored.
@@ -1256,6 +1439,46 @@ fn kill_process_group(pid: u32) {
     {
         let _ = pid;
     }
+}
+
+/// Every live descendant of `root`, breadth-first, read from `/proc`.
+#[cfg(target_os = "linux")]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            let Some(ppid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+                continue;
+            };
+            parents.push((pid, ppid));
+        }
+    }
+    let mut out = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid) in &parents {
+            if *ppid == parent && !out.contains(pid) {
+                out.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    out
 }
 
 fn exit_code_and_signal(status: Option<&ExitStatus>) -> (Option<i32>, Option<i32>) {
@@ -1442,10 +1665,18 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     fs::create_dir_all(&events_dir)
         .with_context(|| format!("creating events directory {}", events_dir.display()))?;
 
-    let fingerprinted_env = build_scrubbed_env(&options.env_spec, &options.caller_env);
-    let mut child_env_spec = options.env_spec.clone();
-    child_env_spec.scratch_dir = Some(scratch_dir);
-    let scrubbed_env = build_scrubbed_env(&child_env_spec, &options.caller_env);
+    let fingerprinted_env = match &options.env_override {
+        Some(vars) => ScrubbedEnv::from_caller_vars(vars.clone()),
+        None => build_scrubbed_env(&options.env_spec, &options.caller_env),
+    };
+    let scrubbed_env = match &options.env_override {
+        Some(vars) => ScrubbedEnv::from_caller_vars(vars.clone()),
+        None => {
+            let mut child_env_spec = options.env_spec.clone();
+            child_env_spec.scratch_dir = Some(scratch_dir);
+            build_scrubbed_env(&child_env_spec, &options.caller_env)
+        }
+    };
 
     let ids = effective_command_ids(&plan.commands)?;
     let mut reports = Vec::with_capacity(plan.commands.len());
@@ -1989,7 +2220,7 @@ mod tests {
 
     #[test]
     fn command_json_rejects_shellish_or_unknown_fields() {
-        let err = parse_command_json(r#"{"argv":["x"],"env":{"A":"B"}}"#, "cmd").unwrap_err();
+        let err = parse_command_json(r#"{"argv":["x"],"shell":true}"#, "cmd").unwrap_err();
         assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
         assert!(parse_command_json("[]", "cmd").is_err());
         assert!(parse_command_json(r#"{"argv":["x"],"timeout_s":0}"#, "cmd").is_err());

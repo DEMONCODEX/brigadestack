@@ -18,7 +18,7 @@ from time import monotonic
 from typing import Any, Literal
 
 from .. import localio, verify_manifest_git
-from . import verify_required
+from . import verify_engine, verify_required
 
 _DECLARATION_PATH = verify_manifest_git.REQUIRED_CHECK_PATH
 _DECLARATION_SCHEMA = "brigade.verify_required_check.v1"
@@ -27,9 +27,8 @@ NO_DECLARATION_COMMAND = "<your test command>"
 REQUIRED_TEST_FILES_PLACEHOLDER = "<test files from brigade work verify required --worktree --json>"
 _CLOSEOUT_POLICY_BUDGET_SECONDS = 60.0
 _HEAD_FALLBACK_BUDGET_SECONDS = 1.0
-# The operator chose this limit on 2026-11-22 to avoid long local runs.
-_MAX_LOCAL_TEST_FILES = 20
 _PLAN_SCHEMA_VERSION = 1
+# Still used by the push gate, whose evaluator cutover is follow-up work.
 _TEST_ENV_OVERRIDES = {"PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"}
 _SINGLE_OPTIONS = {"-v", "-vv"}
 _NUMBER_OPTIONS = {"-n", "--timeout", "--durations"}
@@ -222,7 +221,10 @@ def _load_policy(
 def _tests_passed(command: Mapping[str, Any]) -> bool:
     outcomes = command.get("test_outcomes")
     if not isinstance(outcomes, dict):
-        return False
+        # New receipts have no Python stdout summary; the engine's process
+        # evidence (zero exit, completed) is the same fail-closed floor the
+        # Rust verdict uses. Nonzero exits, timeouts and rejections never pass.
+        return command.get("status") == "completed" and command.get("exit_code") == 0
     passed = outcomes.get("passed")
     failed = outcomes.get("failed")
     errors = outcomes.get("errors")
@@ -256,9 +258,22 @@ def _required_check_verdict(receipt: Mapping[str, Any], policy: _GatePolicy) -> 
     return True, "passed_required_check"
 
 
+def _repo_path(path: str) -> bool:
+    """Repository-relative path shape (mirrors work_plan::is_repo_path)."""
+    return (
+        not path.startswith("-")
+        and not any(char in path for char in "\\:\0\r\n")
+        and all(part not in {"", ".", ".."} for part in path.split("/"))
+    )
+
+
+def _regular(mode: bytes) -> bool:
+    return mode in {b"100644", b"100755"}
+
+
 def _coverage_path(arg: str) -> str | None:
     path = arg.removeprefix("./")
-    if verify_required._repo_path(path) and not path.startswith("@") and not any(c in path for c in "*?[]"):
+    if _repo_path(path) and not path.startswith("@") and not any(c in path for c in "*?[]"):
         return path
     return None
 
@@ -285,7 +300,7 @@ def _command_files(args: list[str], entries: Mapping[str, tuple[bytes, bytes]]) 
                 return set()
             continue
         path = _coverage_path(arg)
-        if path is None or path not in entries or not verify_required._regular(entries[path][0]):
+        if path is None or path not in entries or not _regular(entries[path][0]):
             return set()
         files.add(path)
     return files
@@ -311,74 +326,6 @@ def _covered_files(
         ):
             covered.update(_command_files(argv[len(prefix) :], entries))
     return covered
-
-
-def _stamp_plan(
-    target: Path,
-    receipt: Mapping[str, Any],
-    policy: _GatePolicy,
-    stamp: dict[str, Any],
-    *,
-    facts: verify_manifest_git.VerifyGitFacts | None = None,
-) -> None:
-    base = policy.base_commit if policy.fallback_source is None else None
-    tree = receipt.get("tree_fingerprint")
-    plan: dict[str, Any] = {
-        "schema_version": _PLAN_SCHEMA_VERSION,
-        "mode": "not_checked",
-        "base_commit": base,
-        "snapshot_tree": tree,
-        "required_files": [],
-        "missing_files": [],
-        "run_argv": [],
-    }
-    stamp["plan"] = plan
-    if _blocked_reason(receipt):
-        return
-    if receipt.get("reused_from"):
-        stamp.update(eligible=False, reason="missing_gating")
-        return
-    if base is None:
-        stamp.update(eligible=False, reason="plan_base_unresolved")
-        return
-    if receipt.get("tree_stable") is not True or not isinstance(tree, str):
-        stamp.update(eligible=False, reason="plan_tree_unavailable")
-        return
-
-    try:
-        fields, _, entries = verify_required.plan_snapshot(
-            target, base, tree, deadline=monotonic() + verify_required.PLANNER_TIMEOUT_SECONDS, facts=facts
-        )
-        mode = fields["mode"]
-        if mode == "unconfigured":
-            plan.update(mode="unconfigured", reason="A required-test planner is not configured at the base.")
-        elif (
-            mode == "full"
-            or len(fields["tests"]) > _MAX_LOCAL_TEST_FILES
-            or (fields.get("test_files_total") == len(fields["tests"]))
-        ):
-            plan.update(
-                mode="ci_required",
-                required_files=fields["tests"],
-                reason="Required CI on the head commit is the check for this change.",
-            )
-        else:
-            required = fields["tests"]
-            if any(_coverage_path(path) != path for path in required):
-                raise ValueError("planner selected paths that cannot be used as whole test files")
-            missing = sorted(set(required) - _covered_files(receipt, policy, entries))
-            plan.update(
-                mode="selective",
-                required_files=required,
-                missing_files=missing,
-                run_argv=[*policy.argv_prefix, *required],
-            )
-            if missing:
-                stamp.update(eligible=False, reason="plan_files_missing")
-    except (OSError, RuntimeError, ValueError) as exc:
-        reason = (exc.strerror if isinstance(exc, OSError) else str(exc)) or type(exc).__name__
-        plan.update(mode="error", reason=" ".join(reason.split())[:200])
-        stamp.update(eligible=False, reason="plan_error")
 
 
 def _blocked_reason(receipt: Mapping[str, Any]) -> str | None:
@@ -412,31 +359,21 @@ def reuse_gating(
     current_tree: str | None = None,
     facts: verify_manifest_git.VerifyGitFacts | None = None,
 ) -> dict[str, Any] | None:
-    """Return the stamp to copy if the source receipt still belongs to the current policy."""
-    if _blocked_reason(receipt):
-        return None
-    policy = _load_policy(target, facts=facts)
-    if policy.mode == "unresolved":
-        return None
-    _, reason = receipt_is_gating(receipt)
-    if reason == "missing_gating" and policy.mode == "audit_only":
-        return policy.stamp(True, "audit_only")
-    stamp = receipt.get("gating")
-    if policy.needs_plan_coverage and current_tree is None:
-        current_tree = localio.tree_fingerprint(target)
-    if (
-        isinstance(stamp, dict)
-        and reason not in {"invalid_gating", "plan_error"}
-        and policy.matches(stamp, current_tree)
-    ):
-        return dict(stamp)
-    return None
+    """Return the Rust engine's reusable stamp for an already-selected receipt."""
+    del facts  # Observed Git facts stay in Python; the engine resolves policy itself.
+    return verify_engine.policy_match(target, dict(receipt), current_tree)
 
 
 def stamp_gating(
     target: Path, receipt: dict[str, Any], *, facts: verify_manifest_git.VerifyGitFacts | None = None
 ) -> None:
-    """Record a verdict before the verify receipt is digested."""
+    """Record the Rust engine's verdict before the verify receipt is digested.
+
+    Python no longer matches argv prefixes, reads test outcomes, or plans
+    coverage here: the engine returns the complete stamp, and this function
+    only preserves the legacy receipt shape around it.
+    """
+    del facts  # The engine resolves the policy and tree itself.
     problem = _blocked_reason(receipt)
     previous = receipt.get("gating")
     if isinstance(previous, dict):
@@ -444,25 +381,12 @@ def stamp_gating(
         if problem:
             previous.update(eligible=False, reason=problem)
         return
-
-    policy = _load_policy(target, facts=facts)
+    stamp = verify_engine.stamp_gating(target, receipt)
     inherited = receipt.get("inherited_test_env")
-    if not policy.needs_plan_coverage and isinstance(inherited, dict):
+    if isinstance(inherited, dict) and "plan" not in stamp:
         # Preserve the legacy receipt shape when plan coverage is disabled.
         inherited.pop("py_set", None)
-    if problem:
-        eligible, reason = False, problem
-    elif policy.mode == "unresolved":
-        eligible, reason = False, policy.reason
-    elif receipt.get("verify_manifest_id") and not policy.needs_plan_coverage:
-        eligible, reason = True, "manifest_run"
-    elif policy.mode == "audit_only":
-        eligible, reason = True, "audit_only"
-    else:
-        eligible, reason = _required_check_verdict(receipt, policy)
-    receipt["gating"] = stamp = policy.stamp(eligible, reason)
-    if policy.needs_plan_coverage:
-        _stamp_plan(target, receipt, policy, stamp, facts=facts)
+    receipt["gating"] = stamp
 
 
 _INELIGIBLE_NOTICE = {
