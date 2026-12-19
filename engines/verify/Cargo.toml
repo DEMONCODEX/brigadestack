@@ -26,11 +26,10 @@ anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = "3"
 getrandom = "0.3"
+libc = "0.2"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-
-[dev-dependencies]
 tempfile = "3"
 
 # Rust 1.85 clippy (the hub MSRV job) lints this crate now that it is a

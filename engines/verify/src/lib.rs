@@ -18,6 +18,7 @@ pub mod changed_lines;
 pub mod custody;
 pub mod escape_audit;
 pub mod evaluate;
+pub mod gate;
 pub mod held_out;
 pub mod hermetic;
 pub mod planner;
@@ -60,6 +61,12 @@ pub use escape_audit::{
     RerunReport, rerun_outcomes_from_batch, rerun_outcomes_from_report, run_escape_audit,
 };
 pub use evaluate::{Verdict, VerdictKind, evaluate};
+pub use gate::{
+    CommandReport, CommandSpec, CommandStatus, DEFAULT_COMMAND_TIMEOUT_SECS, GATE_MODE,
+    GATE_PLAN_SCHEMA, GATE_REPORT_SCHEMA, GateOptions, GatePlan, GateReport, MAX_CAPTURE_BYTES,
+    build_gate_plan, derive_python_import_edges, execute_gate, load_gate_plan, parse_command_json,
+    parse_gate_plan, parse_gate_plan_with_options, store_gate_receipt,
+};
 pub use held_out::{
     AuthorHeldOutView, ExecutionContext, HELD_OUT_DETAIL_SCHEMA, HELD_OUT_FACT_KIND,
     HELD_OUT_FACT_SCHEMA, HELD_OUT_INJECTED_ROOT, HELD_OUT_REVIEW_SCHEMA, HELD_OUT_SET_SCHEMA,

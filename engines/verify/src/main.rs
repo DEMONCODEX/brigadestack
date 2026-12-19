@@ -27,13 +27,20 @@
 //! - `changed-lines`: report changed-line coverage from a
 //!   `git diff --unified=0` and RFC 3.3 `covered` ranges (Phase 3B,
 //!   shadow signal only; never a gate).
+//! - `gate`: the first real Rust execution/gate core: build or accept a
+//!   plan, execute explicit argv commands with the scrubbed environment
+//!   and timeouts, ingest per-nodeid JSONL, evaluate fail-closed through
+//!   the shared verdict core, and optionally store a `gate_<verdict>`
+//!   receipt. The Python gate still decides until the RFC cutover gates
+//!   pass; `gate` does not serve CAS hits or write CAS entries.
 //!
-//! This binary never runs tests. Its evaluate verdict is computed in
-//! shadow mode and not obeyed: legacy selectors keep deciding until the
-//! Phase 1/2 exit gates pass.
+//! The shadow commands (`plan`, `shadow`, `evaluate`, `serve`, ...) do
+//! not run tests and are not obeyed: legacy selectors keep deciding until
+//! the Phase 1/2 exit gates pass. `gate run` executes only the explicit
+//! commands supplied to it.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -129,6 +136,11 @@ enum Command {
     /// Principal custody, inject them into review-only snapshots, and record
     /// or verify signed closeout facts with withheld per-case details.
     HeldOut(HeldOutArgs),
+    /// Build/accept a gate plan, execute explicit commands with a scrubbed
+    /// environment and timeouts, evaluate fail-closed through the shared
+    /// verdict core, and optionally store a `gate_<verdict>` receipt.
+    /// Exit codes: 0 pass, 4 fail, 5 indeterminate, 1 input/receipt error.
+    Gate(GateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -659,8 +671,9 @@ struct PlanArgs {
     ownership: Option<PathBuf>,
     /// Deterministic canary sampling rate in basis points (100 = 1% of
     /// unselected known nodeids; 0 disables canary sampling; max 10000).
-    #[arg(long, default_value_t = 100)]
-    canary_bps: u16,
+    /// Defaults to 100.
+    #[arg(long)]
+    canary_bps: Option<u16>,
     /// Explicit canary seed. Omit to derive it deterministically from the
     /// normalized sorted changed files (--changed/--changed-file).
     #[arg(long)]
@@ -703,6 +716,84 @@ struct EvaluateArgs {
     /// Head commit recorded on the stored receipt (required with --id).
     #[arg(long)]
     head: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct GateArgs {
+    #[command(subcommand)]
+    action: GateAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum GateAction {
+    /// Build and print a gate plan document (schema, plan, commands) that
+    /// `gate run --plan` accepts.
+    Plan(GatePlanCliArgs),
+    /// Execute commands, evaluate evidence fail-closed, print the gate
+    /// report, and optionally store a gate receipt. Exit codes: 0 pass,
+    /// 4 fail, 5 indeterminate, 1 invalid input/receipt error.
+    Run(GateRunArgs),
+}
+
+#[derive(Debug, Args)]
+struct GatePlanCliArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
+    /// Repository root used for command cwd and optional Python import
+    /// edge derivation.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Derive static edges from Python import statements in the test files
+    /// named by known nodeids (simple line-based helper, not a code graph).
+    #[arg(long)]
+    derive_static_imports: bool,
+    /// Command JSON: an argv array or a command spec object with `id`,
+    /// `argv`, `nodeids`, `timeout_s`, and repo-relative `cwd`. Repeatable.
+    #[arg(long = "command-json")]
+    command_json: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct GateRunArgs {
+    #[command(flatten)]
+    plan: PlanArgs,
+    /// Gate plan JSON file: a `gate plan` document, an existing
+    /// `brigade-verify plan` output, or planner-input JSON. Mutually
+    /// exclusive with planner flags.
+    #[arg(long = "plan", value_name = "PATH")]
+    plan_file: Option<PathBuf>,
+    /// Command JSON: an argv array or a command spec object with `id`,
+    /// `argv`, `nodeids`, `timeout_s`, and repo-relative `cwd`. Repeatable;
+    /// appended to commands from --plan when both are given.
+    #[arg(long = "command-json")]
+    command_json: Vec<String>,
+    /// Repository root commands run in (and cwd containment root).
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Derive static edges from Python import statements in the test files
+    /// named by known nodeids (simple line-based helper, not a code graph).
+    #[arg(long)]
+    derive_static_imports: bool,
+    /// Default per-command timeout in seconds (commands may override with
+    /// `timeout_s` in their spec).
+    #[arg(long, default_value_t = 900)]
+    timeout_s: u64,
+    /// Receipt index path, used only when --id and --head are given.
+    #[arg(long, default_value = ".brigade/verify/receipts.db")]
+    db: PathBuf,
+    /// Store the gate report as a receipt with this id.
+    #[arg(long)]
+    id: Option<String>,
+    /// Head commit recorded on the stored receipt (required with --id).
+    #[arg(long)]
+    head: Option<String>,
+    /// PATH allowlist entry for the scrubbed command environment.
+    /// Repeatable; empty uses platform system dirs.
+    #[arg(long = "path-entry")]
+    path_entries: Vec<PathBuf>,
+    /// PYTHONHASHSEED value for the scrubbed environment (default 0).
+    #[arg(long)]
+    pythonhashseed: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -823,14 +914,12 @@ fn read_ownership(path: &Option<PathBuf>) -> Result<Vec<OwnershipRule>> {
 }
 
 fn canary_config(args: &PlanArgs) -> Result<CanaryConfig> {
-    if args.canary_bps > 10_000 {
-        anyhow::bail!(
-            "--canary-bps must be between 0 and 10000 (got {})",
-            args.canary_bps
-        );
+    let bps = args.canary_bps.unwrap_or(CanaryConfig::default().bps);
+    if bps > 10_000 {
+        anyhow::bail!("--canary-bps must be between 0 and 10000 (got {bps})");
     }
     Ok(CanaryConfig {
-        bps: args.canary_bps,
+        bps,
         seed: args.canary_seed.clone(),
     })
 }
@@ -864,6 +953,122 @@ fn read_events(paths: &[PathBuf]) -> Result<Batch> {
         batch.metas.extend(parsed.metas);
     }
     Ok(batch)
+}
+
+fn parse_cli_commands(items: &[String]) -> Result<Vec<brigade_verify_engine::CommandSpec>> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            brigade_verify_engine::parse_command_json(text, &format!("--command-json[{idx}]"))
+        })
+        .collect()
+}
+
+fn plan_args_has_inputs(args: &PlanArgs) -> bool {
+    !args.changed.is_empty()
+        || args.changed_file.is_some()
+        || args.dynamic.is_some()
+        || args.static_edges.is_some()
+        || args.static_affected.is_some()
+        || args.known.is_some()
+        || args.ownership.is_some()
+        || args.canary_seed.is_some()
+        || args.canary_bps.is_some()
+}
+
+fn validate_receipt_id_head(id: &Option<String>, head: &Option<String>) -> Result<()> {
+    match (id, head) {
+        (None, None) => Ok(()),
+        (Some(id), Some(head)) => {
+            if id.trim().is_empty() {
+                anyhow::bail!("--id must not be empty");
+            }
+            if head.trim().is_empty() {
+                anyhow::bail!("--head must not be empty");
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!("pass --id and --head together to store a receipt"),
+    }
+}
+
+fn build_derived_plan_input(
+    args: &PlanArgs,
+    root: &Path,
+    derive_static_imports: bool,
+) -> Result<PlanInput> {
+    let mut input = build_input(args)?;
+    if derive_static_imports {
+        let derived =
+            brigade_verify_engine::derive_python_import_edges(root, &input.known_nodeids)?;
+        input.static_edges.extend(derived);
+    }
+    Ok(input)
+}
+
+fn gate_action(action: &GateAction) -> Result<()> {
+    match action {
+        GateAction::Plan(args) => {
+            let input =
+                build_derived_plan_input(&args.plan, &args.root, args.derive_static_imports)?;
+            let p = plan_with_canary(&input, &canary_config(&args.plan)?);
+            let commands = parse_cli_commands(&args.command_json)?;
+            let gate_plan = brigade_verify_engine::build_gate_plan(p, commands);
+            gate_plan.validate()?;
+            println!("{}", serde_json::to_string_pretty(&gate_plan)?);
+        }
+        GateAction::Run(args) => {
+            if args.timeout_s == 0 {
+                anyhow::bail!("--timeout-s must be a positive integer");
+            }
+            validate_receipt_id_head(&args.id, &args.head)?;
+            let extra_commands = parse_cli_commands(&args.command_json)?;
+            let gate_plan = if let Some(path) = &args.plan_file {
+                if plan_args_has_inputs(&args.plan) {
+                    anyhow::bail!("pass either --plan or planner flags, not both");
+                }
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                let mut parsed = brigade_verify_engine::parse_gate_plan_with_options(
+                    &text,
+                    &path.display().to_string(),
+                    Some(&args.root),
+                    args.derive_static_imports,
+                )?;
+                parsed.commands.extend(extra_commands);
+                parsed.validate()?;
+                parsed
+            } else {
+                let input =
+                    build_derived_plan_input(&args.plan, &args.root, args.derive_static_imports)?;
+                let p = plan_with_canary(&input, &canary_config(&args.plan)?);
+                brigade_verify_engine::build_gate_plan(p, extra_commands)
+            };
+            gate_plan.validate()?;
+            let options = brigade_verify_engine::GateOptions {
+                root: args.root.clone(),
+                default_timeout_s: args.timeout_s,
+                env_spec: brigade_verify_engine::EnvSpec {
+                    path_entries: args.path_entries.clone(),
+                    pythonhashseed: args.pythonhashseed.clone(),
+                    ..Default::default()
+                },
+                caller_env: brigade_verify_engine::process_env(),
+            };
+            let report = brigade_verify_engine::execute_gate(&gate_plan, &options)?;
+            if let (Some(id), Some(head)) = (&args.id, &args.head) {
+                brigade_verify_engine::store_gate_receipt(&args.db, &report, id, head, now_unix())?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            match report.verdict {
+                VerdictKind::Pass => {}
+                VerdictKind::Fail => std::process::exit(4),
+                VerdictKind::Indeterminate => std::process::exit(5),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn now_unix() -> i64 {
@@ -1780,6 +1985,7 @@ fn main() -> Result<()> {
         },
         Command::ChangedLines(args) => changed_lines(args)?,
         Command::Quarantine(args) => run_quarantine(args)?,
+        Command::Gate(args) => gate_action(&args.action)?,
         Command::HeldOut(args) => run_held_out(args)?,
         Command::Call(args) => {
             let request = match (&args.request_json, &args.request_file) {

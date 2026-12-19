@@ -1,35 +1,43 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1E, Phase 2A, Phase 2B, Phase 2C, Phase 3A, and Phase 3B of epic #3569: a shadow-mode
-incremental test planner, SQLite receipt index, structured per-nodeid JSONL
-protocol ingestion, shared shadow verdict core in Rust, the Python pytest plugin
-that emits the protocol with dynamic `touched`/`covered` edges, the
-`brigade-verify serve` daemon holding a stat-cached snapshot, the hermetic
-snapshot substrate (read-only snapshot materialization, base-pinned control
-directory, scrubbed environment), Verifier Principal custody with Ed25519
-receipt signing and generation-bound policy publication, deterministic TIA
-canary guardrails with shadow cutover-readiness metrics, the Phase 3A
-local per-nodeid content-addressed cache core, and the Phase 3B changed-line
-coverage signal, alongside `engines/hub/` and
-`engines/code-graph/`. Design source:
+Phase 1A-1E, Phase 2A, Phase 2B, Phase 2C, Phase 3A, and Phase 3B of epic #3569 plus the first
+real Rust gate execution core: a shadow-mode incremental test planner, SQLite
+receipt index, structured per-nodeid JSONL protocol ingestion, shared verdict
+core in Rust, the Python pytest plugin that emits the protocol with dynamic
+`touched`/`covered` edges, the `brigade-verify serve` daemon holding a
+stat-cached snapshot, the hermetic snapshot substrate (read-only snapshot
+materialization, base-pinned control directory, scrubbed environment), Verifier
+Principal custody with Ed25519 receipt signing and generation-bound policy
+publication, deterministic TIA canary guardrails with shadow cutover-readiness
+metrics, the Phase 3A local per-nodeid content-addressed cache core, the Phase
+3B changed-line coverage signal, and the opt-in `gate` command runner alongside
+`engines/hub/` and `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
 the threat model in section 4, and the Phase 1/2 gates in section 6).
 
-## Status: shadow mode only
+## Status: shadow mode plus opt-in gate execution core
 
 This crate computes plans, ingests runner events into dynamic edges, and
-evaluates evidence against a plan in shadow. Phase 2A adds hermetic
-snapshot materialization and a scrubbed-environment builder, still
-without executing checks. Phase 2C adds deterministic canary sampling and
-canary-aware escape and selection-rate accounting, still shadow/opt-in
-only. Phase 3A adds a local per-nodeid CAS store and pure key computation,
-still shadow/opt-in only and never serving a cache hit to a gate. Phase 3B
-adds a changed-line coverage report that is data only and enforced by no
-gate. It does not run tests and
-does not replace any legacy selector. The Python gate keeps deciding until
-the RFC Phase 1/2 exit gates pass on measured data. Retiring the five
-legacy selectors is later work, gated on the escape-rate measurements this
-crate exists to produce.
+evaluates evidence against a plan. The shadow commands remain shadow:
+Phase 2A adds hermetic snapshot materialization and a scrubbed-environment
+builder, still without executing checks. Phase 2C adds deterministic canary
+sampling and canary-aware escape and selection-rate accounting, still
+shadow/opt-in only. Phase 3A adds a local per-nodeid CAS store and pure key
+computation, still shadow/opt-in only and never serving a cache hit to a
+gate. Phase 3B adds a changed-line coverage report that is data only and
+enforced by no gate.
+
+The `gate` subcommands are the first real execution core: `gate run`
+executes only explicit argv commands supplied by the caller (never through
+a shell, never a daemon), applies the Phase 2A scrubbed environment and
+per-command timeouts, ingests per-nodeid JSONL through the shared parser,
+evaluates fail-closed through the shared `evaluate` core, and can store a
+`gate_<verdict>` receipt in the existing receipt index. It does not yet
+run commands inside a materialized hermetic snapshot, enforce base-pinned
+control files, serve CAS hits, write CAS entries, or replace any Python
+gate/selector: the Python gate keeps deciding until the RFC Phase 1/2 exit
+gates pass on measured data. Retiring the five legacy selectors is later
+work, gated on the escape-rate measurements this crate exists to produce.
 
 ## What Phase 1A delivers
 
@@ -647,6 +655,62 @@ crate exists to produce.
   driving the real CLI on Windows and Linux (file and stdin input, exit
   codes, waivers, threshold override, and refusal without output).
 
+## Gate execution core (`src/gate.rs`, `brigade-verify gate`)
+
+- **Plan input and gate plans**: `gate plan` prints a
+  `brigade.verify_gate_plan.v1` document containing the computed plan
+  (same planner/canary semantics as `plan`) and command specs. `gate run`
+  accepts that document, existing `brigade-verify plan` JSON output
+  (`changed_files`, `selected` strings or selection objects,
+  `source_counts`), or raw planner-input JSON (`changed_files`,
+  `dynamic_edges`/`dynamic`, `static_edges`/`static`,
+  `static_affected_files`, `known_nodeids`/`known`, `ownership`, canary
+  settings; raw input defaults to the planner's 100 bps canary and accepts
+  `"canary": null`). A schema-bearing gate plan must include `"plan"`;
+  empty objects, unknown keys, and unrecognized JSON shapes are rejected
+  instead of defaulting to an empty plan. `--derive-static-imports`
+  optionally adds simple line-based Python import edges for the test files
+  named by known nodeids; it is a helper, not a Python AST or code-graph
+  replacement. `--plan` is mutually exclusive with planner flags,
+  including an explicit `--canary-bps`.
+- **Direct execution**: commands are argv arrays (or `CommandSpec`
+  objects with `id`, `argv`, `nodeids`, `timeout_s`, repo-relative `cwd`),
+  executed directly without a shell, with stdin closed, per-run scratch
+  `HOME`/`TEMP` for the child, the Phase 2A scrubbed environment, and a
+  per-command or default timeout that kills the whole process group on
+  Unix. Output is captured with a 64 KiB bound per stream, stripped of
+  ANSI/control sequences, and secret-looking argv values are redacted from
+  the report and captured output. Output-pipe read failures or descendants
+  holding the pipes open past the grace period mark the command failed,
+  never passed. Unknown command-spec fields (such as `env` or `shell`) are
+  refused. `{events}` in argv resolves to a per-command JSONL events path.
+  The report `env_fingerprint` and CAS keys are computed from the
+  configured `EnvSpec` (honoring a caller `scratch_dir`), not from the
+  random per-run tempdir, so identical inputs produce stable fingerprints.
+- **Fail-closed verdict**: commands with `{events}` are expected to write
+  valid per-nodeid JSONL; missing or malformed events, skipped/conflicted/
+  missing selected nodeids, and empty plans/commands yield
+  `indeterminate` (exit 5). Any non-zero exit, spawn error, or timeout
+  yields `fail` (exit 4), even if events claim a pass. Commands with no
+  events are command-level evidence only: they pass when the plan is
+  empty, and never fabricate per-nodeid passes for a non-empty selection.
+  Selected nodeids and event evidence always go through the existing
+  `parse_batch` + `evaluate` semantics. Empty command lists are
+  `indeterminate` (`no_commands`).
+- **Receipts and CAS metadata**: `--db/--id/--head` store the gate report
+  through the existing SQLite receipt index with status `gate_<verdict>`
+  and payload `mode: "gate"`, schema, reasons, event verdict, selection,
+  sanitized command reports, dynamic edges, env fingerprint, and CAS keys.
+  Existing shadow receipts and formats are unchanged. CAS keys are computed
+  best-effort with the existing `cas_key` tuple for selected/observed
+  nodeids whose closure files exist under the root, using an unambiguous
+  `runner_version` from batch meta events when present; nothing is written
+  to or served from a CAS store. `--id`/`--head` pairing and non-empty
+  values are validated before any command executes, so a bad invocation
+  never runs commands. Exit codes are 0 pass, 4 fail, 5
+  indeterminate, 1 invalid input/receipt error, 2 clap usage. The Python
+  gate still decides; no Python caller, workflow, or selector was changed.
+
 ## What Phase 3C adds
 
 - **Flake quarantine SLO core (`src/quarantine.rs`, RFC 3.3 / 3.6 item 3)**:
@@ -721,6 +785,25 @@ brigade-verify evaluate <same plan flags> \
   # in the payload, so they can never be mistaken for gate receipts
   # exit 0 pass, 4 fail, 5 indeterminate (shadow measurement only;
   # the Python gate still decides in Phase 1)
+
+brigade-verify gate plan \
+  --changed src/pkg/foo.py --known known-nodeids.txt --canary-bps 0 \
+  --root . --derive-static-imports \
+  --command-json '{"id":"pytest","argv":["python3","-m","pytest","{events}","--brigade-verify-events-out"]}'
+  # prints a brigade.verify_gate_plan.v1 document for gate run --plan
+
+brigade-verify gate run --root . \
+  --changed src/pkg/foo.py --known known-nodeids.txt --canary-bps 0 \
+  --command-json '{"id":"pytest","argv":["sh","run.sh","{events}"],"timeout_s":600}' \
+  --db .brigade/verify/receipts.db --id gate-<sha>-<run> --head <sha>
+  # explicit argv execution only (no shell); scrubbed env, timeout,
+  # bounded/sanitized output; events via {events} placeholder; commands
+  # without events are command-level evidence only
+  # exit 0 pass, 4 fail, 5 indeterminate, 1 input/receipt error;
+  # receipts use status gate_<verdict> and payload mode "gate"
+
+brigade-verify gate run --plan gate-plan.json --root . --timeout-s 900 \
+  --path-entry /usr/bin --pythonhashseed 0
 
 brigade-verify serve --root . --db .brigade/verify/receipts.db \
   --bind 127.0.0.1:0 --idle-timeout-secs 300
