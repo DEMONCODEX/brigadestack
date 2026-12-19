@@ -381,7 +381,8 @@ impl HttpEmbedder {
             .map_err(|_| "invalid embedder token")?;
         token.set_sensitive(true);
         let https = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
+            .map_err(|_| "invalid TLS crypto provider")?
             .https_or_http()
             .enable_http1()
             .build();
