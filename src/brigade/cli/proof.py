@@ -15,6 +15,7 @@ from .. import outcome, outcome_cmd, runguard
 from ..proof import challenge as proof_challenge
 from ..proof import policy as proof_policy
 from ..proof import receipt as proof_receipt
+from ..proof import summary as proof_summary
 from ..proof.adapters import kani
 
 
@@ -42,6 +43,12 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p_gate.add_argument("--allow-dirty", action="store_true", help="Allow a dirty worktree (local dry runs only).")
     p_gate.add_argument("--format", choices=("text", "markdown"), default="text", help="Output format.")
+    p_gate.add_argument(
+        "--summary-out",
+        type=Path,
+        default=None,
+        help="Atomically write the markdown trust summary to PATH (e.g. GITHUB_STEP_SUMMARY).",
+    )
     p_gate.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_gate.set_defaults(func=dispatch)
 
@@ -70,6 +77,18 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_challenge.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_challenge.set_defaults(func=dispatch)
 
+    p_ci_init = proof_sub.add_parser("ci-init", help="Install the proof-gate GitHub Actions workflow template.")
+    p_ci_init.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
+    p_ci_init.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Workflow destination relative to target (default .github/workflows/proof-gate.yml).",
+    )
+    p_ci_init.add_argument("--force", action="store_true", help="Overwrite an existing workflow file.")
+    p_ci_init.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    p_ci_init.set_defaults(func=dispatch)
+
 
 def dispatch(args: argparse.Namespace) -> int:
     if args.proof_command == "check":
@@ -82,6 +101,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return _cmd_runs(args)
     if args.proof_command == "challenge":
         return _cmd_challenge(args)
+    if args.proof_command == "ci-init":
+        return _cmd_ci_init(args)
     args._brigade_parser.error(f"unknown proof command: {args.proof_command}")
     return 2
 
@@ -314,32 +335,6 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def _gate_markdown(report: dict[str, Any]) -> str:
-    lines = [
-        "## Proof Gate",
-        "",
-        f"**Trust Boundary:** `{report['trust_boundary']}`",
-        "",
-        "| Target | Status | Fresh | Harness Result | Unwinding Assertions | Bounds / Stubs / Assumptions |",
-        "| --- | --- | --- | --- | --- | --- |",
-    ]
-    for item in report["targets"]:
-        evidence = (
-            f"bounds={item.get('observed_bounds') or 'none'}; "
-            f"stubs={item.get('observed_stubs') or 'none'}; "
-            f"assumptions={item.get('observed_assumptions') or 'none'}"
-        )
-        lines.append(
-            f"| {item.get('target_id')} | {item.get('status') or 'MISSING'} | {item.get('fresh')} | "
-            f"{item.get('harness_result') or '-'} | {item.get('unwinding_assertions_enabled')} | {evidence} |"
-        )
-    if report["failures"]:
-        lines.extend(["", "### Failures", ""])
-        for failure in report["failures"]:
-            lines.append(f"- {failure}")
-    return "\n".join(lines)
-
-
 def _cmd_gate(args: argparse.Namespace) -> int:
     target = _resolve_target(args.target)
     if target is None:
@@ -422,6 +417,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                 "harness_result": payload.get("harness_result"),
                 "run_id": payload.get("run_id"),
                 "stale_fields": freshness["stale_fields"],
+                "cache_mode": payload.get("cache_mode"),
                 "observed_bounds": payload.get("observed_bounds") or [],
                 "observed_stubs": payload.get("observed_stubs") or [],
                 "observed_assumptions": payload.get("observed_assumptions") or [],
@@ -437,16 +433,29 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     report = {
         "target": str(target),
         "trust_boundary": policy.trust_boundary,
+        "trust_boundary_note": policy.trust_boundary_note,
+        "checker": {
+            "name": policy.checker.name,
+            "pinned_version": policy.checker.pinned_version,
+            "rust_toolchain_version": policy.checker.rust_toolchain_version,
+            "solver": policy.checker.solver,
+        },
         "status": gate_status,
         "failures": failures,
         "targets": target_reports,
         "policy_base": base_ref,
     }
+    if args.summary_out is not None:
+        try:
+            proof_summary.write_gate_summary(args.summary_out, report)
+        except OSError as exc:
+            print(f"error: failed to write proof summary: {exc}", file=sys.stderr)
+            return 2
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if gate_status == "PASS" else 1
     if args.format == "markdown":
-        print(_gate_markdown(report))
+        print(proof_summary.render_gate_markdown(report))
         return 0 if gate_status == "PASS" else 1
     print(f"TRUST BOUNDARY: {policy.trust_boundary}")
     print(f"ASSUMPTIONS: policy={policy.trust_boundary_note}")
@@ -602,4 +611,28 @@ def _cmd_challenge(args: argparse.Namespace) -> int:
     print(f"receipt: {result.receipt_path.relative_to(target)}")
     if result.handoff_path is not None:
         print(f"handoff: {result.handoff_path.relative_to(target)}")
+    return 0
+
+
+def _cmd_ci_init(args: argparse.Namespace) -> int:
+    target = _resolve_target(args.target)
+    if target is None:
+        return 2
+    try:
+        result = proof_summary.install_gate_workflow(target, out=args.out, force=args.force)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["written"] else 1
+    destination = Path(result["path"])
+    try:
+        shown = destination.relative_to(target)
+    except ValueError:
+        shown = destination
+    if not result["written"]:
+        print(f"error: workflow already exists (use --force to overwrite): {shown}", file=sys.stderr)
+        return 1
+    print(f"workflow: {shown} ({result['status']})")
     return 0
