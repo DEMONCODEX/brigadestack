@@ -78,7 +78,40 @@ remains an optional future adapter and is not a core dependency.
    `POLICY_VIOLATION`. Editing implementation code invalidates prior receipts
    until the target is checked again.
 
-6. Challenge a broken or overly restrictive locked harness instead of editing it:
+6. Run isolated sanity checks (reachability/non-vacuity, false-control probe,
+   and optional body-break mutation):
+
+   ```bash
+   brigade proof sanity balance_never_underflows --target .
+   brigade proof sanity --target . --strict
+   brigade proof sanity balance_never_underflows --body-target src/ledger/mod.rs::Account::debit --target .
+   ```
+
+   `proof sanity` copies the repository to a filtered temporary directory
+   (skipping top-level `.git`, `target`, `.brigade/proof`, `node_modules`, and
+   `.venv`, rejecting symlinks that escape the repo root, and forcing
+   `CARGO_TARGET_DIR` inside the temp directory) so the real working tree and
+   Cargo build directory are never mutated. It probes `cargo kani` and `rustc`
+   first so missing toolchains exit `2` before copying.
+
+   Each target runs up to three checks: baseline reachability/non-vacuity
+   (`PROVED`, non-zero checks, zero unreachable, reach checks enabled), a
+   false-control probe (injecting `assert!(false, ...)` via a closure wrap and
+   requiring `VERIFICATION:- FAILED`), and body-break mutation when
+   `sanity.body_target` or `--body-target` is set (replacing the implementation
+   body with a sentinel panic, or `loop {}` for `#[kani::should_panic]`
+   harnesses, and requiring `VERIFICATION:- FAILED`). Use `--strict` to turn a
+   missing `body_target` into `SANITY_FAIL`, and `--keep-temp` to preserve the
+   temp directory for inspection (its path is printed to stderr).
+
+   Sanity runs write sealed receipts with `receipt_kind: "sanity"` and status
+   `SANITY_PASS` / `SANITY_FAIL` (or `TIMEOUT` / `POLICY_VIOLATION`).
+   `brigade proof gate`, `brigade proof doctor`, and `brigade work closeout`
+   ignore `sanity` receipts so a `SANITY_PASS` never shadows a `PROVED` check
+   receipt; `brigade proof show`, `brigade proof runs`, and
+   `brigade receipts verify` still inspect and verify them.
+
+7. Challenge a broken or overly restrictive locked harness instead of editing it:
 
    ```bash
    brigade proof challenge balance_never_underflows \
@@ -117,6 +150,8 @@ The bundled `proof-engineer` skill enforces:
 
 - No custom proof assistant or kernel inside Brigade.
 - No Lean 4 adapter yet; no Rattle/AnTT in core.
-- No vacuity/body-break sanity mutation command yet (Phase 4).
+- Weakening a satisfied postcondition and still passing is valid mathematical
+  behavior; postcondition weakening is prevented by `spec_globs` locking and
+  human diff review, not mutation testing.
 - Bounded checks can still be vacuous or disconnected; treat specs as review
   artifacts and surface assumptions loudly.

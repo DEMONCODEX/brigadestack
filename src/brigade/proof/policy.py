@@ -92,6 +92,7 @@ TARGET_FIELDS = (
     "allowed_assumptions",
 )
 TARGET_OPTIONAL_FIELDS = ("sanity",)
+SANITY_FIELDS = ("body_target", "require_false_control", "require_body_break")
 UNWIND_BOUND_FIELDS = ("mode", "min", "max")
 ASSUMPTIONS_FIELDS = (
     "allow_cfg_kani_in_impl",
@@ -139,6 +140,13 @@ class UnwindBoundSpec:
 class StubSpec:
     original: str
     replacement: str
+
+
+@dataclass(frozen=True)
+class SanitySpec:
+    body_target: str | None = None
+    require_false_control: bool = True
+    require_body_break: bool = True
 
 
 @dataclass(frozen=True)
@@ -717,6 +725,58 @@ def parse_policy_payload(payload: dict[str, Any], *, path: Path | None = None) -
     if errors:
         raise ProofPolicyError("; ".join(errors))
     return _build_policy(payload, path)
+
+
+def parse_body_target(value: Any) -> tuple[str, str]:
+    """Validate and split ``rel_path::fn_name`` (supports ``Type::method``)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ProofPolicyError("sanity.body_target must be a non-empty 'rel_path::fn_name' string")
+    if value != value.strip() or any(ch.isspace() for ch in value):
+        raise ProofPolicyError(f"sanity.body_target must not contain whitespace: {value!r}")
+    rel_raw, sep, fn_name = value.partition("::")
+    if not sep or not rel_raw or not fn_name:
+        raise ProofPolicyError(f"sanity.body_target must use 'rel_path::fn_name' format: {value!r}")
+    rel_path = _normalize_glob(rel_raw)
+    if any(ch in rel_path for ch in "*?["):
+        raise ProofPolicyError(f"sanity.body_target path must not contain glob wildcards: {rel_path!r}")
+    if rel_path.endswith("/") or not _is_safe_rel_path(rel_path):
+        raise ProofPolicyError(f"sanity.body_target path must be a safe relative path: {rel_raw!r}")
+    if HARNESS_IDENTIFIER_RE.fullmatch(fn_name) is None:
+        raise ProofPolicyError(f"sanity.body_target function name is invalid: {fn_name!r}")
+    return rel_path, fn_name
+
+
+def parse_target_sanity(spec: TargetSpec) -> SanitySpec:
+    """Validate and normalize ``TargetSpec.sanity`` into a ``SanitySpec``."""
+    raw = spec.sanity
+    if raw is None:
+        return SanitySpec()
+    if not isinstance(raw, dict):
+        raise ProofPolicyError(f"target {spec.id!r} sanity must be an object")
+    unknown = sorted(set(raw) - set(SANITY_FIELDS))
+    if unknown:
+        raise ProofPolicyError(f"target {spec.id!r} sanity has unknown field(s): {', '.join(unknown)}")
+    body_target: str | None = None
+    if "body_target" in raw and raw["body_target"] is not None:
+        rel_path, fn_name = parse_body_target(raw["body_target"])
+        body_target = f"{rel_path}::{fn_name}"
+    require_false_control = True
+    if "require_false_control" in raw:
+        val = raw["require_false_control"]
+        if not isinstance(val, bool):
+            raise ProofPolicyError(f"target {spec.id!r} sanity.require_false_control must be a boolean")
+        require_false_control = val
+    require_body_break = True
+    if "require_body_break" in raw:
+        val = raw["require_body_break"]
+        if not isinstance(val, bool):
+            raise ProofPolicyError(f"target {spec.id!r} sanity.require_body_break must be a boolean")
+        require_body_break = val
+    return SanitySpec(
+        body_target=body_target,
+        require_false_control=require_false_control,
+        require_body_break=require_body_break,
+    )
 
 
 def get_target(policy: ProofPolicy, target_id: str) -> TargetSpec:

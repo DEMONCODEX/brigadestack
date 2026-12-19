@@ -41,7 +41,18 @@ GIT_OPTIONAL_KEYS = ("branch", "baseline_commit", "changes_patch_sha256", "dirty
 TRUST_BOUNDARIES = ("bounded_code", "abstract_model", "deductive_code", "verified_binary")
 DEFAULT_TRUST_BOUNDARY = "bounded_code"
 HARNESS_RESULTS = ("successful", "failed", "undetermined")
-STATUSES = ("PROVED", "UNPROVED", "TIMEOUT", "POLICY_VIOLATION", "SPEC_CHALLENGE")
+STATUSES = (
+    "PROVED",
+    "UNPROVED",
+    "TIMEOUT",
+    "POLICY_VIOLATION",
+    "SPEC_CHALLENGE",
+    "SANITY_PASS",
+    "SANITY_FAIL",
+)
+RECEIPT_KINDS = ("check", "challenge", "sanity")
+SANITY_CHECK_STATUSES = ("pass", "fail")
+SANITY_BODY_BREAK_STATUSES = ("pass", "fail", "skipped")
 
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SHA256_VALUE_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -60,6 +71,7 @@ _ENFORCEMENT_LIST_FIELDS = (
     "spec_lock_violations",
     "build_config_violations",
     "policy_violations",
+    "sanity_failures",
 )
 
 _DIGEST_INPUT_KEY_SET = frozenset(DIGEST_INPUT_KEYS)
@@ -98,16 +110,22 @@ def _require_str(container: Mapping[str, Any], key: str, where: str) -> str:
 
 
 def _check_enforcement_lists(payload: dict[str, Any]) -> None:
-    """Validate list shapes; PROVED envelopes must have zero findings."""
-    is_proved = payload.get("status") == "PROVED"
+    """Validate list shapes; PROVED/SANITY_PASS envelopes must have zero findings."""
+    status = payload.get("status")
+    is_proved = status == "PROVED"
+    is_sanity_pass = status == "SANITY_PASS"
     for field in _ENFORCEMENT_LIST_FIELDS:
         if field not in payload:
             continue
         value = payload[field]
         if not isinstance(value, list):
             raise ProofReceiptError(f"proof receipt {field} must be an array")
+        if field == "sanity_failures" and not all(isinstance(item, str) for item in value):
+            raise ProofReceiptError("proof receipt sanity_failures entries must be strings")
         if is_proved and value:
             raise ProofReceiptError(f"proof receipt {field} must be empty when status is PROVED")
+        if is_sanity_pass and field == "sanity_failures" and value:
+            raise ProofReceiptError("proof receipt sanity_failures must be empty when status is SANITY_PASS")
     if "checks_summary" in payload:
         checks_summary = payload["checks_summary"]
         if not isinstance(checks_summary, dict):
@@ -115,6 +133,58 @@ def _check_enforcement_lists(payload: dict[str, Any]) -> None:
         unreachable = checks_summary.get("unreachable")
         if is_proved and unreachable not in (None, 0):
             raise ProofReceiptError("proof receipt checks_summary.unreachable must be 0 when status is PROVED")
+
+
+def _check_sanity_fields(payload: dict[str, Any]) -> None:
+    """Validate optional receipt_kind and sanity payload invariants."""
+    status = payload.get("status")
+    if "receipt_kind" in payload and payload["receipt_kind"] is not None:
+        kind = payload["receipt_kind"]
+        if not isinstance(kind, str) or kind not in RECEIPT_KINDS:
+            raise ProofReceiptError(f"unsupported proof receipt receipt_kind: {kind!r}")
+        if status in ("SANITY_PASS", "SANITY_FAIL") and kind != "sanity":
+            raise ProofReceiptError(f"status {status} requires receipt_kind 'sanity', got {kind!r}")
+    has_sanity = "sanity" in payload
+    if status == "SANITY_PASS" and not has_sanity:
+        raise ProofReceiptError("status SANITY_PASS requires sanity object")
+    if not has_sanity:
+        return
+    sanity = payload["sanity"]
+    if not isinstance(sanity, dict):
+        raise ProofReceiptError("proof receipt sanity must be an object")
+    for bool_key in ("isolated_workspace", "real_repo_tree_unchanged"):
+        if bool_key in sanity and not isinstance(sanity[bool_key], bool):
+            raise ProofReceiptError(f"proof receipt sanity.{bool_key} must be a boolean")
+    if "isolation_mode" in sanity and (
+        not isinstance(sanity["isolation_mode"], str) or not sanity["isolation_mode"].strip()
+    ):
+        raise ProofReceiptError("proof receipt sanity.isolation_mode must be a non-empty string")
+    for sub_key, allowed in (
+        ("reachability", SANITY_CHECK_STATUSES),
+        ("false_control", SANITY_BODY_BREAK_STATUSES),
+        ("body_break", SANITY_BODY_BREAK_STATUSES),
+    ):
+        if sub_key not in sanity:
+            continue
+        sub = sanity[sub_key]
+        if not isinstance(sub, dict):
+            raise ProofReceiptError(f"proof receipt sanity.{sub_key} must be an object")
+        if "status" in sub and sub["status"] not in allowed:
+            raise ProofReceiptError(f"unsupported proof receipt sanity.{sub_key}.status: {sub['status']!r}")
+    if status == "SANITY_PASS":
+        if sanity.get("isolated_workspace") is not True:
+            raise ProofReceiptError("status SANITY_PASS requires sanity.isolated_workspace to be true")
+        if sanity.get("real_repo_tree_unchanged") is not True:
+            raise ProofReceiptError("status SANITY_PASS requires sanity.real_repo_tree_unchanged to be true")
+        reach = sanity.get("reachability")
+        if not isinstance(reach, dict) or reach.get("status") != "pass":
+            raise ProofReceiptError("status SANITY_PASS requires sanity.reachability.status 'pass'")
+        false_control = sanity.get("false_control")
+        if isinstance(false_control, dict) and false_control.get("status") not in ("pass", "skipped"):
+            raise ProofReceiptError("status SANITY_PASS requires sanity.false_control.status 'pass' or 'skipped'")
+        body_break = sanity.get("body_break")
+        if isinstance(body_break, dict) and body_break.get("status") not in ("pass", "skipped"):
+            raise ProofReceiptError("status SANITY_PASS requires sanity.body_break.status 'pass' or 'skipped'")
 
 
 def _check_git_value(value: Any, key: str) -> None:
@@ -209,6 +279,7 @@ def validate(payload: Any, *, sealed: bool = False) -> dict[str, Any]:
             if checks_summary.get(key, 0) != 0:
                 raise ProofReceiptError(f"status PROVED requires checks_summary.{key} == 0")
     _check_enforcement_lists(payload)
+    _check_sanity_fields(payload)
     digests_input = payload.get("digests_input")
     if not isinstance(digests_input, dict):
         raise ProofReceiptError("proof receipt digests_input must be an object")
@@ -482,27 +553,48 @@ def _receipt_sort_key(path: Path) -> tuple[str, str]:
     return _sort_key(payload, path)
 
 
-def latest_receipt_path(target: Path, *, target_id: str | None = None) -> Path | None:
-    """Newest receipt path by recorded timestamp, optionally filtered by target_id.
+def receipt_kind(payload: Mapping[str, Any]) -> str:
+    """Return a receipt's kind, defaulting to ``'check'`` for older receipts."""
+    kind = payload.get("receipt_kind")
+    if isinstance(kind, str) and kind:
+        return kind
+    return "check"
+
+
+def latest_receipt_path(
+    target: Path,
+    *,
+    target_id: str | None = None,
+    exclude_kinds: tuple[str, ...] = (),
+) -> Path | None:
+    """Newest receipt path by recorded timestamp, optionally filtered by target_id/kind.
 
     Corrupt receipts are not silently skipped: they participate in ordering
-    (by run id) so the newest corrupt receipt fails closed on load.
+    (by run id) so the newest corrupt receipt fails closed on load. Receipts
+    lacking ``receipt_kind`` default to ``"check"``.
     """
+    excluded = frozenset(exclude_kinds)
     best: tuple[tuple[str, str], Path] | None = None
     for path in list_receipt_paths(target):
+        payload = _read_lenient(path)
+        if target_id is not None and payload is not None and payload.get("target_id") != target_id:
+            continue
+        if excluded and payload is not None and receipt_kind(payload) in excluded:
+            continue
         key = _receipt_sort_key(path)
-        if target_id is not None:
-            payload = _read_lenient(path)
-            if payload is not None and payload.get("target_id") != target_id:
-                continue
         if best is None or key > best[0]:
             best = (key, path)
     return best[1] if best else None
 
 
-def latest_receipt(target: Path, *, target_id: str | None = None) -> dict[str, Any] | None:
+def latest_receipt(
+    target: Path,
+    *,
+    target_id: str | None = None,
+    exclude_kinds: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
     """Load (and strictly validate) the newest receipt; None when no receipt exists."""
-    path = latest_receipt_path(target, target_id=target_id)
+    path = latest_receipt_path(target, target_id=target_id, exclude_kinds=exclude_kinds)
     if path is None:
         return None
     return load_receipt(target, path.parent.name)
@@ -512,13 +604,35 @@ def verify_receipt_tree(target: Path, verify_receipt: Any) -> list[dict[str, Any
     """Verify every proof receipt/log under target using receipts_cmd's verifier."""
     items: list[dict[str, Any]] = []
     for path in sorted((target / ".brigade" / "proof" / "runs").glob("*/receipt.json")):
-        items.extend(
-            verify_receipt(
-                path,
-                artifact_type="proof-receipt",
-                log_type="proof-log",
-                target=target,
-                strict_proof=True,
-            )
+        receipt_items = verify_receipt(
+            path,
+            artifact_type="proof-receipt",
+            log_type="proof-log",
+            target=target,
+            strict_proof=True,
         )
+        items.extend(receipt_items)
+        has_error = any(item.get("status") not in ("OK", "SIGNED-OK") for item in receipt_items)
+        if has_error:
+            continue
+        payload = _read_lenient(path)
+        if payload is None:
+            continue
+        try:
+            validate(payload, sealed=True)
+        except ProofReceiptError as exc:
+            try:
+                rel = str(path.relative_to(target))
+            except ValueError:
+                rel = str(path)
+            items.append(
+                {
+                    "artifact_type": "proof-receipt",
+                    "artifact_id": rel,
+                    "status": "MISMATCH",
+                    "check": "schema_validation",
+                    "detail": str(exc),
+                    "path": rel,
+                }
+            )
     return items
