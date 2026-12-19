@@ -174,7 +174,8 @@ impl Transport {
     /// Must be called inside a Tokio runtime with time and IO enabled.
     pub fn new() -> Self {
         let https = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
+            .expect("ring crypto provider supports safe default TLS versions")
             .https_or_http()
             .enable_http1()
             .build();
