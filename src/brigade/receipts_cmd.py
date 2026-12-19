@@ -135,7 +135,15 @@ def _read_receipt(
     return payload, []
 
 
-def _verify_receipt(path: Path, *, artifact_type: str, log_type: str, target: Path) -> list[dict[str, Any]]:
+def _verify_receipt(
+    path: Path,
+    *,
+    artifact_type: str,
+    log_type: str,
+    target: Path,
+    reject_symlink_logs: bool = False,
+    reject_missing_digests: bool = False,
+) -> list[dict[str, Any]]:
     payload, problems = _read_receipt(path, artifact_type=artifact_type, target=target)
     if payload is None:
         return problems
@@ -146,9 +154,13 @@ def _verify_receipt(path: Path, *, artifact_type: str, log_type: str, target: Pa
             _item(
                 artifact_type=artifact_type,
                 artifact_id=artifact_id,
-                status=LEGACY,
+                status=MISMATCH if reject_missing_digests else LEGACY,
                 check="digests",
-                detail="receipt has no digests block",
+                detail=(
+                    "receipt has no digests block"
+                    if not reject_missing_digests
+                    else "proof receipt is missing required digests block"
+                ),
                 path=path,
                 target=target,
             )
@@ -265,6 +277,19 @@ def _verify_receipt(path: Path, *, artifact_type: str, log_type: str, target: Pa
                 )
             )
             continue
+        if reject_symlink_logs and log_path.is_symlink():
+            items.append(
+                _item(
+                    artifact_type=log_type,
+                    artifact_id=log_id,
+                    status=MISSING,
+                    check="log_path",
+                    detail="log path is a symlink",
+                    path=log_path,
+                    target=target,
+                )
+            )
+            continue
         if not log_path.is_file():
             items.append(
                 _item(
@@ -323,6 +348,20 @@ def _verify_digest_signature(
     signature = digests.get("signature")
     key_id = digests.get("key_id")
     if signature is None and key_id is None:
+        try:
+            local_key = receipt_signing.load_key(target)
+        except (OSError, ValueError):
+            local_key = None
+        if local_key is not None:
+            return _item(
+                artifact_type=artifact_type,
+                artifact_id=artifact_id,
+                status=SIGNATURE_MISMATCH,
+                check="digest_signature",
+                detail="SIGNATURE-MISMATCH: receipt is unsigned but a local receipt signing key is configured",
+                path=path,
+                target=target,
+            )
         return None
     if not isinstance(signature, str) or not signature or not isinstance(key_id, str) or not key_id:
         return _item(
@@ -415,6 +454,17 @@ def _verify_receipt_tree(target: Path) -> list[dict[str, Any]]:
         )
     for path in sorted((target / ".brigade" / "runbooks" / "runs").glob("*/receipt.json")):
         items.extend(_verify_receipt(path, artifact_type="runbook-receipt", log_type="runbook-log", target=target))
+    for path in sorted((target / ".brigade" / "proof" / "runs").glob("*/receipt.json")):
+        items.extend(
+            _verify_receipt(
+                path,
+                artifact_type="proof-receipt",
+                log_type="proof-log",
+                target=target,
+                reject_symlink_logs=True,
+                reject_missing_digests=True,
+            )
+        )
     return items
 
 

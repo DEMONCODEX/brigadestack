@@ -225,7 +225,13 @@ def _command_succeeded(command: dict[str, Any]) -> bool:
     return False
 
 
+def _is_proof_receipt(receipt: dict[str, Any]) -> bool:
+    return receipt.get("schema") == "brigade.proof_receipt.v1"
+
+
 def _verify_receipt_succeeded(receipt: dict[str, Any]) -> bool:
+    if _is_proof_receipt(receipt):
+        return receipt.get("status") == "PROVED"
     return receipt.get("status") == "completed"
 
 
@@ -263,6 +269,8 @@ def _evidence_ref(
         ref["obligation_id"] = obligation_id
     if check_id is not None:
         ref["check_id"] = check_id
+    if _is_proof_receipt(receipt) and isinstance(receipt.get("target_id"), str):
+        ref["target_id"] = receipt.get("target_id")
     return ref
 
 
@@ -323,6 +331,15 @@ def collect_receipt_evidence(
         receipt = dict(receipt)
         receipt.setdefault("path", str(path.parent))
         verify_all.append(receipt)
+    proof_root = target / ".brigade" / "proof" / "runs"
+    if proof_root.is_dir():
+        for path in sorted(proof_root.glob("*/receipt.json")):
+            receipt = localio.read_json_dict(path)
+            if not isinstance(receipt, dict) or not _is_proof_receipt(receipt):
+                continue
+            receipt = dict(receipt)
+            receipt.setdefault("path", str(path.parent))
+            verify_all.append(receipt)
     verify_all.sort(key=_receipt_timestamp, reverse=True)
 
     review_all = list(reviews_mod._review_receipts(target))
@@ -360,6 +377,8 @@ def match_obligation(
     """Return an evidence ref when captured receipts satisfy the obligation."""
     if obligation.kind == KIND_CHECK:
         verify_receipts = evidence.get(KIND_CHECK) or []
+        if obligation.id == "proof-check-through-brigade":
+            verify_receipts = [receipt for receipt in verify_receipts if _is_proof_receipt(receipt)]
         stamped_match: dict[str, Any] | None = None
         stamped_failure: dict[str, Any] | None = None
         for receipt in verify_receipts:
@@ -430,11 +449,15 @@ def _finding(
     seed = f"{skill_id}:{obligation.id}:{obligation.kind}:{detail}"
     fingerprint = hashlib.sha256(seed.encode()).hexdigest()[:16]
     finding_id = hashlib.sha256(f"skill-obligation-{seed}".encode()).hexdigest()[:12]
-    suggested = {
-        KIND_CHECK: 'brigade work verify run --target . --command "<proving command>" --capture auto',
-        KIND_REVIEW: "brigade work review run --target .",
-        KIND_HANDOFF: "brigade handoff receipt record --target .",
-    }.get(obligation.kind)
+    suggested: str | None
+    if obligation.kind == KIND_CHECK and obligation.id == "proof-check-through-brigade":
+        suggested = "brigade proof check <TARGET_ID> --target ."
+    else:
+        suggested = {
+            KIND_CHECK: 'brigade work verify run --target . --command "<proving command>" --capture auto',
+            KIND_REVIEW: "brigade work review run --target .",
+            KIND_HANDOFF: "brigade handoff receipt record --target .",
+        }.get(obligation.kind)
     return {
         "id": f"skill-obligation-{finding_id}",
         "finding_id": f"skill-obligation-{finding_id}",

@@ -1,0 +1,21 @@
+{
+  "id": "proof-engineer",
+  "title": "proof-engineer",
+  "version": "0.1.0",
+  "description": "Route Kani proof work through Brigade so every verification claim has a signed proof receipt bound to the live tree, locked specs are challenged with witness evidence instead of edited, and UNPROVED/TIMEOUT stalls hand off structured state.",
+  "tests": ["brigade skills lint proof-engineer", "brigade skills lint proof-engineer --mode strict"],
+  "obligations": [
+    {
+      "id": "proof-check-through-brigade",
+      "kind": "check",
+      "required": true,
+      "description": "Every verification claim must have a Brigade proof receipt with matching producer_run_id from brigade proof check; never claim PROVED from a raw cargo kani run."
+    },
+    {
+      "id": "proof-stall-or-challenge-handoff",
+      "kind": "handoff",
+      "required": true,
+      "description": "Any UNPROVED stall, TIMEOUT, or SPEC_CHALLENGE must emit a structured handoff via brigade handoff draft with target_id, repro_cmd, failed_checks_or_goals, observed_bounds_and_assumptions, tried_fixes_and_failures, and next_hypothesis."
+    }
+  ]
+}
