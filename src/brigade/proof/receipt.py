@@ -506,3 +506,19 @@ def latest_receipt(target: Path, *, target_id: str | None = None) -> dict[str, A
     if path is None:
         return None
     return load_receipt(target, path.parent.name)
+
+
+def verify_receipt_tree(target: Path, verify_receipt: Any) -> list[dict[str, Any]]:
+    """Verify every proof receipt/log under target using receipts_cmd's verifier."""
+    items: list[dict[str, Any]] = []
+    for path in sorted((target / ".brigade" / "proof" / "runs").glob("*/receipt.json")):
+        items.extend(
+            verify_receipt(
+                path,
+                artifact_type="proof-receipt",
+                log_type="proof-log",
+                target=target,
+                strict_proof=True,
+            )
+        )
+    return items

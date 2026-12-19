@@ -307,3 +307,11 @@ def stamp_workspace_signature(target: Path, receipt: dict[str, Any]) -> None:
             "brigade.work-verify.v1\n" + receipt["digests"]["receipt_sha256"], key[0]
         )
         receipt["digests"]["workspace_key_id"] = key[1]
+
+
+def has_local_key(target: Path) -> bool:
+    """True when a usable local HMAC signing key is configured for target."""
+    try:
+        return load_key(target) is not None
+    except (OSError, ValueError):
+        return False
