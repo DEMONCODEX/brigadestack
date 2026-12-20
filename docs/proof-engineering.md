@@ -124,14 +124,82 @@ remains an optional future adapter and is not a core dependency.
    a structured handoff, leaves locked files untouched, and blocks the gate
    until a human reviews and re-pins the policy/harness.
 
+## Lean 4 adapter (deductive theorem proving)
+
+Brigade also supports Lean 4 (`checker.name: "lean4"`) through the same
+`brigade proof check`, `brigade proof gate`, `brigade proof doctor`,
+`brigade proof show/runs`, and `brigade proof challenge` commands using
+additive fields in `.brigade/proof-policy.json` and `brigade.proof_receipt.v1`.
+
+### Policy shape for Lean 4
+
+- `checker.name`: `"lean4"` with `pinned_version` (for example `"4.14.0"`),
+  `toolchain_file` (`"lean-toolchain"`), and optional
+  `kernel_recheck: {"tool": "lean4checker", "required_for_gate": false}`.
+- `trust_boundary`: `"abstract_model"` or `"deductive_code"` (`"bounded_code"`
+  is reserved for Kani).
+- Locked files: `spec_globs` (for example `Specs/**/*.lean`) and
+  `build_config_globs` (`lean-toolchain`, `lakefile.lean`, `lakefile.toml`,
+  `lake-manifest.json`). Editable files: `impl_globs` (for example
+  `Proofs/**/*.lean`).
+- Each target in `required_targets` specifies `module`, `declarations`,
+  `expected_type_digests` (mapping each declaration name to the SHA-256 of its
+  normalized pretty-printed Lean type signature), and optional `allowed_axioms`.
+- `assumptions` specifies `allowed_axioms` (typically `["propext",
+  "Classical.choice", "Quot.sound"]`) and optional `allow_native_decide`
+  (default `false`).
+
+### Kernel-native soundness enforcement
+
+`brigade proof check` runs `lake build <Module>` (with `shell=False`, sanitized
+environment, and timeout; preceded by `lake clean` when `--clean` or
+`clean_build_for_gate` is set), then writes a deterministic `audit.lean`
+introspection script into the run directory (hashed into `digests.logs`) and
+runs `lake env lean <audit.lean>`.
+
+Even when `lake build` exits `0`, the adapter forces `POLICY_VIOLATION` on:
+
+- missing required declarations or normalized declaration type-signature digest
+  drift (catching imported non-spec definition drift);
+- `sorryAx` (including macro-generated `sorry`);
+- `Lean.ofReduceBool` or `Lean.trustCompiler` (`native_decide`) unless
+  `assumptions.allow_native_decide: true`;
+- any transitive axiom reported by `Lean.collectAxioms` outside
+  `allowed_axioms`;
+- `@[implemented_by]` or `@[extern]` declarations in transitive dependencies
+  (checked via Lean kernel metadata plus secondary source scanning);
+- pinned Lean / `lean-toolchain` version mismatch.
+
+### Optional external kernel replay (`lean4checker`)
+
+When `checker.kernel_recheck.required_for_gate` is `false` (default),
+`brigade proof doctor` warns if `lean4checker` is absent and `proof gate` does
+not fail solely because it is absent. When `required_for_gate` is `true`,
+`proof check`, `proof doctor`, and `proof gate` fail closed unless
+`lake env lean4checker <Module>` succeeds with exit `0`, recording its command
+and logs in the sealed receipt.
+
+`brigade proof sanity` is currently Kani-only and exits `2` with an explicit
+error on Lean 4 policies.
+
 ## Honest trust boundary
 
-Kani is bounded model checking. In the default `bounded_code` tier, `PROVED`
-means Kani found no failed/undetermined/unreachable check within the declared
-unwind bounds, stubs, assumptions, and solver result, with required checks
-enabled. It is not a proof about unbounded inputs, production I/O or runtime
-environment beyond those assumptions. Receipts surface observed bounds, stubs,
-assumptions and any policy violations.
+- **Kani (`bounded_code`):** bounded model checking. `PROVED` means Kani found
+  no failed/undetermined/unreachable check within the declared unwind bounds,
+  stubs, assumptions, and solver result, with required checks enabled. It is not
+  a proof about unbounded inputs, production I/O, or runtime behavior beyond
+  those assumptions.
+- **Lean 4 (`abstract_model`):** deductive proof over a Lean 4 mathematical or
+  state-machine model. `PROVED` means the Lean kernel checked the required
+  declarations with pinned type signatures and only allowlisted axioms, with no
+  `sorryAx`, `@[implemented_by]`, or `@[extern]`. It does **not** verify
+  separate Rust/C/Go production code or compiler lowering.
+- **Lean 4 (`deductive_code`):** deductive proof over Lean 4 code that is
+  itself the executed implementation (or verified extraction boundary). Still
+  excludes unverified FFI/runtime/OS layers outside the Lean kernel.
+
+Receipts surface observed bounds, stubs, assumptions, axioms, and any policy
+violations.
 
 ## Agent protocol
 
@@ -139,19 +207,21 @@ The bundled `proof-engineer` skill enforces:
 
 - edit only `impl_globs`, never `spec_globs`, `build_config_globs`, or the policy;
 - never add `#[cfg(kani)]`, `kani::assume`, `kani::any`, `#[kani::stub]`,
-  reduced `#[kani::unwind]` bounds, or permissive flags to force a pass;
+  reduced `#[kani::unwind]` bounds, permissive flags, `sorry`, `native_decide`,
+  custom axioms, `@[implemented_by]`, or `@[extern]` to force a pass;
 - verify through `brigade proof check`, respect budgets, stop on caps;
-- emit `SPEC_CHALLENGE` with witness evidence when a harness looks wrong;
+- emit `SPEC_CHALLENGE` with witness evidence when a harness or spec looks wrong;
 - on `UNPROVED`/`TIMEOUT`, emit a structured handoff with `target_id`,
   `repro_cmd`, `failed_checks_or_goals`, `observed_bounds_and_assumptions`,
   `tried_fixes_and_failures`, and `next_hypothesis`.
 
-## Limits of v1
+## Limits
 
-- No custom proof assistant or kernel inside Brigade.
-- No Lean 4 adapter yet; no Rattle/AnTT in core.
+- No custom proof assistant or kernel inside Brigade; no Rattle/AnTT in core.
+- `brigade proof sanity` is currently Kani-only; Lean 4 policies fail clearly
+  rather than running Kani mutation probes.
 - Weakening a satisfied postcondition and still passing is valid mathematical
-  behavior; postcondition weakening is prevented by `spec_globs` locking and
-  human diff review, not mutation testing.
+  behavior; postcondition weakening is prevented by `spec_globs` locking,
+  declaration type-signature digest pinning, and human diff review.
 - Bounded checks can still be vacuous or disconnected; treat specs as review
   artifacts and surface assumptions loudly.

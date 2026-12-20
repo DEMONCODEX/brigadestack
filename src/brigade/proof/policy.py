@@ -31,17 +31,27 @@ POLICY_PATH_REL = ".brigade/proof-policy.json"
 
 PROOF_CHECKER_NAME = "kani"
 PROOF_TRUST_BOUNDARY = "bounded_code"
+SUPPORTED_CHECKERS = frozenset({"kani", "lean4"})
+CHECKER_TRUST_BOUNDARIES: dict[str, frozenset[str]] = {
+    "kani": frozenset({"bounded_code"}),
+    "lean4": frozenset({"abstract_model", "deductive_code"}),
+}
 PROOF_REQUIRED_FLAGS = ("--exact",)
 CLOSED_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 HARNESS_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+LEAN_MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+LEAN_DECLARATION_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
+SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 TRUST_BOUNDARIES = frozenset({"bounded_code", "abstract_model", "deductive_code", "verified_binary"})
 UNWIND_BOUND_MODES = frozenset({"explicit", "auto"})
+KERNEL_RECHECK_TOOLS = frozenset({"lean4checker"})
 
 # Directory names that never contribute files to glob collection or digests.
 _PRUNE_DIR_NAMES = frozenset(
     {
         ".git",
+        ".lake",
         "target",
         "node_modules",
         ".venv",
@@ -82,6 +92,18 @@ CHECKER_FIELDS = (
     "forbidden_flags",
     "allowed_unstable_flags",
 )
+LEAN4_CHECKER_REQUIRED_FIELDS = (
+    "name",
+    "pinned_version",
+    "toolchain_file",
+)
+LEAN4_CHECKER_OPTIONAL_FIELDS = (
+    "kernel_recheck",
+    "required_flags",
+    "forbidden_flags",
+    "solver",
+)
+KERNEL_RECHECK_FIELDS = ("tool", "required_for_gate")
 TARGET_FIELDS = (
     "id",
     "harness",
@@ -92,6 +114,18 @@ TARGET_FIELDS = (
     "allowed_assumptions",
 )
 TARGET_OPTIONAL_FIELDS = ("sanity",)
+LEAN4_TARGET_REQUIRED_FIELDS = (
+    "id",
+    "module",
+    "package",
+    "spec_file",
+    "declarations",
+    "expected_type_digests",
+)
+LEAN4_TARGET_OPTIONAL_FIELDS = (
+    "allowed_axioms",
+    "allowed_assumptions",
+)
 SANITY_FIELDS = ("body_target", "require_false_control", "require_body_break")
 UNWIND_BOUND_FIELDS = ("mode", "min", "max")
 ASSUMPTIONS_FIELDS = (
@@ -102,6 +136,8 @@ ASSUMPTIONS_FIELDS = (
     "allowed_stubs",
     "allowed_axioms",
 )
+LEAN4_ASSUMPTIONS_REQUIRED_FIELDS = ("allowed_axioms",)
+LEAN4_ASSUMPTIONS_OPTIONAL_FIELDS = ("allow_native_decide",)
 GATE_FIELDS = (
     "require_clean_worktree",
     "clean_build_for_gate",
@@ -150,40 +186,52 @@ class SanitySpec:
 
 
 @dataclass(frozen=True)
+class KernelRecheckSpec:
+    tool: str = "lean4checker"
+    required_for_gate: bool = False
+
+
+@dataclass(frozen=True)
 class TargetSpec:
     id: str
-    harness: str
-    package: str
-    spec_file: str
-    unwind_bound: UnwindBoundSpec
-    allowed_stubs: tuple[StubSpec | str, ...]
-    allowed_assumptions: tuple[str, ...]
+    harness: str = ""
+    package: str = ""
+    spec_file: str = ""
+    unwind_bound: UnwindBoundSpec = UnwindBoundSpec(mode="auto")
+    allowed_stubs: tuple[StubSpec | str, ...] = ()
+    allowed_assumptions: tuple[str, ...] = ()
     sanity: dict[str, Any] | None = None
+    module: str = ""
+    declarations: tuple[str, ...] = ()
+    expected_type_digests: dict[str, str] | None = None
+    allowed_axioms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class CheckerSpec:
     name: str
     pinned_version: str
-    rust_toolchain_version: str
-    toolchain_file: str
-    solver: str
-    default_unwind: int | None
-    require_unwinding_assertions: bool
-    require_assertion_reach_checks: bool
-    required_flags: tuple[str, ...]
-    forbidden_flags: tuple[str, ...]
-    allowed_unstable_flags: tuple[str, ...]
+    rust_toolchain_version: str = ""
+    toolchain_file: str = "rust-toolchain.toml"
+    solver: str = ""
+    default_unwind: int | None = None
+    require_unwinding_assertions: bool = True
+    require_assertion_reach_checks: bool = True
+    required_flags: tuple[str, ...] = ()
+    forbidden_flags: tuple[str, ...] = ()
+    allowed_unstable_flags: tuple[str, ...] = ()
+    kernel_recheck: KernelRecheckSpec = KernelRecheckSpec()
 
 
 @dataclass(frozen=True)
 class AssumptionsSpec:
-    allow_cfg_kani_in_impl: bool
-    allow_kani_assume_in_impl: bool
-    allow_unsafe_in_impl: bool
-    allow_should_panic: bool
-    allowed_stubs: tuple[str, ...]
-    allowed_axioms: tuple[str, ...]
+    allow_cfg_kani_in_impl: bool = False
+    allow_kani_assume_in_impl: bool = False
+    allow_unsafe_in_impl: bool = False
+    allow_should_panic: bool = False
+    allowed_stubs: tuple[str, ...] = ()
+    allowed_axioms: tuple[str, ...] = ()
+    allow_native_decide: bool = False
 
 
 @dataclass(frozen=True)
@@ -355,7 +403,55 @@ def _validate_glob_list(payload: dict[str, Any], key: str, errors: list[str]) ->
     return tuple(globs)
 
 
+def _validate_kernel_recheck(raw: Any) -> list[str]:
+    if not isinstance(raw, dict):
+        return ["checker.kernel_recheck must be an object"]
+    errors: list[str] = []
+    for key in sorted(set(raw) - set(KERNEL_RECHECK_FIELDS)):
+        errors.append(f"unknown checker.kernel_recheck field: {key}")
+    if "tool" in raw:
+        tool = raw["tool"]
+        if not isinstance(tool, str) or tool not in KERNEL_RECHECK_TOOLS:
+            errors.append(f"checker.kernel_recheck.tool must be one of {sorted(KERNEL_RECHECK_TOOLS)}")
+    if "required_for_gate" in raw and not isinstance(raw["required_for_gate"], bool):
+        errors.append("checker.kernel_recheck.required_for_gate must be a boolean")
+    return errors
+
+
+def _validate_checker_lean4(checker: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    allowed = set(LEAN4_CHECKER_REQUIRED_FIELDS) | set(LEAN4_CHECKER_OPTIONAL_FIELDS)
+    for key in LEAN4_CHECKER_REQUIRED_FIELDS:
+        if key not in checker:
+            errors.append(f"checker.{key} is required")
+    for key in sorted(set(checker) - allowed):
+        errors.append(f"unknown checker field: {key}")
+    for key in ("name", "pinned_version"):
+        if key in checker and (not isinstance(checker[key], str) or not checker[key].strip()):
+            errors.append(f"checker.{key} must be a non-empty string")
+    if "name" in checker:
+        _validate_identifier(checker["name"], "checker.name", errors)
+    if "solver" in checker:
+        _validate_identifier(checker["solver"], "checker.solver", errors)
+    if "toolchain_file" in checker and not _is_safe_rel_path(checker.get("toolchain_file")):
+        errors.append("checker.toolchain_file must be a relative, non-traversing path")
+    if "kernel_recheck" in checker:
+        errors.extend(_validate_kernel_recheck(checker["kernel_recheck"]))
+    for key in ("required_flags", "forbidden_flags"):
+        if key in checker:
+            _validate_str_list_field(checker[key], f"checker.{key}", errors)
+    required_flags = checker.get("required_flags")
+    forbidden_flags = checker.get("forbidden_flags")
+    if isinstance(required_flags, list) and isinstance(forbidden_flags, list):
+        overlap = sorted({flag for flag in required_flags if flag in set(forbidden_flags)})
+        if overlap:
+            errors.append(f"checker.required_flags and forbidden_flags overlap: {overlap}")
+    return errors
+
+
 def _validate_checker(checker: dict[str, Any]) -> list[str]:
+    if checker.get("name") == "lean4":
+        return _validate_checker_lean4(checker)
     errors: list[str] = []
     for key in CHECKER_FIELDS:
         if key not in checker:
@@ -490,11 +586,83 @@ def _validate_target(item: Any, index: int, spec_globs: tuple[str, ...]) -> list
     return errors
 
 
-def _validate_targets(targets: list[Any], spec_globs: tuple[str, ...]) -> list[str]:
+def _validate_target_lean4(item: Any, index: int, spec_globs: tuple[str, ...]) -> list[str]:
+    if not isinstance(item, dict):
+        return [f"required_targets[{index}] must be an object"]
+    errors: list[str] = []
+    label = f"required_targets[{index}]"
+    allowed = set(LEAN4_TARGET_REQUIRED_FIELDS) | set(LEAN4_TARGET_OPTIONAL_FIELDS)
+    for key in LEAN4_TARGET_REQUIRED_FIELDS:
+        if key not in item:
+            errors.append(f"{label}.{key} is required")
+    for key in sorted(set(item) - allowed):
+        errors.append(f"unknown {label} field: {key}")
+    for key in ("id", "package"):
+        if key in item:
+            if not isinstance(item[key], str) or not item[key].strip():
+                errors.append(f"{label}.{key} must be a non-empty string")
+            else:
+                _validate_identifier(item[key], f"{label}.{key}", errors)
+    if "module" in item:
+        mod = item["module"]
+        if not isinstance(mod, str) or not mod.strip() or LEAN_MODULE_RE.fullmatch(mod) is None:
+            errors.append(f"{label}.module must be a valid Lean module identifier: {mod!r}")
+    if "spec_file" in item and not _is_safe_rel_path(item["spec_file"]):
+        errors.append(f"{label}.spec_file must be a relative, non-traversing path")
+    if isinstance(item.get("spec_file"), str) and spec_globs:
+        spec_file_parts = tuple(_normalize_glob(item["spec_file"]).split("/"))
+        if not any(_glob_matches_parts(tuple(glob.split("/")), spec_file_parts) for glob in spec_globs):
+            errors.append(f"{label}.spec_file is not covered by any spec glob")
+    declarations = item.get("declarations")
+    valid_decls: list[str] = []
+    if "declarations" in item:
+        if not isinstance(declarations, list) or not declarations:
+            errors.append(f"{label}.declarations must be a non-empty array of Lean declaration names")
+        else:
+            seen_decls: set[str] = set()
+            for decl_idx, decl in enumerate(declarations):
+                if not isinstance(decl, str) or not decl.strip() or LEAN_DECLARATION_RE.fullmatch(decl) is None:
+                    errors.append(f"{label}.declarations[{decl_idx}] must be a valid Lean declaration name: {decl!r}")
+                else:
+                    if decl in seen_decls:
+                        errors.append(f"{label}.declarations[{decl_idx}] is duplicated: {decl!r}")
+                    seen_decls.add(decl)
+                    valid_decls.append(decl)
+    if "expected_type_digests" in item:
+        digests = item["expected_type_digests"]
+        if not isinstance(digests, dict) or not digests:
+            errors.append(f"{label}.expected_type_digests must be a non-empty object")
+        else:
+            for decl_name, digest_val in digests.items():
+                if not isinstance(decl_name, str) or not decl_name.strip():
+                    errors.append(f"{label}.expected_type_digests keys must be non-empty strings")
+                elif not isinstance(digest_val, str) or SHA256_DIGEST_RE.fullmatch(digest_val) is None:
+                    errors.append(
+                        f"{label}.expected_type_digests[{decl_name!r}] must be a sha256:<64-hex> digest string"
+                    )
+            if valid_decls:
+                missing_digests = [d for d in valid_decls if d not in digests]
+                extra_digests = sorted(set(digests) - set(valid_decls))
+                if missing_digests:
+                    errors.append(
+                        f"{label}.expected_type_digests missing digest(s) for declaration(s): {missing_digests}"
+                    )
+                if extra_digests:
+                    errors.append(f"{label}.expected_type_digests has unknown declaration(s): {extra_digests}")
+    for key in ("allowed_axioms", "allowed_assumptions"):
+        if key in item:
+            _validate_str_list_field(item[key], f"{label}.{key}", errors)
+    return errors
+
+
+def _validate_targets(targets: list[Any], spec_globs: tuple[str, ...], checker_name: str = "kani") -> list[str]:
     errors: list[str] = []
     seen_ids: set[str] = set()
     for index, item in enumerate(targets):
-        item_errors = _validate_target(item, index, spec_globs)
+        if checker_name == "lean4":
+            item_errors = _validate_target_lean4(item, index, spec_globs)
+        else:
+            item_errors = _validate_target(item, index, spec_globs)
         if isinstance(item, dict):
             target_id = item.get("id")
             if isinstance(target_id, str) and target_id.strip():
@@ -505,7 +673,24 @@ def _validate_targets(targets: list[Any], spec_globs: tuple[str, ...]) -> list[s
     return errors
 
 
-def _validate_assumptions(assumptions: dict[str, Any]) -> list[str]:
+def _validate_assumptions_lean4(assumptions: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    allowed = set(LEAN4_ASSUMPTIONS_REQUIRED_FIELDS) | set(LEAN4_ASSUMPTIONS_OPTIONAL_FIELDS)
+    for key in LEAN4_ASSUMPTIONS_REQUIRED_FIELDS:
+        if key not in assumptions:
+            errors.append(f"assumptions.{key} is required")
+    for key in sorted(set(assumptions) - allowed):
+        errors.append(f"unknown assumptions field: {key}")
+    if "allowed_axioms" in assumptions:
+        _validate_str_list_field(assumptions["allowed_axioms"], "assumptions.allowed_axioms", errors)
+    if "allow_native_decide" in assumptions and not isinstance(assumptions["allow_native_decide"], bool):
+        errors.append("assumptions.allow_native_decide must be a boolean")
+    return errors
+
+
+def _validate_assumptions(assumptions: dict[str, Any], checker_name: str = "kani") -> list[str]:
+    if checker_name == "lean4":
+        return _validate_assumptions_lean4(assumptions)
     errors: list[str] = []
     for key in ASSUMPTIONS_FIELDS:
         if key not in assumptions:
@@ -565,17 +750,25 @@ def validate_policy_payload(payload: dict[str, Any]) -> list[str]:
     if version != PROOF_POLICY_SCHEMA_VERSION or isinstance(version, bool):
         errors.append(f"schema_version must be {PROOF_POLICY_SCHEMA_VERSION}")
     checker = payload.get("checker")
+    checker_name: str | None = None
     if not isinstance(checker, dict):
         errors.append("checker must be an object")
     else:
+        raw_name = checker.get("name")
+        checker_name = raw_name if isinstance(raw_name, str) else None
         errors.extend(_validate_checker(checker))
-        if checker.get("name") != PROOF_CHECKER_NAME:
-            errors.append(f"checker.name must be {PROOF_CHECKER_NAME!r} for v1")
+        if checker_name not in SUPPORTED_CHECKERS:
+            errors.append(f"checker.name must be one of {sorted(SUPPORTED_CHECKERS)}")
     trust_boundary = payload.get("trust_boundary")
     if not isinstance(trust_boundary, str) or trust_boundary not in TRUST_BOUNDARIES:
         errors.append(f"trust_boundary must be one of {sorted(TRUST_BOUNDARIES)}")
-    if trust_boundary != PROOF_TRUST_BOUNDARY:
-        errors.append(f"trust_boundary must be {PROOF_TRUST_BOUNDARY!r} for v1")
+    elif checker_name in CHECKER_TRUST_BOUNDARIES:
+        allowed_boundaries = CHECKER_TRUST_BOUNDARIES[checker_name]
+        if trust_boundary not in allowed_boundaries:
+            errors.append(
+                f"trust_boundary {trust_boundary!r} is incompatible with checker {checker_name!r} "
+                f"(allowed: {sorted(allowed_boundaries)})"
+            )
     note = payload.get("trust_boundary_note")
     if not isinstance(note, str) or not note.strip():
         errors.append("trust_boundary_note must be a non-empty string")
@@ -588,12 +781,12 @@ def validate_policy_payload(payload: dict[str, Any]) -> list[str]:
     if not isinstance(targets_raw, list) or not targets_raw:
         errors.append("required_targets must be a non-empty array")
     else:
-        errors.extend(_validate_targets(targets_raw, spec_globs))
+        errors.extend(_validate_targets(targets_raw, spec_globs, checker_name=checker_name or "kani"))
     assumptions = payload.get("assumptions")
     if not isinstance(assumptions, dict):
         errors.append("assumptions must be an object")
     else:
-        errors.extend(_validate_assumptions(assumptions))
+        errors.extend(_validate_assumptions(assumptions, checker_name=checker_name or "kani"))
     gate = payload.get("gate")
     if not isinstance(gate, dict):
         errors.append("gate must be an object")
@@ -640,7 +833,19 @@ def _req_str_list(mapping: dict[str, Any], key: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _build_target(item: dict[str, Any]) -> TargetSpec:
+def _build_target(item: dict[str, Any], checker_name: str = "kani") -> TargetSpec:
+    if checker_name == "lean4":
+        digests = dict(item["expected_type_digests"])
+        return TargetSpec(
+            id=_req_str(item, "id"),
+            package=_req_str(item, "package"),
+            spec_file=_req_str(item, "spec_file"),
+            module=_req_str(item, "module"),
+            declarations=tuple(item["declarations"]),
+            expected_type_digests=digests,
+            allowed_axioms=tuple(item.get("allowed_axioms") or ()),
+            allowed_assumptions=tuple(item.get("allowed_assumptions") or ()),
+        )
     unwind_raw = item["unwind_bound"]
     if unwind_raw["mode"] == "explicit":
         unwind_bound = UnwindBoundSpec(mode="explicit", min=unwind_raw["min"], max=unwind_raw["max"])
@@ -665,29 +870,52 @@ def _build_target(item: dict[str, Any]) -> TargetSpec:
 
 def _build_policy(payload: dict[str, Any], path: Path | None) -> ProofPolicy:
     checker_raw = payload["checker"]
-    checker = CheckerSpec(
-        name=_req_str(checker_raw, "name"),
-        pinned_version=_req_str(checker_raw, "pinned_version"),
-        rust_toolchain_version=_req_str(checker_raw, "rust_toolchain_version"),
-        toolchain_file=_req_str(checker_raw, "toolchain_file"),
-        solver=_req_str(checker_raw, "solver"),
-        default_unwind=checker_raw["default_unwind"],
-        require_unwinding_assertions=_req_bool(checker_raw, "require_unwinding_assertions"),
-        require_assertion_reach_checks=_req_bool(checker_raw, "require_assertion_reach_checks"),
-        required_flags=_req_str_list(checker_raw, "required_flags"),
-        forbidden_flags=_req_str_list(checker_raw, "forbidden_flags"),
-        allowed_unstable_flags=_req_str_list(checker_raw, "allowed_unstable_flags"),
-    )
-    targets = tuple(_build_target(item) for item in payload["required_targets"])
+    checker_name = _req_str(checker_raw, "name")
+    if checker_name == "lean4":
+        kr_raw = checker_raw.get("kernel_recheck")
+        kernel_recheck = KernelRecheckSpec(
+            tool=str(kr_raw.get("tool", "lean4checker")) if isinstance(kr_raw, dict) else "lean4checker",
+            required_for_gate=bool(kr_raw.get("required_for_gate", False)) if isinstance(kr_raw, dict) else False,
+        )
+        checker = CheckerSpec(
+            name=checker_name,
+            pinned_version=_req_str(checker_raw, "pinned_version"),
+            toolchain_file=_req_str(checker_raw, "toolchain_file"),
+            solver=str(checker_raw.get("solver", "lean4-kernel")),
+            required_flags=tuple(checker_raw.get("required_flags") or ()),
+            forbidden_flags=tuple(checker_raw.get("forbidden_flags") or ()),
+            kernel_recheck=kernel_recheck,
+        )
+    else:
+        checker = CheckerSpec(
+            name=checker_name,
+            pinned_version=_req_str(checker_raw, "pinned_version"),
+            rust_toolchain_version=_req_str(checker_raw, "rust_toolchain_version"),
+            toolchain_file=_req_str(checker_raw, "toolchain_file"),
+            solver=_req_str(checker_raw, "solver"),
+            default_unwind=checker_raw["default_unwind"],
+            require_unwinding_assertions=_req_bool(checker_raw, "require_unwinding_assertions"),
+            require_assertion_reach_checks=_req_bool(checker_raw, "require_assertion_reach_checks"),
+            required_flags=_req_str_list(checker_raw, "required_flags"),
+            forbidden_flags=_req_str_list(checker_raw, "forbidden_flags"),
+            allowed_unstable_flags=_req_str_list(checker_raw, "allowed_unstable_flags"),
+        )
+    targets = tuple(_build_target(item, checker_name=checker_name) for item in payload["required_targets"])
     assumptions_raw = payload["assumptions"]
-    assumptions = AssumptionsSpec(
-        allow_cfg_kani_in_impl=_req_bool(assumptions_raw, "allow_cfg_kani_in_impl"),
-        allow_kani_assume_in_impl=_req_bool(assumptions_raw, "allow_kani_assume_in_impl"),
-        allow_unsafe_in_impl=_req_bool(assumptions_raw, "allow_unsafe_in_impl"),
-        allow_should_panic=_req_bool(assumptions_raw, "allow_should_panic"),
-        allowed_stubs=tuple(assumptions_raw["allowed_stubs"]),
-        allowed_axioms=tuple(assumptions_raw["allowed_axioms"]),
-    )
+    if checker_name == "lean4":
+        assumptions = AssumptionsSpec(
+            allowed_axioms=tuple(assumptions_raw["allowed_axioms"]),
+            allow_native_decide=bool(assumptions_raw.get("allow_native_decide", False)),
+        )
+    else:
+        assumptions = AssumptionsSpec(
+            allow_cfg_kani_in_impl=_req_bool(assumptions_raw, "allow_cfg_kani_in_impl"),
+            allow_kani_assume_in_impl=_req_bool(assumptions_raw, "allow_kani_assume_in_impl"),
+            allow_unsafe_in_impl=_req_bool(assumptions_raw, "allow_unsafe_in_impl"),
+            allow_should_panic=_req_bool(assumptions_raw, "allow_should_panic"),
+            allowed_stubs=tuple(assumptions_raw["allowed_stubs"]),
+            allowed_axioms=tuple(assumptions_raw["allowed_axioms"]),
+        )
     gate_raw = payload["gate"]
     gate = GateSpec(
         require_clean_worktree=_req_bool(gate_raw, "require_clean_worktree"),
@@ -1108,25 +1336,36 @@ def lock_violations(target: Path, policy: ProofPolicy, base_ref: str | None = No
 def build_config_coverage_violations(target: Path, policy: ProofPolicy) -> list[str]:
     """Fail closed when present build/toolchain files escape build_config_globs."""
     violations: list[str] = []
-    candidates = [
-        policy.checker.toolchain_file,
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
-        "rust-toolchain",
-        ".cargo/config.toml",
-        ".cargo/config",
-        "build.rs",
-    ]
+    if policy.checker.name == "lean4":
+        candidates = [
+            policy.checker.toolchain_file,
+            "lean-toolchain",
+            "lakefile.lean",
+            "lakefile.toml",
+            "lake-manifest.json",
+        ]
+    else:
+        candidates = [
+            policy.checker.toolchain_file,
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "rust-toolchain",
+            ".cargo/config.toml",
+            ".cargo/config",
+            "build.rs",
+        ]
     seen: set[str] = set()
     for rel in candidates:
-        if rel in seen:
+        if not rel or rel in seen:
             continue
         seen.add(rel)
         if not (target / rel).is_file():
             continue
         if not any(glob_matches(glob, rel) for glob in policy.build_config_globs):
             violations.append(f"build_config_uncovered: {rel} is present but not matched by build_config_globs")
+    if policy.checker.name != "kani":
+        return violations
     for path in sorted(target.rglob("Cargo.toml")):
         try:
             rel = path.relative_to(target).as_posix()

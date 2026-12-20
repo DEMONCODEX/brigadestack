@@ -16,7 +16,7 @@ from typing import Any
 from .. import localio, runguard
 from . import policy as proof_policy
 from . import receipt as proof_receipt
-from .adapters import kani
+from .adapters import kani, lean4
 
 OK = "OK"
 WARN = "WARN"
@@ -126,7 +126,74 @@ def _lock_check(target: Path, policy: proof_policy.ProofPolicy, policy_base: str
     return (OK, "proof: lock", f"locked spec/config/policy unchanged against {base}")
 
 
+def _toolchain_check_lean4(target: Path, policy: proof_policy.ProofPolicy, *, probe: bool) -> Check:
+    checker = policy.checker
+    status = OK
+    parts: list[str] = []
+    toolchain_spec = lean4.read_lean_toolchain(target / checker.toolchain_file)
+    if toolchain_spec is None:
+        parts.append(f"toolchain file missing or unreadable: {checker.toolchain_file}")
+        status = _worst(status, WARN)
+    else:
+        spec_core = _version_core(toolchain_spec)
+        pinned_core = _version_core(checker.pinned_version)
+        if spec_core is None:
+            parts.append(f"toolchain {toolchain_spec} (cannot compare to pinned lean {checker.pinned_version})")
+            status = _worst(status, WARN)
+        elif pinned_core is not None and spec_core != pinned_core:
+            parts.append(f"toolchain {toolchain_spec} != pinned lean {checker.pinned_version}")
+            status = _worst(status, FAIL)
+        else:
+            parts.append(f"toolchain {toolchain_spec}")
+    parts.append(f"lean pin {checker.pinned_version}")
+    if probe:
+        try:
+            lean_info = lean4.probe_lean_version(target)
+        except lean4.LeanUnavailableError as exc:
+            parts.append(str(exc))
+            status = _worst(status, MANUAL)
+        else:
+            observed = _version_core(lean_info.version or lean_info.observed)
+            expected = _version_core(checker.pinned_version)
+            if observed is None or expected is None:
+                parts.append(f"lean {lean_info.observed} (cannot compare to pinned {checker.pinned_version})")
+                status = _worst(status, WARN)
+            elif observed != expected:
+                parts.append(f"lean {lean_info.observed} != pinned {checker.pinned_version}")
+                status = _worst(status, FAIL)
+            else:
+                parts.append(f"lean {lean_info.observed}")
+        try:
+            lake_info = lean4.probe_lake_version(target)
+        except lean4.LeanUnavailableError as exc:
+            parts.append(str(exc))
+            status = _worst(status, MANUAL)
+        else:
+            parts.append(f"lake {lake_info.observed}")
+    return (status, "proof: toolchain", "; ".join(parts))
+
+
+def _kernel_recheck_check(target: Path, policy: proof_policy.ProofPolicy, *, probe: bool) -> Check:
+    recheck = policy.checker.kernel_recheck
+    if not probe:
+        if recheck.required_for_gate:
+            return (WARN, "proof: kernel-recheck", f"{recheck.tool} required for gate (offline; not probed)")
+        return (OK, "proof: kernel-recheck", f"{recheck.tool} optional (offline; not probed)")
+    info = lean4.probe_lean4checker(target)
+    if info.available:
+        return (OK, "proof: kernel-recheck", f"{recheck.tool} available ({info.detail})")
+    if recheck.required_for_gate:
+        return (FAIL, "proof: kernel-recheck", f"{recheck.tool} required for gate but unavailable: {info.detail}")
+    return (
+        WARN,
+        "proof: kernel-recheck",
+        f"{recheck.tool} unavailable (optional; kernel_recheck.required_for_gate is false): {info.detail}",
+    )
+
+
 def _toolchain_check(target: Path, policy: proof_policy.ProofPolicy, *, probe: bool) -> Check:
+    if policy.checker.name == "lean4":
+        return _toolchain_check_lean4(target, policy, probe=probe)
     checker = policy.checker
     status = OK
     parts: list[str] = []
@@ -259,6 +326,8 @@ def doctor_checks(
     checks.append(_gitignore_check(target))
     checks.append(_lock_check(target, policy, policy_base))
     checks.append(_toolchain_check(target, policy, probe=probe_toolchain))
+    if policy.checker.name == "lean4":
+        checks.append(_kernel_recheck_check(target, policy, probe=probe_toolchain))
     checks.append(_receipts_check(target, policy))
     return checks
 
@@ -334,6 +403,11 @@ def closeout_evidence(target: Path, *, policy_base: str | None = None) -> dict[s
             blockers.append(f"{spec.id}: status {status}")
         elif not freshness["fresh"]:
             blockers.append(f"{spec.id}: stale receipt ({', '.join(freshness['stale_fields'])})")
+        elif policy.checker.name == "lean4" and policy.checker.kernel_recheck.required_for_gate:
+            raw_checker = payload.get("checker")
+            kr = raw_checker.get("kernel_recheck") if isinstance(raw_checker, dict) else None
+            if not isinstance(kr, dict) or kr.get("status") != "pass":
+                blockers.append(f"{spec.id}: kernel_recheck required for gate but receipt did not pass")
     return {
         "status": "PASS" if not blockers else "FAIL",
         "trust_boundary": policy.trust_boundary,

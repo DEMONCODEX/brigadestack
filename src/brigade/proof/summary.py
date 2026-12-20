@@ -142,17 +142,41 @@ def _solver_name(solver: Any) -> str:
     return _format_scalar(solver)
 
 
+def _target_evidence_lean4(item: Mapping[str, Any]) -> str:
+    return "<br>".join(
+        (
+            _format_evidence("axioms", item.get("observed_axioms"), "axioms"),
+            _format_evidence("assumptions", item.get("observed_assumptions"), "assumptions"),
+        )
+    )
+
+
+def _kernel_recheck_cell(item: Mapping[str, Any]) -> str:
+    kr = item.get("kernel_recheck")
+    if isinstance(kr, Mapping):
+        status = kr.get("status")
+        if status:
+            return _format_scalar(status)
+    return "-"
+
+
 def _checker_line(checker: Mapping[str, Any]) -> str:
-    parts = [f"`{_format_scalar(checker.get('name') or 'kani')}`"]
+    name = _format_scalar(checker.get("name") or "kani")
+    parts = [f"`{name}`"]
     pinned = checker.get("pinned_version")
     rust = checker.get("rust_toolchain_version")
     solver = checker.get("solver")
+    kernel_recheck = checker.get("kernel_recheck")
     if pinned:
         parts.append(f"pinned `{_format_scalar(pinned)}`")
     if rust:
         parts.append(f"Rust `{_format_scalar(rust)}`")
-    if solver:
+    if solver and name != "lean4":
         parts.append(f"solver `{_solver_name(solver)}`")
+    if isinstance(kernel_recheck, Mapping):
+        tool = _format_scalar(kernel_recheck.get("tool") or "lean4checker")
+        req = "required" if kernel_recheck.get("required_for_gate") else "optional"
+        parts.append(f"kernel_recheck `{tool}` ({req})")
     return " · ".join(parts)
 
 
@@ -197,6 +221,18 @@ def render_gate_markdown(report: Mapping[str, Any]) -> str:
     """
     checker = report.get("checker")
     checker_map: Mapping[str, Any] = checker if isinstance(checker, Mapping) else {}
+    is_lean4 = checker_map.get("name") == "lean4"
+    if is_lean4:
+        header = "| Target | Status | Fresh | Cache Mode | Result | Kernel Recheck | Axioms / Assumptions |"
+        sep = "| --- | --- | --- | --- | --- | --- | --- |"
+        empty_row = "| _none_ | - | - | - | - | - | - |"
+    else:
+        header = (
+            "| Target | Status | Fresh | Cache Mode | Harness Result | Unwinding | Reachability | "
+            "Bounds / Stubs / Assumptions / Axioms |"
+        )
+        sep = "| --- | --- | --- | --- | --- | --- | --- | --- |"
+        empty_row = "| _none_ | - | - | - | - | - | - | - |"
     lines = [
         "## Proof Gate",
         "",
@@ -210,9 +246,8 @@ def render_gate_markdown(report: Mapping[str, Any]) -> str:
         "",
         f"**Policy Base:** {_policy_base_line(report.get('policy_base'))}",
         "",
-        "| Target | Status | Fresh | Cache Mode | Harness Result | Unwinding | Reachability | "
-        "Bounds / Stubs / Assumptions / Axioms |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        header,
+        sep,
     ]
     targets = report.get("targets") or []
     rendered_targets = 0
@@ -220,19 +255,30 @@ def render_gate_markdown(report: Mapping[str, Any]) -> str:
         if not isinstance(item, Mapping):
             continue
         rendered_targets += 1
-        cells = (
-            item.get("target_id") or "unknown",
-            item.get("status") or "MISSING",
-            _fresh_cell(item),
-            item.get("cache_mode"),
-            item.get("harness_result"),
-            _yes_no(item.get("unwinding_assertions_enabled")),
-            _yes_no(item.get("assertion_reach_checks_enabled")),
-            _target_evidence(item),
-        )
+        if is_lean4:
+            cells: tuple[Any, ...] = (
+                item.get("target_id") or "unknown",
+                item.get("status") or "MISSING",
+                _fresh_cell(item),
+                item.get("cache_mode"),
+                item.get("harness_result"),
+                _kernel_recheck_cell(item),
+                _target_evidence_lean4(item),
+            )
+        else:
+            cells = (
+                item.get("target_id") or "unknown",
+                item.get("status") or "MISSING",
+                _fresh_cell(item),
+                item.get("cache_mode"),
+                item.get("harness_result"),
+                _yes_no(item.get("unwinding_assertions_enabled")),
+                _yes_no(item.get("assertion_reach_checks_enabled")),
+                _target_evidence(item),
+            )
         lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     if not rendered_targets:
-        lines.append("| _none_ | - | - | - | - | - | - | - |")
+        lines.append(empty_row)
     lines.extend(_failure_lines(report))
     return "\n".join(lines) + "\n"
 

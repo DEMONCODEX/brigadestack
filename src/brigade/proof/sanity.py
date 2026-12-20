@@ -411,6 +411,10 @@ def run_target_sanity(
     runner: Any | None = None,
 ) -> SanityTargetResult:
     """Run isolated reachability, false-control, and body-break checks for one target."""
+    if policy.checker.name != "kani":
+        raise proof_policy.ProofPolicyError(
+            f"proof sanity is currently supported for 'kani' policies only (policy checker is {policy.checker.name!r})"
+        )
     root = target_root.expanduser().resolve()
     sanity_spec = proof_policy.parse_target_sanity(target_spec)
     effective_body_target: str | None = sanity_spec.body_target
