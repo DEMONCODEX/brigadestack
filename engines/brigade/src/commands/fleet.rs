@@ -24,7 +24,7 @@ pub enum FleetCommand {
     /// Show latest run state per node from the fleet hub.
     Status(FleetStatusArgs),
     /// List active repo claims held on the fleet hub.
-    Claims(FleetClaimsArgs),
+    Claims(Box<FleetClaimsArgs>),
     /// Show interactive sessions from the fleet hub.
     Sessions(FleetSessionsArgs),
     /// Inspect enrolled fleet hub nodes.
@@ -76,6 +76,21 @@ pub struct FleetClaimsArgs {
     /// Terminal event outcome for --release --holder (not ported yet).
     #[arg(long, value_name = "OUTCOME")]
     pub outcome: Option<String>,
+    /// Opaque harness label for --acquire/--outcome (not ported yet).
+    #[arg(long)]
+    pub harness: Option<String>,
+    /// Opaque role label for --acquire/--outcome (not ported yet).
+    #[arg(long)]
+    pub role: Option<String>,
+    /// Opaque job label for --acquire/--outcome (not ported yet).
+    #[arg(long)]
+    pub job: Option<String>,
+    /// Opaque session label for --acquire/--outcome (not ported yet).
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Claim TTL in seconds for --acquire/--heartbeat (not ported yet).
+    #[arg(long)]
+    pub ttl: Option<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -275,13 +290,18 @@ fn run_claims(args: &FleetClaimsArgs) -> CommandOutcome {
     if args.release.is_some() {
         return CommandOutcome::not_ported("fleet claims --release");
     }
-    if args.path
-        || args.force
-        || args.node.is_some()
-        || args.holder.is_some()
-        || args.outcome.is_some()
-    {
+    if args.path || args.force || args.node.is_some() {
         return CommandOutcome::not_ported("fleet claims --release");
+    }
+    if args.holder.is_some()
+        || args.outcome.is_some()
+        || args.harness.is_some()
+        || args.role.is_some()
+        || args.job.is_some()
+        || args.session.is_some()
+        || args.ttl.is_some()
+    {
+        return CommandOutcome::not_ported("fleet claims --acquire");
     }
     let include_all = args.all;
     let claims = match with_client(|client| async move { client.fetch_claims(include_all).await }) {

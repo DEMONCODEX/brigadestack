@@ -17,12 +17,36 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
 | `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief` | All other `work` subcommands (e.g. `verify`, `done`, `add`, `edge`, ...) and unported flags |
-| `outcome` | `list`, `status`, `doctor` (read-only ledger & hash-chain inspection) | All other `outcome` subcommands (e.g. `score`, `capture`, ...) |
-| `memory` | `search` (local BM25 + search-log, without `--include-archived`/`--repair-citations`), `recall` | All other `memory` subcommands and unported flags |
-| `handoff` | `lint` (without `--content-guard`), `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | All other `handoff` subcommands and unported flags |
+| `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
+| `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
+| `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
 | `node` | `node` (`--target`, `--machine`, `--json`) | — |
-| `fleet` | Read-only `status`, `claims` (list only), `sessions`, `nodes list` | `fleet claims --acquire/--heartbeat/--release`, other `fleet nodes` subcommands, and all other `fleet` subcommands |
+| `fleet` | Read-only `status`, `claims` (list only), `sessions`, `nodes list` | `fleet claims --acquire/--heartbeat/--release` (and their write-mode flags), other `fleet nodes` subcommands, and all other `fleet` subcommands |
 | All other verbs | — | `init`, `doctor`, `status`, `operator`, `receipts`, `ingest`, `code`, `evidence`, `hub`, `guard`, `security`, `completions` |
+
+## Known differences from Python in this slice
+
+Python remains the working CLI; these gaps are why entry points are not
+switched yet. Unported verbs, subcommands, and flags exit 3 rather than falling
+back silently.
+
+- `memory search` with `[hub]` mode `read` or `sync` exits 3 instead of running
+  the hub/replica search; it never writes the query to the local plaintext
+  search log on that path. Local search accepts `--limit 0` and a missing
+  target directory like Python.
+- `handoff lint` and `outcome doctor` exit 3: their Python implementations
+  include checks not ported to the Rust libraries yet (untrusted
+  prompt-injection scanning; receipt verification and status-projection drift).
+- `work next --json` emits the library's work-loop subset (`target`,
+  `active_session`, `next`, `next_source`, `task_id`, `suggested_command`,
+  `ready`); Python's `dogfood`, `next_task`, and `next_issue` sections are not
+  ported. `work brief` likewise omits sections from other subsystems listed in
+  `engines/work/README.md`, and text renderings omit some Python detail lines.
+- `fleet` text tables show raw timestamps for some columns, and the cached
+  run-preference fallback and local event-spool warning are not ported. JSON
+  payloads are preferred for programmatic use.
+- `node` does not read or print `center_url`/`center_url_status`; the fleet
+  client ignores `center_url` on load by design until its validation is ported.
 
 ## Convention for porting a subsystem
 

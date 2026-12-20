@@ -88,6 +88,65 @@ fn memory_search_logs_and_returns_parity_json() {
 }
 
 #[test]
+fn memory_search_hub_mode_stays_not_ported_and_never_logs_locally() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    seed_memory_card(
+        tmp.path(),
+        "rust-cli-wiring.md",
+        "---\nid: rust-cli-wiring\ntitle: Rust CLI wiring\nsummary: local search fixture\n---\n\nhub mode fixture.\n",
+    );
+    let config_dir = tmp.path().join(".brigade");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("memory-care.toml"),
+        "[hub]\nmode = \"read\"\n",
+    )
+    .unwrap();
+
+    let out = brigade(&["memory", "search", "hub", "--target", target, "--json"]);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert!(stderr(&out).contains("not ported"));
+    // The local path would have written the query to this plaintext log.
+    assert!(!brigade_memory::search_log::search_log_path(tmp.path()).exists());
+}
+
+#[test]
+fn memory_search_accepts_zero_limit_and_missing_target_like_python() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    seed_memory_card(
+        tmp.path(),
+        "zero-limit.md",
+        "---\nid: zero-limit\ntitle: Zero limit\nsummary: local search fixture\n---\n\nzero limit body.\n",
+    );
+
+    // Python allows `--limit 0`: match_count reports all matches, matches is empty.
+    let zero = brigade(&[
+        "memory", "search", "zero", "--target", target, "--limit", "0", "--json",
+    ]);
+    assert!(zero.status.success(), "{}", stderr(&zero));
+    let zero_json: Value = serde_json::from_str(&stdout(&zero)).unwrap();
+    assert_eq!(zero_json["match_count"], 1);
+    assert_eq!(zero_json["matches"].as_array().unwrap().len(), 0);
+
+    // A target that does not exist yet returns an empty payload with exit 0.
+    let missing = tmp.path().join("no-such-memory-root");
+    let empty = brigade(&[
+        "memory",
+        "search",
+        "whatever",
+        "--target",
+        missing.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    let empty_json: Value = serde_json::from_str(&stdout(&empty)).unwrap();
+    assert_eq!(empty_json["match_count"], 0);
+    assert_eq!(empty_json["matches"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn memory_recall_returns_bounded_results_and_handles_missing_target() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
@@ -138,7 +197,7 @@ fn memory_recall_returns_bounded_results_and_handles_missing_target() {
 }
 
 #[test]
-fn handoff_draft_list_show_and_lint_roundtrip() {
+fn handoff_draft_list_and_show_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
 
@@ -187,7 +246,8 @@ fn handoff_draft_list_show_and_lint_roundtrip() {
     let show_json: Value = serde_json::from_str(&stdout(&show)).unwrap();
     assert_eq!(show_json["draft"]["id"], draft_id);
 
-    // Lint the written file -> exit 0
+    // `handoff lint` stays NotPorted (exit 3) until Python's untrusted
+    // prompt-injection scan is ported; do not claim a zero-signal lint result.
     let lint = brigade(&[
         "handoff",
         "lint",
@@ -196,48 +256,10 @@ fn handoff_draft_list_show_and_lint_roundtrip() {
         target,
         "--json",
     ]);
-    assert!(lint.status.success(), "{}", stderr(&lint));
-    let lint_json: Value = serde_json::from_str(&stdout(&lint)).unwrap();
-    assert_eq!(lint_json["valid"], true);
-    assert_eq!(lint_json["count"], 1);
-    assert_eq!(lint_json["strict"], false);
-
-    // Lint without explicit paths discovers pending inbox drafts
+    assert_eq!(lint.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert!(stderr(&lint).contains("not ported"));
     let default_lint = brigade(&["handoff", "lint", "--target", target, "--json"]);
-    assert!(default_lint.status.success(), "{}", stderr(&default_lint));
-    let default_lint_json: Value = serde_json::from_str(&stdout(&default_lint)).unwrap();
-    assert_eq!(default_lint_json["valid"], true);
-    assert_eq!(default_lint_json["count"], 1);
-
-    // An invalid draft in the pending inbox fails `handoff lint` even without explicit paths
-    let bad_inbox_path = Path::new(&written_path)
-        .parent()
-        .unwrap()
-        .join("2026-01-01-bad-inbox.md");
-    fs::write(&bad_inbox_path, "# Missing required sections\n").unwrap();
-    let default_bad = brigade(&["handoff", "lint", "--target", target, "--json"]);
-    assert_eq!(default_bad.status.code(), Some(1));
-    let default_bad_json: Value = serde_json::from_str(&stdout(&default_bad)).unwrap();
-    assert_eq!(default_bad_json["valid"], false);
-    assert_eq!(default_bad_json["count"], 2);
-    fs::remove_file(&bad_inbox_path).unwrap();
-
-    // Lint a broken explicit handoff -> exit 1
-    let bad_path = tmp.path().join("bad-handoff.md");
-    fs::write(&bad_path, "# Missing required sections\n").unwrap();
-    let bad_lint = brigade(&[
-        "handoff",
-        "lint",
-        bad_path.to_str().unwrap(),
-        "--target",
-        target,
-        "--json",
-    ]);
-    assert_eq!(bad_lint.status.code(), Some(1));
-    let bad_json: Value = serde_json::from_str(&stdout(&bad_lint)).unwrap();
-    assert_eq!(bad_json["valid"], false);
-
-    // Unported flags return exit 3
+    assert_eq!(default_lint.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
     let guard_lint = brigade(&[
         "handoff",
         "lint",
@@ -247,4 +269,5 @@ fn handoff_draft_list_show_and_lint_roundtrip() {
         "--content-guard",
     ]);
     assert_eq!(guard_lint.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    assert!(Path::new(&written_path).is_file());
 }

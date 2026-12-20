@@ -13,7 +13,7 @@ use brigade_work::claims::{
 };
 use brigade_work::error::{ErrorKind, WorkError};
 use brigade_work::json::{Map, Value, object, shlex_quote};
-use brigade_work::ledger::{Ledger, resolve_readiness};
+use brigade_work::ledger::{Ledger, ReadyTask, resolve_readiness};
 use brigade_work::workspace::Workspace;
 use clap::{Args, Subcommand};
 
@@ -360,15 +360,24 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
         format!("blocked: {}", readiness.blocked.len()),
         format!("cycles: {}", readiness.cycles.len()),
     ];
-    if !readiness.unknown_types.is_empty() {
+    if readiness.unknown_type_count > 0 {
+        let suffix = if readiness.unknown_types.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", readiness.unknown_types.join(","))
+        };
         lines.push(format!(
-            "unknown_type_count: {} ({})",
-            readiness.unknown_types.len(),
-            readiness.unknown_types.join(",")
+            "unknown_type_count: {}{suffix}",
+            readiness.unknown_type_count
         ));
     }
     for item in &readiness.ready {
-        lines.push(format!("- {} {}", item.id, short_text(&item.text, 88)));
+        lines.push(format!(
+            "- {} {}{}",
+            item.id,
+            short_text(&item.text, 88),
+            ready_annotations(item)
+        ));
     }
     if args.explain {
         for item in &readiness.blocked {
@@ -379,9 +388,67 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
                 item.blockers.len(),
                 short_text(&item.title, 88)
             ));
+            if item.has_dependency_lists {
+                for blocker in &item.blocking_dependencies {
+                    lines.push(format!(
+                        "    blocking_dependency: {} [{}] via={}",
+                        blocker.id,
+                        blocker.status,
+                        py_repr_list(&blocker.via)
+                    ));
+                }
+                for dependency in &item.missing_dependencies {
+                    lines.push(format!(
+                        "    missing_dependency: {} via={}",
+                        dependency.id,
+                        py_repr_list(&dependency.via)
+                    ));
+                    for command in &dependency.repair_commands {
+                        lines.push(format!("    repair: {command}"));
+                    }
+                }
+            }
+        }
+        for cycle in &readiness.cycles {
+            lines.push(format!(
+                "- cycle reason=dependency_cycle nodes={}",
+                cycle.nodes.join(",")
+            ));
+        }
+        for orphan in &readiness.orphans {
+            lines.push(format!(
+                "- orphan {} via={}",
+                orphan.id,
+                py_repr_list(&orphan.via)
+            ));
         }
     }
     CommandOutcome::ok(lines.join("\n"))
+}
+
+/// `_format_ready_annotations` from Python's text renderer.
+fn ready_annotations(item: &ReadyTask) -> String {
+    let mut parts = Vec::new();
+    if let Some(seat_class) = item.seat_class.as_deref().filter(|value| !value.is_empty()) {
+        parts.push(format!("seat_class={seat_class}"));
+    }
+    if let Some(spend_by) = item.spend_by.as_deref().filter(|value| !value.is_empty()) {
+        parts.push(format!("spend_by={spend_by}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(", "))
+    }
+}
+
+/// Render a string list the way Python's `repr(list[str])` prints it.
+fn py_repr_list(items: &[String]) -> String {
+    let rendered: Vec<String> = items
+        .iter()
+        .map(|item| format!("'{}'", item.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect();
+    format!("[{}]", rendered.join(", "))
 }
 
 fn run_next(args: &NextArgs) -> CommandOutcome {
@@ -412,10 +479,7 @@ fn run_next(args: &NextArgs) -> CommandOutcome {
             ),
             ("next", Value::str(brief.next.clone())),
             ("next_source", Value::str(brief.next_source.as_str())),
-            (
-                "next_task_id",
-                brief.next_task_id.clone().unwrap_or(Value::Null),
-            ),
+            ("task_id", brief.next_task_id.clone().unwrap_or(Value::Null)),
             (
                 "suggested_command",
                 Value::str(brief.suggested_command.clone()),
@@ -438,7 +502,7 @@ fn run_next(args: &NextArgs) -> CommandOutcome {
     }
     lines.push(format!("next_source: {}", brief.next_source.as_str()));
     if let Some(task_id) = &brief.next_task_id {
-        lines.push(format!("next_task_id: {}", task_id.py_str()));
+        lines.push(format!("task_id: {}", task_id.py_str()));
     }
     lines.push(format!("next: {}", short_text(&brief.next, 120)));
     lines.push(format!("suggested_command: {}", brief.suggested_command));
@@ -562,6 +626,9 @@ fn run_reassign(args: &WorkReassignArgs) -> CommandOutcome {
 }
 
 fn run_brief(args: &WorkBriefArgs) -> CommandOutcome {
+    if args.limit < 1 {
+        return CommandOutcome::err(2, "error: --limit must be a positive integer");
+    }
     let workspace = match open_workspace(&args.target) {
         Ok(ws) => ws,
         Err(err) => return emit_work_error(&err, args.json),
@@ -587,7 +654,7 @@ fn run_brief(args: &WorkBriefArgs) -> CommandOutcome {
         format!("next_source: {}", brief.next_source.as_str()),
     ];
     if let Some(task_id) = &brief.next_task_id {
-        lines.push(format!("next_task_id: {}", task_id.py_str()));
+        lines.push(format!("task_id: {}", task_id.py_str()));
     }
     lines.push(format!("next: {}", short_text(&brief.next, 120)));
     lines.push(format!("suggested_command: {}", brief.suggested_command));

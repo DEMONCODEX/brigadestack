@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use brigade_cli::EXIT_NOT_PORTED;
 use brigade_work::outcome::{AttributionSource, OutcomeRecord, append_records};
 use brigade_work::workspace::Workspace;
 use serde_json::Value;
@@ -45,7 +46,7 @@ fn work_tasks_ready_next_and_brief_on_populated_and_empty_workspace() {
     let empty_next = brigade(&["work", "next", "--target", target, "--json"]);
     assert!(empty_next.status.success());
     let empty_next_json: Value = serde_json::from_str(&stdout(&empty_next)).unwrap();
-    assert_eq!(empty_next_json["next_task_id"], Value::Null);
+    assert_eq!(empty_next_json["task_id"], Value::Null);
     assert!(empty_next_json["next"].is_string());
 
     // Seed two pending tasks where t1 blocks t2, plus one completed task t0.
@@ -91,12 +92,25 @@ fn work_tasks_ready_next_and_brief_on_populated_and_empty_workspace() {
     assert!(stdout(&ready_text).contains("t1"));
     assert!(stdout(&ready_text).contains("blocked: 1"));
 
-    // `work next`
+    // `work ready --explain` includes dependency detail, and cycles/orphans.
+    let ready_explain = brigade(&["work", "ready", "--target", target, "--explain"]);
+    assert!(ready_explain.status.success());
+    let explained = stdout(&ready_explain);
+    assert!(explained.contains("- blocked t2"), "{explained}");
+    assert!(explained.contains("blocking_dependency: t1"), "{explained}");
+
+    // `work next` uses Python's `task_id` key and label.
     let next_out = brigade(&["work", "next", "--target", target, "--json"]);
     assert!(next_out.status.success());
     let next_json: Value = serde_json::from_str(&stdout(&next_out)).unwrap();
-    assert_eq!(next_json["next_task_id"], "t1");
+    assert_eq!(next_json["task_id"], "t1");
+    assert!(next_json.get("next_task_id").is_none());
     assert_eq!(next_json["ready"]["ready"].as_array().unwrap().len(), 1);
+
+    let next_text = brigade(&["work", "next", "--target", target]);
+    assert!(next_text.status.success());
+    assert!(stdout(&next_text).contains("task_id: t1"));
+    assert!(!stdout(&next_text).contains("next_task_id:"));
 
     // `work brief`
     let brief_out = brigade(&["work", "brief", "--target", target, "--json"]);
@@ -104,6 +118,17 @@ fn work_tasks_ready_next_and_brief_on_populated_and_empty_workspace() {
     let brief_json: Value = serde_json::from_str(&stdout(&brief_out)).unwrap();
     assert!(brief_json.get("pending_tasks").is_some());
     assert!(brief_json.get("next").is_some());
+    assert_eq!(brief_json["task_id"], "t1");
+
+    let brief_text = brigade(&["work", "brief", "--target", target]);
+    assert!(brief_text.status.success());
+    assert!(stdout(&brief_text).contains("task_id: t1"));
+    assert!(!stdout(&brief_text).contains("next_task_id:"));
+
+    // `work brief --limit 0` is rejected like Python.
+    let bad_limit = brigade(&["work", "brief", "--target", target, "--limit", "0"]);
+    assert_eq!(bad_limit.status.code(), Some(2));
+    assert!(stderr(&bad_limit).contains("--limit must be a positive integer"));
 }
 
 #[test]
@@ -197,7 +222,7 @@ fn work_invalid_target_exits_2() {
 }
 
 #[test]
-fn outcome_list_status_and_doctor() {
+fn outcome_list_and_status() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
 
@@ -270,27 +295,18 @@ fn outcome_list_status_and_doctor() {
     assert_eq!(lf_json["count"], 1);
     assert_eq!(lf_json["records"][0]["artifact_id"], "art-alpha");
 
-    // `outcome doctor` passes on valid chain
-    let doc_ok = brigade(&["outcome", "doctor", "--target", target, "--json"]);
-    assert!(doc_ok.status.success());
-    let doc_json: Value = serde_json::from_str(&stdout(&doc_ok)).unwrap();
-    assert_eq!(doc_json["ok"], true);
-    assert_eq!(doc_json["chain_error"], Value::Null);
+    // Python's `outcome doctor` verifies receipts and status-projection drift
+    // too; until those checks are ported the Rust CLI keeps it NotPorted.
+    let doctor = brigade(&["outcome", "doctor", "--target", target, "--json"]);
+    assert_eq!(doctor.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
 
-    // Tamper with the ledger -> `outcome doctor` exits 1
+    // Tamper with the ledger -> `outcome list` and `outcome status` fail closed with exit 1
     let records_path = ws.outcome_records_path();
     let tampered = fs::read_to_string(&records_path)
         .unwrap()
         .replace("art-alpha", "art-tampered");
     fs::write(&records_path, tampered).unwrap();
 
-    let doc_bad = brigade(&["outcome", "doctor", "--target", target, "--json"]);
-    assert_eq!(doc_bad.status.code(), Some(1));
-    let doc_bad_json: Value = serde_json::from_str(&stdout(&doc_bad)).unwrap();
-    assert_eq!(doc_bad_json["ok"], false);
-    assert!(doc_bad_json["chain_error"].is_string());
-
-    // `outcome list` and `outcome status` also fail closed with exit 1 on a tampered ledger
     let list_bad = brigade(&["outcome", "list", "--target", target, "--json"]);
     assert_eq!(list_bad.status.code(), Some(1));
     let list_bad_json: Value = serde_json::from_str(&stdout(&list_bad)).unwrap();

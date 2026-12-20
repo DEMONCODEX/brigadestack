@@ -160,6 +160,26 @@ fn fleet_read_only_commands_against_mock_hub() {
     // Unported write/dashboard flags on `fleet claims` and `fleet sessions` exit 3 without contacting any hub
     let acq = brigade_with_env(&["fleet", "claims", "--acquire", "repo"], &[]);
     assert_eq!(acq.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    let acq_labels = brigade_with_env(
+        &[
+            "fleet",
+            "claims",
+            "--acquire",
+            "repo",
+            "--harness",
+            "codex",
+            "--session",
+            "s1",
+            "--role",
+            "impl",
+            "--job",
+            "j1",
+        ],
+        &[],
+    );
+    assert_eq!(acq_labels.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    let ttl = brigade_with_env(&["fleet", "claims", "--ttl", "60"], &[]);
+    assert_eq!(ttl.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
     let rel_path = brigade_with_env(&["fleet", "claims", "--release", "repo", "--path"], &[]);
     assert_eq!(rel_path.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
     let dash = brigade_with_env(&["fleet", "sessions", "--dashboard"], &[]);
