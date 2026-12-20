@@ -214,9 +214,10 @@ def _looks_unavailable(returncode: int, stdout: str, stderr: str) -> bool:
         for needle in (
             "no such file or directory",
             "command not found",
-            "not found",
             "unknown executable",
-            "could not find",
+            "failed to execute",
+            "execvp",
+            "is not recognized as an internal or external command",
         )
     )
 
@@ -236,11 +237,10 @@ def probe_lean4checker(target_root: Path, *, runner: Any | None = None) -> Lean4
     if _looks_unavailable(int(result.returncode), stdout, stderr):
         detail = (stderr.strip() or stdout.strip() or "lean4checker not found").splitlines()[0]
         return Lean4CheckerInfo(available=False, detail=detail)
-    # Some versions of lean4checker exit non-zero on --help while still existing.
-    first = (stderr.strip() or stdout.strip() or f"exit {result.returncode}").splitlines()[0]
-    if "lean4checker" in first.lower() or "usage:" in first.lower():
-        return Lean4CheckerInfo(available=True, detail=first)
-    return Lean4CheckerInfo(available=False, detail=first)
+    # Lean 4.14's lean4checker does not implement --help (exits non-zero while
+    # still having executed); any non-unavailable exit confirms the binary exists.
+    first = (stderr.strip() or stdout.strip() or f"lean4checker present (exit {result.returncode})").splitlines()[0]
+    return Lean4CheckerInfo(available=True, detail=first)
 
 
 def validate_effective_flags(flags: list[str], policy: ProofPolicy) -> list[str]:

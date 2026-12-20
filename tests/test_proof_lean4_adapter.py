@@ -332,6 +332,14 @@ def test_lean4_source_backdoor_scan_catches_implemented_by_and_extern(tmp_path):
     assert any("extern" in f for f in result.impl_backdoor_findings)
 
 
+def test_probe_lean4checker_treats_lean414_help_error_as_available(tmp_path):
+    def fake_runner(argv: list[str], *, timeout: float, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, "", "error: could not find default module '--help'\n")
+
+    info = lean4.probe_lean4checker(tmp_path, runner=fake_runner)
+    assert info.available is True
+
+
 def test_lean4_kernel_recheck_required_for_gate_cases(tmp_path):
     repo = _copy_fixture_repo(tmp_path)
     policy_file = repo / policy.POLICY_PATH_REL
