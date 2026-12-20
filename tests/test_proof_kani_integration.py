@@ -174,6 +174,20 @@ def test_real_kani_proved_gate_and_security_matrix(tmp_path, capsys, monkeypatch
     assert cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main"]) == 0
     capsys.readouterr()
 
+    # Real isolated sanity checks: baseline reachability, false control, and
+    # body-break mutation must all pass, and the sanity receipt must not shadow
+    # the fresh PROVED check receipt for the gate.
+    assert cli.main(["proof", "sanity", "balance_never_underflows", "--target", str(root)]) == 0
+    sanity_out = capsys.readouterr().out
+    assert "STATUS: SANITY_PASS" in sanity_out
+    assert "reachability: pass" in sanity_out
+    assert "false_control: pass" in sanity_out
+    assert "body_break: pass" in sanity_out
+    assert cli.main(["receipts", "verify", "--target", str(root)]) == 0
+    capsys.readouterr()
+    assert cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main"]) == 0
+    capsys.readouterr()
+
     # Commit a locked harness edit on the feature branch; gate must catch it
     # against main even though the worktree is clean.
     proof = root / "src" / "kani_proofs.rs"

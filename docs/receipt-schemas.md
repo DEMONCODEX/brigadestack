@@ -2149,7 +2149,8 @@ tracked authority (see the Proof Engineering epic).
 | `duration_seconds` | number | no | Wall time |
 | `target_id` | string | yes | Obligation / harness id from `required_targets` |
 | `harness`, `package` | string | no | Checker-native harness path and Cargo package |
-| `status` | string | yes | Closed: `PROVED`, `UNPROVED`, `TIMEOUT`, `POLICY_VIOLATION`, `SPEC_CHALLENGE` |
+| `status` | string | yes | Closed: `PROVED`, `UNPROVED`, `TIMEOUT`, `POLICY_VIOLATION`, `SPEC_CHALLENGE`, `SANITY_PASS`, `SANITY_FAIL` |
+| `receipt_kind` | string | no | Closed: `check`, `challenge`, `sanity`. Defaults to `check` when omitted for legacy receipts; `SANITY_PASS`/`SANITY_FAIL` are treated as `sanity` even if omitted. `brigade proof gate`, `proof doctor`, and `work closeout` exclude `sanity` receipts so they never shadow `PROVED` check receipts |
 | `harness_result` | string | no | Closed: `successful`, `failed`, `undetermined` (checker-native outcome; `undetermined` never maps to `PROVED`) |
 | `trust_boundary` | string | yes | Closed: `bounded_code`, `abstract_model`, `deductive_code`, `verified_binary`. `build_receipt` defaults it to `bounded_code` |
 | `trust_boundary_note` | string | no | Plain-language scope of what `PROVED` means here |
@@ -2162,6 +2163,8 @@ tracked authority (see the Proof Engineering epic).
 | `failed_checks`, `counterexamples` | array | no | Checker-native failures; must be empty when `status` is `PROVED` |
 | `disallowed_bounds`, `disallowed_stubs`, `disallowed_assumptions`, `disallowed_flags` | array | no | Policy enforcement findings; must be empty when `status` is `PROVED` |
 | `impl_backdoor_findings`, `missing_targets`, `spec_lock_violations`, `build_config_violations`, `policy_violations` | array | no | Any non-empty entry forces `POLICY_VIOLATION`; must be empty when `status` is `PROVED` |
+| `sanity_failures` | array | no | Sanity check failure reasons (strings); must be empty when `status` is `SANITY_PASS` |
+| `sanity` | object | yes for `SANITY_PASS` | `{isolated_workspace, isolation_mode, real_repo_tree_unchanged, reachability, false_control, body_break}`. `SANITY_PASS` requires `isolated_workspace: true`, `real_repo_tree_unchanged: true`, `reachability.status: "pass"`, and `false_control`/`body_break` statuses in `("pass", "skipped")` |
 | `repro_cmd`, `commands` | array | no | Repro argv and executed command records (argv, exit code, log names) |
 | `digests` | object | yes on new writes | `{algorithm, logs, receipt_sha256, signature?, key_id?}` |
 

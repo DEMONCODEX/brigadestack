@@ -194,7 +194,7 @@ def _receipts_check(target: Path, policy: proof_policy.ProofPolicy) -> Check:
     parts: list[str] = []
     for spec in policy.required_targets:
         try:
-            payload = proof_receipt.latest_receipt(target, target_id=spec.id)
+            payload = proof_receipt.latest_receipt(target, target_id=spec.id, exclude_kinds=("sanity",))
         except (proof_receipt.ProofReceiptError, OSError) as exc:
             parts.append(f"{spec.id}: corrupt receipt: {exc}")
             status = _worst(status, FAIL)
@@ -303,7 +303,7 @@ def closeout_evidence(target: Path, *, policy_base: str | None = None) -> dict[s
         entry: dict[str, Any] = {"target_id": spec.id, "status": None, "fresh": False, "run_id": None}
         targets.append(entry)
         try:
-            payload = proof_receipt.latest_receipt(target, target_id=spec.id)
+            payload = proof_receipt.latest_receipt(target, target_id=spec.id, exclude_kinds=("sanity",))
         except (proof_receipt.ProofReceiptError, OSError) as exc:
             entry["status"] = "INVALID"
             blockers.append(f"{spec.id}: corrupt receipt: {exc}")

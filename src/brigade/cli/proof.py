@@ -16,6 +16,7 @@ from ..proof import challenge as proof_challenge
 from ..proof import doctor as proof_doctor
 from ..proof import policy as proof_policy
 from ..proof import receipt as proof_receipt
+from ..proof import sanity as proof_sanity
 from ..proof import summary as proof_summary
 from ..proof.adapters import kani
 
@@ -99,6 +100,27 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_ci_init.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_ci_init.set_defaults(func=dispatch)
 
+    p_sanity = proof_sub.add_parser(
+        "sanity", help="Run isolated reachability, false-control, and body-break sanity checks."
+    )
+    p_sanity.add_argument("target_id", nargs="?", help="Required target/harness id. Omit to check all targets.")
+    p_sanity.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
+    p_sanity.add_argument(
+        "--body-target",
+        default=None,
+        metavar="REL_PATH::FN",
+        help="Override target.sanity.body_target for a single target run.",
+    )
+    p_sanity.add_argument("--timeout", type=int, default=None, help="Per-command timeout in seconds.")
+    p_sanity.add_argument(
+        "--strict", action="store_true", help="Fail with SANITY_FAIL if body_target is missing for any target."
+    )
+    p_sanity.add_argument(
+        "--keep-temp", action="store_true", help="Keep the isolated temp workspace and print its path to stderr."
+    )
+    p_sanity.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    p_sanity.set_defaults(func=dispatch)
+
 
 def dispatch(args: argparse.Namespace) -> int:
     if args.proof_command == "check":
@@ -115,6 +137,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return _cmd_doctor(args)
     if args.proof_command == "ci-init":
         return _cmd_ci_init(args)
+    if args.proof_command == "sanity":
+        return _cmd_sanity(args)
     args._brigade_parser.error(f"unknown proof command: {args.proof_command}")
     return 2
 
@@ -375,7 +399,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     target_reports: list[dict[str, Any]] = []
     for spec in policy.required_targets:
         try:
-            payload = proof_receipt.latest_receipt(target, target_id=spec.id)
+            payload = proof_receipt.latest_receipt(target, target_id=spec.id, exclude_kinds=("sanity",))
         except proof_receipt.ProofReceiptError as exc:
             failures.append(f"receipt_invalid: {spec.id}: {exc}")
             target_reports.append({"target_id": spec.id, "status": "INVALID", "fresh": False, "harness_result": None})
@@ -672,3 +696,118 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"[{status}] {name}: {detail}")
     print(f"proof doctor: {summary['total']} checks, {summary['failed']} failed")
     return 0 if ready else 1
+
+
+def _cmd_sanity(args: argparse.Namespace) -> int:
+    target = _resolve_target(args.target)
+    if target is None:
+        return 2
+    policy = _load_policy_or_error(target)
+    if policy is None:
+        return 2
+    if args.timeout is not None and args.timeout < 1:
+        print("error: --timeout must be >= 1", file=sys.stderr)
+        return 2
+    if args.body_target is not None:
+        if not args.target_id:
+            print("error: --body-target requires an explicit target_id", file=sys.stderr)
+            return 2
+        try:
+            proof_policy.parse_body_target(args.body_target)
+        except proof_policy.ProofPolicyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if args.target_id:
+        try:
+            targets = [proof_policy.get_target(policy, args.target_id)]
+        except proof_policy.ProofPolicyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        targets = list(policy.required_targets)
+    if not targets:
+        print("error: policy has no required_targets", file=sys.stderr)
+        return 2
+
+    target_views: list[dict[str, Any]] = []
+    all_failures: list[str] = []
+    receipt_paths: list[str] = []
+    exit_code = 0
+    for spec in targets:
+        try:
+            result = proof_sanity.run_target_sanity(
+                target,
+                policy,
+                spec,
+                body_target_override=args.body_target,
+                timeout_seconds=args.timeout,
+                strict=args.strict,
+                keep_temp=args.keep_temp,
+            )
+        except kani.KaniUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except (ValueError, proof_policy.ProofPolicyError, proof_receipt.ProofReceiptError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.keep_temp and result.temp_dir is not None:
+            print(f"kept temp workspace: {result.temp_dir}", file=sys.stderr)
+        rel_receipt = str(result.receipt_path.relative_to(target))
+        receipt_paths.append(rel_receipt)
+        all_failures.extend(result.sanity_failures)
+        if result.status != "SANITY_PASS":
+            exit_code = 1
+        doc = result.receipt
+        view = {
+            "run_id": result.run_id,
+            "target_id": result.target_id,
+            "status": result.status,
+            "receipt_kind": doc.get("receipt_kind"),
+            "trust_boundary": doc.get("trust_boundary"),
+            "receipt": rel_receipt,
+            "sanity_failures": list(result.sanity_failures),
+            "sanity": doc.get("sanity"),
+        }
+        target_views.append(view)
+        if not args.json:
+            _print_banner(doc)
+            print(f"proof run: {result.run_id}")
+            print(f"target: {result.target_id} ({doc.get('harness')})")
+            print(f"receipt: {rel_receipt}")
+            sanity_info = doc.get("sanity") or {}
+            reach = sanity_info.get("reachability") or {}
+            fc = sanity_info.get("false_control") or {}
+            bb = sanity_info.get("body_break") or {}
+            print(
+                f"reachability: {reach.get('status')} "
+                f"(total={reach.get('total_checks')}, unreachable={reach.get('unreachable')})"
+            )
+            print(f"false_control: {fc.get('status')} (observed={fc.get('observed_harness_result')})")
+            print(
+                f"body_break: {bb.get('status')} "
+                f"(target={bb.get('body_target')}, observed={bb.get('observed_harness_result')})"
+            )
+            for failure in result.sanity_failures:
+                print(f"sanity_failure: {failure}")
+            for violation in doc.get("policy_violations") or []:
+                print(f"violation: {violation}")
+    if args.json:
+        overall = "SANITY_PASS" if exit_code == 0 else "SANITY_FAIL"
+        if any(view["status"] == "POLICY_VIOLATION" for view in target_views):
+            overall = "POLICY_VIOLATION"
+        elif any(view["status"] == "TIMEOUT" for view in target_views):
+            overall = "TIMEOUT"
+        print(
+            json.dumps(
+                {
+                    "target": str(target),
+                    "status": overall,
+                    "targets": target_views,
+                    "sanity_failures": all_failures,
+                    "receipts": receipt_paths,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    return exit_code
