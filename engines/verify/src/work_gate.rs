@@ -736,7 +736,11 @@ pub struct ReceiptView {
     pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_object"
+    )]
     pub gating: Option<Map<String, Value>>,
     #[serde(default)]
     pub commands: Vec<ReceiptCommand>,
@@ -2373,6 +2377,32 @@ pub struct StopIneligible {
     pub receipt: ReceiptView,
 }
 
+fn deserialize_optional_object<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Map<String, Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<Value> = Option::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Object(map)) => Some(map),
+        _ => None,
+    })
+}
+
+fn deserialize_stop_receipts<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ReceiptView>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<Value> = Vec::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|item| serde_json::from_value::<ReceiptView>(item).unwrap_or_default())
+        .collect())
+}
+
 /// Input to the Rust Stop-gate evaluator (`gate work stop-eval`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StopEvalRequest {
@@ -2385,7 +2415,7 @@ pub struct StopEvalRequest {
     pub started_at: Option<String>,
     #[serde(default)]
     pub session_fingerprint: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_stop_receipts")]
     pub receipts: Vec<ReceiptView>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
