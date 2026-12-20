@@ -1202,16 +1202,27 @@ struct LegacyScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    deadline: Option<Instant>,
 }
 
 impl<'a> LegacyScanner<'a> {
-    const MAX_DEPTH: usize = 128;
+    // serde_json allows at most 127 nested open containers by default.
+    const MAX_DEPTH: usize = 127;
 
-    fn new(bytes: &'a [u8]) -> Self {
+    fn new(bytes: &'a [u8], deadline: Option<Instant>) -> Self {
         Self {
             bytes,
             pos: 0,
             depth: 0,
+            deadline,
+        }
+    }
+
+    fn check_deadline(&self) -> Result<(), ()> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            Err(())
+        } else {
+            Ok(())
         }
     }
 
@@ -1245,7 +1256,7 @@ impl<'a> LegacyScanner<'a> {
         Ok(val)
     }
 
-    fn scan_string_bounds(&mut self) -> Result<(usize, usize), ()> {
+    fn scan_string_bounds(&mut self) -> Result<(usize, usize, bool), ()> {
         if self.peek() != Some(b'"') {
             return Err(());
         }
@@ -1253,13 +1264,15 @@ impl<'a> LegacyScanner<'a> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut i = start + 1;
+        let mut escaped = false;
         while i < len {
             let b = bytes[i];
             if b == b'"' {
                 self.pos = i + 1;
-                return Ok((start, self.pos));
+                return Ok((start, self.pos, escaped));
             }
             if b == b'\\' {
+                escaped = true;
                 i += 1;
                 if i >= len {
                     return Err(());
@@ -1284,7 +1297,9 @@ impl<'a> LegacyScanner<'a> {
                     }
                     _ => return Err(()),
                 }
-            } else if b < 0x20 {
+            } else if !(0x20..0x80).contains(&b) {
+                // Legacy receipts are strictly ASCII; reject raw control,
+                // DEL, and non-ASCII bytes (escaped non-ASCII stays valid).
                 return Err(());
             } else {
                 i += 1;
@@ -1294,15 +1309,23 @@ impl<'a> LegacyScanner<'a> {
     }
 
     fn scan_key(&mut self) -> Result<(String, usize, usize), ()> {
-        let (start, end) = self.scan_string_bounds()?;
-        let key: String = serde_json::from_slice(&self.bytes[start..end]).map_err(|_| ())?;
+        let (start, end, escaped) = self.scan_string_bounds()?;
+        let key: String = if escaped {
+            serde_json::from_slice(&self.bytes[start..end]).map_err(|_| ())?
+        } else {
+            std::str::from_utf8(&self.bytes[start + 1..end - 1])
+                .map_err(|_| ())?
+                .to_string()
+        };
         Ok((key, start, end))
     }
 
     fn scan_number(&mut self) -> Result<(), ()> {
         let bytes = self.bytes;
         let len = bytes.len();
-        let mut i = self.pos;
+        let start = self.pos;
+        let mut i = start;
+        let mut simple_integer = true;
         if i < len && bytes[i] == b'-' {
             i += 1;
         }
@@ -1320,6 +1343,7 @@ impl<'a> LegacyScanner<'a> {
             _ => return Err(()),
         }
         if i < len && bytes[i] == b'.' {
+            simple_integer = false;
             i += 1;
             if i >= len || !bytes[i].is_ascii_digit() {
                 return Err(());
@@ -1329,6 +1353,7 @@ impl<'a> LegacyScanner<'a> {
             }
         }
         if i < len && matches!(bytes[i], b'e' | b'E') {
+            simple_integer = false;
             i += 1;
             if i < len && matches!(bytes[i], b'+' | b'-') {
                 i += 1;
@@ -1340,11 +1365,18 @@ impl<'a> LegacyScanner<'a> {
                 i += 1;
             }
         }
+        // Validate everything that is not a small integer through serde_json
+        // so overflowing/non-finite numbers are rejected here too, not only
+        // when the surviving fields are parsed after stripping.
+        if !simple_integer || i - start > 19 {
+            serde_json::from_slice::<serde_json::Number>(&bytes[start..i]).map_err(|_| ())?;
+        }
         self.pos = i;
         Ok(())
     }
 
     fn scan_value(&mut self) -> Result<bool, ()> {
+        self.check_deadline()?;
         self.skip_ws();
         match self.peek().ok_or(())? {
             b'"' => {
@@ -1451,8 +1483,16 @@ impl<'a> LegacyScanner<'a> {
 /// rejection at every nesting level) and return the document with the top-level
 /// `code_graph_delta` object removed, or `Ok(None)` if the root is not an
 /// object or has no `code_graph_delta` object.
+#[cfg(test)]
 fn strip_legacy_code_graph_delta(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let mut scanner = LegacyScanner::new(raw);
+    strip_legacy_code_graph_delta_before(raw, None)
+}
+
+fn strip_legacy_code_graph_delta_before(
+    raw: &[u8],
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<u8>>, ()> {
+    let mut scanner = LegacyScanner::new(raw, deadline);
     scanner.skip_ws();
     if scanner.peek() != Some(b'{') {
         scanner.scan_value()?;
@@ -1474,6 +1514,7 @@ fn strip_legacy_code_graph_delta(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
         scanner.pos += 1;
     } else {
         loop {
+            scanner.check_deadline()?;
             scanner.skip_ws();
             let (key, key_start, key_end) = scanner.scan_key()?;
             if !seen.insert(key.clone()) {
@@ -2087,7 +2128,7 @@ impl ReceiptStore {
             )));
         }
         check_remaining(self.deadline)?;
-        let stripped = match strip_legacy_code_graph_delta(&raw) {
+        let stripped = match strip_legacy_code_graph_delta_before(&raw, self.deadline) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 check_remaining(self.deadline)?;
@@ -2102,6 +2143,7 @@ impl ReceiptStore {
                 return Ok(Err(self.entry_problem(name, "is malformed", true)));
             }
         };
+        drop(raw);
         check_remaining(self.deadline)?;
         let data = match serde_json::from_slice::<Value>(&stripped) {
             Ok(val) => val,
@@ -2110,6 +2152,7 @@ impl ReceiptStore {
                 return Ok(Err(self.entry_problem(name, "is malformed", true)));
             }
         };
+        drop(stripped);
         let compact_len = serde_json::to_string(&data)
             .map(|s| s.len())
             .unwrap_or(usize::MAX);
@@ -3375,6 +3418,26 @@ mod tests {
         assert_eq!(
             strip_legacy_code_graph_delta(br#"{"a": 1, "code_graph_delta": []}"#),
             Ok(None)
+        );
+        assert!(
+            strip_legacy_code_graph_delta(br#"{"a": 1, "code_graph_delta": {"x": 1e309, "y": 2}}"#)
+                .is_err()
+        );
+        assert!(
+            strip_legacy_code_graph_delta(
+                br#"{"a": 1, "code_graph_delta": {"x": -1e309, "y": 2}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            strip_legacy_code_graph_delta(br#"{"a": 1, "\u0061": 2, "code_graph_delta": {}}"#)
+                .is_err()
+        );
+        assert!(
+            strip_legacy_code_graph_delta(
+                "{\"code_graph_delta\": {\"s\": \"raw \u{e9}\"}}".as_bytes()
+            )
+            .is_err()
         );
         let stripped = strip_legacy_code_graph_delta(
             br#"{"a": 1, "code_graph_delta": {"ok": true, "s": "a\"b\\c\u00e9"}, "b": {"c": 2}}"#,
