@@ -3078,17 +3078,21 @@ mod tests {
 
         let ok = br#"{"a": 1, "b": {"c": 2}}"#;
         let mut de = serde_json::Deserializer::from_slice(ok);
-        assert!(UniqueSeed
-            .deserialize(&mut de)
-            .and_then(|_| de.end())
-            .is_ok());
+        assert!(
+            UniqueSeed
+                .deserialize(&mut de)
+                .and_then(|_| de.end())
+                .is_ok()
+        );
 
         let trailing = br#"{"a": 1} trailing"#;
         let mut de = serde_json::Deserializer::from_slice(trailing);
-        assert!(UniqueSeed
-            .deserialize(&mut de)
-            .and_then(|_| de.end())
-            .is_err());
+        assert!(
+            UniqueSeed
+                .deserialize(&mut de)
+                .and_then(|_| de.end())
+                .is_err()
+        );
     }
 
     #[test]
