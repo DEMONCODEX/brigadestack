@@ -202,7 +202,27 @@ fn handoff_draft_list_show_and_lint_roundtrip() {
     assert_eq!(lint_json["count"], 1);
     assert_eq!(lint_json["strict"], false);
 
-    // Lint a broken handoff -> exit 1
+    // Lint without explicit paths discovers pending inbox drafts
+    let default_lint = brigade(&["handoff", "lint", "--target", target, "--json"]);
+    assert!(default_lint.status.success(), "{}", stderr(&default_lint));
+    let default_lint_json: Value = serde_json::from_str(&stdout(&default_lint)).unwrap();
+    assert_eq!(default_lint_json["valid"], true);
+    assert_eq!(default_lint_json["count"], 1);
+
+    // An invalid draft in the pending inbox fails `handoff lint` even without explicit paths
+    let bad_inbox_path = Path::new(&written_path)
+        .parent()
+        .unwrap()
+        .join("2026-01-01-bad-inbox.md");
+    fs::write(&bad_inbox_path, "# Missing required sections\n").unwrap();
+    let default_bad = brigade(&["handoff", "lint", "--target", target, "--json"]);
+    assert_eq!(default_bad.status.code(), Some(1));
+    let default_bad_json: Value = serde_json::from_str(&stdout(&default_bad)).unwrap();
+    assert_eq!(default_bad_json["valid"], false);
+    assert_eq!(default_bad_json["count"], 2);
+    fs::remove_file(&bad_inbox_path).unwrap();
+
+    // Lint a broken explicit handoff -> exit 1
     let bad_path = tmp.path().join("bad-handoff.md");
     fs::write(&bad_path, "# Missing required sections\n").unwrap();
     let bad_lint = brigade(&[

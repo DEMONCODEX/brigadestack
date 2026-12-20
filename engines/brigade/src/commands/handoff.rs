@@ -230,7 +230,20 @@ fn run_lint(args: &HandoffLintArgs) -> CommandOutcome {
         .workspace
         .as_ref()
         .map(|w| brigade_memory::fsio::resolve(&expand_user(w)));
-    let mut results = lint_paths(&target, &args.paths, workspace.as_deref());
+    let paths: Vec<PathBuf> = if args.paths.is_empty() {
+        let queue = match list_drafts(&target, None) {
+            Ok(q) => q,
+            Err(err) => return emit_handoff_error(&err, args.json),
+        };
+        queue
+            .drafts
+            .into_iter()
+            .map(|d| PathBuf::from(d.path))
+            .collect()
+    } else {
+        args.paths.clone()
+    };
+    let mut results = lint_paths(&target, &paths, workspace.as_deref());
     if args.strict {
         results = apply_strict(results);
     }
