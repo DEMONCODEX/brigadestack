@@ -38,8 +38,6 @@ const PLAN_COMMANDS: usize = 64;
 const PLAN_CHARS: usize = 16 * 1024;
 const PLAN_TOKENS: usize = 1024;
 const WRAPPER_DEPTH: usize = 8;
-const CONFIG_REL_PATH: &str = ".brigade/config.json";
-const DEFAULT_VERIFY_ARCHIVE_REL: &str = ".brigade/archive/verify-runs";
 
 const UNFINISHED_STATUSES: &[&str] = &["running", "busy", "canceled"];
 const READ_ONLY_OPTIONS: &[&str] = &["--version", "--help", "-h", "--collect-only", "--co"];
@@ -1509,7 +1507,8 @@ type InventorySplit = (Vec<(String, i64)>, Vec<String>);
 impl ReceiptStore {
     fn new(target: PathBuf, deadline: Option<Instant>, archive_path: Option<PathBuf>) -> Self {
         let root = target.join(".brigade").join("work").join("verify-runs");
-        let archive = archive_path.unwrap_or_else(|| target.join(DEFAULT_VERIFY_ARCHIVE_REL));
+        let archive = archive_path
+            .unwrap_or_else(|| target.join(".brigade").join("archive").join("verify-runs"));
         Self {
             target,
             root,
@@ -1900,7 +1899,7 @@ impl ReceiptStore {
                 ));
             }
             if named.len() > RECEIPT_LIMIT {
-                let config_path = self.target.join(CONFIG_REL_PATH);
+                let config_path = self.target.join(".brigade").join("config.json");
                 let err = Indeterminate::with_remedy(
                     format!(
                         "The local receipt scan reached its limit of {RECEIPT_LIMIT} in {}. \
@@ -2600,7 +2599,12 @@ pub fn evaluate_push_check(request: &PushCheckRequest) -> PushCheckReport {
             let trimmed = String::from_utf8_lossy(&stdout)
                 .trim_end_matches(&['\r', '\n'][..])
                 .to_string();
-            PathBuf::from(trimmed)
+            let normalized = if cfg!(windows) {
+                trimmed.replace('/', "\\")
+            } else {
+                trimmed
+            };
+            PathBuf::from(normalized)
         }
         Ok(_) => {
             return indeterminate_all(
