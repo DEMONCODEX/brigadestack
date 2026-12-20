@@ -1242,6 +1242,199 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
     }
 }
 
+struct UniqueSkipValue {
+    is_object: bool,
+}
+
+impl<'de> Deserialize<'de> for UniqueSkipValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SkipVisitor;
+        impl<'de> Visitor<'de> for SkipVisitor {
+            type Value = UniqueSkipValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value without duplicate keys")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() {
+                    Ok(UniqueSkipValue { is_object: false })
+                } else {
+                    Err(de::Error::custom("non-finite float"))
+                }
+            }
+
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<UniqueSkipValue>()?.is_some() {}
+                Ok(UniqueSkipValue { is_object: false })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(de::Error::custom("duplicate JSON field in legacy receipt"));
+                    }
+                    let _ = map.next_value::<UniqueSkipValue>()?;
+                }
+                Ok(UniqueSkipValue { is_object: true })
+            }
+        }
+
+        deserializer.deserialize_any(SkipVisitor)
+    }
+}
+
+struct LegacyReceiptData {
+    object: Option<Map<String, Value>>,
+    has_graph_delta: bool,
+}
+
+struct LegacyReceiptSeed;
+impl<'de> DeserializeSeed<'de> for LegacyReceiptSeed {
+    type Value = LegacyReceiptData;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct TopVisitor;
+        impl<'de> Visitor<'de> for TopVisitor {
+            type Value = LegacyReceiptData;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value without duplicate keys")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() {
+                    Ok(LegacyReceiptData {
+                        object: None,
+                        has_graph_delta: false,
+                    })
+                } else {
+                    Err(de::Error::custom("non-finite float"))
+                }
+            }
+
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<UniqueSkipValue>()?.is_some() {}
+                Ok(LegacyReceiptData {
+                    object: None,
+                    has_graph_delta: false,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Map::new();
+                let mut seen_graph_delta = false;
+                let mut has_graph_delta = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "code_graph_delta" {
+                        if seen_graph_delta {
+                            return Err(de::Error::custom(
+                                "duplicate JSON field in legacy receipt",
+                            ));
+                        }
+                        seen_graph_delta = true;
+                        let skipped = map.next_value::<UniqueSkipValue>()?;
+                        has_graph_delta = skipped.is_object;
+                    } else {
+                        if out.contains_key(&key) {
+                            return Err(de::Error::custom(
+                                "duplicate JSON field in legacy receipt",
+                            ));
+                        }
+                        let val = map.next_value::<UniqueJsonValue>()?;
+                        out.insert(key, val.0);
+                    }
+                }
+                Ok(LegacyReceiptData {
+                    object: Some(out),
+                    has_graph_delta,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(TopVisitor)
+    }
+}
+
+#[allow(dead_code)]
 struct UniqueSeed;
 impl<'de> DeserializeSeed<'de> for UniqueSeed {
     type Value = UniqueJsonValue;
@@ -1807,32 +2000,32 @@ impl ReceiptStore {
         }
         check_remaining(self.deadline)?;
         let mut deserializer = serde_json::Deserializer::from_slice(&raw);
-        let mut data = match UniqueSeed
+        let parsed = match LegacyReceiptSeed
             .deserialize(&mut deserializer)
             .and_then(|val| deserializer.end().map(|()| val))
         {
-            Ok(UniqueJsonValue(val)) => val,
+            Ok(val) => val,
             Err(_) => {
                 check_remaining(self.deadline)?;
                 return Ok(Err(self.entry_problem(name, "is malformed", true)));
             }
         };
         check_remaining(self.deadline)?;
-        let Some(obj) = data.as_object_mut() else {
+        let Some(obj) = parsed.object else {
             return Ok(Err(self.entry_problem(
                 name,
                 "exceeds the size limit without a graph delta",
                 true,
             )));
         };
-        if !obj.get("code_graph_delta").is_some_and(Value::is_object) {
+        if !parsed.has_graph_delta {
             return Ok(Err(self.entry_problem(
                 name,
                 "exceeds the size limit without a graph delta",
                 true,
             )));
         }
-        obj.remove("code_graph_delta");
+        let data = Value::Object(obj);
         let compact_len = serde_json::to_string(&data)
             .map(|s| s.len())
             .unwrap_or(usize::MAX);
