@@ -98,8 +98,9 @@ def test_unhashable_argument_disables_reuse(verify_target, tmp_path, monkeypatch
     else:
         argument.write_bytes(b"abc")
     if kind == "oversized":
-        argument.write_bytes(b"a" * 128)
-        monkeypatch.setattr(verify_argv_files, "MAX_ARGV_FILE_BYTES", 64)
+        # Hashing and its size cap live in the Rust engine now; exceed the
+        # real cap instead of patching a Python constant.
+        argument.write_bytes(b"a" * (verify_argv_files.MAX_ARGV_FILE_BYTES + 1))
     if kind == "unreadable":
         original = Path.open
 

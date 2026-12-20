@@ -29,6 +29,8 @@ pub mod server;
 pub mod sha256;
 pub mod shadow;
 pub mod snapshot;
+pub mod work_gate;
+pub mod work_plan;
 
 pub use cas::{
     CAS_ENGINE_VERSION, CAS_PLUGIN_PROTOCOL_VERSION, CAS_SCHEMA_VERSION, CasCustodyStamp, CasEntry,
@@ -111,3 +113,12 @@ pub use server::{ServeConfig, Transport, call, serve};
 pub use sha256::sha256_hex;
 pub use shadow::{ShadowReport, compare, compare_with_canary};
 pub use snapshot::{Snapshot, scan as scan_snapshot};
+pub use work_gate::{
+    GatePolicy, PolicyMode, ReceiptCommand, ReceiptView, ReuseDecision, ReuseRequest,
+    WORK_RUN_SCHEMA, WorkCommand, WorkRunReport, WorkRunRequest, evaluate_receipt, load_policy,
+    receipt_is_gating, reuse_gating, select_reuse_receipt, stamp_gating, tests_passed, work_run,
+};
+pub use work_plan::{
+    CONFIG_PATH as REQUIRED_TESTS_CONFIG_PATH, PLAN_SCHEMA as REQUIRED_PLAN_SCHEMA, PlanFields,
+    RequiredConfig, RequiredPlanOptions, RequiredPlanPayload, plan_required, worktree_tree,
+};

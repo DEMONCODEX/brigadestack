@@ -15,7 +15,7 @@ metrics, the Phase 3A local per-nodeid content-addressed cache core, the Phase
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
 the threat model in section 4, and the Phase 1/2 gates in section 6).
 
-## Status: shadow mode plus opt-in gate execution core
+## Status: shadow mode plus the work-verify gate cutover
 
 This crate computes plans, ingests runner events into dynamic edges, and
 evaluates evidence against a plan. The shadow commands remain shadow:
@@ -35,9 +35,24 @@ evaluates fail-closed through the shared `evaluate` core, and can store a
 `gate_<verdict>` receipt in the existing receipt index. It does not yet
 run commands inside a materialized hermetic snapshot, enforce base-pinned
 control files, serve CAS hits, write CAS entries, or replace any Python
-gate/selector: the Python gate keeps deciding until the RFC Phase 1/2 exit
-gates pass on measured data. Retiring the five legacy selectors is later
-work, gated on the escape-rate measurements this crate exists to produce.
+selector.
+
+The `gate work` subcommands are the first production cutover of the Python
+work-verify gate. `gate work required` is the base-pinned required-test
+planner (config and planner files read from the resolved base, head or
+working-tree snapshot materialized, planner output validated against the
+head tree, `.brigade/work/verify-required/` record written). `gate work
+stamp` computes the required-check gating verdict for a receipt, including
+plan coverage, and `gate work reuse` decides whether an older passing
+receipt may be reused. `gate work run` combines those decisions with
+execution. The Python `brigade work verify required` and `brigade work
+verify run` commands are thin callers of this surface; they keep the
+receipt/identity/capture/code-graph plumbing, not the verification decision.
+
+The push gate, Stop/closeout policy evaluation, CI selection scripts, and
+the hermetic snapshot execution path remain Python (or shadow) for now: they
+are the next cutover, not a silent fallback of these commands.
+
 
 ## What Phase 1A delivers
 
@@ -707,9 +722,25 @@ work, gated on the escape-rate measurements this crate exists to produce.
   `runner_version` from batch meta events when present; nothing is written
   to or served from a CAS store. `--id`/`--head` pairing and non-empty
   values are validated before any command executes, so a bad invocation
-  never runs commands. Exit codes are 0 pass, 4 fail, 5
-  indeterminate, 1 invalid input/receipt error, 2 clap usage. The Python
-  gate still decides; no Python caller, workflow, or selector was changed.
+  never runs commands. Forwarded SIGINT/SIGTERM/SIGHUP first kill the active
+  command's process group and descendants, then re-deliver the signal, so a
+  canceled gate leaves no test tree behind. Exit codes are 0 pass, 4 fail, 5
+  indeterminate, 1 invalid input/receipt error, 2 clap usage.
+- **Work-verify cutover (`gate work`)**: `gate work required` resolves the
+  base and runs the repository planner with the same materialization,
+  restricted environment, validation and record format as the Python
+  planner it replaces (exit 0 planned, 1 error, 3 unconfigured). The
+  planner process group is killed on timeout and after exit, so planner
+  descendants cannot outlive a plan or hold its output pipes open. `gate work
+  stamp` reads a receipt JSON and prints the required-check stamp
+  (`mode`, `eligible`, `reason`, declaration digest, base, fallback source,
+  and the plan when coverage applies). `gate work reuse` takes candidate
+  receipts newest first and returns the index of a reusable one plus its
+  gating stamp. `gate work run` ties reuse, execution and stamping together
+  for one work-verify run. Python keeps the receipt directory, identity,
+  capture/outcome, code-graph delta, and signing; it no longer decides
+  whether a command passed, what pytest printed, or whether a plan was
+  covered.
 
 ## What Phase 3C adds
 
@@ -804,6 +835,18 @@ brigade-verify gate run --root . \
 
 brigade-verify gate run --plan gate-plan.json --root . --timeout-s 900 \
   --path-entry /usr/bin --pythonhashseed 0
+
+brigade-verify gate work required --root . [--worktree]
+  # base-pinned required-test plan; exit 0 planned, 1 error, 3 unconfigured
+
+brigade-verify gate work stamp --root . --receipt receipt.json
+  # required-check gating stamp for one receipt (plans coverage itself)
+
+brigade-verify gate work reuse --request reuse-request.json
+  # candidate_index/receipt/gating for the first reusable receipt
+
+brigade-verify gate work run --request work-run.json
+  # reuse decision, execution, gating stamp, and receipt-shaped commands
 
 brigade-verify serve --root . --db .brigade/verify/receipts.db \
   --bind 127.0.0.1:0 --idle-timeout-secs 300

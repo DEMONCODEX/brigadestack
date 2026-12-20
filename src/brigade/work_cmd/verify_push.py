@@ -411,7 +411,11 @@ class _Receipts:
                 if key in data
             },
             "commands": [
-                {key: record[key] for key in ("argv", "status", "test_outcomes", "env") if record.get(key) is not None}
+                {
+                    key: record[key]
+                    for key in ("argv", "status", "exit_code", "test_outcomes", "env")
+                    if record.get(key) is not None
+                }
                 for record in commands
             ],
         }

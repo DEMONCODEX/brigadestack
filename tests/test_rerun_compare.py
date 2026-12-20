@@ -283,52 +283,6 @@ def test_explicit_false_py_set_is_not_writer_output() -> None:
     assert rc._Blocker(rc._Code.MALFORMED, rc._Party.CLAIM) in _compare(_receipt(inherited_test_env=env)).blockers
 
 
-def _stamped(monkeypatch: Any, environ: dict[str, str], *, plan_coverage: bool) -> dict[str, Any]:
-    """A receipt whose env and gating pass through the real helper and the real stamp_gating."""
-    from pathlib import Path
-
-    policy = (
-        verify_gate._GatePolicy("required_check", "declared", needs_plan_coverage=True)
-        if plan_coverage
-        else verify_gate._GatePolicy("audit_only", "audit_only")
-    )
-    monkeypatch.setattr(verify_gate, "_load_policy", lambda *_a, **_k: policy)
-    receipt = _receipt(status="failed", commands=[_command(status="failed", exit_code=1)])
-    receipt["tree_stable"] = True
-    receipt["inherited_test_env"] = verify_receipt_details.inherited_test_env(environ, include_py=True)
-    receipt.pop("gating")
-    verify_gate.stamp_gating(Path("/work/claim"), receipt)
-    return receipt
-
-
-@pytest.mark.parametrize("coverage", [True, False])
-def test_stamping_drops_py_set_only_when_plan_coverage_is_off(monkeypatch: Any, coverage: bool) -> None:
-    receipt = _stamped(monkeypatch, {"PY": "x"}, plan_coverage=coverage)
-    assert ("py_set" in receipt["inherited_test_env"]) is coverage
-    assert ("plan" in receipt["gating"]) is coverage
-
-
-def test_writer_stamped_clear_env_is_known_clear_and_dropped_py_is_ambiguous(monkeypatch: Any) -> None:
-    clear_a = _stamped(monkeypatch, {}, plan_coverage=True)
-    clear_b = _stamped(monkeypatch, {}, plan_coverage=True)
-    assert "py_set" not in clear_a["inherited_test_env"]
-    result = _compare(clear_a, {**clear_b, "run_id": "run-observed", "target": "/work/observed"})
-    assert rc._Code.ENV_UNKNOWN not in _codes(result) and rc._Code.ENV_INCOMPATIBLE not in _codes(result)
-    # PY was set but stamping dropped it with coverage off, so the omission proves nothing.
-    dropped = _stamped(monkeypatch, {"PY": "x"}, plan_coverage=False)
-    assert "py_set" not in dropped["inherited_test_env"]
-    other = {**dropped, "run_id": "run-observed", "target": "/work/observed"}
-    assert rc._Code.ENV_UNKNOWN in _codes(_compare(dropped, other))
-    # Set with coverage on is a presence only fact on both sides.
-    set_a = _stamped(monkeypatch, {"PY": "x"}, plan_coverage=True)
-    set_b = {
-        **_stamped(monkeypatch, {"PY": "y"}, plan_coverage=True),
-        "run_id": "run-observed",
-        "target": "/work/observed",
-    }
-    assert rc._Code.ENV_UNKNOWN in _codes(_compare(set_a, set_b))
-
-
 def test_equal_values_cut_at_the_writer_limit_are_unknown() -> None:
     cut = "x" * rc._ENV_VALUE_LIMIT
     env = {"pythonpath_set": False, "PYTEST_ADDOPTS": cut}
@@ -555,9 +509,9 @@ def test_junk_input_never_raises_or_matches(junk: Any) -> None:
 
 
 def test_written_shapes_round_trip_into_a_match() -> None:
-    stdout = "collected 13 items\n\n============ 12 passed, 1 skipped in 3.20s ============\n"
-    outcomes = verify_receipt_details.pytest_outcomes(stdout)
-    assert outcomes is not None and set(outcomes) == {*rc._COUNT_KEYS, "no_tests_ran"}
+    outcomes = {key: 0 for key in rc._COUNT_KEYS}
+    outcomes.update(passed=12, skipped=1, no_tests_ran=False)
+    assert set(outcomes) == {*rc._COUNT_KEYS, "no_tests_ran"}
     env = verify_receipt_details.inherited_test_env({"PYTEST_ADDOPTS": "-p no:cacheprovider"}, include_py=True)
     command = _command(test_outcomes=outcomes)
     claim = _receipt(commands=[command], inherited_test_env=env)
@@ -566,18 +520,6 @@ def test_written_shapes_round_trip_into_a_match() -> None:
     assert _compare(
         claim, _observed(commands=[copy.deepcopy(command)], inherited_test_env={"pythonpath_set": False})
     ).blockers == (rc._Blocker(rc._Code.ENV_INCOMPATIBLE),)
-
-
-def test_writer_outcome_parser_agrees_with_the_no_tests_rule() -> None:
-    for stdout in (
-        "no tests ran in 0.01s\n",
-        "=== 3 passed in 0.1s ===\n",
-        "=== 1 skipped in 0.1s ===\n",
-        "=== 2 deselected in 0.1s ===\n",
-    ):
-        outcomes = verify_receipt_details.pytest_outcomes(stdout)
-        assert outcomes is not None
-        assert rc._read_outcomes(outcomes)[1] is False, stdout
 
 
 def test_env_limit_matches_the_writer() -> None:
@@ -693,17 +635,25 @@ def test_paths_outside_the_target_stay_absolute() -> None:
 
 
 def _failed(run_id: str = "run-observed", **command_over: Any) -> dict[str, Any]:
-    from pathlib import Path
 
     command = _command(
         status="failed", exit_code=1, test_outcomes={**PASSED, "passed": 11, "failed": 1}, **command_over
     )
     receipt = _receipt(run_id=run_id, commands=[command], target="/work/observed", status="failed")
     receipt["argv_file_hashes"] = _hashes("/work/observed")
-    stamp: dict[str, Any] = {}
-    policy = verify_gate._GatePolicy("required_check", "declared", needs_plan_coverage=True)
-    verify_gate._stamp_plan(Path("/work/observed"), receipt, policy, stamp)
-    receipt["gating"] = {"mode": "required_check", **stamp}
+    # The failed receipt is blocked, so the engine stamps an unchecked plan.
+    receipt["gating"] = {
+        "mode": "required_check",
+        "plan": {
+            "schema_version": verify_gate._PLAN_SCHEMA_VERSION,
+            "mode": "not_checked",
+            "base_commit": None,
+            "snapshot_tree": receipt.get("tree_fingerprint"),
+            "required_files": [],
+            "missing_files": [],
+            "run_argv": [],
+        },
+    }
     return receipt
 
 

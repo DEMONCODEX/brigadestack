@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,6 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from time import monotonic
 
-from .work_cmd import verify_required
 
 # Protect the launchers, their repository helpers, test configuration, and
 # Python startup files at any depth. Compare names against the pinned base.
@@ -33,9 +33,63 @@ _INFRA_NAMES = {
 }
 
 
+_GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_PLANNER_ENV = {"PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP"}
+_WINDOWS_PLANNER_ENV = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE"}
+
+
+def _planner_env() -> dict[str, str]:
+    """Pass only the OS settings needed by the coordinator Git commands."""
+    if os.name == "nt":
+        allowed = _PLANNER_ENV | _WINDOWS_PLANNER_ENV
+        return {key.upper(): value for key, value in os.environ.items() if key.upper() in allowed}
+    return {key: value for key, value in os.environ.items() if key in _PLANNER_ENV}
+
+
+def _remaining(deadline: float | None, limit: float) -> float:
+    remaining = limit if deadline is None else min(limit, deadline - monotonic())
+    if remaining <= 0:
+        raise ValueError("batch verification tree work timed out")
+    return remaining
+
+
+def _commit_id(raw: bytes) -> str:
+    value = raw.decode("ascii").strip()
+    if not _GIT_OID.fullmatch(value):
+        raise ValueError("Git did not return an object ID")
+    return value
+
+
+def _repo_path(path: str) -> bool:
+    return (
+        not path.startswith("-")
+        and not any(char in path for char in "\\:\0\r\n")
+        and all(part not in {"", ".", ".."} for part in path.split("/"))
+    )
+
+
+def _regular(mode: bytes) -> bool:
+    return mode in {b"100644", b"100755"}
+
+
+def _tree_entries(
+    target: Path, env: dict[str, str], commit: str, path: str | None = None, *, deadline: float | None = None
+) -> dict[str, tuple[bytes, bytes]]:
+    args = ("-r",) if path is None else ("--", path)
+    raw = git(target, env, "ls-tree", "-z", "--full-tree", commit, *args, deadline=deadline)
+    entries = {}
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        attrs, name = entry.split(b"\t", 1)
+        mode, kind, oid = attrs.split()
+        entries[name.decode("utf-8", "surrogateescape")] = (mode if kind == b"blob" else b"", oid)
+    return entries
+
+
 def git_environment() -> dict[str, str]:
     return {
-        **verify_required._planner_env(),
+        **_planner_env(),
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_NO_REPLACE_OBJECTS": "1",
@@ -50,7 +104,7 @@ def git(target: Path, env: dict[str, str], *argv: str, deadline: float | None = 
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=verify_required._remaining(deadline, 30),
+        timeout=_remaining(deadline, 30),
         check=True,
     )
     return result.stdout
@@ -62,14 +116,14 @@ def fingerprint(target: Path, env: dict[str, str], *, deadline: float) -> tuple[
         index = Path(temporary) / "index"
         git_index = git(target, env, "rev-parse", "--path-format=absolute", "--git-path", "index", deadline=deadline)
         source_index = Path(os.fsdecode(git_index.rstrip(b"\n")))
-        head = verify_required._commit_id(git(target, env, "rev-parse", "HEAD", deadline=deadline))
+        head = _commit_id(git(target, env, "rev-parse", "HEAD", deadline=deadline))
         index_env = {**env, "GIT_INDEX_FILE": str(index)}
         try:
             shutil.copyfile(source_index, index)
         except FileNotFoundError:
             git(target, index_env, "read-tree", head, deadline=deadline)
         git(target, index_env, "add", "-A", deadline=deadline)
-        tree = verify_required._commit_id(git(target, index_env, "write-tree", deadline=deadline))
+        tree = _commit_id(git(target, index_env, "write-tree", deadline=deadline))
         return tree, head
 
 
@@ -78,7 +132,7 @@ def repository_runner(executable: str) -> str | None:
     if path.is_absolute() or ("/" not in executable and "\\" not in executable):
         return None
     name = executable.removeprefix("./")
-    if not verify_required._repo_path(name):
+    if not _repo_path(name):
         raise ValueError("invalid repository verifier")
     return name
 
@@ -131,11 +185,11 @@ def command(
     source: Path, target: Path, base: str, argv: list[str], runner: str | None, env: dict[str, str]
 ) -> list[str]:
     if runner is not None:
-        entry = verify_required._tree_entries(source, base, runner, deadline=monotonic() + 30).get(runner)
-        if runner != "scripts/verify-focused" or entry is None or not verify_required._regular(entry[0]):
+        entry = _tree_entries(source, env, base, runner, deadline=monotonic() + 30).get(runner)
+        if runner != "scripts/verify-focused" or entry is None or not _regular(entry[0]):
             raise ValueError("repository verifier must be a regular file at the base")
         scripts = git(source, env, "ls-tree", "-r", "-z", base, "--", "scripts")
-        if any(row and not verify_required._regular(row.split(b" ", 1)[0]) for row in scripts.split(b"\0")):
+        if any(row and not _regular(row.split(b" ", 1)[0]) for row in scripts.split(b"\0")):
             raise ValueError("repository verifier helpers must be regular files at the base")
         executable = target / runner
     elif argv[0] in {"python", "python3", sys.executable}:

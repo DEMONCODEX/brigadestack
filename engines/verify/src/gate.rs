@@ -69,6 +69,11 @@ pub struct CommandSpec {
     /// `{events}` in any argument is replaced with the per-command JSONL
     /// events path.
     pub argv: Vec<String>,
+    /// Extra environment entries applied on top of the base environment
+    /// (for example `FOO=bar` prefixes the caller parsed out of a command
+    /// string). Names are reported on the command report; values never are.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Optional expected/associated nodeids recorded for audit. These do
     /// not fabricate per-nodeid evidence when the command emits no events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,6 +118,12 @@ impl CommandSpec {
         }
         if let Some(cwd) = &self.cwd {
             validate_repo_path(cwd).context("validating command cwd")?;
+        }
+        for (name, value) in &self.env {
+            if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0')
+            {
+                bail!("command env entries must be non-empty NUL-free NAME=value pairs");
+            }
         }
         Ok(())
     }
@@ -166,6 +177,11 @@ pub struct GateOptions {
     /// Caller environment used only for allowlisted platform keys inside
     /// [`build_scrubbed_env`] (e.g. `SystemRoot` on Windows).
     pub caller_env: BTreeMap<String, String>,
+    /// Explicit caller-supplied child environment. When set, the engine does
+    /// not scrub: it applies exactly this map (the work-verify compatibility
+    /// mode until the hermetic cutover). The report records the resulting
+    /// fingerprint. `None` keeps the scrubbed allowlist.
+    pub env_override: Option<BTreeMap<String, String>>,
 }
 
 impl GateOptions {
@@ -175,6 +191,7 @@ impl GateOptions {
             default_timeout_s: DEFAULT_COMMAND_TIMEOUT_SECS,
             env_spec: EnvSpec::default(),
             caller_env: crate::hermetic::process_env(),
+            env_override: None,
         }
     }
 }
@@ -211,6 +228,162 @@ impl CommandStatus {
     }
 }
 
+/// Per-command outcome counts derived from the shared JSONL protocol fold
+/// (or carried from legacy receipt evidence). `no_tests_ran` is true when no
+/// terminal event exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestOutcomes {
+    pub passed: u64,
+    pub failed: u64,
+    pub errors: u64,
+    pub skipped: u64,
+    /// pytest's deselected count when a stdout summary was parsed. Event
+    /// streams do not report it, so it stays absent there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deselected: Option<u64>,
+    pub no_tests_ran: bool,
+}
+
+impl TestOutcomes {
+    /// Build counts from one parsed batch using the same aggregate fold as
+    /// `evaluate`/`summarize`; conflicted nodeids land in no bucket.
+    pub fn from_batch(batch: &Batch) -> Self {
+        let summary = batch.summarize();
+        Self {
+            passed: summary.passed_nodeids.len() as u64,
+            failed: summary.failed_nodeids.len() as u64,
+            errors: summary.error_nodeids.len() as u64,
+            skipped: summary.skipped_nodeids.len() as u64,
+            deselected: None,
+            no_tests_ran: summary.terminal_nodeids.is_empty(),
+        }
+    }
+}
+
+/// Parse pytest's terminal summary line from captured stdout.
+///
+/// This keeps the receipt evidence fields the Python gate used to write
+/// (`test_outcomes`), but it decides nothing: the Rust `tests_passed`,
+/// `covered_files`, and `evaluate` core consume the counts. Only a line shaped
+/// like pytest's summary counts, read from the end of the output, because
+/// other tools print similar phrases and a test may print one itself.
+pub fn pytest_outcomes(stdout: &str) -> Option<TestOutcomes> {
+    for raw in stdout.lines().rev() {
+        let line = strip_summary_rule(raw.trim());
+        if let Some(rest) = line.strip_prefix("no tests ran") {
+            if let Some(duration) = rest.strip_prefix(" in ") {
+                if valid_summary_duration(duration) {
+                    return Some(TestOutcomes {
+                        deselected: Some(0),
+                        no_tests_ran: true,
+                        ..TestOutcomes::default()
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(body) = line.strip_prefix("Aggregate: ") {
+            if let Some(outcomes) = counts_from_summary_body(body) {
+                return Some(outcomes);
+            }
+            continue;
+        }
+        let Some(index) = line.rfind(" in ") else {
+            continue;
+        };
+        if valid_summary_duration(&line[index + 4..]) {
+            if let Some(outcomes) = counts_from_summary_body(&line[..index]) {
+                return Some(outcomes);
+            }
+        }
+    }
+    None
+}
+
+fn strip_summary_rule(line: &str) -> &str {
+    let mut text = line.trim();
+    while let Some(rest) = text.strip_prefix('=') {
+        text = rest.trim_start();
+    }
+    while let Some(rest) = text.strip_suffix('=') {
+        text = rest.trim_end();
+    }
+    text
+}
+
+fn valid_summary_duration(value: &str) -> bool {
+    let (main, trailing) = match value.find(" (") {
+        Some(index) => (&value[..index], &value[index..]),
+        None => (value, ""),
+    };
+    let Some(seconds) = main.strip_suffix('s') else {
+        return false;
+    };
+    let mut parts = seconds.split('.');
+    let whole = parts.next().unwrap_or("");
+    let fraction = parts.next();
+    !whole.is_empty()
+        && whole.chars().all(|ch| ch.is_ascii_digit())
+        && fraction
+            .map(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+            .unwrap_or(true)
+        && parts.next().is_none()
+        && (trailing.is_empty() || (trailing.starts_with(" (") && trailing.ends_with(')')))
+}
+
+fn counts_from_summary_body(body: &str) -> Option<TestOutcomes> {
+    // Legacy receipts always carried the key; 0 when pytest summarized none.
+    let mut out = TestOutcomes {
+        deselected: Some(0),
+        ..TestOutcomes::default()
+    };
+    let mut ran: u64 = 0;
+    let mut items = 0usize;
+    for item in body.split(',') {
+        let item = item.trim();
+        let mut parts = item.splitn(2, ' ');
+        let (Some(count), Some(label)) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        let Ok(count) = count.parse::<u64>() else {
+            return None;
+        };
+        match label {
+            "passed" => {
+                out.passed += count;
+                ran += count;
+            }
+            "failed" | "subtests failed" => {
+                out.failed += count;
+                ran += count;
+            }
+            "error" | "errors" => {
+                out.errors += count;
+                ran += count;
+            }
+            "skipped" | "subtests passed" | "subtests skipped" | "subtests xfailed"
+            | "subtests xpassed" => {
+                if label == "skipped" {
+                    out.skipped += count;
+                }
+                ran += count;
+            }
+            "xfailed" | "xpassed" => ran += count,
+            "warning" | "warnings" | "rerun" => {}
+            "deselected" => {
+                out.deselected = Some(out.deselected.unwrap_or(0) + count);
+            }
+            _ => return None,
+        }
+        items += 1;
+    }
+    if items == 0 {
+        return None;
+    }
+    out.no_tests_ran = ran == 0;
+    Some(out)
+}
+
 /// One executed command as recorded in the report/receipt payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandReport {
@@ -218,6 +391,9 @@ pub struct CommandReport {
     /// Sanitized original argv (placeholders preserved, secret-looking
     /// values redacted).
     pub argv: Vec<String>,
+    /// Sorted names of extra environment entries used by this command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodeids: Vec<String>,
     pub status: CommandStatus,
@@ -226,9 +402,15 @@ pub struct CommandReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
     pub timed_out: bool,
+    /// The process exited 75 with the full-gate busy marker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     pub emits_events: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_count: Option<usize>,
+    /// Per-nodeid outcome counts folded from this command's event stream.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_outcomes: Option<TestOutcomes>,
     pub duration_ms: u64,
     pub stdout: String,
     pub stdout_truncated: bool,
@@ -667,6 +849,7 @@ fn parse_command_spec_value(value: &Value, source: &str) -> Result<CommandSpec> 
             CommandSpec {
                 id: None,
                 argv,
+                env: BTreeMap::new(),
                 nodeids: Vec::new(),
                 timeout_s: None,
                 cwd: None,
@@ -702,6 +885,88 @@ fn effective_command_ids(commands: &[CommandSpec]) -> Result<Vec<String>> {
 struct CommandOutcome {
     report: CommandReport,
     batch: Option<Batch>,
+}
+
+/// Records termination signals so the wait loop can kill the command's whole
+/// process group before the engine itself exits. Without this, a SIGTERM
+/// from the caller would kill only `brigade-verify` and orphan the test tree.
+#[cfg(unix)]
+struct SignalGuard {
+    previous: Vec<(libc::c_int, libc::sighandler_t)>,
+}
+
+#[cfg(unix)]
+static RECEIVED_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn record_signal(signum: libc::c_int) {
+    RECEIVED_SIGNAL.store(signum, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+impl SignalGuard {
+    fn install() -> Self {
+        RECEIVED_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut previous = Vec::new();
+        for signum in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores into an atomic.
+            let prior =
+                unsafe { libc::signal(signum, record_signal as *const () as libc::sighandler_t) };
+            previous.push((signum, prior));
+        }
+        Self { previous }
+    }
+
+    fn received(&self) -> Option<libc::c_int> {
+        let signum = RECEIVED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+        (signum != 0).then_some(signum)
+    }
+
+    /// Restore the default disposition and re-deliver the signal so the
+    /// engine's own exit status still reports the interruption.
+    fn reraise(mut self, signum: libc::c_int) -> ! {
+        for (signal, previous) in self.previous.drain(..) {
+            // SAFETY: restoring the handlers captured by install.
+            unsafe {
+                libc::signal(signal, previous);
+            }
+        }
+        // SAFETY: raising a signal with its default disposition terminates.
+        unsafe {
+            libc::raise(signum);
+        }
+        std::process::exit(128 + signum);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for (signum, previous) in self.previous.drain(..) {
+            // SAFETY: restoring the handlers captured by install.
+            unsafe {
+                libc::signal(signum, previous);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SignalGuard;
+
+#[cfg(not(unix))]
+impl SignalGuard {
+    fn install() -> Self {
+        Self
+    }
+
+    fn received(&self) -> Option<i32> {
+        None
+    }
+
+    fn reraise(self, signum: i32) -> ! {
+        std::process::exit(128 + signum)
+    }
 }
 
 fn execute_command(
@@ -744,13 +1009,18 @@ fn execute_command(
         CommandReport {
             id: effective_id.to_string(),
             argv: reported_argv.clone(),
+            env_names: spec.env.keys().cloned().collect(),
             nodeids: spec.nodeids.clone(),
             status,
             exit_code,
             signal,
             timed_out,
+            busy: is_busy_exit(exit_code, &stdout, &stderr),
             emits_events,
             event_count,
+            // Legacy-compatible evidence from the pytest summary; an event
+            // stream overrides it below with protocol-derived counts.
+            test_outcomes: pytest_outcomes(&stdout),
             duration_ms,
             stdout,
             stdout_truncated,
@@ -791,6 +1061,7 @@ fn execute_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     env.apply(&mut command);
+    command.envs(&spec.env);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -825,6 +1096,7 @@ fn execute_command(
         }
     };
     let pid = child.id();
+    let signals = SignalGuard::install();
     let stdout_reader = child.stdout.take().map(|stdout| {
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
@@ -848,6 +1120,14 @@ fn execute_command(
     let mut wait_error: Option<String> = None;
     let mut child_reaped = false;
     loop {
+        if let Some(signum) = signals.received() {
+            // Kill the command's process group and descendants first, then
+            // report the interruption like a signal-driven exit.
+            kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            signals.reraise(signum);
+        }
         // On Linux, detect exit without reaping so the child's PID (and
         // process group id) stays reserved while descendants may still
         // hold the output pipes open.
@@ -903,10 +1183,8 @@ fn execute_command(
     }
     let duration_ms = elapsed_ms(started);
     let can_kill_group = !child_reaped;
-    let (stdout_bytes, stdout_truncated, stdout_error) =
-        collect_reader(stdout_reader, pid, can_kill_group);
-    let (stderr_bytes, stderr_truncated, stderr_error) =
-        collect_reader(stderr_reader, pid, can_kill_group);
+    let (stdout_capture, stdout_error) = collect_reader(stdout_reader, pid, can_kill_group);
+    let (stderr_capture, stderr_error) = collect_reader(stderr_reader, pid, can_kill_group);
     #[cfg(target_os = "linux")]
     if !child_reaped {
         match child.wait() {
@@ -918,9 +1196,16 @@ fn execute_command(
             }
         }
     }
+    // A signal that arrived after the wait loop still owns cleanup: the
+    // command group must not outlive the engine.
+    if let Some(signum) = signals.received() {
+        kill_process_group(pid);
+        signals.reraise(signum);
+    }
     let output_error = stdout_error.is_some() || stderr_error.is_some();
-    let stdout = redact_secrets(&sanitize_output(&stdout_bytes, stdout_truncated), &secrets);
-    let stderr = redact_secrets(&sanitize_output(&stderr_bytes, stderr_truncated), &secrets);
+    let (stdout_truncated, stderr_truncated) = (stdout_capture.truncated, stderr_capture.truncated);
+    let stdout = redact_secrets(&stdout_capture.sanitized(), &secrets);
+    let stderr = redact_secrets(&stderr_capture.sanitized(), &secrets);
     let mut error = wait_error
         .or(stdout_error)
         .or(stderr_error)
@@ -1111,24 +1396,38 @@ fn execute_command(
         },
         Ok(batch) => {
             let event_count = batch.events.len();
+            let mut report = make_report(
+                CommandStatus::Passed,
+                exit_code,
+                signal,
+                false,
+                Some(event_count),
+                duration_ms,
+                stdout,
+                stdout_truncated,
+                stderr,
+                stderr_truncated,
+                error,
+            );
+            report.test_outcomes = Some(TestOutcomes::from_batch(&batch));
             CommandOutcome {
-                report: make_report(
-                    CommandStatus::Passed,
-                    exit_code,
-                    signal,
-                    false,
-                    Some(event_count),
-                    duration_ms,
-                    stdout,
-                    stdout_truncated,
-                    stderr,
-                    stderr_truncated,
-                    error,
-                ),
+                report,
                 batch: Some(batch),
             }
         }
     }
+}
+
+/// The full-gate slot lock prints this exact marker when every slot is taken.
+/// Exit 75 alone is not enough: any tool may use that code for an ordinary
+/// failure.
+pub const BUSY_MARKER: &str = "brigade-verify: busy";
+
+fn is_busy_exit(exit_code: Option<i32>, stdout: &str, stderr: &str) -> bool {
+    exit_code == Some(75)
+        && [stdout, stderr]
+            .into_iter()
+            .any(|stream| stream.lines().any(|line| line.trim() == BUSY_MARKER))
 }
 
 fn resolve_command_cwd(root: &Path, cwd: Option<&str>) -> Result<PathBuf> {
@@ -1148,31 +1447,64 @@ fn resolve_command_cwd(root: &Path, cwd: Option<&str>) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn read_bounded<R: Read>(reader: &mut R) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
+/// Bounded capture: the first and last [`MAX_CAPTURE_BYTES`] of a stream.
+///
+/// The head is what the report shows. The tail exists so the pytest terminal
+/// summary survives truncation: it is the last line of a long run, and the
+/// gating verdict must not fail closed merely because the output was large.
+#[derive(Debug, Default)]
+struct BoundedCapture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    truncated: bool,
+}
+
+impl BoundedCapture {
+    /// Sanitized text for a report: head plus, when truncated, the marker and
+    /// the retained tail so terminal summary lines stay parseable.
+    fn sanitized(&self) -> String {
+        if !self.truncated {
+            return sanitize_output(&self.head, false);
+        }
+        let mut text = sanitize_output(&self.head, true);
+        text.push_str(&sanitize_output(&self.tail, false));
+        text
+    }
+}
+
+fn read_bounded<R: Read>(reader: &mut R) -> std::io::Result<BoundedCapture> {
+    let mut capture = BoundedCapture::default();
     let mut buf = [0u8; 8192];
-    let mut truncated = false;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        if out.len() < MAX_CAPTURE_BYTES {
-            let room = MAX_CAPTURE_BYTES - out.len();
-            let take = n.min(room);
-            out.extend_from_slice(&buf[..take]);
-            if take < n {
-                truncated = true;
+        let mut chunk = &buf[..n];
+        if capture.head.len() < MAX_CAPTURE_BYTES {
+            let room = MAX_CAPTURE_BYTES - capture.head.len();
+            let take = chunk.len().min(room);
+            capture.head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+            if !chunk.is_empty() {
+                capture.truncated = true;
             }
         } else {
-            truncated = true;
+            capture.truncated = true;
+        }
+        if !chunk.is_empty() {
+            capture.tail.extend_from_slice(chunk);
+            let excess = capture.tail.len().saturating_sub(MAX_CAPTURE_BYTES);
+            if excess > 0 {
+                capture.tail.drain(..excess);
+            }
         }
     }
-    Ok((out, truncated))
+    Ok(capture)
 }
 
 type CaptureReader = (
-    mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>>,
+    mpsc::Receiver<std::io::Result<BoundedCapture>>,
     thread::JoinHandle<()>,
 );
 
@@ -1180,20 +1512,19 @@ fn collect_reader(
     reader: Option<CaptureReader>,
     pid: u32,
     can_kill_group: bool,
-) -> (Vec<u8>, bool, Option<String>) {
+) -> (BoundedCapture, Option<String>) {
     let Some((rx, handle)) = reader else {
-        return (Vec::new(), false, None);
+        return (BoundedCapture::default(), None);
     };
     match rx.recv_timeout(OUTPUT_PIPE_GRACE) {
-        Ok(Ok((bytes, truncated))) => {
+        Ok(Ok(capture)) => {
             let _ = handle.join();
-            (bytes, truncated, None)
+            (capture, None)
         }
         Ok(Err(err)) => {
             let _ = handle.join();
             (
-                Vec::new(),
-                false,
+                BoundedCapture::default(),
                 Some(format!("reading command output: {err}")),
             )
         }
@@ -1205,8 +1536,7 @@ fn collect_reader(
                 kill_process_group(pid);
             }
             (
-                Vec::new(),
-                false,
+                BoundedCapture::default(),
                 Some("command output pipe did not close".to_string()),
             )
         }
@@ -1214,7 +1544,7 @@ fn collect_reader(
 }
 
 #[cfg(target_os = "linux")]
-fn child_has_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
+pub(crate) fn child_has_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
     let raw = i32::try_from(pid)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid child pid"))?;
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1238,11 +1568,25 @@ fn child_has_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
     }
 }
 
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         if let Ok(raw) = i32::try_from(pid) {
             if raw > 0 {
+                // Reap descendants that left the child's process group (for
+                // example under `timeout`, which puts its child in a fresh
+                // group) before signaling the group itself. The child is not
+                // reaped yet, so its /proc tree is still complete.
+                #[cfg(target_os = "linux")]
+                for descendant in descendant_pids(pid).into_iter().rev() {
+                    if let Ok(raw_descendant) = i32::try_from(descendant) {
+                        // SAFETY: plain SIGKILL to one pid; a reused pid is
+                        // bounded by the un-reaped child's lifetime.
+                        unsafe {
+                            libc::kill(raw_descendant, libc::SIGKILL);
+                        }
+                    }
+                }
                 // SAFETY: `kill` is called with a negative pid to signal the
                 // child's process group (created with process_group(0)); a
                 // failure (already exited / no such group) is ignored.
@@ -1256,6 +1600,46 @@ fn kill_process_group(pid: u32) {
     {
         let _ = pid;
     }
+}
+
+/// Every live descendant of `root`, breadth-first, read from `/proc`.
+#[cfg(target_os = "linux")]
+fn descendant_pids(root: u32) -> Vec<u32> {
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            let Some(ppid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+                continue;
+            };
+            parents.push((pid, ppid));
+        }
+    }
+    let mut out = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid) in &parents {
+            if *ppid == parent && !out.contains(pid) {
+                out.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    out
 }
 
 fn exit_code_and_signal(status: Option<&ExitStatus>) -> (Option<i32>, Option<i32>) {
@@ -1442,10 +1826,18 @@ pub fn execute_gate(plan: &GatePlan, options: &GateOptions) -> Result<GateReport
     fs::create_dir_all(&events_dir)
         .with_context(|| format!("creating events directory {}", events_dir.display()))?;
 
-    let fingerprinted_env = build_scrubbed_env(&options.env_spec, &options.caller_env);
-    let mut child_env_spec = options.env_spec.clone();
-    child_env_spec.scratch_dir = Some(scratch_dir);
-    let scrubbed_env = build_scrubbed_env(&child_env_spec, &options.caller_env);
+    let fingerprinted_env = match &options.env_override {
+        Some(vars) => ScrubbedEnv::from_caller_vars(vars.clone()),
+        None => build_scrubbed_env(&options.env_spec, &options.caller_env),
+    };
+    let scrubbed_env = match &options.env_override {
+        Some(vars) => ScrubbedEnv::from_caller_vars(vars.clone()),
+        None => {
+            let mut child_env_spec = options.env_spec.clone();
+            child_env_spec.scratch_dir = Some(scratch_dir);
+            build_scrubbed_env(&child_env_spec, &options.caller_env)
+        }
+    };
 
     let ids = effective_command_ids(&plan.commands)?;
     let mut reports = Vec::with_capacity(plan.commands.len());
@@ -1937,6 +2329,27 @@ mod tests {
     }
 
     #[test]
+    fn truncation_keeps_the_terminal_pytest_summary() {
+        let mut data = vec![b'a'; MAX_CAPTURE_BYTES + 1000];
+        data.extend_from_slice(b"\n1 passed in 0.01s\n");
+        let mut reader = std::io::Cursor::new(data);
+        let capture = read_bounded(&mut reader).unwrap();
+        assert!(capture.truncated);
+        let text = capture.sanitized();
+        assert!(text.contains(TRUNCATION_MARKER));
+        let outcomes = pytest_outcomes(&text).unwrap();
+        assert_eq!(outcomes.passed, 1);
+        assert_eq!(outcomes.failed, 0);
+        assert!(!outcomes.no_tests_ran);
+
+        // A short stream keeps only the head and parses normally.
+        let mut reader = std::io::Cursor::new(b"3 skipped in 0.01s\n".to_vec());
+        let capture = read_bounded(&mut reader).unwrap();
+        assert!(!capture.truncated);
+        assert_eq!(pytest_outcomes(&capture.sanitized()).unwrap().skipped, 3);
+    }
+
+    #[test]
     fn secret_argv_values_are_redacted_in_report_and_output() {
         let argv = vec![
             "cmd".to_string(),
@@ -1989,7 +2402,7 @@ mod tests {
 
     #[test]
     fn command_json_rejects_shellish_or_unknown_fields() {
-        let err = parse_command_json(r#"{"argv":["x"],"env":{"A":"B"}}"#, "cmd").unwrap_err();
+        let err = parse_command_json(r#"{"argv":["x"],"shell":true}"#, "cmd").unwrap_err();
         assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
         assert!(parse_command_json("[]", "cmd").is_err());
         assert!(parse_command_json(r#"{"argv":["x"],"timeout_s":0}"#, "cmd").is_err());

@@ -344,6 +344,23 @@ impl ScrubbedEnv {
             command.env(key, value);
         }
     }
+
+    /// Explicit caller-supplied environment for the work-verify
+    /// compatibility mode. No allowlist is applied: the caller already chose
+    /// the map (for example the process environment plus `FOO=bar` prefixes).
+    pub fn from_caller_vars(vars: BTreeMap<String, String>) -> Self {
+        let digest = sha256_hex(
+            serde_json::json!({"mode": "caller", "vars": vars})
+                .to_string()
+                .as_bytes(),
+        );
+        Self {
+            vars,
+            digest,
+            interpreter_pin: None,
+            path_pins: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
