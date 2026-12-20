@@ -1588,10 +1588,11 @@ impl ReceiptStore {
             }
             if ft.is_dir() {
                 let receipt_path = self.root.join(&name).join("receipt.json");
-                if fs::symlink_metadata(&receipt_path).is_err() {
-                    continue;
+                match fs::symlink_metadata(&receipt_path) {
+                    Ok(_) => names.push(name),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err(self.entry_problem(&name, "could not be read", false)),
                 }
-                names.push(name);
             }
         }
         Ok(names)
