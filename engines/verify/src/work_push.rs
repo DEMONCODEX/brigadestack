@@ -1033,12 +1033,57 @@ fn required_identity(
     }
 }
 
+fn strip_outer_quotes(token: &str) -> String {
+    let bytes = token.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == bytes[bytes.len() - 1] && matches!(bytes[0], b'"' | b'\'') {
+        token[1..token.len() - 1].to_string()
+    } else {
+        token.to_string()
+    }
+}
+
+fn shlex_split_windows(command: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            current.push(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(strip_outer_quotes(&current));
+                current.clear();
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !current.is_empty() {
+        tokens.push(strip_outer_quotes(&current));
+    }
+    Some(tokens)
+}
+
 fn planned_argvs(command: &str) -> HashSet<Vec<String>> {
     if command.len() > PLAN_CHARS || command.contains('\0') {
         return HashSet::new();
     }
     let mut alternatives = HashSet::new();
-    if let Some(argv) = shlex_split(command) {
+    let parsed_list: Vec<Option<Vec<String>>> = if cfg!(windows) {
+        vec![shlex_split(command), shlex_split_windows(command)]
+    } else {
+        vec![shlex_split(command)]
+    };
+    for argv in parsed_list.into_iter().flatten() {
         if argv.len() > PLAN_TOKENS {
             return HashSet::new();
         }
@@ -3027,5 +3072,18 @@ mod tests {
         let ok = br#"{"a": 1, "b": {"c": 2}}"#;
         let mut de = serde_json::Deserializer::from_slice(ok);
         assert!(UniqueSeed.deserialize(&mut de).is_ok());
+    }
+
+    #[test]
+    fn windows_shlex_preserves_backslashes_and_strips_outer_quotes() {
+        assert_eq!(
+            shlex_split_windows(r#"pytest "C:\Users\dev\tests\test_a.py" tests\test_b.py"#),
+            Some(vec![
+                "pytest".to_string(),
+                r"C:\Users\dev\tests\test_a.py".to_string(),
+                r"tests\test_b.py".to_string(),
+            ])
+        );
+        assert_eq!(shlex_split_windows(r#"pytest "unterminated"#), None);
     }
 }
