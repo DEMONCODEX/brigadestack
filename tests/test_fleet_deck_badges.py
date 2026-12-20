@@ -115,6 +115,7 @@ def test_brand_lookups_known_and_unknown() -> None:
     assert deck.provider_brand("anthropic").svg == claude.svg
     assert deck.provider_brand("xai").svg == deck.harness_brand("grok").svg
     assert deck.provider_brand("google").svg == deck.harness_brand("antigravity").svg
+    assert deck.provider_brand("devin-cloud").label == "Devin" and ">D<" in deck.provider_brand("devin").svg
     assert "viewBox" in deck.provider_brand("google").svg
     for unknown in ("nope", "", "   "):
         assert deck.harness_brand(unknown) == deck.provider_brand(unknown)

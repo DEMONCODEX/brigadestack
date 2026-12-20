@@ -34,15 +34,24 @@ brigade run cloud sync --json
 ```
 
 - `doctor` calls `GET /v3/self` and checks that the key belongs to
-  `DEVIN_ORG_ID`; it does not read session inventory. `canary` probes
+  `DEVIN_ORG_ID`: a service user's `org_id`, or a personal access token's
+  `devin_sessions_org_id`, must equal it exactly. A missing or null org, or an
+  unknown principal type, fails. It does not read session inventory. `canary` probes
   the key the same way and reads registered sessions. Neither creates a session.
-- `launch` reads the private prompt file (owner-only, bounded, UTF-8), admits a
+- `launch` reads the private prompt file (a regular file, not a symlink, owned
+  by the current user, not group- or world-writable, at most 64 KiB of
+  UTF-8), admits a
   fleet cloud lease, then calls `POST /v3/organizations/{org_id}/sessions` with
   `prompt`, `repos`, optional `title`, `tags` and `max_acu_limit`. The prompt
   is sent to Devin and kept nowhere else: launch JSON, the registry and errors
   carry only its `sha256` hash.
 - `--devin-title`, `--devin-tag` and `--max-acu-limit` apply only to
-  `devin-cloud`; `--auto-create-pr` and `--branch` are refused for it.
+  `devin-cloud`; `--auto-create-pr` and `--branch` are refused for it. At most
+  9 `--devin-tag` values are accepted, because Devin allows 10 tags and one is
+  the launch tag; the `brigade-launch-` prefix is reserved.
+- Without `--json`, a failed launch prints any `task_id`, `session_url` and
+  `launch_tag` to stderr after the error, so an `uncertain` launch can still be
+  found and adopted. A successful launch prints the session URL.
 - `register` and `adopt` take the session as `--session-id` or `--task-id`,
   and accept `devin-<id>`, the bare id or an
   `https://app.devin.ai/sessions/<id>` URL. Re-registering the same session is
@@ -77,6 +86,8 @@ released.
   `https://github.com/owner/repo/pull/<n>` URLs, and only for the registered
   repository when one is bound. Session URLs are rebuilt from the session id,
   never copied from responses.
+- Each response must arrive within the request deadline in total, not per
+  socket read, and at most 256 KiB is read.
 - Errors carry a fixed reason (`auth-failure`, `not-found`, `rate-limited`,
   `provider-error`, `transport-failure`, `bad-response`, `bad-config`) and
   never the key, the Authorization header, the prompt or a response body.

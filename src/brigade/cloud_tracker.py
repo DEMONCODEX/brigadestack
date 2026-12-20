@@ -621,15 +621,16 @@ def _classify_entry(
     merged = any(str(pr.get("state", "")).upper() == "MERGED" for pr in prs)
     open_pr = any(str(pr.get("state", "")).upper() == "OPEN" for pr in prs)
     branch_exists = bool(branch and branch in branches)
-    branch_scope_known = not (provider == "claude-cloud" and entry.get("repo")) or (
-        github.get("repo") == entry.get("repo")
+    bound_repo = entry.get("repo") if provider in ("claude-cloud", "devin-cloud") else None
+    branch_scope_known = not bound_repo or (
+        isinstance(github.get("repo"), str) and github["repo"].lower() == str(bound_repo).lower()
     )
     if not branch_scope_known:
         branch_exists = False
     branch_observation_known = branch_scope_known and (
         branch_exists
         or github.get("branches_complete") is True
-        or ("branches_complete" not in github and not (provider == "claude-cloud" and entry.get("repo")))
+        or ("branches_complete" not in github and not bound_repo)
     )
     artifact_absent = branch_observation_known and not branch_exists and github.get("prs_complete") is not False
     raw_expected = entry.get("expected_artifact")
@@ -1065,6 +1066,8 @@ def _record_inventory(
                     urls = devin_cloud.provider_pr_urls({"repo": entry.get("repo")}, observation.tasks[task_id])
                     if urls and not entry.get("pr_url"):
                         entry["pr_url"] = urls[0]
+                    if urls and entry.get("pr_urls") != urls:
+                        entry["pr_urls"] = urls[: devin_cloud.MAX_PULL_REQUESTS]
                 entry.pop("missing_since", None)
                 entry.pop("missing_confirmed", None)
             elif previous is None and dispatched is not None and dispatched > observed:
@@ -1472,11 +1475,21 @@ def observe_github(
     ]
     explicit_branches = {entry.get("branch") for entry in explicit if isinstance(entry.get("branch"), str)}
     explicit_prs = {entry.get("pr_url") for entry in explicit if isinstance(entry.get("pr_url"), str)}
-    explicit_prs |= {
-        entry["pr_url"]
+    devin_entries = [
+        entry
         for entry in load_registry(target)["entries"]
-        if entry.get("provider") == "devin-cloud" and isinstance(entry.get("pr_url"), str)
-    }
+        if entry.get("provider") == "devin-cloud"
+        and (entry.get("repo") is None or (repo is not None and str(entry.get("repo")).lower() == repo))
+    ]
+    # Devin PRs are trusted by URL or recorded branch, whatever the head prefix.
+    explicit_branches |= {entry["branch"] for entry in devin_entries if isinstance(entry.get("branch"), str)}
+    for entry in devin_entries:
+        recorded = entry.get("pr_urls")
+        explicit_prs |= {
+            url
+            for url in [entry.get("pr_url"), *(recorded if isinstance(recorded, list) else [])]
+            if isinstance(url, str)
+        }
     branches: list[dict[str, Any]] = []
     branches_complete = False
     read_prefixes = CLOUD_BRANCH_PREFIXES + _LEGACY_READ_BRANCH_PREFIXES

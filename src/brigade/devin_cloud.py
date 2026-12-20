@@ -34,13 +34,14 @@ ENV_BASE_URL = "DEVIN_API_BASE_URL"
 DEFAULT_DEADLINE = 10.0
 OBSERVE_BUDGET_SECONDS = 20.0
 MAX_RESPONSE_BYTES = 256 * 1024
+_READ_CHUNK_BYTES = 16 * 1024
 MAX_PROMPT_BYTES = 64 * 1024
 MAX_MESSAGE_BYTES = 16 * 1024
 MAX_TITLE_CHARS = 120
 MAX_TAGS = 10
+MAX_USER_TAGS = MAX_TAGS - 1  # One slot is reserved for the brigade-launch-* tag.
 MAX_ACU_LIMIT = 10_000
 MAX_OBSERVED_SESSIONS = 100
-MAX_LIST_PAGE = 200
 MAX_PULL_REQUESTS = 10
 LAUNCH_TAG_PREFIX = "brigade-launch-"
 
@@ -305,21 +306,48 @@ def _request(config: DevinConfig, url: str, *, body: dict[str, Any] | None = Non
     return request
 
 
+def _limit_socket_timeout(response: object, remaining: float) -> None:
+    """Shrink the live socket timeout so one blocked read cannot outlast the deadline."""
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    settimeout = getattr(sock, "settimeout", None)
+    if callable(settimeout):
+        settimeout(max(0.01, remaining))
+
+
+def _read_body(response: Any, expires: float) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    read = response.read
+    while True:
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
+            raise DevinCloudError("Devin Cloud response exceeded the deadline", reason="transport-failure")
+        _limit_socket_timeout(response, remaining)
+        chunk = read(min(_READ_CHUNK_BYTES, MAX_RESPONSE_BYTES + 1 - size))
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise DevinCloudError("Devin Cloud response was not valid JSON", reason="bad-response")
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(bytes(chunk))
+        size += len(chunk)
+        if size > MAX_RESPONSE_BYTES:
+            raise DevinCloudError("Devin Cloud response exceeded the size limit", reason="bad-response")
+
+
 def _read_json(opener, request: urllib.request.Request, deadline: float) -> dict[str, Any]:
-    """Return a JSON object; HTTP and transport errors propagate unchanged."""
+    """Return a JSON object read within ``deadline`` seconds in total; HTTP and transport errors propagate."""
+    expires = time.monotonic() + deadline
     response = opener(request, timeout=deadline)
     try:
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        raw = _read_body(response, expires)
     finally:
         close = getattr(response, "close", None)
         if callable(close):
             close()
-    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_RESPONSE_BYTES:
-        raise DevinCloudError("Devin Cloud response exceeded the size limit", reason="bad-response")
     try:
-        payload = json.loads(bytes(raw).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DevinCloudError("Devin Cloud response was not valid JSON", reason="bad-response") from exc
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise DevinCloudError("Devin Cloud response was not valid JSON", reason="bad-response") from None
     if not isinstance(payload, dict):
         raise DevinCloudError("Devin Cloud response was not a JSON object", reason="bad-response")
     return payload
@@ -398,61 +426,6 @@ def get_session(config: DevinConfig, session_id: str, *, deadline: float = DEFAU
     return row
 
 
-class SessionInventory(list[dict[str, Any]]):
-    """Sanitized session rows with list coverage."""
-
-    complete = False
-    reason: str | None = None
-
-
-def list_sessions(
-    config: DevinConfig,
-    *,
-    tags: Iterable[str] = (),
-    first: int = 100,
-    max_pages: int = 5,
-    deadline: float = DEFAULT_DEADLINE,
-    opener=None,
-) -> SessionInventory:
-    """List sessions page by page within ``deadline`` seconds total."""
-    clean_tags = validate_tags(tags)
-    if isinstance(first, bool) or not isinstance(first, int) or not 1 <= first <= MAX_LIST_PAGE:
-        raise ValueError("first must be an integer in 1..200")
-    expires = time.monotonic() + deadline
-    inventory = SessionInventory()
-    after: str | None = None
-    seen: set[str] = set()
-    for _ in range(max(1, max_pages)):
-        remaining = expires - time.monotonic()
-        if remaining <= 0:
-            inventory.reason = "provider-timeout"
-            return inventory
-        query: dict[str, Any] = {"first": first}
-        if clean_tags:
-            query["tags"] = clean_tags
-        if after:
-            query["after"] = after
-        payload = _call(config, _url(config, "sessions", query=query), deadline=remaining, opener=opener)
-        items = payload.get("items")
-        if not isinstance(items, list):
-            raise DevinCloudError("Devin Cloud session list was malformed", reason="bad-response")
-        for item in items:
-            row = sanitize_session(item)
-            if row is not None:
-                inventory.append(row)
-        cursor = payload.get("end_cursor")
-        if payload.get("has_next_page") is not True:
-            inventory.complete = True
-            return inventory
-        if not isinstance(cursor, str) or not cursor or len(cursor) > 512 or cursor in seen:
-            inventory.reason = "bad-response"
-            return inventory
-        seen.add(cursor)
-        after = cursor
-    inventory.reason = "page-limit"
-    return inventory
-
-
 def validate_title(title: object) -> str | None:
     if title is None:
         return None
@@ -464,14 +437,17 @@ def validate_title(title: object) -> str | None:
     return stripped
 
 
-def validate_tags(tags: Iterable[str] | None) -> list[str]:
+def validate_tags(tags: Iterable[str] | None, *, user: bool = False) -> list[str]:
+    """Validate tags; ``user`` tags leave room for the launch tag and may not use its prefix."""
     clean: list[str] = []
     for tag in tags or ():
         if not isinstance(tag, str) or not _TAG_RE.fullmatch(tag.strip()):
             raise ValueError("bad-tag")
+        if user and tag.strip().startswith(LAUNCH_TAG_PREFIX):
+            raise ValueError("bad-tag")
         if tag.strip() not in clean:
             clean.append(tag.strip())
-    if len(clean) > MAX_TAGS:
+    if len(clean) > (MAX_USER_TAGS if user else MAX_TAGS):
         raise ValueError("bad-tag")
     return clean
 
@@ -508,7 +484,7 @@ def build_create_body(
     clean_title = validate_title(title)
     if clean_title is not None:
         body["title"] = clean_title
-    clean_tags = validate_tags([*tags, *([launch_tag] if launch_tag else [])])
+    clean_tags = validate_tags([*validate_tags(tags, user=True), *([launch_tag] if launch_tag else [])])
     if clean_tags:
         body["tags"] = clean_tags
     limit = validate_max_acu_limit(max_acu_limit)
@@ -634,6 +610,15 @@ def launch_session(
     return LaunchResult(ok=True, agent_id=session_id, reason="ok", session_url=url, launch_tag=launch_tag)
 
 
+def _same_session(payload: dict[str, Any], canonical: str) -> dict[str, Any]:
+    row = sanitize_session(payload)
+    if row is None and "session_id" not in payload:
+        return {"session_id": canonical, "state": None}
+    if row is None or row["session_id"] != canonical:
+        raise DevinCloudError("Devin Cloud session response was malformed", reason="bad-response")
+    return row
+
+
 def send_message(
     config: DevinConfig, session_id: str, message: str, *, deadline: float = DEFAULT_DEADLINE, opener=None
 ) -> dict[str, Any]:
@@ -652,7 +637,7 @@ def send_message(
         deadline=deadline,
         opener=opener,
     )
-    return sanitize_session(payload) or {"session_id": canonical, "state": None}
+    return _same_session(payload, canonical)
 
 
 def archive_session(
@@ -663,7 +648,7 @@ def archive_session(
     if canonical is None:
         raise DevinCloudError("invalid Devin session id", reason="bad-session-id")
     payload = _call(config, _url(config, "sessions", canonical, "archive"), body={}, deadline=deadline, opener=opener)
-    return sanitize_session(payload) or {"session_id": canonical, "state": None}
+    return _same_session(payload, canonical)
 
 
 def probe(config: DevinConfig, *, deadline: float = DEFAULT_DEADLINE, opener=None) -> str | None:
@@ -672,8 +657,15 @@ def probe(config: DevinConfig, *, deadline: float = DEFAULT_DEADLINE, opener=Non
         payload = _call(config, f"{config.base_url}/v3/self", deadline=deadline, opener=opener)
     except DevinCloudError as exc:
         return exc.reason
-    org = payload.get("org_id")
-    if isinstance(org, str) and org and org != config.org_id:
+    principal = payload.get("principal_type")
+    if principal == "service_user":
+        org = payload.get("org_id")
+    elif principal == "pat_user":
+        # A PAT runs sessions in devin_sessions_org_id, not its billing or enterprise org.
+        org = payload.get("devin_sessions_org_id")
+    else:
+        return "bad-response"
+    if not isinstance(org, str) or org != config.org_id:
         return "org-mismatch"
     return None
 

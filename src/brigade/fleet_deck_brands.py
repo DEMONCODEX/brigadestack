@@ -120,6 +120,11 @@ _T3_SVG = (
     ' font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">T3</text></svg>'
 )
 
+_DEVIN_SVG = (
+    '<svg viewBox="0 0 24 24" fill="currentColor"><text x="12" y="18" text-anchor="middle" font-size="16"'
+    ' font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">D</text></svg>'
+)
+
 _AGENT_SVG = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"'
     ' stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="14" rx="3" />'
@@ -140,6 +145,7 @@ BRANDS: dict[str, Brand] = {
     "t3": Brand("T3 Code", _T3_SVG, "#7c3aed"),
     "grokbot": Brand("Grokbot", _GROKBOT_SVG, "#52525b"),
     "grok-bot": Brand("Grokbot", _GROKBOT_SVG, "#52525b"),
+    "devin": Brand("Devin", _DEVIN_SVG, "#0f766e"),
     # Provider keys.
     "anthropic": Brand("Anthropic", _CLAUDE_SVG, "#9a6a2f"),
     "openai": Brand("OpenAI", _OPENAI_SVG, "#2f6f4f"),

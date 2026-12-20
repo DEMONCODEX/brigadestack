@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,10 +43,17 @@ def _session(**overrides: Any) -> dict[str, Any]:
     return body
 
 
-def _json_response(body: object) -> MagicMock:
+def _raw_response(data: bytes) -> MagicMock:
     response = MagicMock()
-    response.read.return_value = json.dumps(body).encode("utf-8")
+    response.read.side_effect = io.BytesIO(data).read
     return response
+
+
+def _json_response(body: object) -> MagicMock:
+    return _raw_response(json.dumps(body).encode("utf-8"))
+
+
+_SELF = {"principal_type": "service_user", "org_id": _ORG, "service_user_id": "su-1", "service_user_name": "brigade"}
 
 
 def _http_error(code: int, body: str = '{"detail": "echo private devin prompt text cog_fake"}'):
@@ -204,6 +212,11 @@ class TestValidation:
             devin_cloud.validate_tags(["bad tag"])
         with pytest.raises(ValueError, match="bad-tag"):
             devin_cloud.validate_tags([f"t{i}" for i in range(11)])
+        assert len(devin_cloud.validate_tags([f"t{i}" for i in range(10)])) == 10
+        with pytest.raises(ValueError, match="bad-tag"):
+            devin_cloud.validate_tags([f"t{i}" for i in range(10)], user=True)
+        with pytest.raises(ValueError, match="bad-tag"):
+            devin_cloud.validate_tags(["brigade-launch-0123456789abcdef"], user=True)
         for bad in (0, -1, True, 10_001, "5"):
             with pytest.raises(ValueError, match="bad-max-acu-limit"):
                 devin_cloud.validate_max_acu_limit(bad)
@@ -279,11 +292,27 @@ class TestReads:
         "body", [b"not json", b"[1, 2]", json.dumps({"status": "running"}).encode(), b"x" * (256 * 1024 + 1)]
     )
     def test_malformed_or_missing_responses_raise_bad_response(self, body):
-        response = MagicMock()
-        response.read.return_value = body
         with pytest.raises(devin_cloud.DevinCloudError) as exc_info:
-            devin_cloud.get_session(_config(), _SID, opener=FakeOpener([response]))
+            devin_cloud.get_session(_config(), _SID, opener=FakeOpener([_raw_response(body)]))
         assert exc_info.value.reason == "bad-response"
+        assert exc_info.value.__cause__ is None
+        if body == b"not json":
+            assert exc_info.value.__suppress_context__
+
+    def test_slow_drip_response_obeys_the_total_deadline(self, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(devin_cloud.time, "monotonic", lambda: clock[0])
+        response = MagicMock()
+
+        def drip(size):
+            clock[0] += 4.0
+            return b" "
+
+        response.read.side_effect = drip
+        with pytest.raises(devin_cloud.DevinCloudError) as exc_info:
+            devin_cloud.get_session(_config(), _SID, deadline=10.0, opener=FakeOpener([response]))
+        assert exc_info.value.reason == "transport-failure"
+        assert response.read.call_count == 3
 
     def test_mismatched_session_id_is_rejected(self):
         other = _session(session_id="devin-ffffffffffffffffffffffffffffffff")
@@ -320,30 +349,6 @@ class TestReads:
             devin_cloud.get_session(_config(), "../../self", opener=opener)
         assert exc_info.value.reason == "bad-session-id"
         assert opener.calls == []
-
-    def test_list_sessions_pages_with_tags(self):
-        opener = FakeOpener(
-            [
-                _json_response({"items": [_session()], "has_next_page": True, "end_cursor": "c1"}),
-                _json_response(
-                    {"items": [_session(session_id="devin-1111111111", url=None), {"bad": 1}], "has_next_page": False}
-                ),
-            ]
-        )
-        rows = devin_cloud.list_sessions(_config(), tags=["brigade"], first=50, opener=opener)
-        assert [row["session_id"] for row in rows] == [_SID, "devin-1111111111"]
-        assert rows.complete is True
-        assert "tags=brigade" in opener.calls[0].full_url and "first=50" in opener.calls[0].full_url
-        assert "after=c1" in opener.calls[1].full_url
-
-    def test_list_sessions_repeated_cursor_is_incomplete(self):
-        page = {"items": [], "has_next_page": True, "end_cursor": "same"}
-        rows = devin_cloud.list_sessions(_config(), opener=FakeOpener([_json_response(page), _json_response(page)]))
-        assert rows.complete is False and rows.reason == "bad-response"
-
-    def test_list_sessions_missing_items_raises(self):
-        with pytest.raises(devin_cloud.DevinCloudError):
-            devin_cloud.list_sessions(_config(), opener=FakeOpener([_json_response({"data": []})]))
 
 
 class TestLaunch:
@@ -448,9 +453,7 @@ class TestLaunch:
     def test_ambiguous_outcome_holds_lease_and_reports_launch_tag(self, monkeypatch, response):
         calls = _grant_lease(monkeypatch)
         if response == "malformed":
-            raw = MagicMock()
-            raw.read.return_value = b"<html>"
-            response = raw
+            response = _raw_response(b"<html>")
         elif isinstance(response, dict):
             response = _json_response(response)
         result = devin_cloud.launch_session(_config(), repo="owner/repo", prompt=_PROMPT, opener=FakeOpener([response]))
@@ -492,6 +495,18 @@ class TestLifecycleHelpers:
         with pytest.raises(devin_cloud.DevinCloudError) as exc_info:
             devin_cloud.send_message(_config(), _SID, "private follow-up", opener=FakeOpener([_http_error(409)]))
         assert "private follow-up" not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "payload", [_session(session_id="devin-ffffffffffffffffffffffffffffffff"), {"session_id": "../x"}]
+    )
+    def test_lifecycle_helpers_reject_another_session(self, payload):
+        for call in (
+            lambda opener: devin_cloud.send_message(_config(), _SID, "hi", opener=opener),
+            lambda opener: devin_cloud.archive_session(_config(), _SID, opener=opener),
+        ):
+            with pytest.raises(devin_cloud.DevinCloudError) as exc_info:
+                call(FakeOpener([_json_response(payload)]))
+            assert exc_info.value.reason == "bad-response"
 
     def test_archive_session(self):
         opener = FakeOpener(
@@ -544,14 +559,31 @@ class TestObserve:
         assert observation.complete is False and observation.reason == "provider-error"
 
     def test_probe_checks_self_and_org(self):
-        opener = FakeOpener([_json_response({"org_id": _ORG, "principal_type": "service_user"})])
+        opener = FakeOpener([_json_response(_SELF)])
         observation = devin_cloud.observe([], config=_config(), check_credentials=True, opener=opener)
         assert observation.reason is None and opener.calls[0].full_url == "https://api.devin.ai/v3/self"
         assert opener.calls[0].get_method() == "GET"
-        mismatch = FakeOpener([_json_response({"org_id": "org-other"})])
+        mismatch = FakeOpener([_json_response({**_SELF, "org_id": "org-other"})])
         assert (
             devin_cloud.observe([], config=_config(), check_credentials=True, opener=mismatch).reason == "org-mismatch"
         )
+
+    @pytest.mark.parametrize(
+        ("payload", "reason"),
+        [
+            ({"principal_type": "service_user"}, "org-mismatch"),
+            ({"principal_type": "service_user", "org_id": None}, "org-mismatch"),
+            ({"principal_type": "service_user", "org_id": ""}, "org-mismatch"),
+            ({"principal_type": "pat_user", "org_id": _ORG}, "org-mismatch"),
+            ({"principal_type": "pat_user", "devin_sessions_org_id": None}, "org-mismatch"),
+            ({"principal_type": "pat_user", "devin_sessions_org_id": _ORG}, None),
+            ({"org_id": _ORG}, "bad-response"),
+            ({}, "bad-response"),
+            ({"principal_type": "devin_brain", "org_id": _ORG}, "bad-response"),
+        ],
+    )
+    def test_probe_requires_an_exact_org_for_the_principal(self, payload, reason):
+        assert devin_cloud.probe(_config(), opener=FakeOpener([_json_response(payload)])) == reason
 
 
 class _FakeDevinHandler(BaseHTTPRequestHandler):
@@ -571,7 +603,7 @@ class _FakeDevinHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         type(self).requests.append({"method": "GET", "path": self.path, "auth": self.headers.get("Authorization")})
         if self.path == "/v3/self":
-            self._reply(200, {"org_id": _ORG})
+            self._reply(200, _SELF)
         elif self.path == f"/v3/organizations/{_ORG}/sessions/{_SID}":
             self._reply(200, _session(status="running", status_detail="finished"))
         else:

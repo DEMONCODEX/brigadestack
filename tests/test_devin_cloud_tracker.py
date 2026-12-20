@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ _BARE = _SID.removeprefix("devin-")
 _KEY = "cog_fake-devin-key-deadbeef"
 _ORG = "org-abc123def456"
 _PR = "https://github.com/owner/repo/pull/42"
+_REAL_OBSERVE_GITHUB = cloud_tracker.observe_github
 
 
 @pytest.fixture(autouse=True)
@@ -144,6 +146,22 @@ class TestStatus:
         row = next(r for r in payload["entries"] if r["provider"] == "devin-cloud" and r["task_id"] == _SID)
         assert row["classification"] != "landed"
         assert row["pr_url"] is None
+
+    def test_bound_repo_branch_in_another_repo_is_not_evidence(self, tmp_path: Path):
+        cloud_tracker.register(
+            tmp_path, provider="devin-cloud", task_id=_SID, label="x", repo="owner/repo", branch="devin/1700000000-fix"
+        )
+        foreign = {
+            "repo": "other/repo",
+            "branches": [{"name": "devin/1700000000-fix"}],
+            "prs": [],
+            "branches_complete": True,
+        }
+        payload = cloud_tracker.status_payload(
+            tmp_path, now=NOW, github=foreign, provider_observations=_observed("running")
+        )
+        row = payload["entries"][0]
+        assert row["evidence"]["github"]["branch_exists"] is None
 
     def test_unwired_devin_row_stays_pending(self, tmp_path: Path):
         cloud_tracker.register(tmp_path, provider="devin-cloud", task_id=_SID, label="x")
@@ -317,6 +335,67 @@ class TestCli:
         assert payload["reason"] == "missing-key" and payload["prompt_hash"].startswith("sha256:")
         assert calls == []
 
+    @pytest.mark.parametrize(
+        ("result", "expected"),
+        [
+            (
+                devin_cloud.LaunchResult(ok=False, reason="uncertain", launch_tag="brigade-launch-0123456789abcdef"),
+                ["launch_tag=brigade-launch-0123456789abcdef"],
+            ),
+            (
+                devin_cloud.LaunchResult(
+                    ok=False,
+                    reason="bind-failed",
+                    agent_id=_SID,
+                    session_url=f"https://app.devin.ai/sessions/{_BARE}",
+                    launch_tag="brigade-launch-0123456789abcdef",
+                ),
+                [
+                    f"task_id={_SID}",
+                    f"session_url=https://app.devin.ai/sessions/{_BARE}",
+                    "launch_tag=brigade-launch-0123456789abcdef",
+                ],
+            ),
+            (
+                devin_cloud.LaunchResult(
+                    ok=False, reason="tracking-failed", agent_id=_SID, launch_tag="brigade-launch-0123456789abcdef"
+                ),
+                [f"task_id={_SID}", "launch_tag=brigade-launch-0123456789abcdef"],
+            ),
+        ],
+    )
+    def test_launch_devin_text_failure_keeps_adoption_handles(
+        self, tmp_path: Path, capsys, monkeypatch, result, expected
+    ):
+        _configure(monkeypatch)
+        monkeypatch.setattr(devin_cloud, "launch_session", lambda config, **kwargs: result)
+        assert cli.main(_launch_argv(tmp_path)[:-1]) == 1
+        out = capsys.readouterr()
+        lines = out.err.splitlines()
+        assert lines[0] == f"error: {result.reason}"
+        assert lines[-1].split() == expected
+        assert "secret devin prompt" not in out.out + out.err and _KEY not in out.out + out.err
+
+    def test_launch_devin_text_success_prints_session_url(self, tmp_path: Path, capsys, monkeypatch):
+        _configure(monkeypatch)
+        result = devin_cloud.LaunchResult(
+            ok=True, agent_id=_SID, reason="ok", session_url=f"https://app.devin.ai/sessions/{_BARE}"
+        )
+        monkeypatch.setattr(devin_cloud, "launch_session", lambda config, **kwargs: result)
+        assert cli.main(_launch_argv(tmp_path)[:-1]) == 0
+        assert (
+            capsys.readouterr().out.strip()
+            == f"launched devin-cloud task={_SID} url=https://app.devin.ai/sessions/{_BARE}"
+        )
+
+    def test_launch_devin_rejects_a_tenth_user_tag(self, tmp_path: Path, capsys, monkeypatch):
+        _configure(monkeypatch)
+        calls: list[Any] = []
+        monkeypatch.setattr(devin_cloud, "launch_session", lambda *a, **k: calls.append(a))
+        tags = [arg for i in range(10) for arg in ("--devin-tag", f"t{i}")]
+        assert cli.main(_launch_argv(tmp_path, *tags)) == 2
+        assert json.loads(capsys.readouterr().out)["reason"] == "bad-tag" and calls == []
+
     def test_launch_devin_bad_config_is_reported(self, tmp_path: Path, capsys, monkeypatch):
         monkeypatch.setenv("DEVIN_API_KEY", _KEY)
         monkeypatch.setenv("DEVIN_ORG_ID", "nope")
@@ -381,7 +460,9 @@ class TestCli:
 
             requests.append(request)
             response = MagicMock()
-            response.read.return_value = json.dumps({"org_id": _ORG}).encode()
+            response.read.side_effect = io.BytesIO(
+                json.dumps({"principal_type": "service_user", "org_id": _ORG}).encode()
+            ).read
             return response
 
         monkeypatch.setattr(devin_cloud, "_default_opener", opener)
@@ -467,3 +548,39 @@ def test_register_devin_with_session_id_only(tmp_path: Path, capsys):
     assert json.loads(capsys.readouterr().out)["task_id"] == _SID
     cursor = ["run", "cloud", "register", "--target", str(tmp_path), "--provider", "cursor-cloud"]
     assert cli.main([*cursor, "--session-id", "s-1", "--label", "x"]) == 2
+
+
+def test_observe_github_keeps_trusted_devin_prs_with_any_head(tmp_path: Path, monkeypatch):
+    entry = cloud_tracker.register(tmp_path, provider="devin-cloud", task_id=_SID, label="x", repo="owner/repo")
+    registry = cloud_tracker.load_registry(tmp_path)
+    registry["entries"][0]["pr_urls"] = ["https://github.com/owner/repo/pull/7"]
+    cloud_tracker.save_registry(tmp_path, registry)
+    assert entry["provider"] == "devin-cloud"
+
+    def read(command, **kwargs):
+        if command[1:3] == ["repo", "view"]:
+            return 0, '{"nameWithOwner": "owner/repo"}', ""
+        endpoint = command[-1]
+        if "/branches?" in endpoint:
+            return 0, "[]", ""
+        if "state=open" in endpoint:
+            rows = [
+                {
+                    "head": {"ref": "feature/renamed"},
+                    "number": 7,
+                    "state": "open",
+                    "html_url": "https://github.com/owner/repo/pull/7",
+                },
+                {
+                    "head": {"ref": "feature/unrelated"},
+                    "number": 8,
+                    "state": "open",
+                    "html_url": "https://github.com/owner/repo/pull/8",
+                },
+            ]
+            return 0, json.dumps(rows), ""
+        return 0, "[]", ""
+
+    monkeypatch.setattr(cloud_tracker, "_run_text", read)
+    prs = _REAL_OBSERVE_GITHUB(tmp_path)["prs"]
+    assert [row["url"] for row in prs] == ["https://github.com/owner/repo/pull/7"]

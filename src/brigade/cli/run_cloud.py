@@ -750,7 +750,7 @@ def _dispatch_devin_launch(args, target: Path, label: str) -> int:
 
     try:
         devin_cloud.validate_title(args.devin_title)
-        devin_cloud.validate_tags(args.devin_tag)
+        devin_cloud.validate_tags(args.devin_tag, user=True)
         devin_cloud.validate_max_acu_limit(args.max_acu_limit)
     except ValueError as exc:
         return refuse(str(exc))
@@ -882,13 +882,21 @@ def _emit_launch_payload(payload: dict[str, Any], *, as_json: bool, exit_code: i
     if as_json:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return exit_code
+    devin = payload.get("provider") == "devin-cloud"
     if payload.get("ok"):
         extra = f" run={payload['run_id']}" if payload.get("run_id") else ""
+        if devin and payload.get("session_url"):
+            extra += f" url={payload['session_url']}"
         print(f"launched {payload.get('provider')} task={payload.get('task_id')}{extra}")
         return exit_code
     print(f"error: {payload.get('reason', 'launch-failed')}", file=sys.stderr)
     if isinstance(payload.get("detail"), str):
         print(payload["detail"], file=sys.stderr)
+    if devin:
+        # An uncertain or unbound launch may still have created a session: keep the handles to find it.
+        handles = [f"{key}={payload[key]}" for key in ("task_id", "session_url", "launch_tag") if payload.get(key)]
+        if handles:
+            print(" ".join(handles), file=sys.stderr)
     return exit_code
 
 

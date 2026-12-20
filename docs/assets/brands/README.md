@@ -25,6 +25,7 @@ provider or harness on the Deck. No third-party binary files are vendored.
 | `grokbot`, `grok-bot` | harness | `GrokIcon` with a `bot` title | Grokbot |
 | `antigravity`, `google` | harness/provider | `Gemini` (stand-in, see below) | Antigravity / Google |
 | `t3-fleet` | harness | plain `T3` monogram (Brigade-original) | T3 Fleet |
+| `devin` | provider | plain `D` monogram (Brigade-original) | Devin |
 
 Notes:
 
@@ -33,6 +34,8 @@ Notes:
   binaries). The `Gemini` mark stands in for both Antigravity and Google,
   both Google properties.
 - `t3-fleet` keeps a plain `T3` typographic mark drawn for Brigade.
+- `devin` (the `devin-cloud` lane) uses a plain `D` typographic mark drawn for
+  Brigade; no vendor geometry is copied.
 - Gemini uses the existing mark's mask silhouette as a sharp `currentColor`
   path. The blurred color layers and filters are omitted. OpenCode uses its
   existing outer path in `currentColor`, without the fixed dark-variant fills.
