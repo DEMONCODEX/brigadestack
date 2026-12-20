@@ -8,8 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::work_gate::{
@@ -1199,279 +1198,327 @@ fn required_plan_unconfirmed(
     Ok(false)
 }
 
-/// Custom serde deserializer that rejects duplicate keys in any JSON object
-/// (matching Python's `json.loads(..., object_pairs_hook=_unique_fields)`).
-struct UniqueJsonValue(Value);
+struct LegacyScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
 
-impl<'de> Deserialize<'de> for UniqueJsonValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
+impl<'a> LegacyScanner<'a> {
+    const MAX_DEPTH: usize = 128;
 
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueJsonValue;
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            depth: 0,
+        }
+    }
 
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any valid JSON value without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Bool(v)))
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Number(v.into())))
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Number(v.into())))
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|n| UniqueJsonValue(Value::Number(n)))
-                    .ok_or_else(|| de::Error::custom("non-finite float"))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::String(v.to_string())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::String(v)))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Null))
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Null))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = seq.next_element::<UniqueJsonValue>()? {
-                    items.push(item.0);
-                }
-                Ok(UniqueJsonValue(Value::Array(items)))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if out.contains_key(&key) {
-                        return Err(de::Error::custom("duplicate JSON field in legacy receipt"));
-                    }
-                    let val = map.next_value::<UniqueJsonValue>()?;
-                    out.insert(key, val.0);
-                }
-                Ok(UniqueJsonValue(Value::Object(out)))
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
             }
         }
-
-        deserializer.deserialize_any(UniqueVisitor)
     }
-}
 
-struct UniqueSkipValue {
-    is_object: bool,
-}
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
 
-impl<'de> Deserialize<'de> for UniqueSkipValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SkipVisitor;
-        impl<'de> Visitor<'de> for SkipVisitor {
-            type Value = UniqueSkipValue;
+    fn parse_hex4(&self, start: usize) -> Result<u16, ()> {
+        if start + 4 > self.bytes.len() {
+            return Err(());
+        }
+        let mut val: u16 = 0;
+        for &b in &self.bytes[start..start + 4] {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(()),
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    }
 
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON value without duplicate keys")
+    fn scan_string_bounds(&mut self) -> Result<(usize, usize), ()> {
+        if self.peek() != Some(b'"') {
+            return Err(());
+        }
+        let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = start + 1;
+        while i < len {
+            let b = bytes[i];
+            if b == b'"' {
+                self.pos = i + 1;
+                return Ok((start, self.pos));
             }
-
-            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueSkipValue { is_object: false })
+            if b == b'\\' {
+                i += 1;
+                if i >= len {
+                    return Err(());
+                }
+                match bytes[i] {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
+                    b'u' => {
+                        let code = self.parse_hex4(i + 1)?;
+                        i += 5;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if i + 2 > len || bytes[i] != b'\\' || bytes[i + 1] != b'u' {
+                                return Err(());
+                            }
+                            let low = self.parse_hex4(i + 2)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                            i += 6;
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(());
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            } else if b < 0x20 {
+                return Err(());
+            } else {
+                i += 1;
             }
+        }
+        Err(())
+    }
 
-            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueSkipValue { is_object: false })
-            }
+    fn scan_key(&mut self) -> Result<(String, usize, usize), ()> {
+        let (start, end) = self.scan_string_bounds()?;
+        let key: String = serde_json::from_slice(&self.bytes[start..end]).map_err(|_| ())?;
+        Ok((key, start, end))
+    }
 
-            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueSkipValue { is_object: false })
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if v.is_finite() {
-                    Ok(UniqueSkipValue { is_object: false })
-                } else {
-                    Err(de::Error::custom("non-finite float"))
+    fn scan_number(&mut self) -> Result<(), ()> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        if i < len && bytes[i] == b'-' {
+            i += 1;
+        }
+        if i >= len {
+            return Err(());
+        }
+        match bytes[i] {
+            b'0' => i += 1,
+            b'1'..=b'9' => {
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
                 }
             }
-
-            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueSkipValue { is_object: false })
+            _ => return Err(()),
+        }
+        if i < len && bytes[i] == b'.' {
+            i += 1;
+            if i >= len || !bytes[i].is_ascii_digit() {
+                return Err(());
             }
-
-            fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
-                Ok(UniqueSkipValue { is_object: false })
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
             }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueSkipValue { is_object: false })
+        }
+        if i < len && matches!(bytes[i], b'e' | b'E') {
+            i += 1;
+            if i < len && matches!(bytes[i], b'+' | b'-') {
+                i += 1;
             }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueSkipValue { is_object: false })
+            if i >= len || !bytes[i].is_ascii_digit() {
+                return Err(());
             }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<UniqueSkipValue>()?.is_some() {}
-                Ok(UniqueSkipValue { is_object: false })
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
             }
+        }
+        self.pos = i;
+        Ok(())
+    }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn scan_value(&mut self) -> Result<bool, ()> {
+        self.skip_ws();
+        match self.peek().ok_or(())? {
+            b'"' => {
+                self.scan_string_bounds()?;
+                Ok(false)
+            }
+            b'{' => {
+                if self.depth >= Self::MAX_DEPTH {
+                    return Err(());
+                }
+                self.depth += 1;
+                self.pos += 1;
+                self.skip_ws();
                 let mut seen = HashSet::new();
-                while let Some(key) = map.next_key::<String>()? {
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(true);
+                }
+                loop {
+                    self.skip_ws();
+                    let (key, _, _) = self.scan_key()?;
                     if !seen.insert(key) {
-                        return Err(de::Error::custom("duplicate JSON field in legacy receipt"));
+                        return Err(());
                     }
-                    let _ = map.next_value::<UniqueSkipValue>()?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                    self.scan_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(true);
+                        }
+                        _ => return Err(()),
+                    }
                 }
-                Ok(UniqueSkipValue { is_object: true })
             }
-        }
-
-        deserializer.deserialize_any(SkipVisitor)
-    }
-}
-
-struct LegacyReceiptData {
-    object: Option<Map<String, Value>>,
-    has_graph_delta: bool,
-}
-
-struct LegacyReceiptSeed;
-impl<'de> DeserializeSeed<'de> for LegacyReceiptSeed {
-    type Value = LegacyReceiptData;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct TopVisitor;
-        impl<'de> Visitor<'de> for TopVisitor {
-            type Value = LegacyReceiptData;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON value without duplicate keys")
+            b'[' => {
+                if self.depth >= Self::MAX_DEPTH {
+                    return Err(());
+                }
+                self.depth += 1;
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(false);
+                }
+                loop {
+                    self.scan_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            self.depth -= 1;
+                            return Ok(false);
+                        }
+                        _ => return Err(()),
+                    }
+                }
             }
-
-            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if v.is_finite() {
-                    Ok(LegacyReceiptData {
-                        object: None,
-                        has_graph_delta: false,
-                    })
+            b't' => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(false)
                 } else {
-                    Err(de::Error::custom("non-finite float"))
+                    Err(())
                 }
             }
-
-            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<UniqueSkipValue>()?.is_some() {}
-                Ok(LegacyReceiptData {
-                    object: None,
-                    has_graph_delta: false,
-                })
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = Map::new();
-                let mut seen_graph_delta = false;
-                let mut has_graph_delta = false;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "code_graph_delta" {
-                        if seen_graph_delta {
-                            return Err(de::Error::custom(
-                                "duplicate JSON field in legacy receipt",
-                            ));
-                        }
-                        seen_graph_delta = true;
-                        let skipped = map.next_value::<UniqueSkipValue>()?;
-                        has_graph_delta = skipped.is_object;
-                    } else {
-                        if out.contains_key(&key) {
-                            return Err(de::Error::custom(
-                                "duplicate JSON field in legacy receipt",
-                            ));
-                        }
-                        let val = map.next_value::<UniqueJsonValue>()?;
-                        out.insert(key, val.0);
-                    }
+            b'f' => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(false)
+                } else {
+                    Err(())
                 }
-                Ok(LegacyReceiptData {
-                    object: Some(out),
-                    has_graph_delta,
-                })
             }
+            b'n' => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(false)
+                } else {
+                    Err(())
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                self.scan_number()?;
+                Ok(false)
+            }
+            _ => Err(()),
         }
-
-        deserializer.deserialize_any(TopVisitor)
     }
 }
 
-#[allow(dead_code)]
-struct UniqueSeed;
-impl<'de> DeserializeSeed<'de> for UniqueSeed {
-    type Value = UniqueJsonValue;
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        UniqueJsonValue::deserialize(deserializer)
+/// Validate an ASCII legacy receipt JSON document (including duplicate-key
+/// rejection at every nesting level) and return the document with the top-level
+/// `code_graph_delta` object removed, or `Ok(None)` if the root is not an
+/// object or has no `code_graph_delta` object.
+fn strip_legacy_code_graph_delta(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let mut scanner = LegacyScanner::new(raw);
+    scanner.skip_ws();
+    if scanner.peek() != Some(b'{') {
+        scanner.scan_value()?;
+        scanner.skip_ws();
+        if scanner.pos != raw.len() {
+            return Err(());
+        }
+        return Ok(None);
     }
+    scanner.pos += 1;
+    scanner.depth = 1;
+    scanner.skip_ws();
+    let mut out = Vec::with_capacity(4096);
+    out.push(b'{');
+    let mut first = true;
+    let mut seen = HashSet::new();
+    let mut has_graph_delta = false;
+    if scanner.peek() == Some(b'}') {
+        scanner.pos += 1;
+    } else {
+        loop {
+            scanner.skip_ws();
+            let (key, key_start, key_end) = scanner.scan_key()?;
+            if !seen.insert(key.clone()) {
+                return Err(());
+            }
+            scanner.skip_ws();
+            if scanner.peek() != Some(b':') {
+                return Err(());
+            }
+            scanner.pos += 1;
+            scanner.skip_ws();
+            let val_start = scanner.pos;
+            let is_object = scanner.scan_value()?;
+            let val_end = scanner.pos;
+            if key == "code_graph_delta" {
+                has_graph_delta = is_object;
+            } else {
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                out.extend_from_slice(&raw[key_start..key_end]);
+                out.push(b':');
+                out.extend_from_slice(&raw[val_start..val_end]);
+            }
+            scanner.skip_ws();
+            match scanner.peek() {
+                Some(b',') => scanner.pos += 1,
+                Some(b'}') => {
+                    scanner.pos += 1;
+                    break;
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+    scanner.skip_ws();
+    if scanner.pos != raw.len() {
+        return Err(());
+    }
+    if !has_graph_delta {
+        return Ok(None);
+    }
+    out.push(b'}');
+    Ok(Some(out))
 }
 
 #[derive(Debug, Clone)]
@@ -2021,11 +2068,18 @@ impl ReceiptStore {
             }
         }
         check_remaining(self.deadline)?;
-        let structural_count = raw
-            .iter()
-            .filter(|b| matches!(b, b',' | b'{' | b'['))
-            .count();
-        if !raw.is_ascii() || structural_count > LEGACY_JSON_ITEMS {
+        let mut structural_count = 0usize;
+        let mut all_ascii = true;
+        for &b in &raw {
+            if b >= 0x80 {
+                all_ascii = false;
+                break;
+            }
+            if b == b',' || b == b'{' || b == b'[' {
+                structural_count += 1;
+            }
+        }
+        if !all_ascii || structural_count > LEGACY_JSON_ITEMS {
             return Ok(Err(self.entry_problem(
                 name,
                 "exceeds the decoding limits for legacy receipts",
@@ -2033,33 +2087,29 @@ impl ReceiptStore {
             )));
         }
         check_remaining(self.deadline)?;
-        let mut deserializer = serde_json::Deserializer::from_slice(&raw);
-        let parsed = match LegacyReceiptSeed
-            .deserialize(&mut deserializer)
-            .and_then(|val| deserializer.end().map(|()| val))
-        {
+        let stripped = match strip_legacy_code_graph_delta(&raw) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                check_remaining(self.deadline)?;
+                return Ok(Err(self.entry_problem(
+                    name,
+                    "exceeds the size limit without a graph delta",
+                    true,
+                )));
+            }
+            Err(()) => {
+                check_remaining(self.deadline)?;
+                return Ok(Err(self.entry_problem(name, "is malformed", true)));
+            }
+        };
+        check_remaining(self.deadline)?;
+        let data = match serde_json::from_slice::<Value>(&stripped) {
             Ok(val) => val,
             Err(_) => {
                 check_remaining(self.deadline)?;
                 return Ok(Err(self.entry_problem(name, "is malformed", true)));
             }
         };
-        check_remaining(self.deadline)?;
-        let Some(obj) = parsed.object else {
-            return Ok(Err(self.entry_problem(
-                name,
-                "exceeds the size limit without a graph delta",
-                true,
-            )));
-        };
-        if !parsed.has_graph_delta {
-            return Ok(Err(self.entry_problem(
-                name,
-                "exceeds the size limit without a graph delta",
-                true,
-            )));
-        }
-        let data = Value::Object(obj);
         let compact_len = serde_json::to_string(&data)
             .map(|s| s.len())
             .unwrap_or(usize::MAX);
@@ -3304,27 +3354,35 @@ mod tests {
 
     #[test]
     fn unique_json_rejects_duplicate_keys() {
-        let dup = br#"{"a": 1, "a": 2}"#;
-        let mut de = serde_json::Deserializer::from_slice(dup);
-        assert!(UniqueSeed.deserialize(&mut de).is_err());
-
-        let ok = br#"{"a": 1, "b": {"c": 2}}"#;
-        let mut de = serde_json::Deserializer::from_slice(ok);
         assert!(
-            UniqueSeed
-                .deserialize(&mut de)
-                .and_then(|_| de.end())
-                .is_ok()
+            strip_legacy_code_graph_delta(br#"{"a": 1, "a": 2, "code_graph_delta": {}}"#).is_err()
         );
-
-        let trailing = br#"{"a": 1} trailing"#;
-        let mut de = serde_json::Deserializer::from_slice(trailing);
         assert!(
-            UniqueSeed
-                .deserialize(&mut de)
-                .and_then(|_| de.end())
+            strip_legacy_code_graph_delta(br#"{"a": 1, "code_graph_delta": {"x": 1, "x": 2}}"#)
                 .is_err()
         );
+        assert!(
+            strip_legacy_code_graph_delta(br#"{"code_graph_delta": {}, "code_graph_delta": {}}"#)
+                .is_err()
+        );
+        assert!(
+            strip_legacy_code_graph_delta(br#"{"a": 1, "code_graph_delta": {}} trailing"#).is_err()
+        );
+        assert!(
+            strip_legacy_code_graph_delta(br#"{"a": 1, "code_graph_delta": {"s": "\uD800"}}"#)
+                .is_err()
+        );
+        assert_eq!(
+            strip_legacy_code_graph_delta(br#"{"a": 1, "code_graph_delta": []}"#),
+            Ok(None)
+        );
+        let stripped = strip_legacy_code_graph_delta(
+            br#"{"a": 1, "code_graph_delta": {"ok": true, "s": "a\"b\\c\u00e9"}, "b": {"c": 2}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let val: Value = serde_json::from_slice(&stripped).unwrap();
+        assert_eq!(val, serde_json::json!({"a": 1, "b": {"c": 2}}));
     }
 
     #[test]
