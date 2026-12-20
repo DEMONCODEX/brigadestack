@@ -3098,10 +3098,10 @@ mod tests {
     #[test]
     fn windows_shlex_preserves_backslashes_and_strips_outer_quotes() {
         assert_eq!(
-            shlex_split_windows(r#"pytest "C:\Users\dev\tests\test_a.py" tests\test_b.py"#),
+            shlex_split_windows(r#"pytest "C:\work\repo\tests\test_a.py" tests\test_b.py"#),
             Some(vec![
                 "pytest".to_string(),
-                r"C:\Users\dev\tests\test_a.py".to_string(),
+                r"C:\work\repo\tests\test_a.py".to_string(),
                 r"tests\test_b.py".to_string(),
             ])
         );
