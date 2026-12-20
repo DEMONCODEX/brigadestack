@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -313,6 +314,53 @@ class TestReads:
             devin_cloud.get_session(_config(), _SID, deadline=10.0, opener=FakeOpener([response]))
         assert exc_info.value.reason == "transport-failure"
         assert response.read.call_count == 3
+
+    @pytest.mark.parametrize("stage", ["headers", "body"])
+    def test_real_slow_trickle_server_obeys_the_total_deadline(self, stage):
+        stop = threading.Event()
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def _trickle(self, data: bytes) -> None:
+                for byte in data:
+                    if stop.wait(0.2):
+                        return
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+
+            def do_GET(self):  # noqa: N802
+                try:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                    self.wfile.flush()
+                    headers = b"Content-Type: application/json\r\nContent-Length: 32\r\n\r\n"
+                    if stage == "headers":
+                        self._trickle(headers)
+                    else:
+                        self.wfile.write(headers)
+                        self.wfile.flush()
+                        self._trickle(b" " * 32)
+                except OSError:
+                    return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        deadline = 0.35
+        started = time.monotonic()
+        try:
+            with pytest.raises(devin_cloud.DevinCloudError) as exc_info:
+                devin_cloud.get_session(_config(base), _SID, deadline=deadline)
+            elapsed = time.monotonic() - started
+        finally:
+            stop.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        assert exc_info.value.reason == "transport-failure"
+        assert deadline * 0.6 <= elapsed < 3.0
 
     def test_mismatched_session_id_is_rejected(self):
         other = _session(session_id="devin-ffffffffffffffffffffffffffffffff")
@@ -666,3 +714,90 @@ def test_truncated_create_response_holds_lease(monkeypatch):
     result = devin_cloud.launch_session(_config(), repo="owner/repo", prompt=_PROMPT, opener=FakeOpener([response]))
     assert result.reason == "uncertain"
     assert calls["release"] == []
+
+
+def test_real_same_origin_redirect_keeps_bearer():
+    seen: list[tuple[str, str | None]] = []
+    session_path = f"/v3/organizations/{_ORG}/sessions/{_SID}"
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == session_path:
+                self.send_response(302)
+                self.send_header("Location", "/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/moved":
+                body = json.dumps(_session()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        row = devin_cloud.get_session(_config(base), _SID, deadline=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert row["session_id"] == _SID
+    assert seen == [(session_path, f"Bearer {_KEY}"), ("/moved", f"Bearer {_KEY}")]
+
+
+def test_real_cross_origin_redirect_is_not_followed():
+    evil_seen: list[str] = []
+
+    class EvilHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            evil_seen.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{evil_port}/steal")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    evil = ThreadingHTTPServer(("127.0.0.1", 0), EvilHandler)
+    evil_port = evil.server_address[1]
+    evil_thread = threading.Thread(target=evil.serve_forever, daemon=True)
+    evil_thread.start()
+    redirect = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_thread = threading.Thread(target=redirect.serve_forever, daemon=True)
+    redirect_thread.start()
+    base = f"http://127.0.0.1:{redirect.server_address[1]}"
+    try:
+        with pytest.raises(devin_cloud.DevinCloudError) as exc_info:
+            devin_cloud.get_session(_config(base), _SID, deadline=2.0)
+    finally:
+        redirect.shutdown()
+        redirect.server_close()
+        redirect_thread.join(timeout=5)
+        evil.shutdown()
+        evil.server_close()
+        evil_thread.join(timeout=5)
+    assert exc_info.value.reason == "provider-error"
+    assert evil_seen == []

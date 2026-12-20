@@ -1064,10 +1064,11 @@ def _record_inventory(
                 entry["last_seen_at"] = timestamp
                 if entry.get("provider") == "devin-cloud":
                     urls = devin_cloud.provider_pr_urls({"repo": entry.get("repo")}, observation.tasks[task_id])
-                    if urls and not entry.get("pr_url"):
-                        entry["pr_url"] = urls[0]
-                    if urls and entry.get("pr_urls") != urls:
-                        entry["pr_urls"] = urls[: devin_cloud.MAX_PULL_REQUESTS]
+                    stored_urls = urls[: devin_cloud.MAX_PULL_REQUESTS]
+                    if stored_urls and not entry.get("pr_url"):
+                        entry["pr_url"] = stored_urls[0]
+                    if stored_urls and entry.get("pr_urls") != stored_urls:
+                        entry["pr_urls"] = stored_urls
                 entry.pop("missing_since", None)
                 entry.pop("missing_confirmed", None)
             elif previous is None and dispatched is not None and dispatched > observed:

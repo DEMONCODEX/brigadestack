@@ -1,19 +1,24 @@
 """Devin Cloud (API v3) session adapter.
 
-Uses only stdlib ``urllib`` against the organization-scoped v3 session
-endpoints. Credentials come from ``DEVIN_API_KEY`` and ``DEVIN_ORG_ID``; the
-base URL may be overridden with ``DEVIN_API_BASE_URL`` for tests and local
-proxies. Exceptions are sanitized: they never include the key, the
-Authorization header, a response body, the prompt, a message, or a URL taken
-from a provider response.
+Uses only the Python standard library (``http.client`` and ``urllib``)
+against the organization-scoped v3 session endpoints. Credentials come
+from ``DEVIN_API_KEY`` and ``DEVIN_ORG_ID``; the base URL may be overridden
+with ``DEVIN_API_BASE_URL`` for tests and local proxies. Exceptions are
+sanitized: they never include the key, the Authorization header, a response
+body, the prompt, a message, or a URL taken from a provider response.
 """
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -272,20 +277,273 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     return scheme, (split.hostname or "").lower(), {"http": 80, "https": 443}.get(scheme) if port is None else port
 
 
-class _DevinRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Only follow redirects that retain the exact origin, so the bearer never leaves it."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if _origin(req.full_url) != _origin(newurl):
-            return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+_MAX_REDIRECTS = 10
+_MAX_REDIRECT_REPEATS = 4
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+_RESOLVER_SLOTS = threading.BoundedSemaphore(8)
 
 
-_DEVIN_OPENER = urllib.request.build_opener(_DevinRedirectHandler(), urllib.request.ProxyHandler({}))
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Devin Cloud request deadline exceeded")
+    return left
+
+
+def _lookup(host: str, port: int, deadline: float) -> list[Any]:
+    """Resolve inside the overall deadline; a worker waits only for the time left."""
+    if not _RESOLVER_SLOTS.acquire(blocking=False):
+        raise TimeoutError("Devin Cloud resolver busy")
+    outcome: list[Any] = []
+    done = threading.Event()
+
+    def work() -> None:
+        try:
+            outcome.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except BaseException as error:  # noqa: BLE001 - handed to the waiting caller
+            outcome.append(error)
+        finally:
+            _RESOLVER_SLOTS.release()
+            done.set()
+
+    try:
+        threading.Thread(target=work, name="devin-cloud-resolver", daemon=True).start()
+    except BaseException:
+        _RESOLVER_SLOTS.release()
+        raise
+    if not done.wait(_remaining(deadline)):
+        raise TimeoutError("Devin Cloud request deadline exceeded")
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0]
+
+
+class _DeadlineTransport:
+    """Own the live socket and abort it when the absolute deadline expires."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self.expired = threading.Event()
+        self._lock = threading.Lock()
+        self._connection: Any = None
+        self._socket: Any = None
+        self._timer = threading.Timer(max(deadline - time.monotonic(), 0.0), self._abort)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def attach(self, connection: Any, sock: Any) -> None:
+        with self._lock:
+            self._connection = connection
+            self._socket = sock
+        if self.expired.is_set():
+            self._shutdown(sock)
+
+    @staticmethod
+    def _shutdown(sock: Any) -> None:
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+    def _abort(self) -> None:
+        self.expired.set()
+        with self._lock:
+            sock = self._socket
+        if sock is not None:
+            self._shutdown(sock)
+
+    def set_timeout(self, seconds: float) -> None:
+        with self._lock:
+            sock = self._socket
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.settimeout(seconds)
+
+    def release(self) -> None:
+        """Close the current connection/socket, keeping the timer armed between redirects."""
+        with self._lock:
+            connection, sock = self._connection, self._socket
+            self._connection = self._socket = None
+        if connection is not None:
+            with contextlib.suppress(OSError):
+                connection.close()
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+    def close(self) -> None:
+        self._timer.cancel()
+        self._timer.join()
+        self.release()
+
+
+def _connect_socket(host: str, port: int, transport: _DeadlineTransport, ssl_context: ssl.SSLContext | None) -> Any:
+    last_error: OSError | None = None
+    for family, socktype, proto, _, address in _lookup(host, port, transport.deadline):
+        sock = socket.socket(family, socktype, proto)
+        active: Any = sock
+        try:
+            # Publish the socket before connect/TLS so the watchdog can interrupt either.
+            transport.attach(None, sock)
+            sock.settimeout(_remaining(transport.deadline))
+            sock.connect(address)
+            if ssl_context is None:
+                return sock
+            wrapped = ssl_context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
+            active = wrapped
+            transport.attach(None, wrapped)
+            wrapped.settimeout(_remaining(transport.deadline))
+            wrapped.do_handshake()
+            return wrapped
+        except OSError as exc:
+            last_error = exc
+            with contextlib.suppress(OSError):
+                active.close()
+            if transport.expired.is_set() or time.monotonic() >= transport.deadline:
+                raise TimeoutError("Devin Cloud request deadline exceeded") from exc
+    if last_error is not None:
+        raise last_error
+    raise OSError("no addresses for Devin Cloud host")
+
+
+class _DeadlineConnection(http.client.HTTPConnection):
+    """HTTP(S) connection whose socket is published to the absolute-deadline watchdog."""
+
+    def __init__(
+        self, host: str, port: int, *, transport: _DeadlineTransport, ssl_context: ssl.SSLContext | None = None
+    ) -> None:
+        self._transport = transport
+        self._ssl_context = ssl_context
+        self.default_port = 443 if ssl_context is not None else 80
+        super().__init__(host, port, timeout=_remaining(transport.deadline))
+
+    def connect(self) -> None:
+        sock = _connect_socket(self.host, self.port, self._transport, self._ssl_context)
+        self.sock = sock
+        self._transport.attach(self, sock)
+
+
+class _DeadlineResponse:
+    """Bounded single-receive body reader with the transport watchdog still armed."""
+
+    def __init__(self, response: http.client.HTTPResponse, transport: _DeadlineTransport, url: str) -> None:
+        self._response = response
+        self._transport = transport
+        self.url = url
+        self.status = response.status
+        self.code = response.status
+        self.reason = response.reason
+        self.headers = response.headers
+
+    def set_timeout(self, seconds: float) -> None:
+        if not self._response.isclosed():
+            self._transport.set_timeout(seconds)
+
+    def read1(self, size: int) -> bytes:
+        try:
+            chunk = self._response.read1(size)
+        except (OSError, http.client.HTTPException) as exc:
+            if self._transport.expired.is_set():
+                raise TimeoutError("Devin Cloud request deadline exceeded") from exc
+            raise
+        if self._transport.expired.is_set():
+            raise TimeoutError("Devin Cloud request deadline exceeded")
+        return chunk
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._response.close()
+        self._transport.close()
 
 
 def _default_opener(request: urllib.request.Request, timeout: float | None = None):
-    return _DEVIN_OPENER.open(request, timeout=timeout)
+    """Perform one bounded HTTP(S) exchange, following only same-origin redirects."""
+    deadline = getattr(request, "_brigade_deadline", None)
+    if not isinstance(deadline, (int, float)):
+        deadline = time.monotonic() + (DEFAULT_DEADLINE if timeout is None else timeout)
+    method = request.get_method()
+    url = request.full_url
+    data = request.data
+    headers = {
+        name: value
+        for name, value in request.header_items()
+        if name.lower() not in ("host", "content-length", "accept-encoding", "connection")
+    }
+    visited: dict[str, int] = {}
+    transport: _DeadlineTransport | None = _DeadlineTransport(deadline)
+    context: ssl.SSLContext | None = None
+    response: http.client.HTTPResponse | None = None
+    connection: _DeadlineConnection | None = None
+    try:
+        for _ in range(_MAX_REDIRECTS + 1):
+            _remaining(deadline)
+            parts = urllib.parse.urlsplit(url)
+            scheme = parts.scheme.lower()
+            if scheme not in ("http", "https") or not parts.hostname:
+                raise urllib.error.URLError("unsupported Devin Cloud URL")
+            try:
+                port = parts.port
+            except ValueError as exc:
+                raise urllib.error.URLError("invalid Devin Cloud URL") from exc
+            if port is None:
+                port = 443 if scheme == "https" else 80
+            target = parts.path or "/"
+            if parts.query:
+                target += f"?{parts.query}"
+            ssl_context: ssl.SSLContext | None = None
+            if scheme == "https":
+                if context is None:
+                    context = ssl.create_default_context()
+                ssl_context = context
+            connection = _DeadlineConnection(parts.hostname, port, transport=transport, ssl_context=ssl_context)
+            connection.connect()
+            transport.set_timeout(_remaining(deadline))
+            connection.request(method, target, body=data, headers={**headers, "Connection": "close"})
+            transport.set_timeout(_remaining(deadline))
+            response = connection.getresponse()
+            if transport.expired.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError("Devin Cloud request deadline exceeded")
+            status = response.status
+            location = response.getheader("Location") or response.getheader("URI")
+            if status in _REDIRECT_CODES and location:
+                newurl = urllib.parse.urljoin(url, location.strip())
+                if _origin(url) != _origin(newurl):
+                    raise urllib.error.HTTPError(url, status, response.reason, response.headers, None)
+                if not (method in ("GET", "HEAD") or (method == "POST" and status in (301, 302, 303))):
+                    raise urllib.error.HTTPError(url, status, response.reason, response.headers, None)
+                repeats = visited.get(newurl, 0)
+                if repeats >= _MAX_REDIRECT_REPEATS or len(visited) >= _MAX_REDIRECTS:
+                    raise urllib.error.HTTPError(url, status, response.reason, response.headers, None)
+                visited[newurl] = repeats + 1
+                with contextlib.suppress(Exception):
+                    response.close()
+                with contextlib.suppress(OSError):
+                    connection.close()
+                transport.release()
+                response = None
+                connection = None
+                url = newurl
+                if method not in ("GET", "HEAD"):
+                    method = "GET"
+                    data = None
+                headers = {
+                    name: value
+                    for name, value in headers.items()
+                    if name.lower() not in ("content-length", "content-type")
+                }
+                continue
+            if not 200 <= status < 300:
+                raise urllib.error.HTTPError(url, status, response.reason, response.headers, None)
+            return _DeadlineResponse(response, transport, url)
+        raise TimeoutError("Devin Cloud request deadline exceeded")
+    except BaseException:
+        if response is not None:
+            with contextlib.suppress(Exception):
+                response.close()
+        if connection is not None:
+            with contextlib.suppress(OSError):
+                connection.close()
+        if transport is not None:
+            transport.close()
+        raise
 
 
 def _url(config: DevinConfig, *parts: str, query: Mapping[str, Any] | None = None) -> str:
@@ -306,26 +564,22 @@ def _request(config: DevinConfig, url: str, *, body: dict[str, Any] | None = Non
     return request
 
 
-def _limit_socket_timeout(response: object, remaining: float) -> None:
-    """Shrink the live socket timeout so one blocked read cannot outlast the deadline."""
-    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
-    settimeout = getattr(sock, "settimeout", None)
-    if callable(settimeout):
-        settimeout(max(0.01, remaining))
-
-
 def _read_body(response: Any, expires: float) -> bytes:
     chunks: list[bytes] = []
     size = 0
-    read = response.read
+    single_receive = isinstance(response, (_DeadlineResponse, http.client.HTTPResponse))
+    read = response.read1 if single_receive else response.read
     while True:
         remaining = expires - time.monotonic()
         if remaining <= 0:
             raise DevinCloudError("Devin Cloud response exceeded the deadline", reason="transport-failure")
-        _limit_socket_timeout(response, remaining)
+        if isinstance(response, _DeadlineResponse):
+            response.set_timeout(remaining)
         chunk = read(min(_READ_CHUNK_BYTES, MAX_RESPONSE_BYTES + 1 - size))
         if not isinstance(chunk, (bytes, bytearray)):
             raise DevinCloudError("Devin Cloud response was not valid JSON", reason="bad-response")
+        if time.monotonic() >= expires:
+            raise DevinCloudError("Devin Cloud response exceeded the deadline", reason="transport-failure")
         if not chunk:
             return b"".join(chunks)
         chunks.append(bytes(chunk))
@@ -337,6 +591,7 @@ def _read_body(response: Any, expires: float) -> bytes:
 def _read_json(opener, request: urllib.request.Request, deadline: float) -> dict[str, Any]:
     """Return a JSON object read within ``deadline`` seconds in total; HTTP and transport errors propagate."""
     expires = time.monotonic() + deadline
+    request._brigade_deadline = expires  # type: ignore[attr-defined]
     response = opener(request, timeout=deadline)
     try:
         raw = _read_body(response, expires)

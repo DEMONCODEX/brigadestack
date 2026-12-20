@@ -86,7 +86,8 @@ released.
   `https://github.com/owner/repo/pull/<n>` URLs, and only for the registered
   repository when one is bound. Session URLs are rebuilt from the session id,
   never copied from responses.
-- Each response must arrive within the request deadline in total, not per
+- Each response must arrive within the request deadline in total — DNS,
+  connect, TLS, request/response headers, redirects and body — not per
   socket read, and at most 256 KiB is read.
 - Errors carry a fixed reason (`auth-failure`, `not-found`, `rate-limited`,
   `provider-error`, `transport-failure`, `bad-response`, `bad-config`) and
