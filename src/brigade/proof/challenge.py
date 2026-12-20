@@ -123,7 +123,6 @@ def create_challenge(
         "started_at": started_at,
         "completed_at": completed_at,
         "duration_seconds": duration,
-        "harness": target_spec.harness,
         "package": target_spec.package,
         "harness_result": "undetermined",
         "trust_boundary": policy.trust_boundary,
@@ -131,7 +130,7 @@ def create_challenge(
         "checker": {
             "name": policy.checker.name,
             "pinned_version": policy.checker.pinned_version,
-            "solver": {"name": policy.checker.solver},
+            "solver": {"name": policy.checker.solver or ("lean4-kernel" if policy.checker.name == "lean4" else "")},
             "flags": [],
             "introspection_method": "brigade.proof_challenge.v1",
         },
@@ -182,6 +181,11 @@ def create_challenge(
             ".",
         ],
     }
+    if policy.checker.name == "lean4":
+        payload["module"] = target_spec.module
+        payload["declarations"] = list(target_spec.declarations)
+    else:
+        payload["harness"] = target_spec.harness
     doc = proof_receipt.build_receipt(
         payload,
         run_id=run_id,

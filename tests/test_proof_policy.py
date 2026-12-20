@@ -381,20 +381,20 @@ def test_required_targets_validation(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_checker_name_must_be_kani(tmp_path):
+def test_checker_name_must_be_supported(tmp_path):
     target = _init_target(tmp_path)
     payload = _read_payload(target)
     payload["checker"]["name"] = "other"
     errors = validate_policy_payload(payload)
-    assert any("checker.name must be 'kani' for v1" in error for error in errors)
+    assert any("checker.name must be one of" in error for error in errors)
 
 
-def test_trust_boundary_must_be_bounded_code_for_v1(tmp_path):
+def test_trust_boundary_must_be_bounded_code_for_kani(tmp_path):
     target = _init_target(tmp_path)
     payload = _read_payload(target)
     payload["trust_boundary"] = "abstract_model"
     errors = validate_policy_payload(payload)
-    assert any("trust_boundary must be 'bounded_code' for v1" in error for error in errors)
+    assert any("incompatible with checker 'kani'" in error for error in errors)
 
 
 def test_required_flags_must_contain_exact(tmp_path):
@@ -455,7 +455,7 @@ def test_target_identifier_regex_enforced(tmp_path, field, bad_value, message_pa
 
 @pytest.mark.parametrize(
     ("field", "bad_value", "message_part"),
-    [("name", "cargo", "checker.name must be 'kani' for v1"), ("solver", "cadical x", "must not contain whitespace")],
+    [("name", "cargo", "checker.name must be one of"), ("solver", "cadical x", "must not contain whitespace")],
 )
 def test_checker_identifier_regex_enforced(tmp_path, field, bad_value, message_part):
     target = _init_target(tmp_path)

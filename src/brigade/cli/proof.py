@@ -12,27 +12,27 @@ from typing import Any
 from uuid import uuid4
 
 from .. import outcome, outcome_cmd
+from ..proof import adapters as proof_adapters
 from ..proof import challenge as proof_challenge
 from ..proof import doctor as proof_doctor
 from ..proof import policy as proof_policy
 from ..proof import receipt as proof_receipt
 from ..proof import sanity as proof_sanity
 from ..proof import summary as proof_summary
-from ..proof.adapters import kani
 
 
 def register(sub: argparse._SubParsersAction) -> None:
-    p_proof = sub.add_parser("proof", help="Run and gate proof-engineering checks (Kani first).")
+    p_proof = sub.add_parser("proof", help="Run and gate proof-engineering checks (Kani and Lean 4).")
     proof_sub = p_proof.add_subparsers(dest="proof_command", metavar="<proof-command>")
     proof_sub.required = True
 
-    p_check = proof_sub.add_parser(
-        "check", help="Run one Kani harness (or all required harnesses) and write a receipt."
-    )
+    p_check = proof_sub.add_parser("check", help="Run one proof target (or all required targets) and write a receipt.")
     p_check.add_argument("target_id", nargs="?", help="Required target/harness id. Omit to check all targets.")
     p_check.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
     p_check.add_argument("--timeout", type=int, default=None, help="Per-target timeout in seconds.")
-    p_check.add_argument("--clean", action="store_true", help="Run cargo clean before checking.")
+    p_check.add_argument(
+        "--clean", action="store_true", help="Run clean build (cargo clean / lake clean) before checking."
+    )
     p_check.add_argument("--capture", default=None, help="Append outcome signal for this skill/card id.")
     p_check.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_check.set_defaults(func=dispatch)
@@ -83,7 +83,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_doctor.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
     p_doctor.add_argument("--policy-base", default=None, help="Git base ref for locked spec/config comparison.")
     p_doctor.add_argument(
-        "--offline", action="store_true", help="Skip cargo kani/rustc version probes (static toolchain check only)."
+        "--offline", action="store_true", help="Skip checker toolchain version probes (static toolchain check only)."
     )
     p_doctor.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     p_doctor.set_defaults(func=dispatch)
@@ -164,13 +164,25 @@ def _now_iso() -> str:
 
 
 def _assumption_summary(doc: dict[str, Any]) -> str:
-    bounds = doc.get("observed_bounds") or []
-    stubs = doc.get("observed_stubs") or []
-    assumptions = doc.get("observed_assumptions") or []
-    axioms = doc.get("observed_axioms") or []
-    flags = [item for item in doc.get("disallowed_flags") or []]
     raw_checker = doc.get("checker")
     checker: dict[str, Any] = raw_checker if isinstance(raw_checker, dict) else {}
+    axioms = doc.get("observed_axioms") or []
+    assumptions = doc.get("observed_assumptions") or []
+    flags = [item for item in doc.get("disallowed_flags") or []]
+    if checker.get("name") == "lean4":
+        kr = checker.get("kernel_recheck")
+        kr_status = kr.get("status") if isinstance(kr, dict) else "unknown"
+        disallowed_ax = doc.get("disallowed_axioms") or []
+        parts = [
+            f"axioms={axioms or 'none'}",
+            f"assumptions={assumptions or 'none'}",
+            f"kernel_recheck={kr_status}",
+            f"disallowed_axioms={disallowed_ax or 'none'}",
+            f"violations={flags or 'none'}",
+        ]
+        return "; ".join(parts)
+    bounds = doc.get("observed_bounds") or []
+    stubs = doc.get("observed_stubs") or []
     raw_solver = checker.get("solver")
     solver: dict[str, Any] = raw_solver if isinstance(raw_solver, dict) else {}
     unwinding = checker.get("unwinding_assertions_enabled")
@@ -212,12 +224,13 @@ def _run_target_check(
     clean: bool = False,
 ) -> tuple[dict[str, Any], Path, int]:
     started_at = _now_iso()
-    run_id = f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-proof-kani-{uuid4().hex[:6]}"
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-proof-{policy.checker.name}-{uuid4().hex[:6]}"
     run_dir = proof_receipt.run_dir(target, run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     digests_before = proof_policy.policy_digests(target, policy)
     git_before = proof_policy.git_identity(target)
-    result = kani.check_target(
+    adapter = proof_adapters.get_adapter(policy.checker.name)
+    result = adapter.check_target(
         target,
         policy,
         spec,
@@ -230,7 +243,11 @@ def _run_target_check(
     payload = result.to_receipt_fields()
     payload["started_at"] = started_at
     payload["completed_at"] = _now_iso()
-    payload["harness"] = spec.harness
+    if policy.checker.name == "lean4":
+        payload["module"] = spec.module
+        payload["declarations"] = list(spec.declarations)
+    else:
+        payload["harness"] = spec.harness
     payload["package"] = spec.package
     payload["trust_boundary"] = policy.trust_boundary
     payload["trust_boundary_note"] = policy.trust_boundary_note
@@ -317,7 +334,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     for spec in targets:
         try:
             doc, path, code = _run_target_check(target, policy, spec, timeout=args.timeout, clean=args.clean)
-        except kani.KaniUnavailableError as exc:
+        except proof_adapters.CheckerUnavailableError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         except (ValueError, proof_policy.ProofPolicyError, proof_receipt.ProofReceiptError) as exc:
@@ -336,13 +353,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
             "observed_bounds": doc.get("observed_bounds"),
             "observed_stubs": doc.get("observed_stubs"),
             "observed_assumptions": doc.get("observed_assumptions"),
+            "observed_axioms": doc.get("observed_axioms"),
             "policy_violations": doc.get("policy_violations"),
         }
         results.append(result_view)
         if not args.json:
             _print_banner(doc)
             print(f"proof run: {doc.get('run_id')}")
-            print(f"target: {doc.get('target_id')} ({doc.get('harness')})")
+            target_label = doc.get("harness") or doc.get("module")
+            print(f"target: {doc.get('target_id')} ({target_label})")
             print(f"receipt: {path.relative_to(target)}")
             if doc.get("failed_checks"):
                 print(f"failed checks: {len(doc.get('failed_checks') or [])}")
@@ -386,7 +405,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             for spec in policy.required_targets:
                 try:
                     _doc, _path, code = _run_target_check(target, policy, spec, clean=policy.gate.clean_build_for_gate)
-                except kani.KaniUnavailableError as exc:
+                except proof_adapters.CheckerUnavailableError as exc:
                     print(f"error: {exc}", file=sys.stderr)
                     return 2
                 except (ValueError, proof_policy.ProofPolicyError, proof_receipt.ProofReceiptError) as exc:
@@ -428,6 +447,10 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             failures.append(f"clean_build_required: {spec.id} receipt cache_mode={payload.get('cache_mode')}")
         raw_checker = payload.get("checker")
         checker: dict[str, Any] = raw_checker if isinstance(raw_checker, dict) else {}
+        kernel_recheck = checker.get("kernel_recheck")
+        if policy.checker.name == "lean4" and policy.checker.kernel_recheck.required_for_gate:
+            if not isinstance(kernel_recheck, dict) or kernel_recheck.get("status") != "pass":
+                failures.append(f"kernel_recheck_required: {spec.id}")
         target_reports.append(
             {
                 "target_id": spec.id,
@@ -443,22 +466,35 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                 "observed_axioms": payload.get("observed_axioms") or [],
                 "unwinding_assertions_enabled": checker.get("unwinding_assertions_enabled"),
                 "assertion_reach_checks_enabled": checker.get("assertion_reach_checks_enabled"),
+                "kernel_recheck": kernel_recheck if isinstance(kernel_recheck, dict) else None,
             }
         )
     if dry_run_dirty and not failures:
         gate_status = "DRY_RUN_PASS"
     else:
         gate_status = "PASS" if not failures else "FAIL"
-    report = {
-        "target": str(target),
-        "trust_boundary": policy.trust_boundary,
-        "trust_boundary_note": policy.trust_boundary_note,
-        "checker": {
+    if policy.checker.name == "lean4":
+        checker_report: dict[str, Any] = {
+            "name": policy.checker.name,
+            "pinned_version": policy.checker.pinned_version,
+            "toolchain_file": policy.checker.toolchain_file,
+            "kernel_recheck": {
+                "tool": policy.checker.kernel_recheck.tool,
+                "required_for_gate": policy.checker.kernel_recheck.required_for_gate,
+            },
+        }
+    else:
+        checker_report = {
             "name": policy.checker.name,
             "pinned_version": policy.checker.pinned_version,
             "rust_toolchain_version": policy.checker.rust_toolchain_version,
             "solver": policy.checker.solver,
-        },
+        }
+    report = {
+        "target": str(target),
+        "trust_boundary": policy.trust_boundary,
+        "trust_boundary_note": policy.trust_boundary_note,
+        "checker": checker_report,
         "status": gate_status,
         "failures": failures,
         "targets": target_reports,
@@ -489,8 +525,10 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                     "observed_assumptions": item.get("observed_assumptions") or [],
                     "observed_axioms": item.get("observed_axioms") or [],
                     "checker": {
+                        "name": policy.checker.name,
                         "unwinding_assertions_enabled": item.get("unwinding_assertions_enabled"),
                         "assertion_reach_checks_enabled": item.get("assertion_reach_checks_enabled"),
+                        "kernel_recheck": item.get("kernel_recheck"),
                     },
                 }
             )
@@ -600,7 +638,7 @@ def _cmd_challenge(args: argparse.Namespace) -> int:
             witness_cmd=args.witness_cmd,
             timeout=args.timeout,
         )
-    except kani.KaniUnavailableError as exc:
+    except proof_adapters.CheckerUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except (ValueError, proof_policy.ProofPolicyError, proof_receipt.ProofReceiptError) as exc:
@@ -705,6 +743,13 @@ def _cmd_sanity(args: argparse.Namespace) -> int:
     policy = _load_policy_or_error(target)
     if policy is None:
         return 2
+    if policy.checker.name != "kani":
+        print(
+            f"error: brigade proof sanity is currently supported for 'kani' policies only "
+            f"(policy checker is {policy.checker.name!r})",
+            file=sys.stderr,
+        )
+        return 2
     if args.timeout is not None and args.timeout < 1:
         print("error: --timeout must be >= 1", file=sys.stderr)
         return 2
@@ -744,7 +789,7 @@ def _cmd_sanity(args: argparse.Namespace) -> int:
                 strict=args.strict,
                 keep_temp=args.keep_temp,
             )
-        except kani.KaniUnavailableError as exc:
+        except proof_adapters.CheckerUnavailableError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         except (ValueError, proof_policy.ProofPolicyError, proof_receipt.ProofReceiptError) as exc:

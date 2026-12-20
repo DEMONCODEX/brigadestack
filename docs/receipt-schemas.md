@@ -2128,7 +2128,7 @@ Machine-readable audit observations produced by the commit-linkage verifier.
 
 **Path:** `.brigade/proof/runs/<run-id>/receipt.json`
 
-Proof receipts record one external-checker run (Rust + Kani in v1) as part of
+Proof receipts record one external-checker run (Rust + Kani or Lean 4) as part of
 the Proof Engineering pack. They reuse the shared receipt integrity model:
 canonical JSON (UTF-8, indent 2, `sort_keys=True`, trailing newline), a
 `digests` block (`algorithm`, `logs`, `receipt_sha256`, optional `signature` /
@@ -2148,20 +2148,22 @@ tracked authority (see the Proof Engineering epic).
 | `started_at`, `completed_at` | string (ISO-8601 UTC `Z`) | yes | Checker run window |
 | `duration_seconds` | number | no | Wall time |
 | `target_id` | string | yes | Obligation / harness id from `required_targets` |
-| `harness`, `package` | string | no | Checker-native harness path and Cargo package |
+| `harness`, `package` | string | no | Checker-native harness path (Kani) and package name |
+| `module`, `declarations` | string / array of string | no | Lean 4 target module and required declaration names (additive; omitted on Kani receipts) |
+| `observed_declarations` | array of object | no | Lean 4 kernel introspection results (`name`, `found`, `kind`, `type_digest`, `expected_type_digest`, `type_digest_match`, `axioms`, `implemented_by`, `extern_decls`) |
 | `status` | string | yes | Closed: `PROVED`, `UNPROVED`, `TIMEOUT`, `POLICY_VIOLATION`, `SPEC_CHALLENGE`, `SANITY_PASS`, `SANITY_FAIL` |
 | `receipt_kind` | string | no | Closed: `check`, `challenge`, `sanity`. Defaults to `check` when omitted for legacy receipts; `SANITY_PASS`/`SANITY_FAIL` are treated as `sanity` even if omitted. `brigade proof gate`, `proof doctor`, and `work closeout` exclude `sanity` receipts so they never shadow `PROVED` check receipts |
 | `harness_result` | string | no | Closed: `successful`, `failed`, `undetermined` (checker-native outcome; `undetermined` never maps to `PROVED`) |
 | `trust_boundary` | string | yes | Closed: `bounded_code`, `abstract_model`, `deductive_code`, `verified_binary`. `build_receipt` defaults it to `bounded_code` |
 | `trust_boundary_note` | string | no | Plain-language scope of what `PROVED` means here |
-| `checker` | object | no | Checker pin/observed versions, solver, effective flags, unwinding-assertion and reachability status |
+| `checker` | object | no | Checker pin/observed versions, solver, effective flags, Kani unwinding/reachability status, and optional Lean 4 `kernel_recheck` (`{tool, required_for_gate, status, exit_code?, detail?}`) |
 | `digests_input` | object | yes | Exactly the recorded binding: `policy_digest`, `spec_digest`, `build_config_digest`, `impl_digest` (each a non-empty string, `sha256:...` form) |
 | `git` | object | yes | Must carry non-empty `head` and `tree_fingerprint`; may also carry `branch`, `baseline_commit`, `changes_patch_sha256`, `dirty_paths` |
 | `cache_mode` | string | no | `incremental` or `clean` |
 | `checks_summary` | object | no | `{total, succeeded, failed, unreachable, undetermined}` |
 | `observed_bounds`, `observed_stubs`, `observed_assumptions`, `observed_axioms` | array | no | Loud trust-boundary evidence |
 | `failed_checks`, `counterexamples` | array | no | Checker-native failures; must be empty when `status` is `PROVED` |
-| `disallowed_bounds`, `disallowed_stubs`, `disallowed_assumptions`, `disallowed_flags` | array | no | Policy enforcement findings; must be empty when `status` is `PROVED` |
+| `disallowed_bounds`, `disallowed_stubs`, `disallowed_assumptions`, `disallowed_axioms`, `disallowed_flags` | array | no | Policy enforcement findings; must be empty when `status` is `PROVED` |
 | `impl_backdoor_findings`, `missing_targets`, `spec_lock_violations`, `build_config_violations`, `policy_violations` | array | no | Any non-empty entry forces `POLICY_VIOLATION`; must be empty when `status` is `PROVED` |
 | `sanity_failures` | array | no | Sanity check failure reasons (strings); must be empty when `status` is `SANITY_PASS` |
 | `sanity` | object | yes for `SANITY_PASS` | `{isolated_workspace, isolation_mode, real_repo_tree_unchanged, reachability, false_control, body_break}`. `SANITY_PASS` requires `isolated_workspace: true`, `real_repo_tree_unchanged: true`, `reachability.status: "pass"`, and `false_control`/`body_break` statuses in `("pass", "skipped")` |
@@ -2170,7 +2172,7 @@ tracked authority (see the Proof Engineering epic).
 
 **`digests` block**
 
-- `logs` maps each `*.log` file under the run directory (relative POSIX path,
+- `logs` maps each `*.log` file (and `audit.lean` for Lean 4 runs) under the run directory (relative POSIX path,
   no `..` or absolute paths) to the SHA-256 of its bytes. Editing or deleting
   a referenced log makes `brigade receipts verify` report `MISMATCH` /
   `MISSING` on `proof-log`.
@@ -2201,9 +2203,10 @@ immediately invalidates prior receipts. `brigade.proof.receipt`
 digests and git values are computed by the proof policy loader and passed in.
 
 **Evolution.** Additive only within `schema_version: 1`, per the evolution
-rules above: Phase 5's Lean 4 adapter reuses this envelope with new optional
-checker-specific fields instead of bumping the version. Readers must ignore
-unknown keys.
+rules above: the Lean 4 adapter reuses this envelope with optional
+checker-specific fields (`module`, `declarations`, `observed_declarations`,
+`disallowed_axioms`, `checker.kernel_recheck`) without bumping
+`schema_version` or changing Kani receipts. Readers must ignore unknown keys.
 
 ---
 

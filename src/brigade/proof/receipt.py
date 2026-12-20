@@ -65,6 +65,7 @@ _ENFORCEMENT_LIST_FIELDS = (
     "disallowed_bounds",
     "disallowed_stubs",
     "disallowed_assumptions",
+    "disallowed_axioms",
     "disallowed_flags",
     "impl_backdoor_findings",
     "missing_targets",
@@ -344,12 +345,22 @@ def build_receipt(
     return validate(doc)
 
 
-def collect_log_digests(directory: Path) -> dict[str, str]:
-    """SHA-256 every ``*.log`` file under directory, keyed by relative POSIX path."""
-    digests: dict[str, str] = {}
+def _iter_sealed_log_paths(directory: Path) -> list[Path]:
+    """Return sorted sealed artifact paths (``*.log`` and ``audit.lean``) under directory."""
     if not directory.is_dir():
-        return digests
-    for path in sorted(directory.rglob("*.log")):
+        return []
+    found: dict[str, Path] = {}
+    for pattern in ("*.log", "audit.lean"):
+        for path in directory.rglob(pattern):
+            rel = path.relative_to(directory).as_posix()
+            found[rel] = path
+    return [found[key] for key in sorted(found)]
+
+
+def collect_log_digests(directory: Path) -> dict[str, str]:
+    """SHA-256 every ``*.log`` file (and ``audit.lean``) under directory, keyed by relative POSIX path."""
+    digests: dict[str, str] = {}
+    for path in _iter_sealed_log_paths(directory):
         if path.is_file():
             digests[path.relative_to(directory).as_posix()] = localio.file_sha256(path)
     return digests
@@ -397,12 +408,11 @@ def _verify_sealed_integrity(payload: Mapping[str, Any], *, target: Path) -> Non
     run_dir_path = run_dir(target, payload["run_id"])
     logs = payload["digests"]["logs"]
     actual: dict[str, str] = {}
-    if run_dir_path.is_dir():
-        for path in sorted(run_dir_path.rglob("*.log")):
-            if path.is_symlink():
-                raise ProofReceiptError(f"log path is a symlink: {path}")
-            if path.is_file():
-                actual[path.relative_to(run_dir_path).as_posix()] = localio.file_sha256(path)
+    for path in _iter_sealed_log_paths(run_dir_path):
+        if path.is_symlink():
+            raise ProofReceiptError(f"log path is a symlink: {path}")
+        if path.is_file():
+            actual[path.relative_to(run_dir_path).as_posix()] = localio.file_sha256(path)
     if actual != logs:
         raise ProofReceiptError("proof receipt digests.logs does not match the log files on disk")
     signature = payload["digests"].get("signature")
