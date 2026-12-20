@@ -607,14 +607,19 @@ def check_target(
         "status": "not_run",
     }
 
-    if clean:
+    if clean and not policy_violations:
         clean_started = time.perf_counter()
         try:
             clean_res = _runner_call(["lake", "clean"], timeout=timeout, cwd=target_root, runner=runner)
-            clean_exit = int(clean_res.returncode)
+            clean_exit: int | None = int(clean_res.returncode)
             clean_out = clean_res.stdout or ""
             clean_err = clean_res.stderr or ""
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            clean_exit = None
+            clean_out = _decode_timeout(exc.stdout)
+            clean_err = _decode_timeout(exc.stderr) or f"lake clean timed out after {timeout}s"
+        except OSError as exc:
             clean_exit = 1
             clean_out = ""
             clean_err = str(exc)
@@ -622,7 +627,7 @@ def check_target(
             {
                 "argv": ["lake", "clean"],
                 "cwd": str(target_root),
-                "exit_code": clean_exit,
+                "exit_code": clean_exit if clean_exit is not None else -1,
                 "duration_seconds": round(time.perf_counter() - clean_started, 3),
                 "stdout_log": "00-lake-clean.stdout.log",
                 "stderr_log": "00-lake-clean.stderr.log",
@@ -636,8 +641,10 @@ def check_target(
             clean_err,
             log_contents,
         )
+        if not timed_out and clean_exit != 0:
+            policy_violations.append(f"lake_clean_failed: exit_code={clean_exit}")
 
-    if not policy_violations:
+    if not policy_violations and not timed_out:
         # 1. Build target module via `lake build <Module>`.
         build_started = time.perf_counter()
         build_out = ""

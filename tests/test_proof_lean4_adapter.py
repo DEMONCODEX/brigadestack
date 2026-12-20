@@ -225,6 +225,25 @@ def test_lean4_check_target_clean_mode_runs_lake_clean(tmp_path):
     assert ["lake", "clean"] in calls
 
 
+def test_lean4_check_target_clean_failure_fails_closed(tmp_path):
+    repo = _copy_fixture_repo(tmp_path)
+    loaded = policy.load_policy(repo)
+    spec = loaded.required_targets[0]
+    base_runner, calls = _make_fake_runner()
+
+    def failing_clean_runner(argv: list[str], *, timeout: float, cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["lake", "clean"]:
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, "", "permission denied")
+        return base_runner(argv, timeout=timeout, cwd=cwd)
+
+    result = lean4.check_target(repo, loaded, spec, clean=True, runner=failing_clean_runner, log_dir=tmp_path / "run")
+
+    assert result.status == "POLICY_VIOLATION"
+    assert any("lake_clean_failed" in v for v in result.policy_violations)
+    assert not any(argv[:2] == ["lake", "build"] for argv in calls)
+
+
 def test_lean4_check_target_build_failure_maps_to_unproved(tmp_path):
     repo = _copy_fixture_repo(tmp_path)
     loaded = policy.load_policy(repo)
