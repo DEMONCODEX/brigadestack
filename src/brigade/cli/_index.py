@@ -44,7 +44,7 @@ COMMANDS: tuple[CommandEntry, ...] = (
     CommandEntry("handoff", "handoff", "Draft, lint and inspect memory handoffs."),
     CommandEntry("memory", "memory", "Inspect local memory maintenance workflows."),
     CommandEntry("work", "work", "Inspect and manage a daily Brigade work session."),
-    CommandEntry("proof", "proof", "Run and gate proof-engineering checks (Kani first)."),
+    CommandEntry("proof", "proof", "Run and gate proof-engineering checks (Kani and Lean 4)."),
     CommandEntry("outcome", "outcome", "Inspect the verified outcome ledger."),
     CommandEntry("run", "run", "Cloud dispatch registry and signed run approvals."),
     CommandEntry("node", "node", "Show or initialize this machine's Brigade node identity."),
