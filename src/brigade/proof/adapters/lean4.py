@@ -225,6 +225,7 @@ def _looks_unavailable(returncode: int, stdout: str, stderr: str) -> bool:
             "command not found",
             "unknown executable",
             "failed to execute",
+            "could not execute external process",
             "execvp",
             "is not recognized as an internal or external command",
             "the system cannot find the file specified",

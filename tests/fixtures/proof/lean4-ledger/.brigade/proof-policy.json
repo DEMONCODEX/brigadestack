@@ -33,7 +33,7 @@
         "Ledger.transfer_preserves_total"
       ],
       "expected_type_digests": {
-        "Ledger.transfer_preserves_total": "sha256:c0bf3104114d45b9e88697c5671d938890f8fc31bf013764ed457499ea7b57a8"
+        "Ledger.transfer_preserves_total": "sha256:7bb5eae0b95f183580a2609a12a779c81aa310328f569bb1c05a05739427d4e0"
       },
       "allowed_axioms": [
         "propext",

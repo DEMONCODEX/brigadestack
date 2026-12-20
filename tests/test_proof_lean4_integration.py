@@ -71,6 +71,21 @@ def test_real_lean4_check_verify_and_gate(tmp_path, capsys):
             "disallowed_axiom: sorryAx",
         ),
         (
+            "native_decide",
+            "import Specs.Ledger\nnamespace Ledger\n"
+            "theorem transfer_preserves_total (s : State) (amount : Nat) :\n"
+            "    total (transfer s amount) = total s := by\n"
+            "  have h : (1 == 1) = true := by native_decide\n"
+            "  have _ := h\n"
+            "  unfold transfer total\n"
+            "  by_cases h' : amount <= s.sender\n"
+            "  · simp [h']\n"
+            "    omega\n"
+            "  · simp [h']\n"
+            "end Ledger\n",
+            "disallowed_axiom: Lean.ofReduceBool",
+        ),
+        (
             "unlisted_axiom",
             "import Specs.Ledger\nnamespace Ledger\naxiom magic : ∀ (s : State) (amount : Nat), total (transfer s amount) = total s\n"
             "theorem transfer_preserves_total (s : State) (amount : Nat) :\n"

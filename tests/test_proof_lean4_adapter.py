@@ -16,7 +16,9 @@ from brigade.proof.adapters import lean4
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "proof" / "lean4-ledger"
 
-EXPECTED_SIG = "∀ (s : Ledger.State) (amount : Nat), Ledger.total (Ledger.transfer s amount) = Ledger.total s"
+EXPECTED_SIG = (
+    "∀ (s : Ledger.State) (amount : Nat), @Eq.{1} Nat (Ledger.total (Ledger.transfer s amount)) (Ledger.total s)"
+)
 EXPECTED_DIGEST = lean4.type_signature_digest(EXPECTED_SIG)
 
 
@@ -384,6 +386,14 @@ def test_probe_lean4checker_detects_windows_missing_executable(tmp_path):
         return subprocess.CompletedProcess(
             argv, 1, "", "error: The system cannot find the file specified. (os error 2)\n"
         )
+
+    info = lean4.probe_lean4checker(tmp_path, runner=fake_runner)
+    assert info.available is False
+
+
+def test_probe_lean4checker_detects_lake_could_not_execute_external_process(tmp_path):
+    def fake_runner(argv: list[str], *, timeout: float, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 255, "", "could not execute external process 'lean4checker'\n")
 
     info = lean4.probe_lean4checker(tmp_path, runner=fake_runner)
     assert info.available is False
