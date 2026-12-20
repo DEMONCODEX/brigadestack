@@ -218,6 +218,8 @@ def _looks_unavailable(returncode: int, stdout: str, stderr: str) -> bool:
             "failed to execute",
             "execvp",
             "is not recognized as an internal or external command",
+            "the system cannot find the file specified",
+            "os error 2",
         )
     )
 
