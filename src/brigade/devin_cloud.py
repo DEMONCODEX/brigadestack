@@ -378,9 +378,11 @@ class _DeadlineTransport:
 def _connect_socket(host: str, port: int, transport: _DeadlineTransport, ssl_context: ssl.SSLContext | None) -> Any:
     last_error: OSError | None = None
     for family, socktype, proto, _, address in _lookup(host, port, transport.deadline):
-        sock = socket.socket(family, socktype, proto)
-        active: Any = sock
+        _remaining(transport.deadline)
+        active: Any = None
         try:
+            sock = socket.socket(family, socktype, proto)
+            active = sock
             # Publish the socket before connect/TLS so the watchdog can interrupt either.
             transport.attach(None, sock)
             sock.settimeout(_remaining(transport.deadline))
@@ -395,8 +397,9 @@ def _connect_socket(host: str, port: int, transport: _DeadlineTransport, ssl_con
             return wrapped
         except OSError as exc:
             last_error = exc
-            with contextlib.suppress(OSError):
-                active.close()
+            if active is not None:
+                with contextlib.suppress(OSError):
+                    active.close()
             if transport.expired.is_set() or time.monotonic() >= transport.deadline:
                 raise TimeoutError("Devin Cloud request deadline exceeded") from exc
     if last_error is not None:

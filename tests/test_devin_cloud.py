@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
+import socket
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -703,6 +706,31 @@ def test_fake_server_rejection_is_sanitized(fake_devin, monkeypatch):
     result = devin_cloud.launch_session(devin_cloud.load_config(), repo="owner/repo", prompt="reject me")
     assert result.reason == "submit-failed" and calls["release"]
     assert "reject me" not in repr(result)
+
+
+def test_socket_creation_failure_falls_through_to_next_address(fake_devin, monkeypatch):
+    config = devin_cloud.load_config()
+    port = urllib.parse.urlsplit(config.base_url).port
+    assert port is not None
+    infos = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", port, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
+    ]
+    real_socket = socket.socket
+    families: list[int] = []
+
+    def fake_socket(family, *args, **kwargs):
+        families.append(family)
+        if family == socket.AF_INET6:
+            raise OSError(errno.EAFNOSUPPORT, "address family not supported")
+        return real_socket(family, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(devin_cloud, "_lookup", lambda *args, **kwargs: infos)
+        patcher.setattr(devin_cloud.socket, "socket", fake_socket)
+        row = devin_cloud.get_session(config, _SID, deadline=2.0)
+    assert row["session_id"] == _SID
+    assert families[:2] == [socket.AF_INET6, socket.AF_INET]
 
 
 def test_truncated_create_response_holds_lease(monkeypatch):
