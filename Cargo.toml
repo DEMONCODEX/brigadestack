@@ -1,0 +1,10 @@
+# One Cargo workspace for every Rust engine and the `brigade` CLI.
+# Members keep their own dependency requirements; `Cargo.lock` here is the
+# only lockfile cargo reads for a build inside this repository.
+[workspace]
+resolver = "3"
+# The glob takes every direct child of `engines/`, so a new crate needs no
+# edit here. Cargo does not skip a matched directory that has no `Cargo.toml`,
+# so non-Rust engines are listed in `exclude`.
+members = ["engines/*"]
+exclude = ["engines/evidence-ledger"]

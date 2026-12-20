@@ -140,68 +140,31 @@ a command that no longer exists, or one a feature now covers, so this list
 cannot rot quietly either.
 
 ```audit-gaps
-add                  no feature file yet
-budgets              no feature file yet
-bug                  no feature file yet
 care                 no feature file yet
-center               no feature file yet; extras surface
-chat                 no feature file yet; extras surface
 code                 no feature file yet; code graph evidence moves with hub memory, add a feature after that lands
 completions          no feature file yet; the audit reads `completions bash` for the command tree, which is not a drive of it
-components           no feature file yet
-context              no feature file yet; extras surface
-daily                no feature file yet
-dogfood              no feature file yet; extras surface
 evidence             no feature file yet; evidence moves with hub memory, add a feature after that lands
-extras               no feature file yet
 fleet *              stand-in only: tests/test_fleet_*.py; only `fleet serve` is driven (hub-contract.md, storage-parity.md)
-friction             no feature file yet; extras surface
-governance           no feature file yet
 hub connector *      only list and setup preview are driven (hub-connector.md)
 handoff-template     no feature file yet
-harness              no feature file yet
 ingest               no feature file yet
-learn                no feature file yet; extras surface
-mcp                  no feature file yet
 memory               no feature file yet
-model                no feature file yet
 node                 no feature file yet
-notifications        no feature file yet; extras surface
 operator             no feature file yet
-orca                 fixture tests cover the verbs. A live drive belongs to the qualification workstream of #2800
+proof                no feature file yet; proof engineering pack and Kani acceptance job tracked in #3657
 outcome              no feature file yet
-pantry               no feature file yet; extras surface
-profiles             no feature file yet
-projection           no feature file yet
-projects             no feature file yet; extras surface
 receipts             no feature file yet
-reconfigure          no feature file yet
-release              no feature file yet; extras surface
-repos                no feature file yet; extras surface
-research             no feature file yet; extras surface
-roadmap              no feature file yet; extras surface
-roster               no feature file yet
-route                no feature file yet
 runbook              no feature file yet; extras surface
-runs                 no feature file yet
-scrub                stand-in only: tests/test_scrub.py; no drive
 search               no feature file yet
 security             no feature file yet
-setup                no feature file yet
-skills               no feature file yet
-stations             no feature file yet
 status               run by hand on the checkout in SKILL.md, not recorded as a drive
-t3 release-claim     no drive yet; unit-tested in tests/test_native_t3_release_claim.py
 tokens               no feature file yet
-tools                no feature file yet
-untrusted            no feature file yet; extras surface
+setup                no feature file yet
 update               no feature file yet
 version              doctor reads --version; the version subcommand is not driven
-workflow             no feature file yet; extras surface
 guard *              only guard scan and guard redact are driven (guard-parity)
 handoff *            only handoff lint has a feature, and it is paused
 run approve          no feature file yet
-run batch            offline dry-run and execution tests; no drive feature yet
 run cloud            provider adapters and removal tombstones have no dedicated drive feature
 work checks          report tests cover observations. No standalone drive yet
 work *               only work verify run is driven

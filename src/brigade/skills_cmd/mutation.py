@@ -95,9 +95,7 @@ def skill_command(function: F) -> F:
     def run(*args: Any, **kwargs: Any) -> Any:
         from .registry import SkillsStatePathError
 
-        if (function.__name__ == "sync" or function.__module__ == "brigade.harness_profile_cmd") and not kwargs.get(
-            "write", False
-        ):
+        if function.__name__ == "sync" and not kwargs.get("write", False):
             return function(*args, **kwargs)
         with ExitStack() as stack:
             try:

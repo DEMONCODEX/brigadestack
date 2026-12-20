@@ -114,6 +114,11 @@ _EXPLANATIONS: tuple[tuple[str, str], ...] = (
         "runs:",
         "Run recovery checkpoints and journal headroom so interrupted runs stay recoverable.",
     ),
+    (
+        "proof:",
+        "Proof-engineering policy, lock, toolchain and receipt freshness so bounded "
+        "proofs stay reproducible and trustworthy.",
+    ),
 )
 
 _COMMAND_RE = re.compile(r"`([^`]+)`")

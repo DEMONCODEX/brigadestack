@@ -72,31 +72,6 @@ def test_cli_and_report_refuse_nonstring_binding_selector(tmp_path, selector):
     conn.close()
 
 
-def test_contract_cli_roundtrip_and_accepted_metadata(tmp_path, capsys):
-    source = _write_skill(tmp_path / "source")
-    assert (
-        cli.main(
-            [
-                "skills",
-                "inbox",
-                "add",
-                str(source),
-                "--target",
-                str(tmp_path),
-                "--behavioral-contract-json",
-                json.dumps(contract()),
-                "--json",
-            ]
-        )
-        == 0
-    )
-    proposal = json.loads(capsys.readouterr().out)
-    assert proposal["behavioral_contract"] == contract()
-    assert skills_cmd.inbox_accept(target=tmp_path, proposal_id=proposal["proposal_id"]) == 0
-    meta = json.loads((tmp_path / ".brigade/skills/registry/security-review/skill.json").read_text())
-    assert meta["behavioral_contract"] == contract()
-
-
 @pytest.mark.parametrize("baseline", [None, "a" * 64])
 def test_embedded_contract_is_effective_and_validated(tmp_path, capsys, baseline):
     source = _write_skill(tmp_path / "source")

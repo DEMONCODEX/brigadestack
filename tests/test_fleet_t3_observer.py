@@ -1204,7 +1204,8 @@ def test_snapshot_cap_is_the_remaining_budget_minus_the_publish_reserve():
     cap = observer._native_timeout(deadline, detail=False)
     # One margin for the snapshot's own check and one for the publish loop's first check.
     expected = shared.OBSERVATION_BUDGET_SECONDS - 2 * margin - observer.PUBLISH_RESERVE_SECONDS
-    assert expected - 0.5 < cap <= expected
+    # Subtracting two large time.monotonic() values can round up by an ulp.
+    assert expected - 0.5 < cap <= expected + 1e-6
     # Larger than the old fixed 8 s, and the whole observer still fits inside the shared budget.
     assert cap > observer.NATIVE_TIMEOUT_SECONDS
     assert cap + observer.PUBLISH_RESERVE_SECONDS + 2 * margin <= shared.OBSERVATION_BUDGET_SECONDS + 1e-6

@@ -176,6 +176,22 @@ SESSION_RETENTION = timedelta(days=14)
 SESSION_SWEEP_LIMIT = 500
 
 
+_SCHEMA_TABLES = (
+    "fleet_policy_revisions",
+    "fleet_policy_meta",
+    "fleet_policy_sessions",
+    "fleet_policy_pending",
+    "fleet_policy_acknowledged",
+    "fleet_policy_acknowledged_history",
+)
+_SCHEMA_INDEXES = (
+    "fleet_policy_sessions_revision",
+    "fleet_policy_pending_session",
+    "fleet_policy_ack_history_key",
+    "fleet_policy_ack_ext_session",
+)
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """v19 -> v20: policy revisions, the CAS pointer, and session receipts.
 
@@ -183,6 +199,11 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     resolves to training-off defaults and names no machine, seat, or
     repository.
     """
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_objects_present(conn, tables=_SCHEMA_TABLES, indexes=_SCHEMA_INDEXES):
+        if conn.execute("SELECT 1 FROM fleet_policy_meta WHERE singleton=1").fetchone() is not None:
+            return
     conn.execute(_REVISIONS_SCHEMA)
     conn.execute(_META_SCHEMA)
     conn.execute(_SESSIONS_SCHEMA)

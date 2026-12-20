@@ -88,6 +88,10 @@ class McpReportError(ValueError):
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(conn, "fleet_mcp_reports", tables=("fleet_mcp_reports",)):
+        return
     conn.execute(
         "CREATE TABLE IF NOT EXISTS fleet_mcp_reports (node_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL, "
         "report TEXT NOT NULL, updated_at TEXT NOT NULL)"

@@ -77,7 +77,12 @@ const CAS_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS cas_meta (
                  entry_digest TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS cas_entries_nodeid_idx
-                 ON cas_entries (nodeid, created_at_unix, key_hex);";
+                 ON cas_entries (nodeid, created_at_unix, key_hex);
+             CREATE TABLE IF NOT EXISTS cas_volatile_nodeids (
+                 nodeid TEXT PRIMARY KEY,
+                 reason TEXT NOT NULL,
+                 marked_at_unix INTEGER NOT NULL
+             );";
 
 /// One file in a nodeid's observed dependency closure with its content
 /// digest (SHA-256 hex, as produced for hermetic snapshot manifests).
@@ -587,6 +592,23 @@ pub struct CasEntry {
     pub created_at_unix: i64,
 }
 
+/// One nodeid marked volatile (unservable) in the local CAS store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolatileNodeid {
+    pub nodeid: String,
+    pub reason: String,
+    pub marked_at_unix: i64,
+}
+
+/// One entry removed by a purge or escape-audit sibling purge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgedEntry {
+    pub key_hex: String,
+    pub nodeid: String,
+    pub closure_hash: String,
+    pub reason: String,
+}
+
 /// Aggregate counts for inspecting a local CAS store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CasStats {
@@ -734,9 +756,134 @@ impl CasStore {
         Ok(entry)
     }
 
+    fn volatile_table_exists(&self) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='cas_volatile_nodeids'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// True when `nodeid` has been flagged volatile in this store. A
+    /// pre-existing read-only store without the volatile table reads as false.
+    pub fn is_volatile(&self, nodeid: &str) -> Result<bool> {
+        if !self.volatile_table_exists()? {
+            return Ok(false);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM cas_volatile_nodeids WHERE nodeid = ?1",
+            params![nodeid],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Mark a nodeid volatile (sticky until cleared by a nightly audit).
+    pub fn mark_volatile(
+        &self,
+        nodeid: &str,
+        reason: &str,
+        marked_at_unix: i64,
+    ) -> Result<VolatileNodeid> {
+        validate_nodeid(nodeid)?;
+        if reason.trim().is_empty() {
+            bail!("volatile reason must not be empty");
+        }
+        self.conn.execute(
+            "INSERT INTO cas_volatile_nodeids (nodeid, reason, marked_at_unix)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(nodeid) DO UPDATE SET
+                 reason = excluded.reason,
+                 marked_at_unix = excluded.marked_at_unix",
+            params![nodeid, reason, marked_at_unix],
+        )?;
+        Ok(VolatileNodeid {
+            nodeid: nodeid.to_string(),
+            reason: reason.to_string(),
+            marked_at_unix,
+        })
+    }
+
+    /// Clear a volatile flag on `nodeid`. Returns true if a flag existed.
+    pub fn clear_volatile(&self, nodeid: &str) -> Result<bool> {
+        if !self.volatile_table_exists()? {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "DELETE FROM cas_volatile_nodeids WHERE nodeid = ?1",
+            params![nodeid],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// All nodeids currently marked volatile, sorted by nodeid.
+    pub fn list_volatile(&self) -> Result<Vec<VolatileNodeid>> {
+        if !self.volatile_table_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT nodeid, reason, marked_at_unix
+             FROM cas_volatile_nodeids ORDER BY nodeid ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(VolatileNodeid {
+                nodeid: row.get(0)?,
+                reason: row.get(1)?,
+                marked_at_unix: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Store a batch of verified, custody-stamped entries atomically in a single
+    /// transaction. Fails closed and rolls back every write if any entry fails
+    /// integrity, custody, or volatility checks.
+    pub(crate) fn put_verified_entries_atomic(&self, entries: &[&CasEntry]) -> Result<()> {
+        for entry in entries {
+            validate_entry_integrity(entry)?;
+            if entry.custody.is_none() {
+                bail!("refusing to import unsigned CAS entry without a custody stamp");
+            }
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            for entry in entries {
+                if self.is_volatile(&entry.key.nodeid)? {
+                    bail!(
+                        "refusing to import CAS entry for volatile nodeid {:?}",
+                        entry.key.nodeid
+                    );
+                }
+                self.store_entry(entry)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     fn replace_entry(&self, entry: &CasEntry) -> Result<()> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<()> {
+            if self.is_volatile(&entry.key.nodeid)? {
+                bail!(
+                    "refusing CAS write for volatile nodeid {:?}; clear volatility only after a clean nightly audit",
+                    entry.key.nodeid
+                );
+            }
             let existing_custody: Option<Option<String>> = match self.conn.query_row(
                 "SELECT custody_json FROM cas_entries WHERE key_hex = ?1",
                 params![entry.key.key_hex],
@@ -911,6 +1058,12 @@ impl CasStore {
         match rows.next()? {
             Some(row) => {
                 let (entry, stored_digest) = Self::row_to_entry(row)?;
+                if self.is_volatile(&entry.key.nodeid)? {
+                    bail!(
+                        "refusing to serve CAS entry for volatile nodeid {:?}",
+                        entry.key.nodeid
+                    );
+                }
                 validate_entry_integrity(&entry)?;
                 if entry_integrity_digest(&entry)? != stored_digest {
                     bail!(
@@ -921,6 +1074,206 @@ impl CasStore {
                 Ok(Some(entry))
             }
             None => Ok(None),
+        }
+    }
+
+    /// List all stored entries sorted by `key_hex`, validating each row's
+    /// integrity on read. Volatile nodeids are omitted when `skip_volatile`
+    /// is true.
+    pub fn list_entries(&self, skip_volatile: bool) -> Result<Vec<CasEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key_hex, nodeid, closure_hash, env_fingerprint, engine_version, plugin_version,
+                    closure_files_json, outcome, events_jsonl, log_digests_json, hermetic_json,
+                    custody_json, created_at_unix, entry_digest
+             FROM cas_entries ORDER BY key_hex ASC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (entry, stored_digest) = row?;
+            if skip_volatile && self.is_volatile(&entry.key.nodeid)? {
+                continue;
+            }
+            validate_entry_integrity(&entry)?;
+            if entry_integrity_digest(&entry)? != stored_digest {
+                bail!(
+                    "stored CAS entry integrity digest mismatch for key {}; refusing corrupted or edited row",
+                    entry.key.key_hex
+                );
+            }
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    /// Purge a single entry by key hex, returning metadata if it existed.
+    pub fn purge_key(&self, key_hex: &str, reason: &str) -> Result<Option<PurgedEntry>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Option<PurgedEntry>> {
+            let found: Option<(String, String)> = match self.conn.query_row(
+                "SELECT nodeid, closure_hash FROM cas_entries WHERE key_hex = ?1",
+                params![key_hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let Some((nodeid, closure_hash)) = found else {
+                return Ok(None);
+            };
+            self.conn.execute(
+                "DELETE FROM cas_entries WHERE key_hex = ?1",
+                params![key_hex],
+            )?;
+            Ok(Some(PurgedEntry {
+                key_hex: key_hex.to_string(),
+                nodeid,
+                closure_hash,
+                reason: reason.to_string(),
+            }))
+        })();
+        match result {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Purge an escaped entry along with its closure siblings (same
+    /// `closure_hash`) and any other entries for the escaped `nodeid`,
+    /// returning the deterministic sorted list of purged entries.
+    pub fn purge_escape_siblings(
+        &self,
+        escape_key_hex: &str,
+        closure_hash: &str,
+        nodeid: &str,
+    ) -> Result<Vec<PurgedEntry>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Vec<PurgedEntry>> {
+            let mut stmt = self.conn.prepare(
+                "SELECT key_hex, nodeid, closure_hash FROM cas_entries
+                 WHERE key_hex = ?1 OR closure_hash = ?2 OR nodeid = ?3
+                 ORDER BY key_hex ASC",
+            )?;
+            let rows = stmt.query_map(params![escape_key_hex, closure_hash, nodeid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut purged = Vec::new();
+            for row in rows {
+                let (k, n, c) = row?;
+                let reason = if k == escape_key_hex {
+                    "escape_entry"
+                } else if c == closure_hash {
+                    "closure_sibling"
+                } else {
+                    "same_nodeid"
+                };
+                purged.push(PurgedEntry {
+                    key_hex: k,
+                    nodeid: n,
+                    closure_hash: c,
+                    reason: reason.to_string(),
+                });
+            }
+            drop(stmt);
+            self.conn.execute(
+                "DELETE FROM cas_entries WHERE key_hex = ?1 OR closure_hash = ?2 OR nodeid = ?3",
+                params![escape_key_hex, closure_hash, nodeid],
+            )?;
+            Ok(purged)
+        })();
+        match result {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Atomically purge the escaped entry, all sibling entries sharing its
+    /// `closure_hash`, and any other entries for `nodeid`, AND mark `nodeid`
+    /// volatile in the same SQLite transaction.
+    pub fn purge_escape_siblings_and_mark_volatile(
+        &self,
+        escape_key_hex: &str,
+        closure_hash: &str,
+        nodeid: &str,
+        reason: &str,
+        marked_at_unix: i64,
+    ) -> Result<Vec<PurgedEntry>> {
+        validate_nodeid(nodeid)?;
+        if reason.trim().is_empty() {
+            bail!("volatile reason must not be empty");
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Vec<PurgedEntry>> {
+            let mut stmt = self.conn.prepare(
+                "SELECT key_hex, nodeid, closure_hash FROM cas_entries
+                 WHERE key_hex = ?1 OR closure_hash = ?2 OR nodeid = ?3
+                 ORDER BY key_hex ASC",
+            )?;
+            let rows = stmt.query_map(params![escape_key_hex, closure_hash, nodeid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut purged = Vec::new();
+            for row in rows {
+                let (k, n, c) = row?;
+                let purge_reason = if k == escape_key_hex {
+                    "escape_entry"
+                } else if c == closure_hash {
+                    "closure_sibling"
+                } else {
+                    "same_nodeid"
+                };
+                purged.push(PurgedEntry {
+                    key_hex: k,
+                    nodeid: n,
+                    closure_hash: c,
+                    reason: purge_reason.to_string(),
+                });
+            }
+            drop(stmt);
+            self.conn.execute(
+                "DELETE FROM cas_entries WHERE key_hex = ?1 OR closure_hash = ?2 OR nodeid = ?3",
+                params![escape_key_hex, closure_hash, nodeid],
+            )?;
+            self.conn.execute(
+                "INSERT INTO cas_volatile_nodeids (nodeid, reason, marked_at_unix)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(nodeid) DO UPDATE SET
+                     reason = excluded.reason,
+                     marked_at_unix = excluded.marked_at_unix",
+                params![nodeid, reason, marked_at_unix],
+            )?;
+            Ok(purged)
+        })();
+        match result {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
     }
 
@@ -965,7 +1318,7 @@ impl CasStore {
     }
 }
 
-fn entry_integrity_digest(entry: &CasEntry) -> Result<String> {
+pub fn entry_integrity_digest(entry: &CasEntry) -> Result<String> {
     Ok(sha256_hex(serde_json::to_string(entry)?.as_bytes()))
 }
 

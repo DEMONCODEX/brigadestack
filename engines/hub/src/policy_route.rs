@@ -70,6 +70,17 @@ fn outcome_response(outcome: Outcome) -> Option<Response<Body>> {
     }
 }
 
+fn writer_failure(error: writer::Failure) -> Response<Body> {
+    Reply::new(
+        error.status,
+        &[
+            ("error", quote("hub busy")),
+            ("reason", quote(error.reason)),
+        ],
+    )
+    .response()
+}
+
 impl Policy {
     pub fn route(method: &str, path: &str) -> bool {
         (method == "GET" && matches!(path, "/policy" | "/policy/status" | "/policy/inventory"))
@@ -100,14 +111,13 @@ impl Policy {
             Err(_) => Err(Box::new(crate::busy("credential-lookup"))),
         }
     }
-    /// `None` leaves the request to the Python upstream (the Python-only
-    /// fallbacks inside the policy read itself, or the handler disabled).
-    pub async fn handle(&self, parts: &Parts) -> Option<Response<Body>> {
-        let path = parts.uri.path().to_owned();
-        let query = parts.uri.query().map(str::to_owned);
-        let clock = self.clock.clone();
-        let result = self
-            .readers
+    async fn read_policy(
+        &self,
+        path: String,
+        query: Option<String>,
+        clock: Option<String>,
+    ) -> Result<Outcome, String> {
+        self.readers
             .submit(move |c| {
                 Ok(policy::handle_get(
                     c,
@@ -116,7 +126,55 @@ impl Policy {
                     clock.as_deref(),
                 ))
             })
+            .await
+    }
+    /// `None` leaves the request to the Python upstream (the Python-only
+    /// fallbacks inside the policy read itself, or the handler disabled).
+    pub async fn handle(&self, parts: &Parts) -> Option<Response<Body>> {
+        let path = parts.uri.path().to_owned();
+        let query = parts.uri.query().map(str::to_owned);
+        let clock = self.clock.clone();
+        let mut result = self
+            .read_policy(path.clone(), query.clone(), clock.clone())
             .await;
+        // A read-only reader cannot create the optional model inventory
+        // tables. When the native route owns a writer, create the family on
+        // first use in the audited writer transaction and retry the read.
+        // Without a writer (tests, disabled storage) preserve the proxy path.
+        if path == "/policy/inventory" && matches!(result, Ok(Outcome::Proxy)) {
+            if let Some(writer) = self.writer.clone() {
+                let budget = writer::Budget {
+                    events: 0,
+                    bytes: 64 * 1024,
+                    durable: true,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                };
+                let outcome = match writer
+                    .submit(
+                        brigade_hub::schema::lazy::EnsureCommand {
+                            family: "fleet_model_inventory",
+                        },
+                        budget,
+                    )
+                    .await
+                {
+                    Ok(rx) => rx.await.unwrap_or(Err(writer::Failure {
+                        status: 503,
+                        reason: "writer-stopped",
+                    })),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = outcome {
+                    return Some(writer_failure(error));
+                }
+                result = self
+                    .read_policy(path.clone(), query.clone(), clock.clone())
+                    .await;
+                if matches!(result, Ok(Outcome::Proxy)) {
+                    return Some(crate::busy("schema-changed"));
+                }
+            }
+        }
         match result {
             Ok(Outcome::Json(status, body)) => Some(
                 Reply {
@@ -252,6 +310,16 @@ mod tests {
             .0
     }
 
+    fn inventory_parts() -> Parts {
+        Request::builder()
+            .method("GET")
+            .uri("/policy/inventory")
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
     fn temp_db() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
             "brigade-policy-route-{}-{}.db",
@@ -366,6 +434,81 @@ mod tests {
         assert_eq!(node.status(), StatusCode::OK);
         assert_eq!(body_text(admin).await, body_text(node).await);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn inventory_read_creates_lazy_family_through_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "brigade-policy-inventory-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        brigade_hub::schema::ownership::ensure(&path, None).unwrap();
+        let pool = Arc::new(ReaderPool::open(&path, 1, 8).unwrap());
+        let reader_only = Policy {
+            readers: pool.clone(),
+            lookups: pool.clone(),
+            admin: digest("admin-token"),
+            clock: None,
+            writer: None,
+            allow_admin_writes: false,
+        };
+        // Without a writer (for example a route test or disabled storage),
+        // the read-only path keeps its existing proxy fallback.
+        assert!(reader_only.handle(&inventory_parts()).await.is_none());
+        let hub_writer = writer::Writer::start(
+            writer::Config::new(path.clone()),
+            Arc::new(writer::Arbiter::default()),
+        )
+        .unwrap();
+        let policy = Policy {
+            readers: pool,
+            lookups: reader_only.lookups.clone(),
+            admin: digest("admin-token"),
+            clock: None,
+            writer: Some(hub_writer),
+            allow_admin_writes: false,
+        };
+        let response = policy.handle(&inventory_parts()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_text(response).await;
+        assert!(
+            body.contains(r#""schema": "brigade.fleet_model_inventory.snapshot.v1""#),
+            "{body}"
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        brigade_hub::schema::check(&conn).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN \
+                 ('fleet_model_inventory_observations','fleet_model_inventory_projections', \
+                  'fleet_model_inventory_aliases')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3);
+        let schema_version: i64 = conn
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        let again = policy.handle(&inventory_parts()).await.unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            schema_version,
+            "second inventory read changed schema"
+        );
+        drop(conn);
+        drop(policy);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

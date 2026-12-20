@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from brigade import cli, runs_patrol, runs_patrol_actions
+from brigade import runs_patrol, runs_patrol_actions
 from brigade.run_lane_state import Classification
 from tests.test_run_reap import NOW, _repo, _write_run
 
@@ -175,29 +175,3 @@ def test_text_output_names_the_finding(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "suspected_environment_fault: 6 of 20 lanes dead or stalled" in out
     assert "skipped reap" in out
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["--force-mass-repair"],
-        ["--mass-max-count", "-1"],
-        ["--mass-max-fraction", "1.5"],
-        ["--mass-max-fraction", "nan"],
-    ],
-)
-def test_guard_options_are_validated_before_writing(tmp_path, capsys, argv):
-    repo = _repo(tmp_path)
-    assert cli.main(["runs", "patrol", "--target", str(repo), *argv]) == 2
-    assert "error: patrol:" in capsys.readouterr().err
-    assert not (repo / ".brigade/patrol").exists()
-
-
-def test_cli_wires_guard_options(tmp_path, monkeypatch, capsys):
-    repo, reaped = _dead_lanes(tmp_path, monkeypatch, dead=3, healthy=17)
-    argv = ["runs", "patrol", "--target", str(repo), "--json", "--apply", "reap"]
-    assert cli.main([*argv, "--mass-max-count", "2", "--mass-max-fraction", "0.9"]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report["findings"][0]["max_fraction"] == 0.9 and reaped == []
-    assert cli.main([*argv, "--mass-max-count", "2", "--force-mass-repair"]) == 0
-    assert len(reaped) == 3

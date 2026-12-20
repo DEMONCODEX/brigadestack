@@ -70,49 +70,6 @@ def invoke(target, refs, *extra):
     )
 
 
-def test_inspect_exact_local_lineage_is_read_only(lineage, capsys, monkeypatch):
-    from brigade import fleet_client, grokbot_jobs
-    from brigade.repos_cmd import actions_dispatch
-    from brigade.work_cmd import ledger
-
-    target, repo, actions, refs, action, item, task = lineage
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("inspection crossed a write or live authority boundary")
-
-    monkeypatch.setattr(fleet_client, "load_fleet_config", forbidden)
-    monkeypatch.setattr(fleet_client, "repo_claim", forbidden)
-    monkeypatch.setattr(grokbot_jobs, "enqueue", forbidden, raising=False)
-    monkeypatch.setattr(actions_dispatch, "actions_dispatch_apply", forbidden)
-    monkeypatch.setattr(actions_dispatch, "_write_actions", forbidden)
-    monkeypatch.setattr(ledger, "_write_imports", forbidden)
-    monkeypatch.setattr(ledger, "_write_task_ledger", forbidden)
-    before = snapshot(target)
-    assert invoke(target, refs) == 0
-    output = capsys.readouterr()
-    result = json.loads(output.out)
-    assert result["kind"] == "fleet-campaign-inspect"
-    assert result["campaign_id"] == "campaign-a"
-    assert result["read_only"] is True
-    assert result["summary"] == {"inspected": 1, "matched": 1, "unknown": 0, "done": False}
-    assert result["members"] == [
-        {
-            "repo_id": "repo-a",
-            "action_id": "action-a",
-            "source_fingerprint": "a" * 16,
-            "action_binding": "matched",
-            "reason": None,
-            "local_task_status": "done",
-            "specification_verification": "unknown",
-            "launch_safety": "unknown",
-        }
-    ]
-    assert "synthetic private content" not in output.out + output.err
-    assert "private-repo" not in output.out + output.err
-    assert str(target) not in output.out + output.err
-    assert snapshot(target) == before
-
-
 @pytest.mark.parametrize(
     "case,reason",
     [
@@ -423,26 +380,6 @@ def test_inspect_refuses_oversized_ledgers(lineage, capsys, field):
     assert member["reason"] == "ledger_refused"
     assert member["local_task_status"] == member["action_binding"] == "unknown"
     assert snapshot(target) == before
-
-
-@pytest.mark.parametrize("field", ["actions", "imports", "tasks"])
-def test_inspect_parses_bounded_bytes_without_compatibility_rereads(lineage, capsys, monkeypatch, field):
-    from brigade.repos_cmd import actions_dispatch
-    from brigade.work_cmd.ledger import locking
-
-    target, repo, actions, refs, *_ = lineage
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("unbounded or compatibility path reader called")
-
-    owner, name = {
-        "actions": (actions_dispatch, "_read_actions"),
-        "imports": (import_model, "_read_imports"),
-        "tasks": (locking, "_read_task_ledger"),
-    }[field]
-    monkeypatch.setattr(owner, name, forbidden)
-    assert invoke(target, refs) == 0
-    assert json.loads(capsys.readouterr().out)["members"][0]["action_binding"] == "matched"
 
 
 @pytest.mark.parametrize("kind", ["file-link", "directory-link", "directory", "fifo", "junction"])

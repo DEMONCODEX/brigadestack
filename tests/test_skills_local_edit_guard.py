@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import cli, skills_cmd
+from brigade import skills_cmd
 from brigade.skills_cmd import sync_history
 
 SKILL = "edit-guard"
@@ -208,15 +208,6 @@ def test_install_force_refuses_edited_copy_before_any_snapshot_or_removal(tmp_pa
     assert _rollback_snapshots(tmp_path) == []
 
 
-def test_install_force_refusal_works_through_the_cli(tmp_path, capsys):
-    _edited_workspace(tmp_path, capsys)
-    argv = ["skills", "install", f"registry:{SKILL}", "--workspace", str(tmp_path), "--target", HARNESS, "--force"]
-
-    assert cli.main(argv) == 2
-    capsys.readouterr()
-    assert cli.main([*argv, "--discard-local-edits"]) == 0
-
-
 def test_install_discard_local_edits_overwrites_and_snapshots_first(tmp_path, capsys):
     installed = _edited_workspace(tmp_path, capsys)
     edited_text = installed.read_text()
@@ -336,18 +327,6 @@ def test_fleet_status_prints_diff_and_discard_lines_but_no_update_line(tmp_path,
     assert "--discard-local-edits" in block
 
 
-def test_fleet_discard_command_runs_the_override(tmp_path, capsys):
-    installed = _edited_workspace(tmp_path, capsys)
-    payload = skills_cmd._fleet_status_payload(tmp_path)
-    row = next(item for item in payload["copies"] if item["skill_id"] == SKILL)
-
-    argv = shlex.split(row["discard_command"])
-    assert argv[:3] == ["brigade", "skills", "install"]
-    assert cli.main(argv[1:]) == 0
-    capsys.readouterr()
-    assert "registry moved on" in installed.read_text()
-
-
 def test_fleet_status_keeps_unedited_stale_copy_updatable(tmp_path, capsys):
     assert skills_cmd.import_skill(target=tmp_path, source=_write_skill(tmp_path / "src1"), json_output=True) == 0
     assert skills_cmd.install(workspace=tmp_path, skill=f"registry:{SKILL}", harness=HARNESS, json_output=True) == 0
@@ -442,16 +421,6 @@ def test_rollback_still_works_on_a_pristine_copy_without_the_flag(tmp_path, caps
     capsys.readouterr()
     assert "hand edit" in installed.read_text()
     assert _local_edit(tmp_path) != "unknown"
-
-
-def test_rollback_flag_works_through_the_cli(tmp_path, capsys):
-    installed, first_text = _rollbackable_edited_workspace(tmp_path, capsys)
-    argv = ["skills", "rollback", SKILL, "--workspace", str(tmp_path), "--target", HARNESS]
-
-    assert cli.main(argv) == 2
-    capsys.readouterr()
-    assert cli.main([*argv, "--discard-local-edits"]) == 0
-    assert installed.read_text() == first_text
 
 
 # ---- digest: only the root skill.json is provenance, nested ones are content --

@@ -166,148 +166,6 @@ def bootstrap(
     return 0 if ready else 1
 
 
-def run(
-    task: str | None,
-    *,
-    target: Path,
-    task_id: str | None = None,
-    title: str | None = None,
-    output_dir: Path | None = None,
-    handoff: bool = True,
-    handoff_inbox: Path | None = None,
-    dogfood_handoff: bool = False,
-    inspect: bool = True,
-    native_read_only_sandbox: bool = False,
-    timeout_seconds: float = dogfood_cmd.DEFAULT_TIMEOUT_SECONDS,
-    recap_limit: int = 1,
-    queue_next: bool = False,
-) -> int:
-    if recap_limit < 1:
-        print("error: --recap-limit must be a positive integer", file=sys.stderr)
-        return 2
-
-    target = target.expanduser().resolve()
-    if not target.is_dir():
-        print(f"error: --target is not a directory: {target}", file=sys.stderr)
-        return 2
-
-    resolved = _resolve_next_task(target)
-    if task_id is not None:
-        if task:
-            print("error: pass a task or task_id, not both", file=sys.stderr)
-            return 2
-        from ..claiming import ClaimError
-
-        try:
-            selected_task = ledger_mod._authorize_task_start(target, task_id)
-        except ClaimError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return int(exc.exit_code)
-        except ledger_mod.PlanDecisionError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return int(exc.exit_code)
-        resolved = {
-            "task": str(selected_task.get("text", "")).strip(),
-            "source": "task_ledger",
-            "task_id": selected_task.get("id"),
-            "ledger_task": selected_task,
-            "dogfood": helpers._dogfood_snapshot(target),
-        }
-    elif task is None and resolved.get("source") == "task_ledger" and isinstance(resolved.get("task_id"), str):
-        from ..claiming import ClaimError
-
-        try:
-            authorized = ledger_mod._authorize_task_start(target, str(resolved["task_id"]))
-        except ClaimError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return int(exc.exit_code)
-        except ledger_mod.PlanDecisionError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return int(exc.exit_code)
-        resolved["ledger_task"] = authorized
-    task_text = task or str(resolved["task"])
-    consumed_task_id = resolved.get("task_id") if task is None and resolved.get("source") == "task_ledger" else None
-    ledger_task = (
-        resolved.get("ledger_task") if consumed_task_id and isinstance(resolved.get("ledger_task"), dict) else None
-    )
-    run_task_text = (
-        _render_task_run_prompt(ledger_task)
-        if ledger_task is not None and ledger_mod._task_acceptance(ledger_task)
-        else task_text
-    )
-    task_snapshot = ledger_mod._task_snapshot(ledger_task) if ledger_task is not None else None
-    session_title = title or task_text
-    start_rc = start(target=target, title=session_title, task_snapshot=task_snapshot)
-    if start_rc != 0:
-        return start_rc
-    session_dir = helpers._active_session_dir(target)
-
-    dogfood_rc = 1
-    try:
-        dogfood_rc = dogfood_cmd.run(
-            run_task_text,
-            target=target,
-            output_dir=output_dir,
-            handoff=dogfood_handoff,
-            handoff_inbox=handoff_inbox if dogfood_handoff else None,
-            inspect=inspect,
-            native_read_only_sandbox=native_read_only_sandbox,
-            timeout_seconds=timeout_seconds,
-        )
-    finally:
-        note = f"brigade work run completed with dogfood exit code {dogfood_rc}"
-        end_rc = end(target=target, note=note, handoff=handoff, handoff_inbox=handoff_inbox)
-
-    if end_rc != 0:
-        return end_rc if dogfood_rc == 0 else dogfood_rc
-    if dogfood_rc == 0 and isinstance(consumed_task_id, str):
-        from ..claiming import ClaimError
-
-        with ledger_mod._task_ledger_lock(target):
-            consumed_task, ledger = ledger_mod._find_task(target, consumed_task_id)
-            if consumed_task is not None:
-                try:
-                    ledger_mod._evaluate_task_start_gates(target, ledger, consumed_task, require_pending=True)
-                except (ClaimError, ledger_mod.PlanDecisionError) as exc:
-                    print(f"error: {exc}", file=sys.stderr)
-                    return int(getattr(exc, "exit_code", 2))
-                now = helpers._now().isoformat()
-                consumed_task["status"] = "done"
-                consumed_task["updated_at"] = now
-                consumed_task["completed_at"] = now
-                consumed_task["completed_session_title"] = session_title
-                if session_dir is not None:
-                    consumed_task["completed_session_path"] = str(session_dir)
-                completed_run_path = _latest_completed_run_path(target, output_dir)
-                if completed_run_path is not None:
-                    consumed_task["completed_run_path"] = completed_run_path
-                consumed_task["completed_acceptance"] = ledger_mod._task_acceptance(consumed_task)
-                from .. import footprint as footprint_mod
-                from .. import verification as verification_mod
-
-                receipt = verification_mod._latest_verify_receipt(target)
-                delta = footprint_mod.receipt_graph_delta(receipt)
-                footprint_mod.set_task_footprint(
-                    consumed_task,
-                    footprint_mod.reconcile_footprint(
-                        delta, prior=footprint_mod.task_footprint(consumed_task), target=target
-                    ),
-                )
-                ledger_mod._write_task_ledger(target, ledger)
-    if dogfood_rc == 0 and queue_next:
-        queued_task, created, reason = _queue_latest_next(
-            target,
-            session_dir=session_dir,
-            session_title=session_title,
-        )
-        if queued_task is None:
-            print(f"queued_next: skipped ({reason})")
-        else:
-            print(f"queued_next: {queued_task.get('id')} ({'created' if created else 'existing'})")
-    recap(target=target, limit=recap_limit)
-    return dogfood_rc
-
-
 def status(*, target: Path, limit: int = 12) -> int:
     if limit < 1:
         print("error: --limit must be a positive integer", file=sys.stderr)
@@ -375,27 +233,18 @@ def status(*, target: Path, limit: int = 12) -> int:
         print(f"latest_task: {task}")
     next_step = dogfood_cmd.extract_next_step(dogfood_cmd._read_final(latest_path))
     print(f"next: {helpers._short(next_step) if next_step else 'none'}")
-    print("next_command: brigade dogfood next")
-    print("inspect_command: brigade dogfood latest")
     return 0
 
 
 def doctor(*, target: Path) -> int:
     from ... import (
-        center_cmd,
-        chat_cmd,
-        context_cmd,
-        daily_cmd,
         handoff_cmd,
-        learn_cmd,
         memory_cmd,
         phases_cmd,
-        projects_cmd,
-        repos_cmd,
-        roadmap_cmd,
         security_cmd,
         tools_cmd,
     )
+    from ...proof import doctor as proof_doctor
 
     target = target.expanduser().resolve()
     failures = 0
@@ -717,10 +566,6 @@ def doctor(*, target: Path) -> int:
             failures += 1
         helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
 
-    chat_health = chat_cmd.health(effective_target)
-    for check in chat_health["checks"]:
-        helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-
     memory_health = memory_cmd.health(effective_target)
     for check in memory_health["checks"]:
         if check.get("status") == constants.FAIL:
@@ -741,72 +586,6 @@ def doctor(*, target: Path) -> int:
             helpers._doctor_line(str(issue.get("status")), str(issue.get("name")), issue.get("detail"))
     else:
         helpers._doctor_line(constants.OK, "tool_catalog", f"{tool_health['tool_count']} configured")
-
-    roadmap_health = roadmap_cmd.health(effective_target)
-    for issue in roadmap_health["checks"]:
-        helpers._doctor_line(str(issue.get("status")), str(issue.get("name")), issue.get("detail"))
-
-    repo_health = repos_cmd.health(effective_target)
-    for check in repo_health["checks"]:
-        helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-    for bucket in (repo_health.get("report"), repo_health.get("actions")):
-        if isinstance(bucket, dict):
-            for check in bucket.get("checks", []):
-                helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-    sweep_bucket = repo_health.get("sweep")
-    if isinstance(sweep_bucket, dict):
-        for check in sweep_bucket.get("checks", []):
-            helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-    release_bucket = repo_health.get("release_train")
-    if isinstance(release_bucket, dict):
-        for check in release_bucket.get("checks", []):
-            helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-
-    context_health = context_cmd.health(effective_target)
-    for issue in context_health.get("issues", []):
-        helpers._doctor_line(str(issue.get("status")), str(issue.get("name")), issue.get("detail"))
-    if not context_health.get("issues"):
-        helpers._doctor_line(constants.OK, "context_packs", f"{context_health.get('pack_count', 0)} local pack(s)")
-
-    projects_health = projects_cmd.health(effective_target)
-    for check in projects_health.get("checks", []):
-        helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-
-    learning_health = learn_cmd.health(effective_target)
-    if learning_health.get("issue_count"):
-        raw_top_learning = learning_health.get("top_issue")
-        top_learning: dict[str, Any] = raw_top_learning if isinstance(raw_top_learning, dict) else {}
-        helpers._doctor_line(
-            constants.WARN,
-            "learning_candidates",
-            top_learning.get("detail") or f"{learning_health.get('candidate_count', 0)} candidate(s)",
-        )
-    else:
-        helpers._doctor_line(constants.OK, "learning_candidates", "none")
-
-    center_report_health = center_cmd.report_health(effective_target)
-    for check in center_report_health.get("checks", []):
-        helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-    if not center_report_health.get("checks"):
-        raw_latest_report = center_report_health.get("latest")
-        latest_report: dict[str, Any] = raw_latest_report if isinstance(raw_latest_report, dict) else {}
-        helpers._doctor_line(constants.OK, "operator_report", latest_report.get("report_id") or "none")
-
-    center_actions_health = center_cmd.actions_health(effective_target)
-    for check in center_actions_health.get("checks", []):
-        helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-    if not center_actions_health.get("checks"):
-        helpers._doctor_line(
-            constants.OK, "operator_actions", f"{center_actions_health.get('action_count', 0)} action(s)"
-        )
-
-    daily_health = daily_cmd.health(effective_target)
-    for check in daily_health.get("checks", []):
-        if check.get("status") == constants.FAIL:
-            failures += 1
-        helpers._doctor_line(str(check.get("status")), str(check.get("name")), check.get("detail"))
-    if not daily_health.get("issue_count"):
-        helpers._doctor_line(constants.OK, "daily_driver", f"{daily_health.get('run_count', 0)} run(s)")
 
     phase_health = phases_cmd.health(effective_target)
     for check in phase_health.get("checks", []):
@@ -861,6 +640,12 @@ def doctor(*, target: Path) -> int:
             "latest_next",
             helpers._short(next_step) if next_step else "none",
         )
+
+    if proof_doctor.policy_present(effective_target):
+        for status, name, detail in proof_doctor.doctor_checks(effective_target, probe_toolchain=False):
+            if status == constants.FAIL:
+                failures += 1
+            helpers._doctor_line(status, name, detail)
 
     if failures:
         helpers._doctor_line(constants.FAIL, "ready", f"{failures} blocker{'s' if failures != 1 else ''}")

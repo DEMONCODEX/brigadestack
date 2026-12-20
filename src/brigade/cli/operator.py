@@ -247,6 +247,7 @@ def register(sub: argparse._SubParsersAction) -> None:
             "crush",
             "openclaw",
             "hermes",
+            "devin",
         ],
         required=True,
         help="Harness id to verify.",

@@ -359,13 +359,7 @@ def _store_weeks(conn: sqlite3.Connection, value: dict[str, Any]) -> None:
         )
 
 
-def _prune(conn: sqlite3.Connection, now: datetime) -> None:
-    # Each UTC day keeps two rows: the best regular snapshot (most successful
-    # providers, ties to the newest) and the newest snapshot of any kind. The
-    # newest one carries the operator's current Cloudflare opt-in state and
-    # observation, so source coverage must never be able to delete it.
-    conn.execute(f"""DELETE FROM admin_stats_snapshots WHERE snapshot_id NOT IN (
-        SELECT snapshot_id FROM (
+_SNAPSHOT_KEEP_SQL = f"""SELECT snapshot_id FROM (
             SELECT snapshot_id, ROW_NUMBER() OVER (
                 PARTITION BY substr(taken_at, 1, 10)
                 ORDER BY {_COVERAGE} DESC, taken_at DESC, snapshot_id DESC) AS position
@@ -375,8 +369,39 @@ def _prune(conn: sqlite3.Connection, now: datetime) -> None:
                 PARTITION BY substr(taken_at, 1, 10)
                 ORDER BY taken_at DESC, snapshot_id DESC) AS position
             FROM admin_stats_snapshots
-        ) WHERE position = 1)""")
-    cutoff = (now - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ) WHERE position = 1"""
+
+
+def _retention_cutoff(now: datetime) -> str:
+    return (now - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def has_prune_work(conn: sqlite3.Connection, now: datetime) -> bool:
+    cutoff = _retention_cutoff(now)
+    if conn.execute(
+        f"SELECT 1 FROM admin_stats_snapshots WHERE snapshot_id NOT IN ({_SNAPSHOT_KEEP_SQL}) LIMIT 1"
+    ).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM admin_stats_snapshots WHERE taken_at < ? LIMIT 1", (cutoff,)).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM admin_stats_weeks WHERE taken_at < ? LIMIT 1", (cutoff,)).fetchone():
+        return True
+    return (
+        conn.execute(
+            "SELECT 1 FROM admin_stats_weeks WHERE week NOT IN "
+            "(SELECT week FROM admin_stats_weeks ORDER BY week DESC LIMIT 60) LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _prune(conn: sqlite3.Connection, now: datetime) -> None:
+    # Each UTC day keeps two rows: the best regular snapshot (most successful
+    # providers, ties to the newest) and the newest snapshot of any kind. The
+    # newest one carries the operator's current Cloudflare opt-in state and
+    # observation, so source coverage must never be able to delete it.
+    conn.execute(f"DELETE FROM admin_stats_snapshots WHERE snapshot_id NOT IN ({_SNAPSHOT_KEEP_SQL})")
+    cutoff = _retention_cutoff(now)
     conn.execute("DELETE FROM admin_stats_snapshots WHERE taken_at < ?", (cutoff,))
     conn.execute("DELETE FROM admin_stats_weeks WHERE taken_at < ?", (cutoff,))
     conn.execute("""DELETE FROM admin_stats_weeks WHERE week NOT IN (

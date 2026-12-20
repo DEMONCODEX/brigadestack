@@ -222,6 +222,7 @@ SKIP_PREFIXES = (
     (".amp", "memory-handoffs"),
     (".crush", "memory-handoffs"),
     (".hermes", "memory-handoffs"),
+    (".devin", "memory-handoffs"),
 )
 
 
@@ -526,6 +527,7 @@ HARNESS_ROOTS = {
     ".crush",
     ".openclaw",
     ".hermes",
+    ".devin",
 }
 
 

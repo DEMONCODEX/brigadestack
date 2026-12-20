@@ -8,50 +8,8 @@ import os
 import pytest
 
 from tests._fifo import make_fifo
-from brigade.cli import main
 from brigade.context_preview import preview
 from tests._posix import requires_dirfd
-
-
-def test_preview_cli_counts_cumulative_prefix_without_disclosing_text(tmp_path, capsys):
-    repo = tmp_path / "repo"
-    cwd = repo / "sub"
-    cwd.mkdir(parents=True)
-    (repo / ".git").mkdir()
-    (repo / "AGENTS.md").write_bytes(b"root")
-    (cwd / "AGENTS.md").write_bytes(b"abcdef")
-    result = main(
-        [
-            "context",
-            "preview",
-            "--cwd",
-            str(cwd),
-            "--target",
-            str(repo),
-            "--codex-version",
-            "0.160.0",
-            "--trust",
-            "trusted",
-            "--read-access",
-            "full",
-            "--assume-codex-defaults",
-            "--project-doc-max-bytes",
-            "7",
-            "--json",
-        ]
-    )
-    assert result == 0
-    output = capsys.readouterr().out
-    payload = json.loads(output)
-    assert [row["path"] for row in payload["files"]] == ["AGENTS.md", "sub/AGENTS.md"]
-    assert [row["size_bytes"] for row in payload["files"]] == [4, 6]
-    assert [row["cumulative_selected_bytes"] for row in payload["files"]] == [4, 10]
-    assert [row["consumed_raw_bytes"] for row in payload["files"]] == [4, 3]
-    assert payload["totals"]["project"]["consumed_raw_bytes"] == 7
-    assert payload["settings"]["project_doc_max_bytes"]["source"] == "caller-supplied"
-    assert payload["settings"]["fallback_filenames"]["source"] == "default-assumption"
-    assert payload["actual_session_observed"] is False
-    assert "abcdef" not in output and str(tmp_path) not in output
 
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX preview contract")
@@ -362,35 +320,6 @@ def test_double_root_and_lexical_dot_normalization(tree):
     assert result["totals"]["project"]["consumed_raw_bytes"] == 3
 
 
-def test_text_escapes_filename_controls_and_cli_invalid_settings(tree, capsys):
-    repo, cwd = tree
-    (cwd / "TEAM\n:note\\.md").write_bytes(b"SECRET_BODY")
-    args = [
-        "context",
-        "preview",
-        "--cwd",
-        str(cwd),
-        "--target",
-        str(repo),
-        "--codex-version",
-        "0.160.0",
-        "--trust",
-        "trusted",
-        "--read-access",
-        "restricted",
-        "--assume-codex-defaults",
-        "--fallback-filenames",
-        '["TEAM\\n:note\\\\.md"]',
-    ]
-    assert main(args) == 0
-    output = capsys.readouterr().out
-    assert "TEAM\\n:note" in output
-    assert "SECRET_BODY" not in output and str(repo) not in output
-    assert main(args + ["--root-markers", str(repo), "--json"]) == 2
-    output = capsys.readouterr()
-    assert str(repo) not in output.out + output.err
-
-
 @requires_dirfd
 def test_no_intentional_writes_or_consumer_process(tree, monkeypatch):
     import subprocess
@@ -446,76 +375,6 @@ def test_directory_flag_factory_failure_is_opaque_before_open(tree, monkeypatch,
     assert result["totals"]["project"]["consumed_raw_bytes"] is None
     output = json.dumps(result)
     assert str(repo) not in output and "private" not in output and "PRIVATE_BODY" not in output
-
-
-@pytest.mark.parametrize("flag", ["--fallback-filenames", "--root-markers"])
-def test_cli_unencodable_filename_has_opaque_refusal(tree, capsys, flag):
-    repo, cwd = tree
-    (cwd / "AGENTS.md").write_bytes(b"PRIVATE_BODY")
-    args = [
-        "context",
-        "preview",
-        "--target",
-        str(repo),
-        "--cwd",
-        str(cwd),
-        "--codex-version",
-        "0.160.0",
-        "--trust",
-        "trusted",
-        "--read-access",
-        "full",
-        "--assume-codex-defaults",
-        flag,
-        '["\\ud800"]',
-        "--json",
-    ]
-    assert main(args) == 2
-    output = capsys.readouterr()
-    result = json.loads(output.out)
-    assert result["status"] == "not_evaluated"
-    assert result["files"] == []
-    assert "Traceback" not in output.out + output.err
-    assert str(repo) not in output.out + output.err
-    assert "PRIVATE_BODY" not in output.out
-
-
-@pytest.mark.parametrize(
-    "flag",
-    [
-        "--trust",
-        "--read-access",
-        "--codex-version",
-        "--project-doc-max-bytes",
-        "--root-markers",
-        "--fallback-filenames",
-        "--global-max-bytes",
-    ],
-)
-def test_cli_invalid_values_never_echo_private_input(tree, capsys, flag):
-    repo, cwd = tree
-    args = [
-        "context",
-        "preview",
-        "--target",
-        str(repo),
-        "--cwd",
-        str(cwd),
-        "--codex-version",
-        "0.160.0",
-        "--trust",
-        "trusted",
-        "--read-access",
-        "full",
-        "--assume-codex-defaults",
-        flag,
-        str(repo / "private"),
-        "--json",
-    ]
-    assert main(args) == 2
-    output = capsys.readouterr()
-    assert str(repo) not in output.out + output.err
-    assert "Traceback" not in output.out + output.err
 
 
 def test_valid_posix_surrogateescaped_filename_is_supported(tree):

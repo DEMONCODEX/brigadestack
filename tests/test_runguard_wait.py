@@ -6,7 +6,6 @@ import pytest
 
 from brigade import proc
 from brigade import runguard
-from brigade.native_child_custody import EnrollmentError, owned_run
 
 
 def _repo(tmp_path):
@@ -43,8 +42,7 @@ def _write_owner(lock, *, pid, run_dir):
     )
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_claim_wait_refuses_stale_foreign_lock_without_moving_it(tmp_path, monkeypatch, native):
+def test_claim_wait_refuses_stale_foreign_lock_without_moving_it(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
     run_dir = repo / ".brigade" / "runs" / "current"
     foreign_run = run_dir.with_name("foreign")
@@ -72,15 +70,9 @@ def test_claim_wait_refuses_stale_foreign_lock_without_moving_it(tmp_path, monke
     monkeypatch.setattr(runguard, "_acquire_lock", count_acquire)
     monkeypatch.setattr(type(lock), "rename", record_rename)
 
-    if native:
-        with pytest.raises(EnrollmentError, match="stale run lock does not belong to this run") as exc:
-            with owned_run(repo, run_dir, wait_seconds=1):
-                pytest.fail("acquired another run's lock")
-        assert exc.value.code == "run-owner"
-    else:
-        with pytest.raises(runguard.RunLockError, match="stale run lock does not belong to this run"):
-            with runguard.run_lock(repo, run_dir=run_dir, wait_seconds=1, stale_action="claim"):
-                pytest.fail("acquired another run's lock")
+    with pytest.raises(runguard.RunLockError, match="stale run lock does not belong to this run"):
+        with runguard.run_lock(repo, run_dir=run_dir, wait_seconds=1, stale_action="claim"):
+            pytest.fail("acquired another run's lock")
 
     assert attempts == 1
     assert moves == []

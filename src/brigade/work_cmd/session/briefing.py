@@ -81,7 +81,7 @@ class _BriefSections:
         key: str | tuple[str, ...] | None = None,
     ) -> Any:
         """Return the section value, its fallback, or a skip once the budget is spent."""
-        from ...daily_cmd.config import _bounded_status_call
+        from ...status_bounds import _bounded_status_call
 
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
@@ -205,181 +205,15 @@ def _suggested_command(active: dict[str, Any] | None, next_text: object, source:
     return brief_values.render_argv(_suggested_command_argv(active, next_text, source))
 
 
-def _pick_fields(payload: object, fields: list[str]) -> dict[str, Any] | None:
-    if not isinstance(payload, dict):
-        return None
-    compact: dict[str, Any] = {}
-    for field in fields:
-        if field not in payload:
-            continue
-        value = payload.get(field)
-        if isinstance(value, str | int | float | bool | type(None)):
-            compact[field] = value
-    return compact
-
-
-def _compact_top(payload: object) -> dict[str, Any] | None:
-    return _pick_fields(
-        payload,
-        [
-            "status",
-            "name",
-            "detail",
-            "issue_type",
-            "id",
-            "local_id",
-            "priority",
-            "severity",
-            "safe_summary",
-            "suggested_next_command",
-            "suggested_command",
-        ],
-    )
-
-
-def _compact_operator_report_latest(payload: object) -> dict[str, Any] | None:
-    compact = _pick_fields(
-        payload,
-        [
-            "report_id",
-            "id",
-            "created_at",
-            "status",
-            "review_status",
-            "blocker_count",
-            "warning_count",
-            "fingerprint",
-        ],
-    )
-    if compact is None:
-        return None
-    activity = payload.get("activity") if isinstance(payload, dict) else None
-    if isinstance(activity, list):
-        compact["activity_count"] = len(activity)
-    reviews = payload.get("reviews") if isinstance(payload, dict) else None
-    if isinstance(reviews, list):
-        compact["review_count"] = len(reviews)
-    return compact
-
-
-def _compact_repo_fleet_latest(payload: object) -> dict[str, Any] | None:
-    compact = _pick_fields(
-        payload,
-        [
-            "sweep_id",
-            "train_id",
-            "report_id",
-            "path_label",
-            "status",
-            "created_at",
-            "started_at",
-            "completed_at",
-            "repo_count",
-            "failed_count",
-            "warning_count",
-            "blocker_count",
-            "open_count",
-            "action_count",
-            "classification_counts",
-            "suggested_next_commands",
-        ],
-    )
-    if compact is None:
-        return None
-    repos = payload.get("repos") if isinstance(payload, dict) else None
-    if isinstance(repos, list):
-        compact["repo_count"] = compact.get("repo_count", len(repos))
-    commands = payload.get("commands") if isinstance(payload, dict) else None
-    if isinstance(commands, list):
-        compact["command_count"] = len(commands)
-    closeout = payload.get("closeout") if isinstance(payload, dict) else None
-    if isinstance(closeout, dict):
-        compact["closeout"] = _pick_fields(closeout, ["status", "reviewed_at", "blocker_count", "warning_count"])
-    return compact
-
-
-def _compact_health_section(payload: object) -> dict[str, Any] | None:
-    if not isinstance(payload, dict):
-        return None
-    compact: dict[str, Any] = {}
-    for key in (
-        "config_path",
-        "repo_count",
-        "report_count",
-        "action_count",
-        "open_count",
-        "issue_count",
-        "due_count",
-        "suggested_command",
-        "suggested_next_command",
-    ):
-        if key in payload:
-            compact[key] = payload[key]
-    if "top_issue" in payload:
-        compact["top_issue"] = _compact_top(payload.get("top_issue"))
-    if "top_action" in payload:
-        compact["top_action"] = _compact_top(payload.get("top_action"))
-    if "counts" in payload:
-        compact["counts"] = payload.get("counts")
-    if "checks" in payload and isinstance(payload.get("checks"), list):
-        compact["checks"] = payload["checks"][:5]
-        compact["check_count"] = len(payload["checks"])
-    if "latest" in payload:
-        compact["latest"] = _compact_repo_fleet_latest(payload.get("latest"))
-    if "review" in payload and isinstance(payload.get("review"), dict):
-        review = payload["review"]
-        compact["review"] = {
-            "issue_count": review.get("issue_count", 0),
-            "top_issue": _compact_top(review.get("top_issue")),
-            "top_pending_import": ledger_mod._import_summary(review.get("top_pending_import"))
-            if review.get("top_pending_import")
-            else None,
-        }
-    return compact
-
-
-def _compact_repo_fleet_health(payload: dict[str, Any]) -> dict[str, Any]:
-    raw_release_train = payload.get("release_train")
-    release_train: dict[str, Any] = raw_release_train if isinstance(raw_release_train, dict) else {}
-    compact_release = _compact_health_section(release_train) or {}
-    actions = release_train.get("actions")
-    if isinstance(actions, dict):
-        compact_release["actions"] = _compact_health_section(actions)
-    evidence = release_train.get("evidence")
-    if isinstance(evidence, dict):
-        compact_release["evidence"] = _compact_health_section(evidence)
-    return {
-        "config_path": payload["config_path"],
-        "repo_count": payload["repo_count"],
-        "issue_count": payload["issue_count"],
-        "top_issue": payload["top_issue"],
-        "report": _compact_health_section(payload.get("report")),
-        "actions": _compact_health_section(payload.get("actions")),
-        "sweep": _compact_health_section(payload.get("sweep")),
-        "release_train": compact_release,
-    }
-
-
 def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = False) -> dict[str, Any]:
     from ... import (
         aboyeur,
         care_cmd,
         care_receipts,
-        center_cmd,
-        chat_cmd,
-        context_cmd,
-        daily_cmd,
         handoff_cmd,
-        learn_cmd,
         memory_cmd,
-        notifications_cmd,
         outcome_cmd,
-        pantry_cmd,
         phases_cmd,
-        projects_cmd,
-        repos_cmd,
-        research_cmd,
-        roadmap_cmd,
         security_cmd,
         tools_cmd,
         update_notify,
@@ -456,9 +290,6 @@ def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = F
     review_health = sections.call(
         "code-review-health", lambda: reviews_mod._review_health(target), _UnavailableSection(), key="code_review"
     )
-    chat_health = sections.call(
-        "chat-surfaces", lambda: chat_cmd.health(target), _UnavailableSection(), key="chat_surfaces"
-    )
     memory_health = sections.call(
         "memory-care-health", lambda: memory_cmd.health(target), _UnavailableSection(), key="memory_care"
     )
@@ -473,43 +304,6 @@ def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = F
     )
     tool_health = sections.call(
         "tool-catalog", lambda: tools_cmd.health(target), _UnavailableSection(), key="tool_catalog"
-    )
-    roadmap_health = sections.call(
-        "roadmap-completion", lambda: roadmap_cmd.health(target), _UnavailableSection(), key="roadmap_completion"
-    )
-    # Reduce immediately: the raw fleet health embeds per-repo scan state that
-    # scales with repo count; holding it (plus every other section payload)
-    # until the return literal was the unbounded working set.
-    repo_fleet_section = sections.call(
-        "repo-fleet",
-        lambda: _compact_repo_fleet_health(repos_cmd.health(target)),
-        _UnavailableSection(),
-        key="repo_fleet",
-    )
-    pantry_health = sections.call(
-        "pantry", lambda: pantry_cmd.status_payload(target), _UnavailableSection(), key="pantry"
-    )
-    notification_health = sections.call(
-        "notifications", lambda: notifications_cmd.health(target), _UnavailableSection(), key="notifications"
-    )
-    context_health = sections.call(
-        "context-packs", lambda: context_cmd.health(target), _UnavailableSection(), key="context_packs"
-    )
-    projects_health = sections.call(
-        "project-consolidation", lambda: projects_cmd.health(target), _UnavailableSection(), key="project_consolidation"
-    )
-    learning_health = sections.call("learning", lambda: learn_cmd.health(target), _UnavailableSection(), key="learning")
-    research_health = sections.call(
-        "research-handoffs", lambda: research_cmd.health(target), _UnavailableSection(), key="research_handoffs"
-    )
-    center_report_health = sections.call(
-        "operator-report", lambda: center_cmd.report_health(target), _UnavailableSection(), key="operator_report"
-    )
-    center_actions_health = sections.call(
-        "operator-actions", lambda: center_cmd.actions_health(target), _UnavailableSection(), key="operator_actions"
-    )
-    daily_health = sections.call(
-        "daily-driver", lambda: daily_cmd.health(target), _UnavailableSection(), key="daily_driver"
     )
     phase_health = sections.call(
         "phase-ledger", lambda: phases_cmd.health(target), _UnavailableSection(), key="phase_ledger"
@@ -634,12 +428,6 @@ def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = F
             "top_pending_finding": review_health["top_pending_finding"],
             "top_unresolved_finding": review_health["top_unresolved_finding"],
         },
-        "chat_surfaces": {
-            "config_path": chat_health["config_path"],
-            "checks": chat_health["checks"],
-            "issue_count": chat_health["issue_count"],
-            "top_issue": chat_health["top_issue"],
-        },
         "memory_care": {
             "config_path": memory_health["config_path"],
             "scan_path": memory_health["scan_path"],
@@ -682,68 +470,10 @@ def _brief_payload(target: Path, *, limit: int = 3, include_code_graph: bool = F
             "run_history": tool_health.get("run_history"),
             "checkpoints": tool_health.get("checkpoints"),
         },
-        "roadmap_completion": {
-            "issue_count": roadmap_health["issue_count"],
-            "top_issue": roadmap_health["top_issue"],
-            "audit": roadmap_health["audit"],
-            "patterns": roadmap_health["patterns"],
-        },
-        "repo_fleet": {
-            **repo_fleet_section,
-        },
-        "pantry": pantry_health,
-        "notifications": notification_health,
         "code_graph_context": code_graph.text if code_graph is not None and code_graph.attached else None,
         "code_graph_brief": {
             "attached": bool(code_graph.attached) if code_graph is not None else False,
             "bytes": code_graph.bytes if code_graph is not None else 0,
-        },
-        "context_packs": {
-            "pack_count": context_health["pack_count"],
-            "issue_count": context_health["issue_count"],
-            "top_issue": context_health["top_issue"],
-            "latest": context_health["latest"],
-        },
-        "project_consolidation": {
-            "project_count": projects_health["project_count"],
-            "issue_count": projects_health["issue_count"],
-            "top_issue": projects_health["top_issue"],
-        },
-        "learning": {
-            "candidate_count": learning_health["candidate_count"],
-            "issue_count": learning_health["issue_count"],
-            "top_issue": learning_health["top_issue"],
-        },
-        "research_handoffs": {
-            "run_count": research_health["run_count"],
-            "issue_count": research_health["issue_count"],
-            "top_issue": research_health["top_issue"],
-        },
-        "operator_report": {
-            "issue_count": center_report_health["issue_count"],
-            "top_issue": center_report_health["top_issue"],
-            "latest": _compact_operator_report_latest(center_report_health["latest"]),
-            "latest_diff": _compact_repo_fleet_latest(center_report_health.get("latest_diff")),
-        },
-        "operator_actions": {
-            "actions_path": center_actions_health["actions_path"],
-            "action_count": center_actions_health["action_count"],
-            "open_count": center_actions_health["open_count"],
-            "counts": center_actions_health["counts"],
-            "top_action": center_actions_health["top_action"],
-            "issue_count": center_actions_health["issue_count"],
-            "top_issue": center_actions_health["top_issue"],
-        },
-        "daily_driver": {
-            "config_path": daily_health["config_path"],
-            "run_count": daily_health["run_count"],
-            "plan_count": daily_health["plan_count"],
-            "issue_count": daily_health["issue_count"],
-            "top_issue": daily_health["top_issue"],
-            "latest_run": daily_health["latest_run"],
-            "latest_plan": daily_health["latest_plan"],
-            "approvals": daily_health.get("approvals"),
-            "telemetry": daily_health.get("telemetry"),
         },
         "phase_ledger": {
             "records_path": phase_health["records_path"],
@@ -954,51 +684,6 @@ def _brief_section_failed(payload: dict[str, Any], label: str) -> bool:
     )
 
 
-def _drift_brief_rows(raw: object, hidden: int) -> str:
-    """Up to ``_DRIFT_BRIEF_ROWS`` rows as ``id[harness] path``. A row without a safe relative path is dropped."""
-    rows = [
-        row
-        for row in (raw if isinstance(raw, list) else [])
-        if isinstance(row, dict) and outcome_ratchet_report.is_workspace_relative_path(row.get("path"))
-    ]
-    listed = ", ".join(
-        f"{brief_values.name(row.get('skill_id'))}[{brief_values.name(row.get('harness'))}] "
-        f"{brief_values.text(row.get('path'))}"
-        for row in rows[:_DRIFT_BRIEF_ROWS]
-    )
-    more = hidden - min(len(rows), _DRIFT_BRIEF_ROWS)
-    return listed + (f" +{more} more" if more > 0 else "")
-
-
-def _skill_drift_line(ratchet: object) -> str:
-    """Return the brief summary of the last read-only installed-skill drift check, copies named."""
-    report = ratchet if isinstance(ratchet, dict) else {}
-    # The drift result is read even when the ratchet itself has not run yet.
-    raw_drift = report.get("skill_drift")
-    if not isinstance(raw_drift, dict):
-        return (
-            "skill_drift: no report yet (the weekly ratchet runbook runs `brigade skills fleet drift --report`, "
-            "which writes no skill copy)"
-        )
-    drift: dict[str, Any] = raw_drift
-    raw_counts = drift.get("counts")
-    counts: dict[str, Any] = raw_counts if isinstance(raw_counts, dict) else {}
-    line = (
-        f"skill_drift: generated_at={brief_values.name(drift.get('generated_at'))} "
-        f"current={brief_values.name(counts.get('current', 0))} "
-        f"refreshable={brief_values.name(counts.get('refreshable', 0))} "
-        f"flagged={brief_values.name(counts.get('flagged', 0))}"
-    )
-    groups = []
-    for key in ("flagged", "refreshable"):
-        listed = _drift_brief_rows(drift.get(key), int(counts.get(key) or 0))
-        if listed:
-            groups.append(f"{key}: {listed}")
-    if groups:
-        line += " (" + "; ".join(groups) + ")"
-    return line
-
-
 def _instruction_staleness_line(ratchet: dict[str, Any]) -> str:
     from ... import instruction_staleness
 
@@ -1052,20 +737,6 @@ def _pin_error_line(raw: object) -> str:
         return f"work_mode_pin: {brief_values.text(error)}"
     detail = error[len(work_mode.PIN_ERROR_PREFIX) :]
     return f"work_mode_pin: {work_mode.PIN_ERROR_PREFIX}{brief_values.text(detail)}"
-
-
-def _pantry_line(pantry: dict[str, Any]) -> str:
-    """The pantry summary with the external role, peer and last sync encoded in place."""
-    shown = str(pantry.get("summary") or "")
-    raw_status = pantry.get("status")
-    status: dict[str, Any] = raw_status if isinstance(raw_status, dict) else {}
-    raw_reported = status.get("stdout_json")
-    reported: dict[str, Any] = raw_reported if isinstance(raw_reported, dict) else {}
-    for field in ("role", "peer", "last_sync"):
-        value = reported.get(field)
-        if isinstance(value, str) and value and not brief_values.is_plain(value):
-            shown = shown.replace(value, brief_values.name(value))
-    return f"pantry: {shown}"
 
 
 def _suggested_command_line(payload: dict[str, Any]) -> str:
@@ -1252,23 +923,9 @@ def _render_brief_text(*, target: Path, limit: int, emit: Any) -> int:
     if isinstance(ratchet, dict):
         print(_outcome_ratchet_line(ratchet))
         print(_outcome_proposals_line(ratchet))
-        print(_skill_drift_line(ratchet))
         print(_instruction_staleness_line(ratchet))
     elif _brief_section_failed(payload, "outcome-ratchet"):
         print("outcome_ratchet: unavailable (section timed out or failed)")
-
-    pantry = payload.get("pantry") if isinstance(payload.get("pantry"), dict) else {}
-    if pantry:
-        print(_pantry_line(pantry))
-    notifications = payload.get("notifications") if isinstance(payload.get("notifications"), dict) else {}
-    if notifications:
-        print(
-            f"notifications: {brief_values.name(notifications.get('status'))} "
-            f"configured={notifications.get('configured')}"
-        )
-        top_notification = notifications.get("top_issue") if isinstance(notifications.get("top_issue"), dict) else None
-        if top_notification:
-            print(_top_issue_line("notifications_top_issue", top_notification))
 
     raw_cloud = payload.get("cloud_tracker")
     cloud: dict[str, Any] = raw_cloud if isinstance(raw_cloud, dict) else {}
@@ -1489,16 +1146,6 @@ def _render_brief_text(*, target: Path, limit: int, emit: Any) -> int:
                 f"{brief_values.command_text(*brief_values.trusted_words('brigade work sweep-review'), latest_sweep.get('sweep_id'))}"
             )
 
-    raw_chat_surfaces = payload.get("chat_surfaces")
-    chat_surfaces: dict[str, Any] = raw_chat_surfaces if isinstance(raw_chat_surfaces, dict) else {}
-    if chat_surfaces:
-        print(f"chat_surfaces_config: {brief_values.name(chat_surfaces.get('config_path'))}")
-        chat_issue_count = int(chat_surfaces.get("issue_count", 0) or 0)
-        print(f"chat_surfaces_health: {helpers._count_status(chat_issue_count)}")
-        top_chat = chat_surfaces.get("top_issue") if isinstance(chat_surfaces.get("top_issue"), dict) else None
-        if top_chat:
-            print(_top_issue_line("chat_surfaces_top_issue", top_chat))
-
     raw_memory_care = payload.get("memory_care")
     memory_care: dict[str, Any] = raw_memory_care if isinstance(raw_memory_care, dict) else {}
     if memory_care:
@@ -1608,30 +1255,6 @@ def _render_brief_text(*, target: Path, limit: int, emit: Any) -> int:
                 f"{brief_values.text(top_backup.get('detail'))}"
             )
 
-    raw_daily_driver = payload.get("daily_driver")
-    daily_driver: dict[str, Any] = raw_daily_driver if isinstance(raw_daily_driver, dict) else {}
-    if daily_driver:
-        print(f"daily_config: {brief_values.name(daily_driver.get('config_path'))}")
-        print(f"daily_driver: {helpers._count_status(daily_driver.get('issue_count'))}")
-        latest_daily = daily_driver.get("latest_run") if isinstance(daily_driver.get("latest_run"), dict) else None
-        if latest_daily:
-            print(
-                f"daily_latest_run: {brief_values.name(latest_daily.get('run_id'))} "
-                f"[{brief_values.name(latest_daily.get('status'))}]"
-            )
-        top_daily = daily_driver.get("top_issue") if isinstance(daily_driver.get("top_issue"), dict) else None
-        if top_daily:
-            print(_top_issue_line("daily_top_issue", top_daily))
-        raw_approvals = daily_driver.get("approvals")
-        approvals: dict[str, Any] = raw_approvals if isinstance(raw_approvals, dict) else {}
-        if approvals.get("pending_count"):
-            raw_top_approval = approvals.get("top_pending")
-            top_approval: dict[str, Any] = raw_top_approval if isinstance(raw_top_approval, dict) else {}
-            print(
-                f"daily_pending_approval: {brief_values.name(top_approval.get('approval_id'))} "
-                f"{brief_values.text(top_approval.get('safe_summary', ''))}"
-            )
-
     phase_ledger = payload.get("phase_ledger") if isinstance(payload.get("phase_ledger"), dict) else {}
     if phase_ledger:
         print(f"phase_ledger: {helpers._count_status(phase_ledger.get('issue_count'))}")
@@ -1719,102 +1342,6 @@ def _render_brief_text(*, target: Path, limit: int, emit: Any) -> int:
                     f"{brief_values.name(checkpoint_top.get('issue_type'))} "
                     f"{brief_values.text(checkpoint_top.get('detail'))}"
                 )
-
-    roadmap_completion = (
-        payload.get("roadmap_completion") if isinstance(payload.get("roadmap_completion"), dict) else {}
-    )
-    if roadmap_completion:
-        issue_count = roadmap_completion.get("issue_count")
-        print(f"roadmap_completion: {helpers._count_status(issue_count)}")
-        top_roadmap = (
-            roadmap_completion.get("top_issue") if isinstance(roadmap_completion.get("top_issue"), dict) else None
-        )
-        if top_roadmap:
-            print(_top_issue_line("roadmap_top_issue", top_roadmap))
-
-    repo_fleet = payload.get("repo_fleet") if isinstance(payload.get("repo_fleet"), dict) else {}
-    if repo_fleet:
-        print(f"repo_fleet_config: {brief_values.name(repo_fleet.get('config_path'))}")
-        issue_count = repo_fleet.get("issue_count")
-        print(f"repo_fleet: {helpers._count_status(issue_count)}")
-        top_repo = repo_fleet.get("top_issue") if isinstance(repo_fleet.get("top_issue"), dict) else None
-        if top_repo:
-            print(_top_issue_line("repo_fleet_top_issue", top_repo))
-
-    context_packs = payload.get("context_packs") if isinstance(payload.get("context_packs"), dict) else {}
-    if context_packs:
-        print(f"context_packs: {context_packs.get('pack_count', 0)}")
-        if context_packs.get("issue_count"):
-            top_context = context_packs.get("top_issue") if isinstance(context_packs.get("top_issue"), dict) else None
-            if top_context:
-                print(_top_issue_line("context_top_issue", top_context))
-
-    project_consolidation = (
-        payload.get("project_consolidation") if isinstance(payload.get("project_consolidation"), dict) else {}
-    )
-    if project_consolidation:
-        issue_count = project_consolidation.get("issue_count")
-        print(f"project_consolidation: {helpers._count_status(issue_count)}")
-        top_project = (
-            project_consolidation.get("top_issue") if isinstance(project_consolidation.get("top_issue"), dict) else None
-        )
-        if top_project:
-            print(_top_issue_line("project_consolidation_top_issue", top_project))
-
-    learning = payload.get("learning") if isinstance(payload.get("learning"), dict) else {}
-    if learning:
-        print(f"learning_candidates: {learning.get('candidate_count', 0)}")
-        top_learning = learning.get("top_issue") if isinstance(learning.get("top_issue"), dict) else None
-        if top_learning:
-            print(_top_issue_line("learning_top_issue", top_learning))
-
-    research_handoffs = payload.get("research_handoffs") if isinstance(payload.get("research_handoffs"), dict) else {}
-    if research_handoffs:
-        print(f"research_handoffs: {helpers._count_status(research_handoffs.get('issue_count'))}")
-        top_research = (
-            research_handoffs.get("top_issue") if isinstance(research_handoffs.get("top_issue"), dict) else None
-        )
-        if top_research:
-            print(
-                f"research_handoff_top_issue: {brief_values.name(top_research.get('run_id'))} "
-                f"{brief_values.name(top_research.get('status'))}"
-            )
-            if top_research.get("suggested_next_command"):
-                command = brief_values.record_command_text(top_research.get("suggested_next_command"))
-                print(f"research_handoff_command: {command}")
-
-    operator_report = payload.get("operator_report") if isinstance(payload.get("operator_report"), dict) else {}
-    if operator_report:
-        latest_report = operator_report.get("latest") if isinstance(operator_report.get("latest"), dict) else None
-        if latest_report:
-            print(
-                f"operator_report_latest: {brief_values.name(latest_report.get('report_id'))} "
-                f"{brief_values.name(latest_report.get('created_at'))}"
-            )
-        issue_count = operator_report.get("issue_count")
-        print(f"operator_report: {helpers._count_status(issue_count)}")
-        top_report = operator_report.get("top_issue") if isinstance(operator_report.get("top_issue"), dict) else None
-        if top_report:
-            print(_top_issue_line("operator_report_top_issue", top_report))
-            if top_report.get("suggested_next_command"):
-                command = brief_values.record_command_text(top_report.get("suggested_next_command"))
-                print(f"operator_report_command: {command}")
-
-    operator_actions = payload.get("operator_actions") if isinstance(payload.get("operator_actions"), dict) else {}
-    if operator_actions:
-        print(f"operator_actions: {operator_actions.get('open_count', 0)} open")
-        top_action = (
-            operator_actions.get("top_action") if isinstance(operator_actions.get("top_action"), dict) else None
-        )
-        if top_action:
-            print(
-                f"operator_action_top: {brief_values.name(top_action.get('action_id'))} "
-                f"{brief_values.name(top_action.get('source_group'))} "
-                f"{brief_values.text(top_action.get('safe_summary', ''))}"
-            )
-            if top_action.get("suggested_command"):
-                command = brief_values.record_command_text(top_action.get("suggested_command"))
-                print(f"operator_action_command: {command}")
 
     code_review = payload.get("code_review")
     if isinstance(code_review, dict):

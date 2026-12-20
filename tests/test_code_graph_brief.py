@@ -5,10 +5,9 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from brigade import agents, aboyeur, proc
+from brigade import aboyeur, proc
 from brigade.aboyeur import artifacts, briefs
 from brigade.roster import Agent, Roster
-from tests.run_test_helpers import run_aboyeur_guarded
 
 FLOORED_MARKDOWN = """# Context Pack: fix extract_delta_files
 
@@ -486,31 +485,3 @@ def test_context_eval_falls_back_to_markdown_for_briefs_without_data(tmp_path):
     assert result["brief_files_source"] == "markdown"
     assert result["brief_hit_rate"] == 1.0
     assert result["brief_precision"] == 0.5
-
-
-def test_run_receipt_carries_structured_brief_from_a_floored_engine(monkeypatch, tmp_path):
-    work = tmp_path / "work"
-    _graph_db(work)
-    _fake_engine(monkeypatch, FLOORED_MARKDOWN, FLOORED_JSON)
-
-    def fake_run_agent(cli_ref, prompt, timeout=600.0, cwd=None, read_only=False):
-        if "assignments" in prompt:
-            return agents.AgentResult(
-                text=json.dumps({"assignments": [{"worker": "coder", "task": "implement it"}]}),
-                ok=True,
-            )
-        if cli_ref == "ollama:llama3.3":
-            return agents.AgentResult(text="worker output", ok=True)
-        return agents.AgentResult(text="final answer", ok=True)
-
-    monkeypatch.setattr(aboyeur.agents, "run_agent", fake_run_agent)
-    output_dir = tmp_path / "run"
-
-    assert run_aboyeur_guarded("fix extract_delta_files", _roster(), cwd=work, output_dir=output_dir) == 0
-
-    recorded = json.loads((output_dir / "run.json").read_text())["code_graph_brief"]
-    assert recorded["attached"] is True
-    assert recorded["confident"] is True
-    assert recorded["floor_applied"] is True
-    assert recorded["symbols"][0]["id"] == "sym-extract"
-    assert recorded["files"] == ["src/brigade/aboyeur/prompts.py", "src/brigade/context_eval.py"]

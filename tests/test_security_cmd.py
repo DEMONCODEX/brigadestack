@@ -4,8 +4,6 @@ import subprocess
 import pytest
 
 from brigade import cli
-from brigade import learn_cmd
-from brigade import release_cmd
 from brigade import security_cmd
 from brigade import work_cmd
 from brigade.install import install_selection
@@ -462,39 +460,6 @@ def test_security_policy_presets_and_template_inclusion(tmp_path, capsys):
     assert payload["include_templates"] is True
     assert payload["fail_on"] == "none"
     assert payload["finding_count"] == 1
-
-
-def test_security_policy_pack_closeout_release_and_candidate_evidence(tmp_path, capsys):
-    (tmp_path / ".env").write_text("SERVICE_TOKEN=abcd1234abcd1234abcd1234\n")
-    output_dir = tmp_path / ".brigade" / "security" / "latest"
-    assert security_cmd.scan(target=tmp_path, policy="ci", fail_on="none", output_dir=output_dir, json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["policy"] == "ci"
-    assert payload["finding_count"] == 1
-
-    assert (
-        security_cmd.closeout(
-            target=tmp_path,
-            output_dir=output_dir,
-            accept_risk=True,
-            reason="accepted in CI policy pack",
-            json_output=True,
-        )
-        == 0
-    )
-    closeout = json.loads(capsys.readouterr().out)
-    assert closeout["status"] == "accepted-risk"
-    assert closeout["policy_pack"]["name"] == "ci"
-    assert closeout["policy_pack"]["fail_on"] == "none"
-    assert closeout["policy_pack"]["accepted_risk"] is True
-    assert security_cmd.health(tmp_path)["latest_closeout"]["policy_pack"]["name"] == "ci"
-
-    assert release_cmd.plan(target=tmp_path, base_ref=None, json_output=True) in {0, 1}
-    release = json.loads(capsys.readouterr().out)
-    assert release["evidence"]["security"]["latest_closeout"]["policy_pack"]["name"] == "ci"
-    assert release_cmd.candidate_plan(target=tmp_path, base_ref=None, json_output=True) == 0
-    candidate = json.loads(capsys.readouterr().out)
-    assert candidate["security"]["latest_closeout"]["policy_pack"]["accepted_risk"] is True
 
 
 def test_security_accepted_risk_closeout_quiets_matching_findings_and_resurfaces_changes(tmp_path, capsys):
@@ -3007,68 +2972,6 @@ def test_security_scan_can_import_findings(tmp_path, capsys):
     pending = [json.loads(line) for line in imports_path.read_text().splitlines()]
     import_id = pending[0]["id"]
     assert work_cmd.import_dismiss(target=tmp_path, import_id=import_id, reason="accepted risk") == 0
-
-
-def test_security_scan_imports_feed_learning_skill_candidates(tmp_path, capsys):
-    sessions = tmp_path / ".codex" / "sessions"
-    sessions.mkdir(parents=True)
-    (sessions / "session-1.jsonl").write_text('{"content":"service_api_key=abcd1234abcd1234abcd1234"}\n')
-    (sessions / "session-2.jsonl").write_text('{"content":"service_token=efgh1234efgh1234efgh1234"}\n')
-
-    assert security_cmd.scan(target=tmp_path, fail_on="none", import_findings=True) == 0
-    capsys.readouterr()
-    assert learn_cmd.skill_candidates(target=tmp_path, source="security-scan", json_output=True) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["candidate_count"] == 1
-    candidate = payload["candidates"][0]
-    assert candidate["pattern_key"] == "rule_id:secrets.session-chat-contains-exposed-credential"
-    assert candidate["review_risk"] == "high"
-    assert any(option.startswith("scrub_session_chat:") for option in candidate["response_options"])
-    capsys.readouterr()
-    assert security_cmd.scan(target=tmp_path, import_findings=True) == 0
-    assert "imported_findings: 0" in capsys.readouterr().out
-
-
-def test_security_scan_writes_redacted_evidence_bundle(tmp_path, capsys):
-    (tmp_path / ".env").write_text("SERVICE_TOKEN=abcd1234abcd1234abcd1234\n")
-    output_dir = tmp_path / ".brigade" / "security" / "latest"
-
-    assert security_cmd.scan(target=tmp_path, fail_on="none", output_dir=output_dir) == 0
-    out = capsys.readouterr().out
-    assert f"artifacts: {output_dir.resolve()}" in out
-
-    json_path = output_dir / "security-report.json"
-    markdown_path = output_dir / "security-report.md"
-    sarif_path = output_dir / "security-report.sarif"
-    assert json_path.is_file()
-    assert markdown_path.is_file()
-    assert sarif_path.is_file()
-
-    payload = json.loads(json_path.read_text())
-    assert payload["artifacts"] == str(output_dir.resolve())
-    assert payload["generated_at"]
-    assert payload["finding_count"] == 1
-    assert "[REDACTED]" in json_path.read_text()
-    assert "abcd1234" not in json_path.read_text()
-    markdown = markdown_path.read_text()
-    assert "# Brigade Security Report" in markdown
-    assert "Possible sensitive secret material" in markdown
-    assert "[REDACTED]" in markdown
-    assert "abcd1234" not in markdown
-    sarif = json.loads(sarif_path.read_text())
-    assert sarif["version"] == "2.1.0"
-    assert sarif["runs"][0]["tool"]["driver"]["name"] == "Brigade Security"
-    assert sarif["runs"][0]["results"][0]["ruleId"] == payload["findings"][0]["rule_id"]
-    assert sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == ".env"
-    assert "[REDACTED]" in json.dumps(sarif)
-    assert "abcd1234" not in json.dumps(sarif)
-    assert security_cmd.sarif(target=tmp_path, output_dir=output_dir, json_output=True) == 0
-    sarif_payload = json.loads(capsys.readouterr().out)
-    assert sarif_payload["result_count"] == 1
-    assert sarif_payload["sarif"]["version"] == "2.1.0"
-    assert release_cmd.plan(target=tmp_path, base_ref=None, json_output=True) in {0, 1}
-    release = json.loads(capsys.readouterr().out)
-    assert release["evidence"]["security"]["evidence"]["sarif_ready"] is True
 
 
 def test_security_finding_outputs_sanitize_hostile_strings(tmp_path, capsys):

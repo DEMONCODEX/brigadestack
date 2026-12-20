@@ -94,9 +94,13 @@ impl CodeSearchClient {
     /// Run a hybrid semantic search, returning one [`ExternalHit`] per file (best score wins).
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<ExternalHit>> {
         let url = format!("{}/api/search", self.base_url.trim_end_matches('/'));
-        let mut req = ureq::post(&url).set("Content-Type", "application/json");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(request_timeout()))
+            .build()
+            .into();
+        let mut req = agent.post(&url).header("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
-            req = req.set("X-API-Key", key);
+            req = req.header("X-API-Key", key);
         }
         let mut payload = Map::new();
         payload.insert("query".to_string(), json!(query));
@@ -106,11 +110,11 @@ impl CodeSearchClient {
             payload.insert("project".to_string(), json!(repo_match.project));
         }
         let response = req
-            .timeout(request_timeout())
             .send_json(Value::Object(payload))
             .context("code search request failed")?;
         let mut bytes = Vec::new();
         response
+            .into_body()
             .into_reader()
             .take((MAX_CODE_SEARCH_RESPONSE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)

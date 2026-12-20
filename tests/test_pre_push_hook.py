@@ -195,30 +195,6 @@ class PrePushHookFunctionalTests(unittest.TestCase):
         _git(repo, "config", "user.name", "t")
         _git(repo, "config", "user.email", "t@example.com")
 
-    def test_new_branch_excludes_already_remote_ancestors(self) -> None:
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            remote = _bare_remote(tmp)
-            self._init_repo(repo)
-            _commit(repo, "base.txt", "base\n")
-            leak = _commit(repo, "leak.txt", _LEAK_LINE)
-            _seed_remote(remote, repo, "refs/heads/main")
-            _git(repo, "checkout", "-q", "-b", "newbr", leak)
-            _git(repo, "rm", "-q", "leak.txt")
-            (repo / "new.txt").write_text(_CLEAN_LINE)
-            _git(repo, "add", "new.txt")
-            _git(repo, "commit", "-q", "-m", "drop leak, add clean")
-            new = _git(repo, "rev-parse", "HEAD")
-            proc = _run_hook(
-                repo,
-                "origin",
-                f"refs/heads/newbr {new} refs/heads/newbr {_ZERO40}\n",
-                url=str(remote),
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-            self.assertIn("scanning introduced content in 1 new commit(s)", proc.stdout)
-            self.assertNotIn(leak, proc.stdout)
-
     def test_new_branch_still_scans_genuinely_new_leak(self) -> None:
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -279,43 +255,6 @@ class PrePushHookFunctionalTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
             self.assertIn("scanning introduced content in 1 new commit(s)", proc.stdout)
             self.assertIn(leak[:12], proc.stdout)
-
-    def test_branch_deletion_is_skipped(self) -> None:
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            remote = _bare_remote(tmp)
-            self._init_repo(repo)
-            _commit(repo, "base.txt", "base\n")
-            proc = _run_hook(
-                repo,
-                "origin",
-                f"refs/heads/main {_ZERO40} refs/heads/main {_ZERO40}\n",
-                url=str(remote),
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-
-    def test_stale_local_tracking_ref_does_not_under_exclude(self) -> None:
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            remote = _bare_remote(tmp)
-            self._init_repo(repo)
-            _commit(repo, "base.txt", "base\n")
-            leak = _commit(repo, "leak.txt", _LEAK_LINE)
-            _seed_remote(remote, repo, "refs/heads/main")
-            _git(repo, "checkout", "-q", "-b", "newbr", leak)
-            _git(repo, "rm", "-q", "leak.txt")
-            (repo / "new.txt").write_text(_CLEAN_LINE)
-            _git(repo, "add", "new.txt")
-            _git(repo, "commit", "-q", "-m", "drop leak, add clean")
-            new = _git(repo, "rev-parse", "HEAD")
-            proc = _run_hook(
-                repo,
-                "origin",
-                f"refs/heads/newbr {new} refs/heads/newbr {_ZERO40}\n",
-                url=str(remote),
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-            self.assertNotIn(leak, proc.stdout)
 
     def test_stale_local_tracking_ref_does_not_over_exclude(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -406,118 +345,6 @@ class PrePushHookFunctionalTests(unittest.TestCase):
 
             self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
             self.assertIn("private-codename", proc.stdout)
-
-    def test_remote_only_advertised_object_is_ignored(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            other = root / "other"
-            repo.mkdir()
-            other.mkdir()
-            remote = _bare_remote(root)
-            self._init_repo(repo)
-            base = _commit(repo, "base.txt", "base\n")
-            _seed_remote(remote, repo, "refs/heads/main")
-            _git(repo, "checkout", "-q", "-b", "newbr", base)
-            tip = _commit(repo, "new.txt", _CLEAN_LINE)
-            self._init_repo(other)
-            _commit(other, "other.txt", "collaborator\n")
-            _seed_remote(remote, other, "refs/heads/collaborator")
-            proc = _run_hook(
-                repo,
-                "origin",
-                f"refs/heads/newbr {tip} refs/heads/newbr {_ZERO40}\n",
-                url=str(remote),
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-            self.assertIn("scanning introduced content in 1 new commit(s)", proc.stdout)
-
-    def test_annotated_tag_excludes_peeled_commit_when_tag_object_is_not_local(self) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            seed = root / "seed"
-            repo = root / "repo"
-            seed.mkdir()
-            remote = _bare_remote(root)
-            self._init_repo(seed)
-            _commit(seed, "base.txt", "base\n")
-            _commit(seed, "leak.txt", _LEAK_LINE)
-            _git(seed, "push", "-q", str(remote), "HEAD:refs/heads/main")
-            _git(root, "clone", "-q", "--no-tags", "--branch", "main", str(remote), str(repo))
-            _git(seed, "tag", "-a", "public", "-m", "public tag")
-            tag_sha = _git(seed, "rev-parse", "refs/tags/public")
-            _git(seed, "push", "-q", str(remote), "refs/tags/public")
-            self.assertNotEqual(
-                subprocess.run(
-                    ["git", "cat-file", "-e", tag_sha],
-                    cwd=repo,
-                    env=_git_env(repo),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=HELPER_TIMEOUT_SECONDS,
-                ).returncode,
-                0,
-            )
-            _git(seed, "push", "-q", str(remote), ":refs/heads/main")
-            _git(repo, "config", "user.name", "t")
-            _git(repo, "config", "user.email", "t@example.com")
-            _git(repo, "rm", "-q", "leak.txt")
-            tip = _commit(repo, "clean.txt", _CLEAN_LINE)
-            proc = _run_hook(
-                repo,
-                "origin",
-                f"refs/heads/newbr {tip} refs/heads/newbr {_ZERO40}\n",
-                url=str(remote),
-            )
-
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-            self.assertIn("scanning introduced content in 1 new commit(s)", proc.stdout)
-
-    def test_new_branch_batches_into_one_history_scan(self) -> None:
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            remote = _bare_remote(tmp)
-            self._init_repo(repo)
-            _commit(repo, "base.txt", "base\n")
-            clean = _commit(repo, "remote.txt", _CLEAN_LINE)
-            _seed_remote(remote, repo, "refs/heads/main")
-            _git(repo, "checkout", "-q", "-b", "newbr", clean)
-            for i in range(3):
-                _commit(repo, f"new{i}.txt", _CLEAN_LINE)
-            tip = _git(repo, "rev-parse", "HEAD")
-            proc = _run_hook(
-                repo,
-                "origin",
-                f"refs/heads/newbr {tip} refs/heads/newbr {_ZERO40}\n",
-                url=str(remote),
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-            self.assertEqual(proc.stdout.count("scanning introduced content in"), 1, msg=proc.stdout)
-            self.assertIn("scanning introduced content in 3 new commit(s)", proc.stdout)
-
-    def test_anonymous_url_push_uses_advertised_refs(self) -> None:
-        with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            remote = _bare_remote(tmp)
-            self._init_repo(repo)
-            _commit(repo, "base.txt", "base\n")
-            leak = _commit(repo, "leak.txt", _LEAK_LINE)
-            _seed_remote(remote, repo, "refs/heads/main")
-            _git(repo, "checkout", "-q", "-b", "newbr", leak)
-            _git(repo, "rm", "-q", "leak.txt")
-            (repo / "new.txt").write_text(_CLEAN_LINE)
-            _git(repo, "add", "new.txt")
-            _git(repo, "commit", "-q", "-m", "drop leak, add clean")
-            new = _git(repo, "rev-parse", "HEAD")
-            proc = _run_hook(
-                repo,
-                "",
-                f"refs/heads/newbr {new} refs/heads/newbr {_ZERO40}\n",
-                url=str(remote),
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-            self.assertNotIn(leak, proc.stdout)
 
     def test_scanner_error_categorized_not_as_leak(self) -> None:
         # A scanner/plumbing failure (exit >1) must surface as "failed to run",

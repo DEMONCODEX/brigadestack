@@ -1,0 +1,11 @@
+{
+  "id": "devin",
+  "role": "writer",
+  "description": "Devin CLI handoff inbox. (AGENTS.md is in the depth baseline; global rules live at ~/.config/devin/AGENTS.md.)",
+  "files": [
+    {"src": "devin/memory-handoffs/TEMPLATE.md", "dst": ".devin/memory-handoffs/TEMPLATE.md"}
+  ],
+  "dirs": [
+    ".devin/memory-handoffs/processed"
+  ]
+}

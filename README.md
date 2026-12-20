@@ -1,16 +1,28 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/escoffier-labs/brigadestack/main/docs/assets/brigade-wordmark-dark.svg">
-    <img src="https://raw.githubusercontent.com/escoffier-labs/brigadestack/main/docs/assets/brigade-wordmark.svg" alt="BrigadeStack by Escoffier Labs" width="640">
+    <img src="https://raw.githubusercontent.com/escoffier-labs/brigadestack/main/docs/assets/brigade-wordmark.svg" alt="BrigadeStack by Escoffier Labs" width="380">
   </picture>
 </p>
 
-<h1 align="center">Run agents anywhere. Give them a shared memory.</h1>
+<h1 align="center">Verify coding-agent work, coordinate active sessions, and share repo context.</h1>
+
+<p align="center">
+  <strong>English</strong> ·
+  <a href="docs/i18n/README.zh-CN.md">简体中文</a> ·
+  <a href="docs/i18n/README.ja.md">日本語</a> ·
+  <a href="docs/i18n/README.ko.md">한국어</a> ·
+  <a href="docs/i18n/README.es.md">Español</a> ·
+  <a href="docs/i18n/README.fr.md">Français</a> ·
+  <a href="docs/i18n/README.de.md">Deutsch</a> ·
+  <a href="docs/i18n/README.pt-BR.md">Português</a>
+</p>
 
 <p align="center">
   <a href="https://brigadestack.com">Website</a> ·
   <a href="https://brigadestack.com/docs">Docs</a> ·
-  <a href="#quick-start-with-a-shared-handoff">Quickstart</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#verification-receipts-and-local-gates">Verification</a> ·
   <a href="https://brigadestack.com/compare">Compare</a> ·
   <a href="#contributing">Contributing</a> ·
   <a href="https://github.com/escoffier-labs/brigadestack/blob/main/CHANGELOG.md">Changelog</a>
@@ -21,38 +33,12 @@
   <a href="https://pypi.org/project/brigadestack/"><img src="https://shieldcn.dev/pypi/v/brigadestack.svg?label=pypi&size=xs" alt="PyPI version of brigadestack"></a>
   <img src="https://shieldcn.dev/https/raw.githubusercontent.com/escoffier-labs/brigadestack/download-metrics/downloads.json.svg?size=xs" alt="Combined PyPI and npm downloads per month">
   <img src="https://shieldcn.dev/badge/python-3.11+-blue.svg?logo=python&logoColor=white&size=xs" alt="Python 3.11+">
-  <img src="https://shieldcn.dev/badge/rust-code_graph-b7410e.svg?logo=rust&logoColor=white&size=xs" alt="Rust: code graph engine">
+  <img src="https://shieldcn.dev/badge/rust-engines-b7410e.svg?logo=rust&logoColor=white&size=xs" alt="Rust engines">
   <img src="https://shieldcn.dev/badge/go-evidence_log-00add8.svg?logo=go&logoColor=white&size=xs" alt="Go: evidence log engine">
   <a href="https://github.com/escoffier-labs/brigadestack/blob/main/LICENSE"><img src="https://shieldcn.dev/badge/license-MIT-4e7247.svg?size=xs" alt="MIT license"></a>
 </p>
 
-BrigadeStack shows every agent which sessions are live and what files they are changing, and a task one agent claims can't be claimed by another. It also helps agents pick up each other's work and keep that memory useful over time. Review a handoff, file what should stick as a Markdown card, and the next agent can find it by searching the repository's memory.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/escoffier-labs/brigadestack/main/docs/assets/readme-hero-dark.png">
-    <img src="https://raw.githubusercontent.com/escoffier-labs/brigadestack/main/docs/assets/readme-hero.png" alt="Claude Code, Codex, Cursor, OpenCode, OpenClaw, Hermes, ChatGPT dots, Claude Duet, and Any MCP agent connect to BrigadeStack for Memory cards, Handoffs, MCP servers, and Skills. Rex terminal hosts interactive agent sessions. Worker dispatch shows T3 Code and Orca, which launch child agents while BrigadeStack tracks the task claim and result." width="100%">
-  </picture>
-</p>
-
-The resources available depend on the integration. See [More agent tools](https://brigadestack.com/docs/getting-started/connect-your-tools), [Orchestrators and hosted agents](https://brigadestack.com/docs/getting-started/connect-your-tools#orchestrators-and-hosted-agents), and [Rex terminal](https://github.com/escoffier-labs/brigadestack/blob/main/docs/brigade-in-rex.md).
-
-## What problem does BrigadeStack solve?
-
-| Challenge | How BrigadeStack helps |
-| --- | --- |
-| A new session starts without the last decision. | The next agent can search the project’s memory cards by topic. |
-| You switch agents halfway through a task. | A handoff tells the next agent where work stopped and what to pick up. |
-| Saved lessons go stale or pile up. | Reflection checks memory cards for duplicates, newer evidence, and conflicting claims. |
-| Several agents or threads are running and nobody is sure which one has which task. | Agents claim a task before starting it, a second claim is refused, and `brigade fleet sessions --json` lists live sessions with the files each is changing. |
-
-Live sessions from Claude Code, Codex or T3 Code, and Cursor need the Fleet Hub, and `brigade fleet sessions` lists them (see [session presence](https://github.com/escoffier-labs/brigadestack/blob/main/docs/fleet-sync.md#interactive-session-presence)). `brigade work brief` warns when another live session is changing the same files, and the warning does not block. `brigade work claim` claims a task in the workspace's task ledger, and a second claim on that task is refused. Across machines, each `brigade run` claims its checkout on the Fleet Hub when one is configured, and `brigade fleet claims` lists those claims (see [claims](https://github.com/escoffier-labs/brigadestack/blob/main/docs/fleet-sync.md#phase-4-claims)).
-
-## How it works
-
-1. Claude Code drafts a decision about the payments client. Retry transient failures up to three times and skip retries on 4xx responses.
-2. A reviewer files approved content in `memory/cards/` as `payments-retry-policy.md`. Commit the card to share it with another checkout.
-3. Codex searches for `"payments retry"` and reads the filed card before working on the client.
+BrigadeStack is a local-first CLI and MCP toolkit for running multiple coding agents (Claude Code, Codex, Cursor, OpenCode, T3 Code, Orca) without shipping unverified diffs or having sessions step on each other. It ties test runs to exact Git tree fingerprints, enforces declared check gates before stop or push, maps symbol impact locally in Rust, tracks live sessions and task claims, and keeps reviewed Markdown memory cards and MCP/skill configs aligned across tools.
 
 ## Install
 
@@ -67,7 +53,12 @@ pipx install brigadestack
 npm install -g brigadestack
 ```
 
-After installing, run `brigadestack`.
+After installing, run `brigadestack` (or `brigade`). To install the native engines (including the Rust code graph) and wire up your local harnesses:
+
+```bash
+brigadestack setup
+brigadestack operator quickstart --target . --harnesses claude,codex --no-care
+```
 
 <details>
 <summary>Package names, upgrades, and npm migration</summary>
@@ -83,48 +74,152 @@ npm install --global brigadestack
 
 </details>
 
-## Quick start with a shared handoff
+## Verification receipts and local gates
 
-Start in a scratch Git repository and set up the agent tools you use. Add `--dry-run` to preview the setup. This walkthrough skips installing the care schedule.
+An agent saying "tests pass" does not prove which command ran, what arguments it used, or whether the tree changed afterward. `brigadestack work verify run` executes checks with `shell=False` and writes an inspectable receipt under `.brigade/work/verify-runs/` bound to the exact Git tree fingerprint.
 
 ```bash
-brigadestack operator quickstart --target . --harnesses claude,codex --no-care
+brigadestack work verify run --target . --command "python -m pytest -q tests/test_payments.py"
 ```
 
-**Claude Code leaves a decision for the next agent.** After working on the payments client, it drafts a handoff with the retry policy it learned.
+<p align="center">
+  <img src="https://raw.githubusercontent.com/escoffier-labs/brigadestack/main/docs/assets/readme-check-record.svg" alt="A check record showing the command, exit code 0, stdout and stderr logs, tree fingerprint, and baseline commit" width="760">
+</p>
+
+Inspect any receipt with `brigadestack work verify runs` and `brigadestack work verify show <run-id>`:
+
+```json
+{
+  "schema_version": 2,
+  "run_id": "20261218-104215-work-verify-a1b2c3",
+  "status": "completed",
+  "duration_seconds": 4.21,
+  "commands": [
+    {
+      "command": "python -m pytest -q tests/test_payments.py",
+      "argv": ["python", "-m", "pytest", "-q", "tests/test_payments.py"],
+      "status": "completed",
+      "exit_code": 0
+    }
+  ],
+  "code_graph_delta": { "changed_symbol_count": 2 },
+  "git": { "branch": "fix-retries", "dirty_files": 0 }
+}
+```
+
+### Declare required checks and selective test plans
+
+Commit `verify/required-check.json` on your default branch so local stop hooks, work closeout, and pre-push checks validate receipts against the trusted merge base instead of whatever the working tree claims:
+
+```json
+{
+  "schema": "brigade.verify_required_check.v1",
+  "argv_prefix": ["./scripts/verify-focused"],
+  "needs_arguments": true,
+  "needs_passed_tests": true,
+  "needs_plan_coverage": true
+}
+```
+
+Plan the exact tests affected by your current worktree, run them through `verify run`, and check the receipt before pushing:
 
 ```bash
-draft_card="$(mktemp)"
-cat > "$draft_card" <<'CARD'
----
-title: Payments retry policy
-category: foundation
-tags: [payments, retries]
----
-Retry transient failures up to three times. Skip retries on 4xx responses.
-CARD
+# 1. Plan required tests for the current worktree (planner config is read from the trusted base)
+brigadestack work verify required --worktree --json
 
+# 2. Run the planned command and record a receipt
+brigadestack work verify run --target . \
+  --argv-json '["./scripts/verify-focused","--","tests/test_payments.py","tests/test_retries.py"]'
+
+# 3. Verify that the pushed branch tip has a matching passing receipt
+brigadestack work verify push-check --ref HEAD
+
+# 4. Write a closeout summary (local checks + HEAD CI status via `work verify ci`)
+brigadestack work closeout latest
+```
+
+A receipt does not count if the tree changed while checks ran, if a wrapper (`env`, `timeout`, `PYTEST_ADDOPTS`) altered the declared command, or if a newer failure occurred on the same tree. Workspaces choose `strict`, `observe`, or `off` mode; required CI on `HEAD` remains the independent backstop (`brigadestack work verify ci`). See [verification modes and receipts](docs/verify-gate.md), [required test planning](docs/verify-required.md), and [work closeout](docs/work-closeout.md).
+
+## Local code graph
+
+Query callers, callees, and blast radius locally before editing shared symbols. No hosted code-intelligence service is required. When the Rust code graph is indexed, `work verify run` also attaches a `code_graph_delta` summary to the verify receipt.
+
+```bash
+brigadestack code sync --target .
+brigadestack code impact retry_charge --target .
+brigadestack code callers retry_charge --target .
+brigadestack code context "payments retry policy" --target .
+```
+
+`brigadestack setup` installs `brigade-code-graph-mcp` so agents can run structural queries directly through MCP. See [code intelligence](docs/code-intelligence.md).
+
+## Session visibility, task claims, and worker dispatch
+
+Stop parallel agents from editing the same files or claiming the same task twice.
+
+```bash
+# Check active sessions, dirty files, and verify state before starting
+brigadestack work brief --target .
+
+# Claim a task in the workspace ledger (a second claim on the same task is refused)
+brigadestack work claim payments-retry-fix
+
+# Inspect live sessions and checkout claims across machines (via Fleet Hub)
+brigadestack fleet sessions --json
+brigadestack fleet claims
+```
+
+`brigade work brief` warns when another live session is changing the same files (without blocking). `brigade work claim` claims a task in the workspace ledger, and a second claim on that task is refused. Across machines, each `brigade run` claims its checkout on the Fleet Hub when configured.
+
+| Surface | What BrigadeStack provides |
+| --- | --- |
+| Claude Code, Codex, Cursor, OpenCode | Workspace instructions, verify hooks, MCP sync, skills, and handoff inboxes. |
+| [T3 Code](docs/t3-governed-delegation.md) | Session presence and local child tasks launched by a T3 parent session, tracking claims, status, results, and acknowledgements. |
+| [Orca](docs/orca-governed-delegation.md) | Coordinator-launched local Orca workers with tracked claims, worker receipts, and outcomes. |
+| [ChatGPT Dot](docs/grokbot-dot.md) & [Claude Duet](docs/duet-connector.md) | Self-hosted connectors for memory, skills, Hub messages, and read-only fleet views (Dot can also dispatch T3 fleet tasks). |
+
+See [More agent tools](https://brigadestack.com/docs/getting-started/connect-your-tools), [session presence](docs/fleet-sync.md#interactive-session-presence), and [Rex terminal](docs/brigade-in-rex.md).
+
+## Reviewed memory, handoffs, MCP sync, and skills
+
+Project decisions live as plain Markdown cards under `memory/cards/`. Agents do not mutate memory directly: an agent drafts a handoff, an owner reviews and files what should stick, and any agent can search filed cards across checkouts.
+
+```bash
+# 1. Draft a handoff from one agent
 brigadestack handoff draft --type decision --inbox claude \
   --title "Payments retry policy" \
   --summary "Retry transient failures up to three times. Skip retries on 4xx responses." \
-  --action create-card --target-card payments-retry-policy.md \
-  --content-file "$draft_card"
-```
+  --action create-card --target-card payments-retry-policy.md
 
-**The memory owner reviews and files the draft.** Run `brigadestack handoff list` and `brigadestack handoff show <handoff-id>` to inspect it. If the example card is approved as written, file it from the same shell. See [handoff review and filing](docs/handoff-promotion.md#draft-queue-review) for other ways to file drafts.
-
-```bash
-mkdir -p memory/cards
-cp "$draft_card" memory/cards/payments-retry-policy.md
-```
-
-**Codex picks up the decision in its next session.** Ask it to look up the payment retry policy. It can search the same checkout or any checkout that has the committed card.
-
-```bash
+# 2. Review drafts (`handoff list` / `handoff show <id>`) and file approved cards in memory/cards/
+# 3. Search filed cards from any other agent or checkout
 brigadestack memory search "payments retry"
+
+# 4. Check existing cards for duplicates, newer evidence, or conflicts
+brigadestack memory reflect run --dry-run --target .
 ```
 
-The search returns `memory/cards/payments-retry-policy.md`. Codex can read the card before changing the client.
+Share MCP server config through `.brigade/mcp.json` and preview changes with `brigadestack mcp sync`. With `--write`, sync preserves native auth for Codex, OpenCode, and Claude Code's auth helper. See [MCP sync](docs/mcp-sync.md), [memory care](docs/memory-care.md), and the [skill registry](docs/skill-registry.md).
+
+### MCP servers
+
+- `brigadestack memory serve-mcp --stdio` serves memory cards, the work brief, and `write_handoff` (drafts a handoff and never edits a card).
+- `brigadestack skills serve-mcp --stdio` serves the reviewed skill registry, read-only: search, read, and lint skills.
+
+<!-- MCP Registry ownership markers; keep each on its own line. -->
+<!-- mcp-name: io.github.escoffier-labs/brigade-memory -->
+<!-- mcp-name: io.github.escoffier-labs/brigade-skills -->
+
+## Architecture and unified Rust engine direction
+
+Today, the Python `brigade` CLI coordinates workflows while native Rust engines and subsystem crates live in the root Cargo workspace under `engines/`: `verify`, `code-graph`, `hub`, `brigade-guard`, `work`, `memory`, and `fleet-client` (alongside the Go `evidence-ledger` engine).
+
+The long-term direction is a **single unified `brigade` Rust binary** (`engines/brigade/`). Subsystems are being ported incrementally as library crates under `engines/<subsystem>` that read and write the exact same on-disk formats as the Python CLI, so existing workspaces and receipts remain compatible throughout the transition. Until every verb is ported, the Python CLI remains the working entry point. See [engines/brigade/README.md](engines/brigade/README.md) and [ROADMAP.md](ROADMAP.md) for current progress and contributor conventions.
+
+## Across machines and limits
+
+- **Across machines:** Agents on multiple machines can share memory cards, live session presence, checkout claims, messages, and routing policy through a self-hosted Fleet Hub on a network you control. See [fleet sync](docs/fleet-sync.md) and the [Windows hub runbook](docs/runbooks/fleet-hub-windows.md).
+- **Limits:** A handoff stays a draft until reviewed and filed. Reflection proposes evidence additions or duplicate merges (auto-apply runs only when a Hub is configured and policy checks pass); conflicts always go to human review. The container hub image is a Linux-only preview, the Dot listener is Linux-only, and Dot/Duet check for work on session or scheduled start rather than waking instantly.
 
 ## Contributing
 
@@ -133,77 +228,15 @@ Start with a reserved issue and follow the [contributor guide](CONTRIBUTING.md#y
 - [Good first issues](https://github.com/escoffier-labs/brigadestack/issues?q=is%3Aissue%20is%3Aopen%20label%3Areserved-for-contributors%20label%3A%22good%20first%20issue%22)
 - [Help wanted](https://github.com/escoffier-labs/brigadestack/issues?q=is%3Aissue%20is%3Aopen%20label%3Areserved-for-contributors%20label%3A%22help%20wanted%22)
 
-## Keep memory useful over time
-
-Memory care scans cards for issues that need review. Reflection compares cards with newer evidence, finds exact duplicates, proposes adding supporting evidence, and flags conflicting claims for review. Preview the candidates with `brigadestack memory reflect run --dry-run --target .`.
-
-When you install the daily reflection schedule, it runs those checks without a session prompting it. Local candidates stay as proposals. With a configured Hub and automatic application enabled, the Hub can add verified evidence to a card or merge exact duplicates after its policy checks pass. New workspaces start with that workspace policy enabled. Existing workspaces keep their policy. Use `brigadestack memory reflect auto-apply off --target .` to stop automatic application, or `on` to opt in. See [Memory Care](docs/memory-care.md) for scheduling, review, and rollback.
-
-```mermaid
-flowchart TD
-  inputs["Cards and cited evidence"] --> reflect["Run reflection"]
-  reflect --> conflict["Conflict"]
-  conflict --> manual["Manual review"]
-  reflect --> proposal["Propose evidence or<br/>exact duplicate merge"]
-  proposal -->|"Approved"| applied["Apply card update"]
-  proposal -->|"Held"| unchanged["Card unchanged"]
-  applied --> search["Find updated card<br/>in memory search"]
-
-  accTitle: Memory reflection and review
-  accDescr: Reflection compares cited evidence with existing cards and finds conflicts, evidence additions, or exact duplicates. Conflicts go to manual review. Evidence additions and exact duplicates stay local proposals for owner review, or follow configured Hub auto-apply policy gates. Held proposals leave cards unchanged. Approved changes can be found by search. Reflection does not promote handoffs or rewrite claims.
-```
-
-The memory owner can review a proposal. When Hub auto-apply is enabled, eligible evidence additions and exact duplicate merges can apply after policy checks pass. Conflicts go to review.
-
-## Tools that share memory
-
-| Tool | What you get |
-| --- | --- |
-| Claude Code, Codex, Cursor, OpenCode | Workspace instructions, handoff inboxes, and MCP and skill config. |
-| [ChatGPT Dot](docs/grokbot-dot.md) | Memory, skills, and Hub messages through a connector you host. |
-| [Claude Duet](docs/duet-connector.md) | Memory, skills, Hub messages, and read-only fleet views through a connector you host. |
-
-Share MCP server config through `.brigade/mcp.json` and preview changes with `brigadestack mcp sync`. With `--write`, sync preserves native auth for Codex and OpenCode. It preserves Claude Code's auth helper and refuses to prune an entry that uses it or point that entry at a different server. See [MCP sync](docs/mcp-sync.md) for tool-specific setup and the [skill registry](docs/skill-registry.md) for ways to share skills.
-
-## Worker dispatch
-
-| Tool | What you get |
-| --- | --- |
-| [T3 Code](docs/t3-governed-delegation.md) | Session presence and local child tasks launched by a T3 parent session. Brigade tracks task claims, status, results, and acknowledgements. |
-| [Orca](docs/orca-governed-delegation.md) | A coordinator launches local Orca workers. Brigade tracks claims, worker receipts, and outcomes. |
-
-The [Dot connector](docs/grokbot-dot.md) can also dispatch T3 fleet tasks.
-
-## Across machines
-
-Agents on several machines share memory through a hub service you run on a network you control. A card pushed from a laptop turns up in a search on a desktop. Task ownership, messages and model policy live in the same place. The [fleet docs](https://github.com/escoffier-labs/brigadestack/blob/main/docs/fleet-sync.md) cover setup.
-
-## Limits
-
-A handoff is a draft until someone files it as a card. The container hub image is a Linux-only preview. The native Python hub also runs on Windows under Task Scheduler, as the [Windows runbook](https://github.com/escoffier-labs/brigadestack/blob/main/docs/runbooks/fleet-hub-windows.md) describes. The Dot listener is Linux only. Dot and Duet are not woken instantly: each checks for work when a session or scheduled run starts.
-
-## Optional verification
-
-See [verification modes and receipts](docs/verify-gate.md) for recording checks, choosing when to require them, and using the code graph.
-
-## MCP servers
-
-- `brigadestack memory serve-mcp --stdio` serves memory cards, the work brief and `write_handoff`, which drafts a handoff and never edits a card.
-- `brigadestack skills serve-mcp --stdio` serves the reviewed skill registry, read-only: search, read and lint skills.
-
-<!-- MCP Registry ownership markers; keep each on its own line. -->
-<!-- mcp-name: io.github.escoffier-labs/brigade-memory -->
-<!-- mcp-name: io.github.escoffier-labs/brigade-skills -->
-
 ## Guides and comparisons
 
+- [Local code graph for AI coding agents](https://brigadestack.com/compare/local-code-graph-for-ai-coding-agents)
 - [Sync MCP servers across Claude Code, Codex, and Cursor](https://brigadestack.com/compare/sync-mcp-servers-across-coding-agents)
 - [Share memory and handoffs between coding agents](https://brigadestack.com/compare/memory-handoffs-across-coding-agents)
 - [Share portable SKILL.md skills across coding agents](https://brigadestack.com/compare/portable-skills-across-coding-agents)
-- [Local code graph for AI coding agents](https://brigadestack.com/compare/local-code-graph-for-ai-coding-agents)
 - [Full comparison matrix (Mem0, agentmemory, Beads, Rulesync, and more)](https://brigadestack.com/compare)
 
-BrigadeStack (`pipx install brigadestack` or `npm install -g brigadestack`, formerly `brigade-cli`) is built by Escoffier Labs for coding-agent coordination. It is not Spinabot's Brigade agent crew and not the archived CNCF Brigade project for Kubernetes ([details](https://brigadestack.com/compare/which-brigade-is-this)).
+BrigadeStack (`pipx install brigadestack` or `npm install -g brigadestack`, formerly `brigade-cli`) is built by Escoffier Labs for coding-agent verification and coordination. It is not Spinabot's Brigade agent crew and not the archived CNCF Brigade project for Kubernetes ([details](https://brigadestack.com/compare/which-brigade-is-this)).
 
 ## Contributors
 

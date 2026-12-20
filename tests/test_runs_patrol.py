@@ -8,7 +8,7 @@ from datetime import timedelta
 
 import pytest
 
-from brigade import cli, runguard
+from brigade import runguard
 from tests.test_run_reap import NOW, OLD_STARTED, _repo, _write_run, _write_stale_lock
 
 
@@ -18,47 +18,6 @@ def _snapshot(root):
         for path in root.rglob("*")
         if not path.is_symlink()
     }
-
-
-def test_default_patrol_is_read_only(tmp_path, capsys, monkeypatch):
-    repo = _repo(tmp_path)
-    run_dir = _write_run(repo, "20260820-120000-patrol01")
-    _write_stale_lock(repo, run_dir)
-    ledger = repo / ".brigade/work/tasks.json"
-    ledger.parent.mkdir()
-    ledger.write_text(json.dumps({"tasks": []}))
-    monkeypatch.setattr(runguard, "_pid_is_active", lambda pid: False)
-    before = _snapshot(repo)
-    assert cli.main(["runs", "patrol", "--target", str(repo), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["schema"] == "brigade.runs_patrol.v1"
-    assert payload["lanes"][0]["state"] == "dead"
-    assert payload["actions"] == []
-    assert payload["lanes"][0]["intent"] is None
-    assert all(item["source"] and item["observed_at"] for item in payload["lanes"][0]["evidence"])
-    assert _snapshot(repo) == before
-
-
-@pytest.mark.parametrize("elapsed", [5, 120])
-def test_patrol_uses_clock_after_collection(tmp_path, capsys, monkeypatch, elapsed):
-    from brigade import run_reap
-
-    repo = _repo(tmp_path)
-    later = NOW + timedelta(seconds=elapsed)
-    run_dir = _write_run(repo, "20260820-120000-patrol01", started_at=later.isoformat())
-    _write_stale_lock(repo, run_dir)
-    monkeypatch.setattr(runguard, "_pid_is_active", lambda pid: True)
-    signal = run_dir / "events/worker.jsonl"
-    signal.parent.mkdir()
-    signal.write_text("{}\n")
-    os.utime(signal, (later.timestamp(), later.timestamp()))
-    clocks = iter((NOW, later))
-    monkeypatch.setattr(run_reap, "_utc_now", lambda now=None: now if now is not None else next(clocks))
-    assert cli.main(["runs", "patrol", "--target", str(repo), "--json", "--fail-on", "unknown"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["observed_at"] == later.isoformat()
-    assert payload["lanes"][0]["state"] == "working"
-    assert payload["scan_duration_seconds"] == elapsed
 
 
 @pytest.mark.parametrize(
@@ -236,15 +195,6 @@ def test_receipt_and_fail_on(tmp_path, capsys, monkeypatch):
     assert _snapshot(repo / ".brigade/runs") == before
 
 
-@pytest.mark.parametrize(
-    "options", [["--limit", "0"], ["--idle-after", "0s"], ["--stall-after", "1m"], ["--fail-on", "nonsense"]]
-)
-def test_usage_errors(tmp_path, capsys, options):
-    assert cli.main(["runs", "patrol", "--target", str(tmp_path), *options]) == 2
-    assert "error:" in capsys.readouterr().err
-    assert not (tmp_path / ".brigade").exists()
-
-
 def test_scan_is_bounded_and_skips_symlinked_and_malformed_dirs(tmp_path, monkeypatch):
     from brigade.run_lane_state import collect_lanes
 
@@ -414,52 +364,6 @@ def test_worktree_changes_supply_progress_without_event_files(tmp_path, monkeypa
     )
 
 
-@pytest.mark.parametrize(
-    "workspace,signal",
-    [
-        ("subdirectory", "events"),
-        ("subdirectory", "changes"),
-        ("linked-subdirectory", "events"),
-        ("linked-subdirectory", "changes"),
-        ("non-git", "events"),
-    ],
-)
-def test_patrol_accepts_supported_workspaces(tmp_path, capsys, monkeypatch, workspace, signal):
-    from brigade import proc, run_reap
-
-    if workspace == "non-git":
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        cwd = repo
-    else:
-        repo = _repo(tmp_path)
-        root = repo
-        if workspace == "linked-subdirectory":
-            root = tmp_path / "linked"
-            result = proc.run(["git", "worktree", "add", "--detach", str(root)], cwd=repo)
-            assert result.code == 0, result.stderr
-        cwd = root / "subdir"
-        cwd.mkdir()
-    run_dir = _write_run(repo, "20260820-120000-patrol01", extra={"cwd": str(cwd)})
-    _write_stale_lock(repo, run_dir)
-    monkeypatch.setattr(runguard, "_pid_is_active", lambda pid: True)
-    monkeypatch.setattr(run_reap, "_utc_now", lambda now=None: NOW)
-    if signal == "events":
-        (run_dir / "events").mkdir()
-        progress = run_dir / "events/worker.jsonl"
-    else:
-        progress = cwd / "changed.txt"
-    progress.write_text("{}\n")
-    os.utime(progress, (NOW.timestamp() - 10, NOW.timestamp() - 10))
-    before = _snapshot(repo)
-    assert cli.main(["runs", "patrol", "--target", str(repo), "--json", "--fail-on", "unknown"]) == 0
-    row = json.loads(capsys.readouterr().out)["lanes"][0]
-    assert row["state"] == "working", row["reason"]
-    if signal == "changes":
-        assert any(item["source"] == "worktree:git-status" and item["timestamp"] for item in row["evidence"])
-    assert _snapshot(repo) == before
-
-
 @pytest.mark.parametrize("workspace", ["unrelated-git", "unrelated-non-git", "inventory-error", "invalid-git"])
 def test_patrol_keeps_unverified_workspaces_unknown(tmp_path, monkeypatch, workspace):
     from brigade import proc, run_lane_state
@@ -566,13 +470,6 @@ def test_receipt_refuses_symlinked_destination(tmp_path, capsys):
     assert patrol(target=repo, receipt=True, now=NOW) == 2
     assert "symlinked" in capsys.readouterr().err
     assert list(outside.iterdir()) == []
-
-
-def test_missing_target_and_explicit_apply(tmp_path, capsys):
-    assert cli.main(["runs", "patrol", "--target", str(tmp_path / "missing")]) == 2
-    capsys.readouterr()
-    assert cli.main(["runs", "patrol", "--target", str(tmp_path), "--apply", "reap"]) == 0
-    assert list((tmp_path / ".brigade/patrol").glob("*/patrol.json"))
 
 
 @pytest.mark.parametrize("status,expected", [("ok", "complete"), ("failed", "failed")])

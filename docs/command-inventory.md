@@ -7,137 +7,56 @@ This file is generated from the Brigade CLI parser.
 Regenerate with:
 
 ```bash
-brigade roadmap commands --write
+python -m brigade.command_inventory --write
 ```
-
-Commands marked `(extras)` register only when the extras surface is
-enabled: run `brigade extras on` once, or set `BRIGADE_EXTRAS=1`.
 
 ## Help groups
 
 These groups follow the order in `brigade --help`.
 
 - **Start**: `version`, `init`, `doctor`, `status`, `work`, `handoff`, `ingest`, `memory`
-- **Memory and receipts**: `handoff-template`, `receipts`
-- **Daily operator loop**: `operator`, `daily`, `care`, `friction`, `workflow`, `center`, `runbook`, `budgets`, `notifications`
-- **Components and tools**: `add`, `setup`, `update`, `profiles`, `components`, `skills`, `harness`, `tools`, `mcp`, `projection`, `evidence`, `code`, `search`, `tokens`, `pantry`
-- **Review, security, and research**: `bug`, `security`, `guard`, `scrub`, `untrusted`, `research`, `learn`, `chat`, `context`, `projects`
-- **Advanced**: `fleet`, `node`, `hub`, `roster`, `run`, `route`, `runs`, `t3`, `orca`, `model`, `governance`, `outcome`, `dogfood`, `release`, `roadmap`, `repos`, `reconfigure`, `completions`, `extras`
+- **Memory and receipts**: `handoff-template`, `receipts`, `evidence`, `outcome`
+- **Operator**: `operator`, `care`, `runbook`, `proof`, `code`, `search`, `tokens`
+- **Security**: `security`, `guard`
+- **Fleet**: `fleet`, `node`, `hub`, `run`
+- **Shell**: `setup`, `update`, `completions`
 
 ## Command Groups
 
-- `brigade add`: 1 command path(s)
-- `brigade budgets` (extras): 2 command path(s)
-- `brigade bug`: 2 command path(s)
 - `brigade care`: 3 command path(s)
-- `brigade center` (extras): 30 command path(s)
-- `brigade chat` (extras): 7 command path(s)
 - `brigade code`: 17 command path(s)
 - `brigade completions`: 1 command path(s)
-- `brigade components`: 3 command path(s)
-- `brigade context` (extras): 10 command path(s)
-- `brigade daily`: 26 command path(s)
 - `brigade doctor`: 1 command path(s)
-- `brigade dogfood` (extras): 1 command path(s)
 - `brigade evidence`: 12 command path(s)
-- `brigade extras`: 3 command path(s)
-- `brigade fleet`: 110 command path(s)
-- `brigade friction` (extras): 3 command path(s)
-- `brigade governance`: 1 command path(s)
+- `brigade fleet`: 109 command path(s)
 - `brigade guard`: 1 command path(s)
 - `brigade handoff`: 17 command path(s)
 - `brigade handoff-template`: 1 command path(s)
-- `brigade harness`: 5 command path(s)
 - `brigade hub`: 9 command path(s)
 - `brigade ingest`: 1 command path(s)
 - `brigade init`: 1 command path(s)
-- `brigade learn` (extras): 13 command path(s)
-- `brigade mcp`: 14 command path(s)
 - `brigade memory`: 71 command path(s)
-- `brigade model`: 13 command path(s)
 - `brigade node`: 1 command path(s)
-- `brigade notifications` (extras): 4 command path(s)
 - `brigade operator`: 21 command path(s)
-- `brigade orca`: 9 command path(s)
 - `brigade outcome`: 15 command path(s)
-- `brigade pantry` (extras): 5 command path(s)
-- `brigade profiles`: 2 command path(s)
-- `brigade projection`: 1 command path(s)
-- `brigade projects` (extras): 10 command path(s)
+- `brigade proof`: 8 command path(s)
 - `brigade receipts`: 19 command path(s)
-- `brigade reconfigure`: 1 command path(s)
-- `brigade release` (extras): 23 command path(s)
-- `brigade repos` (extras): 74 command path(s)
-- `brigade research` (extras): 15 command path(s)
-- `brigade roadmap` (extras): 4 command path(s)
-- `brigade roster`: 5 command path(s)
-- `brigade route`: 1 command path(s)
-- `brigade run`: 46 command path(s)
-- `brigade runbook` (extras): 5 command path(s)
-- `brigade runs`: 30 command path(s)
-- `brigade scrub`: 1 command path(s)
+- `brigade run`: 44 command path(s)
+- `brigade runbook`: 5 command path(s)
 - `brigade search`: 6 command path(s)
 - `brigade security`: 16 command path(s)
 - `brigade setup`: 1 command path(s)
-- `brigade skills`: 31 command path(s)
-- `brigade stations`: 3 command path(s)
 - `brigade status`: 1 command path(s)
-- `brigade t3`: 10 command path(s)
 - `brigade tokens`: 3 command path(s)
-- `brigade tools`: 48 command path(s)
-- `brigade untrusted` (extras): 2 command path(s)
 - `brigade update`: 1 command path(s)
 - `brigade version`: 1 command path(s)
-- `brigade work`: 172 command path(s)
-- `brigade workflow` (extras): 3 command path(s)
+- `brigade work`: 167 command path(s)
 
 ## Commands
 
-- `brigade add`
-- `brigade budgets check` (extras)
-- `brigade budgets show` (extras)
-- `brigade bug diagnose`
-- `brigade bug report`
 - `brigade care install`
 - `brigade care status`
 - `brigade care uninstall`
-- `brigade center actions archive` (extras)
-- `brigade center actions build` (extras)
-- `brigade center actions defer` (extras)
-- `brigade center actions doctor` (extras)
-- `brigade center actions done` (extras)
-- `brigade center actions import-issues` (extras)
-- `brigade center actions list` (extras)
-- `brigade center actions plan` (extras)
-- `brigade center actions show` (extras)
-- `brigade center actions start` (extras)
-- `brigade center activity` (extras)
-- `brigade center readiness closeout` (extras)
-- `brigade center readiness import-issues` (extras)
-- `brigade center readiness list` (extras)
-- `brigade center readiness plan` (extras)
-- `brigade center readiness show` (extras)
-- `brigade center report archive` (extras)
-- `brigade center report build` (extras)
-- `brigade center report closeout` (extras)
-- `brigade center report compare` (extras)
-- `brigade center report diff` (extras)
-- `brigade center report list` (extras)
-- `brigade center report plan` (extras)
-- `brigade center report review` (extras)
-- `brigade center report show` (extras)
-- `brigade center reviews` (extras)
-- `brigade center schema` (extras)
-- `brigade center serve` (extras)
-- `brigade center status` (extras)
-- `brigade center templates` (extras)
-- `brigade chat surfaces doctor` (extras)
-- `brigade chat surfaces init` (extras)
-- `brigade chat surfaces list` (extras)
-- `brigade chat surfaces show` (extras)
-- `brigade chat sweep import-issues` (extras)
-- `brigade chat sweep ingest` (extras)
-- `brigade chat sweep validate` (extras)
 - `brigade code affected`
 - `brigade code callees`
 - `brigade code callers`
@@ -156,47 +75,7 @@ These groups follow the order in `brigade --help`.
 - `brigade code stats`
 - `brigade code sync`
 - `brigade completions`
-- `brigade components discover`
-- `brigade components list`
-- `brigade components verify`
-- `brigade context archive` (extras)
-- `brigade context build` (extras)
-- `brigade context doctor` (extras)
-- `brigade context handoff` (extras)
-- `brigade context import-issues` (extras)
-- `brigade context list` (extras)
-- `brigade context plan` (extras)
-- `brigade context preview` (extras)
-- `brigade context show` (extras)
-- `brigade context sync` (extras)
-- `brigade daily approvals approve`
-- `brigade daily approvals archive`
-- `brigade daily approvals compare`
-- `brigade daily approvals hold`
-- `brigade daily approvals list`
-- `brigade daily approvals reject`
-- `brigade daily approvals show`
-- `brigade daily closeout`
-- `brigade daily doctor`
-- `brigade daily hardening audit`
-- `brigade daily hardening closeout`
-- `brigade daily hardening import-issues`
-- `brigade daily hardening plan`
-- `brigade daily history`
-- `brigade daily init`
-- `brigade daily plan`
-- `brigade daily protocol`
-- `brigade daily repair`
-- `brigade daily resume`
-- `brigade daily review`
-- `brigade daily run`
-- `brigade daily schema`
-- `brigade daily show`
-- `brigade daily status`
-- `brigade daily telemetry doctor`
-- `brigade daily unblock`
 - `brigade doctor`
-- `brigade dogfood` (extras)
 - `brigade evidence controls`
 - `brigade evidence crawl`
 - `brigade evidence crawl plan`
@@ -209,9 +88,6 @@ These groups follow the order in `brigade --help`.
 - `brigade evidence stats`
 - `brigade evidence status`
 - `brigade evidence trust review`
-- `brigade extras off`
-- `brigade extras on`
-- `brigade extras status`
 - `brigade fleet actions execute`
 - `brigade fleet actions grant-broker`
 - `brigade fleet actions grant-operator`
@@ -222,7 +98,6 @@ These groups follow the order in `brigade --help`.
 - `brigade fleet actions tick`
 - `brigade fleet backup`
 - `brigade fleet campaign complete`
-- `brigade fleet campaign consume`
 - `brigade fleet campaign create`
 - `brigade fleet campaign inspect`
 - `brigade fleet campaign preview`
@@ -322,10 +197,6 @@ These groups follow the order in `brigade --help`.
 - `brigade fleet work sync-github`
 - `brigade fleet work transition`
 - `brigade fleet work unlink`
-- `brigade friction add` (extras)
-- `brigade friction scan` (extras)
-- `brigade friction show` (extras)
-- `brigade governance inventory`
 - `brigade guard`
 - `brigade handoff archive`
 - `brigade handoff closeout`
@@ -345,11 +216,6 @@ These groups follow the order in `brigade --help`.
 - `brigade handoff sources init`
 - `brigade handoff sync-issues`
 - `brigade handoff-template`
-- `brigade harness doctor`
-- `brigade harness fragments`
-- `brigade harness install`
-- `brigade harness sync`
-- `brigade harness uninstall`
 - `brigade hub connector canary`
 - `brigade hub connector doctor`
 - `brigade hub connector install-service`
@@ -361,33 +227,6 @@ These groups follow the order in `brigade --help`.
 - `brigade hub connector update`
 - `brigade ingest`
 - `brigade init`
-- `brigade learn closeout` (extras)
-- `brigade learn closeout-show` (extras)
-- `brigade learn closeouts` (extras)
-- `brigade learn doctor` (extras)
-- `brigade learn import-issues` (extras)
-- `brigade learn import-learnings` (extras)
-- `brigade learn plan` (extras)
-- `brigade learn propose-skill` (extras)
-- `brigade learn replay compare` (extras)
-- `brigade learn replay export` (extras)
-- `brigade learn replay list` (extras)
-- `brigade learn replay show` (extras)
-- `brigade learn skill-candidates` (extras)
-- `brigade mcp add`
-- `brigade mcp doctor`
-- `brigade mcp import`
-- `brigade mcp init`
-- `brigade mcp list`
-- `brigade mcp pi-bridge call`
-- `brigade mcp pi-bridge discover`
-- `brigade mcp pi-bridge install`
-- `brigade mcp pi-bridge uninstall`
-- `brigade mcp plan`
-- `brigade mcp recover`
-- `brigade mcp status`
-- `brigade mcp sync`
-- `brigade mcp verify`
 - `brigade memory anchor`
 - `brigade memory care archive`
 - `brigade memory care backfill`
@@ -459,24 +298,7 @@ These groups follow the order in `brigade --help`.
 - `brigade memory verify run`
 - `brigade memory verify show`
 - `brigade memory verify status`
-- `brigade model scorecard`
-- `brigade model trial drain`
-- `brigade model trial paired-live`
-- `brigade model trial paired-mcp`
-- `brigade model trial paired-plan`
-- `brigade model trial paired-replay`
-- `brigade model trial paired-validate`
-- `brigade model trial plan`
-- `brigade model trial regrade`
-- `brigade model trial resume`
-- `brigade model trial run`
-- `brigade model trial show`
-- `brigade model trial summary`
 - `brigade node`
-- `brigade notifications event plan` (extras)
-- `brigade notifications event record` (extras)
-- `brigade notifications setup plan` (extras)
-- `brigade notifications status` (extras)
 - `brigade operator adopt capture`
 - `brigade operator adopt import-issues`
 - `brigade operator adopt plan`
@@ -498,15 +320,6 @@ These groups follow the order in `brigade --help`.
 - `brigade operator sync-mcp`
 - `brigade operator sync-tools`
 - `brigade operator verify-harness`
-- `brigade orca accepted`
-- `brigade orca ack`
-- `brigade orca cancel`
-- `brigade orca claim`
-- `brigade orca finalize`
-- `brigade orca hold-resolve`
-- `brigade orca observe`
-- `brigade orca open`
-- `brigade orca status`
 - `brigade outcome backfill scorecard`
 - `brigade outcome capture`
 - `brigade outcome diff`
@@ -522,24 +335,14 @@ These groups follow the order in `brigade --help`.
 - `brigade outcome record`
 - `brigade outcome repair`
 - `brigade outcome score`
-- `brigade pantry doctor` (extras)
-- `brigade pantry expiry-alert` (extras)
-- `brigade pantry service plan` (extras)
-- `brigade pantry setup plan` (extras)
-- `brigade pantry status` (extras)
-- `brigade profiles list`
-- `brigade profiles show`
-- `brigade projection recover`
-- `brigade projects audit` (extras)
-- `brigade projects closeout` (extras)
-- `brigade projects closeout-show` (extras)
-- `brigade projects closeouts` (extras)
-- `brigade projects doctor` (extras)
-- `brigade projects import-issues` (extras)
-- `brigade projects readiness list` (extras)
-- `brigade projects readiness plan` (extras)
-- `brigade projects readiness record` (extras)
-- `brigade projects readiness show` (extras)
+- `brigade proof challenge`
+- `brigade proof check`
+- `brigade proof ci-init`
+- `brigade proof doctor`
+- `brigade proof gate`
+- `brigade proof runs`
+- `brigade proof sanity`
+- `brigade proof show`
 - `brigade receipts agent-change-policy init`
 - `brigade receipts attestation-keygen`
 - `brigade receipts export agent-change`
@@ -559,132 +362,7 @@ These groups follow the order in `brigade --help`.
 - `brigade receipts verify-attestation`
 - `brigade receipts verify-commit-linkage`
 - `brigade receipts verify-package`
-- `brigade reconfigure`
-- `brigade release candidate archive` (extras)
-- `brigade release candidate audit` (extras)
-- `brigade release candidate build` (extras)
-- `brigade release candidate closeout` (extras)
-- `brigade release candidate compare` (extras)
-- `brigade release candidate import-issues` (extras)
-- `brigade release candidate list` (extras)
-- `brigade release candidate plan` (extras)
-- `brigade release candidate show` (extras)
-- `brigade release ci doctor` (extras)
-- `brigade release ci import-issues` (extras)
-- `brigade release doctor` (extras)
-- `brigade release plan` (extras)
-- `brigade release run` (extras)
-- `brigade release runs` (extras)
-- `brigade release schema` (extras)
-- `brigade release show` (extras)
-- `brigade release smoke doctor` (extras)
-- `brigade release smoke list` (extras)
-- `brigade release smoke plan` (extras)
-- `brigade release smoke record` (extras)
-- `brigade release smoke show` (extras)
-- `brigade release version-sync` (extras)
-- `brigade repos actions archive` (extras)
-- `brigade repos actions build` (extras)
-- `brigade repos actions context` (extras)
-- `brigade repos actions defer` (extras)
-- `brigade repos actions dispatch` (extras)
-- `brigade repos actions done` (extras)
-- `brigade repos actions list` (extras)
-- `brigade repos actions plan` (extras)
-- `brigade repos actions reconcile` (extras)
-- `brigade repos actions show` (extras)
-- `brigade repos actions start` (extras)
-- `brigade repos adoption repair` (extras)
-- `brigade repos discover plan` (extras)
-- `brigade repos doctor` (extras)
-- `brigade repos first-run plan` (extras)
-- `brigade repos friction scan` (extras)
-- `brigade repos friction show` (extras)
-- `brigade repos health-commands` (extras)
-- `brigade repos import-issues` (extras)
-- `brigade repos ingest` (extras)
-- `brigade repos init` (extras)
-- `brigade repos list` (extras)
-- `brigade repos rearm` (extras)
-- `brigade repos release actions archive` (extras)
-- `brigade repos release actions build` (extras)
-- `brigade repos release actions defer` (extras)
-- `brigade repos release actions done` (extras)
-- `brigade repos release actions list` (extras)
-- `brigade repos release actions plan` (extras)
-- `brigade repos release actions show` (extras)
-- `brigade repos release actions start` (extras)
-- `brigade repos release activity` (extras)
-- `brigade repos release archive` (extras)
-- `brigade repos release audit` (extras)
-- `brigade repos release build` (extras)
-- `brigade repos release checklist` (extras)
-- `brigade repos release closeout` (extras)
-- `brigade repos release compare` (extras)
-- `brigade repos release evidence list` (extras)
-- `brigade repos release evidence plan` (extras)
-- `brigade repos release evidence record` (extras)
-- `brigade repos release evidence show` (extras)
-- `brigade repos release hygiene` (extras)
-- `brigade repos release import-issues` (extras)
-- `brigade repos release list` (extras)
-- `brigade repos release manifest` (extras)
-- `brigade repos release matrix` (extras)
-- `brigade repos release plan` (extras)
-- `brigade repos release ready` (extras)
-- `brigade repos release reconcile` (extras)
-- `brigade repos release report` (extras)
-- `brigade repos release show` (extras)
-- `brigade repos release summary` (extras)
-- `brigade repos release waivers doctor` (extras)
-- `brigade repos release waivers import-issues` (extras)
-- `brigade repos release waivers list` (extras)
-- `brigade repos release waivers record` (extras)
-- `brigade repos release waivers renew` (extras)
-- `brigade repos release waivers revoke` (extras)
-- `brigade repos release waivers show` (extras)
-- `brigade repos release waivers templates` (extras)
-- `brigade repos report archive` (extras)
-- `brigade repos report build` (extras)
-- `brigade repos report closeout` (extras)
-- `brigade repos report list` (extras)
-- `brigade repos report plan` (extras)
-- `brigade repos report show` (extras)
-- `brigade repos scan` (extras)
-- `brigade repos show` (extras)
-- `brigade repos sweep closeout` (extras)
-- `brigade repos sweep plan` (extras)
-- `brigade repos sweep run` (extras)
-- `brigade repos sweep runs` (extras)
-- `brigade repos sweep show` (extras)
-- `brigade research cancel` (extras)
-- `brigade research doctor` (extras)
-- `brigade research export-handoff` (extras)
-- `brigade research handoffs doctor` (extras)
-- `brigade research handoffs import-issues` (extras)
-- `brigade research init` (extras)
-- `brigade research list` (extras)
-- `brigade research open` (extras)
-- `brigade research provenance backfill` (extras)
-- `brigade research resume` (extras)
-- `brigade research run` (extras)
-- `brigade research show` (extras)
-- `brigade research sources doctor` (extras)
-- `brigade research sources list` (extras)
-- `brigade research status` (extras)
-- `brigade roadmap archive` (extras)
-- `brigade roadmap audit` (extras)
-- `brigade roadmap commands` (extras)
-- `brigade roadmap patterns` (extras)
-- `brigade roster doctor`
-- `brigade roster init`
-- `brigade roster ready`
-- `brigade roster stats`
-- `brigade roster suggest`
-- `brigade route`
-- `brigade run`
 - `brigade run approve`
-- `brigade run batch`
 - `brigade run cloud adopt`
 - `brigade run cloud canary`
 - `brigade run cloud compact`
@@ -728,42 +406,11 @@ These groups follow the order in `brigade --help`.
 - `brigade run cloud status`
 - `brigade run cloud sweep`
 - `brigade run cloud sync`
-- `brigade runbook closeout` (extras)
-- `brigade runbook pin` (extras)
-- `brigade runbook plan` (extras)
-- `brigade runbook resume` (extras)
-- `brigade runbook run` (extras)
-- `brigade runs audit`
-- `brigade runs cassette purge`
-- `brigade runs child`
-- `brigade runs events`
-- `brigade runs export`
-- `brigade runs import`
-- `brigade runs inspect`
-- `brigade runs interrupt`
-- `brigade runs latest`
-- `brigade runs list`
-- `brigade runs patrol`
-- `brigade runs prune-worktrees`
-- `brigade runs reap`
-- `brigade runs recover`
-- `brigade runs redact`
-- `brigade runs resume`
-- `brigade runs serve`
-- `brigade runs show`
-- `brigade runs steer`
-- `brigade runs tasks ack`
-- `brigade runs tasks cancel`
-- `brigade runs tasks collect`
-- `brigade runs tasks dispose`
-- `brigade runs tasks integrate`
-- `brigade runs tasks list`
-- `brigade runs tasks next`
-- `brigade runs tasks show`
-- `brigade runs tasks wait`
-- `brigade runs validate-archive`
-- `brigade runs watch`
-- `brigade scrub`
+- `brigade runbook closeout`
+- `brigade runbook pin`
+- `brigade runbook plan`
+- `brigade runbook resume`
+- `brigade runbook run`
 - `brigade search context`
 - `brigade search doctor`
 - `brigade search impact`
@@ -787,104 +434,10 @@ These groups follow the order in `brigade --help`.
 - `brigade security template-audit`
 - `brigade security unsuppress`
 - `brigade setup`
-- `brigade skills adapters init`
-- `brigade skills adapters list`
-- `brigade skills adapters show`
-- `brigade skills audit`
-- `brigade skills compatibility`
-- `brigade skills diff`
-- `brigade skills doctor`
-- `brigade skills fleet drift`
-- `brigade skills fleet status`
-- `brigade skills history`
-- `brigade skills import`
-- `brigade skills import-issues`
-- `brigade skills inbox accept`
-- `brigade skills inbox add`
-- `brigade skills inbox diff`
-- `brigade skills inbox list`
-- `brigade skills inbox reject`
-- `brigade skills inbox show`
-- `brigade skills install`
-- `brigade skills lint`
-- `brigade skills pack archive`
-- `brigade skills pack build`
-- `brigade skills pack import`
-- `brigade skills pack list`
-- `brigade skills pack show`
-- `brigade skills publish`
-- `brigade skills rollback`
-- `brigade skills search`
-- `brigade skills serve-mcp`
-- `brigade skills sync`
-- `brigade skills uninstall`
-- `brigade stations discover`
-- `brigade stations list`
-- `brigade stations verify`
 - `brigade status`
-- `brigade t3 accepted`
-- `brigade t3 ack`
-- `brigade t3 cancel`
-- `brigade t3 claim`
-- `brigade t3 finalize`
-- `brigade t3 hold-resolve`
-- `brigade t3 observe`
-- `brigade t3 open`
-- `brigade t3 release-claim`
-- `brigade t3 status`
 - `brigade tokens doctor`
 - `brigade tokens status`
 - `brigade tokens wire plan`
-- `brigade tools apply`
-- `brigade tools call approve`
-- `brigade tools call hold`
-- `brigade tools call list`
-- `brigade tools call plan`
-- `brigade tools call queue`
-- `brigade tools call reject`
-- `brigade tools call run`
-- `brigade tools call show`
-- `brigade tools checkpoint approve`
-- `brigade tools checkpoint list`
-- `brigade tools checkpoint reject`
-- `brigade tools checkpoint resume`
-- `brigade tools checkpoint show`
-- `brigade tools contracts`
-- `brigade tools defaults`
-- `brigade tools describe`
-- `brigade tools doctor`
-- `brigade tools import-issues`
-- `brigade tools init`
-- `brigade tools list`
-- `brigade tools pack archive`
-- `brigade tools pack build`
-- `brigade tools pack import`
-- `brigade tools pack list`
-- `brigade tools pack show`
-- `brigade tools parity closeout`
-- `brigade tools parity status`
-- `brigade tools plan`
-- `brigade tools policy doctor`
-- `brigade tools policy init`
-- `brigade tools policy show`
-- `brigade tools run latest`
-- `brigade tools run list`
-- `brigade tools run replay`
-- `brigade tools run show`
-- `brigade tools runtime doctor`
-- `brigade tools runtime init`
-- `brigade tools runtime list`
-- `brigade tools runtime restart`
-- `brigade tools runtime show`
-- `brigade tools runtime start`
-- `brigade tools runtime status`
-- `brigade tools runtime stop`
-- `brigade tools search`
-- `brigade tools show`
-- `brigade tools sync apply`
-- `brigade tools sync plan`
-- `brigade untrusted scan` (extras)
-- `brigade untrusted wrap` (extras)
 - `brigade update`
 - `brigade version`
 - `brigade work acceptance`
@@ -899,10 +452,6 @@ These groups follow the order in `brigade --help`.
 - `brigade work checks`
 - `brigade work claim`
 - `brigade work closeout`
-- `brigade work dispatch`
-- `brigade work dispatch-reset`
-- `brigade work dispatch-show`
-- `brigade work dispatches`
 - `brigade work doctor`
 - `brigade work end`
 - `brigade work export bd-outcomes`
@@ -938,70 +487,70 @@ These groups follow the order in `brigade --help`.
 - `brigade work mode show`
 - `brigade work next`
 - `brigade work note`
-- `brigade work phases actions archive` (extras)
-- `brigade work phases actions build` (extras)
-- `brigade work phases actions defer` (extras)
-- `brigade work phases actions done` (extras)
-- `brigade work phases actions import-issues` (extras)
-- `brigade work phases actions list` (extras)
-- `brigade work phases actions plan` (extras)
-- `brigade work phases actions show` (extras)
-- `brigade work phases actions start` (extras)
-- `brigade work phases closeout` (extras)
-- `brigade work phases compare` (extras)
-- `brigade work phases complete` (extras)
-- `brigade work phases defer` (extras)
-- `brigade work phases doctor` (extras)
-- `brigade work phases evidence add` (extras)
-- `brigade work phases goal scaffold` (extras)
-- `brigade work phases handoff` (extras)
-- `brigade work phases import-issues` (extras)
-- `brigade work phases init` (extras)
-- `brigade work phases list` (extras)
-- `brigade work phases next` (extras)
-- `brigade work phases plan` (extras)
-- `brigade work phases privacy` (extras)
-- `brigade work phases reconcile` (extras)
-- `brigade work phases report build` (extras)
-- `brigade work phases report closeout` (extras)
-- `brigade work phases report compare` (extras)
-- `brigade work phases report list` (extras)
-- `brigade work phases report show` (extras)
-- `brigade work phases schema` (extras)
-- `brigade work phases session activity` (extras)
-- `brigade work phases session audit` (extras)
-- `brigade work phases session checkpoint` (extras)
-- `brigade work phases session checkpoints archive` (extras)
-- `brigade work phases session checkpoints compare` (extras)
-- `brigade work phases session checkpoints import-issues` (extras)
-- `brigade work phases session checkpoints list` (extras)
-- `brigade work phases session checkpoints show` (extras)
-- `brigade work phases session closeout` (extras)
-- `brigade work phases session gate` (extras)
-- `brigade work phases session handoffs` (extras)
-- `brigade work phases session import-issues` (extras)
-- `brigade work phases session list` (extras)
-- `brigade work phases session next` (extras)
-- `brigade work phases session privacy` (extras)
-- `brigade work phases session progress` (extras)
-- `brigade work phases session protocol` (extras)
-- `brigade work phases session recovery-note` (extras)
-- `brigade work phases session recovery-notes closeout` (extras)
-- `brigade work phases session recovery-notes list` (extras)
-- `brigade work phases session recovery-notes show` (extras)
-- `brigade work phases session report build` (extras)
-- `brigade work phases session report list` (extras)
-- `brigade work phases session report show` (extras)
-- `brigade work phases session resume` (extras)
-- `brigade work phases session risk` (extras)
-- `brigade work phases session show` (extras)
-- `brigade work phases session start` (extras)
-- `brigade work phases session verification` (extras)
-- `brigade work phases show` (extras)
-- `brigade work phases start` (extras)
-- `brigade work phases status` (extras)
-- `brigade work phases verify plan` (extras)
-- `brigade work phases verify record` (extras)
+- `brigade work phases actions archive`
+- `brigade work phases actions build`
+- `brigade work phases actions defer`
+- `brigade work phases actions done`
+- `brigade work phases actions import-issues`
+- `brigade work phases actions list`
+- `brigade work phases actions plan`
+- `brigade work phases actions show`
+- `brigade work phases actions start`
+- `brigade work phases closeout`
+- `brigade work phases compare`
+- `brigade work phases complete`
+- `brigade work phases defer`
+- `brigade work phases doctor`
+- `brigade work phases evidence add`
+- `brigade work phases goal scaffold`
+- `brigade work phases handoff`
+- `brigade work phases import-issues`
+- `brigade work phases init`
+- `brigade work phases list`
+- `brigade work phases next`
+- `brigade work phases plan`
+- `brigade work phases privacy`
+- `brigade work phases reconcile`
+- `brigade work phases report build`
+- `brigade work phases report closeout`
+- `brigade work phases report compare`
+- `brigade work phases report list`
+- `brigade work phases report show`
+- `brigade work phases schema`
+- `brigade work phases session activity`
+- `brigade work phases session audit`
+- `brigade work phases session checkpoint`
+- `brigade work phases session checkpoints archive`
+- `brigade work phases session checkpoints compare`
+- `brigade work phases session checkpoints import-issues`
+- `brigade work phases session checkpoints list`
+- `brigade work phases session checkpoints show`
+- `brigade work phases session closeout`
+- `brigade work phases session gate`
+- `brigade work phases session handoffs`
+- `brigade work phases session import-issues`
+- `brigade work phases session list`
+- `brigade work phases session next`
+- `brigade work phases session privacy`
+- `brigade work phases session progress`
+- `brigade work phases session protocol`
+- `brigade work phases session recovery-note`
+- `brigade work phases session recovery-notes closeout`
+- `brigade work phases session recovery-notes list`
+- `brigade work phases session recovery-notes show`
+- `brigade work phases session report build`
+- `brigade work phases session report list`
+- `brigade work phases session report show`
+- `brigade work phases session resume`
+- `brigade work phases session risk`
+- `brigade work phases session show`
+- `brigade work phases session start`
+- `brigade work phases session verification`
+- `brigade work phases show`
+- `brigade work phases start`
+- `brigade work phases status`
+- `brigade work phases verify plan`
+- `brigade work phases verify record`
 - `brigade work plan-promote`
 - `brigade work plan-proposals`
 - `brigade work plans`
@@ -1025,7 +574,6 @@ These groups follow the order in `brigade --help`.
 - `brigade work review run`
 - `brigade work review runs`
 - `brigade work review show`
-- `brigade work run`
 - `brigade work scanners doctor`
 - `brigade work scanners init`
 - `brigade work scanners list`
@@ -1059,6 +607,3 @@ These groups follow the order in `brigade --help`.
 - `brigade work verify run`
 - `brigade work verify runs`
 - `brigade work verify show`
-- `brigade workflow propose-runbook` (extras)
-- `brigade workflow scan` (extras)
-- `brigade workflow show` (extras)

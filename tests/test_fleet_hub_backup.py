@@ -897,3 +897,101 @@ def test_online_copy_creates_its_destination_private_under_a_permissive_umask(tm
     finally:
         os.umask(previous)
     assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+
+
+def test_restore_current_v51_copy_skips_init_db(tmp_path, monkeypatch):
+    db = _populated(tmp_path)
+    copy = _copy(tmp_path, db)
+    target = tmp_path / "restored.db"
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("restoring a current v51 copy must not call fleet_hub.init_db")
+
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    report = backup.restore(copy, target, ledgers=_ledgers(tmp_path), now=T0)
+    assert report["claims_ended"] == 2
+    assert backup._integrity(target) == "ok"
+
+
+def test_restore_legacy_copy_falls_back_to_init_db(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from brigade import fleet_hub_engine
+
+    db = _populated(tmp_path)
+    copy = _copy(tmp_path, db)
+    with closing(sqlite3.connect(copy)) as conn:
+        conn.execute("PRAGMA user_version=49")
+        conn.commit()
+    target = tmp_path / "restored-legacy.db"
+    calls = []
+    real_init_db = fleet_hub.init_db
+
+    def tracking_init_db(*args, **kwargs):
+        calls.append(args)
+        return real_init_db(*args, **kwargs)
+
+    monkeypatch.setattr(fleet_hub_engine, "ensure_schema_with_rust", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fleet_hub, "init_db", tracking_init_db)
+    report = backup.restore(copy, target, ledgers=_ledgers(tmp_path), now=T0)
+    assert len(calls) == 1
+    assert report["claims_ended"] == 2
+    with closing(sqlite3.connect(target)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
+
+
+def test_restore_legacy_copy_uses_rust_ensure_schema_without_init_db(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from brigade import fleet_hub_engine
+
+    db = _populated(tmp_path)
+    copy = _copy(tmp_path, db)
+    with closing(sqlite3.connect(copy)) as conn:
+        conn.execute("PRAGMA user_version=49")
+        conn.commit()
+    target = tmp_path / "restored-rust.db"
+    rust_calls = []
+
+    def fake_rust_ensure(staging_path, **_kwargs):
+        rust_calls.append(Path(staging_path))
+        with closing(sqlite3.connect(staging_path)) as conn:
+            conn.execute(f"PRAGMA user_version={fleet_hub.SCHEMA_VERSION}")
+            conn.commit()
+        return {"ok": True, "action": "migrated", "from_version": 49, "user_version": fleet_hub.SCHEMA_VERSION}
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("fleet_hub.init_db must not run when Rust offline ensure succeeds")
+
+    monkeypatch.setattr(fleet_hub_engine, "ensure_schema_with_rust", fake_rust_ensure)
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    report = backup.restore(copy, target, ledgers=_ledgers(tmp_path), now=T0)
+    assert len(rust_calls) == 1
+    assert report["claims_ended"] == 2
+    with closing(sqlite3.connect(target)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == fleet_hub.SCHEMA_VERSION
+
+
+def test_restore_legacy_copy_fails_closed_when_rust_ensure_refuses(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from brigade import fleet_hub_engine
+
+    db = _populated(tmp_path)
+    copy = _copy(tmp_path, db)
+    with closing(sqlite3.connect(copy)) as conn:
+        conn.execute("PRAGMA user_version=49")
+        conn.commit()
+    target = tmp_path / "restored-refused.db"
+
+    def refusing_rust_ensure(*_args, **_kwargs):
+        raise fleet_hub_engine.EngineError("brigade-hub ensure-schema refused staging: corrupt claim fence")
+
+    def forbidden_init_db(*_args, **_kwargs):
+        raise AssertionError("fleet_hub.init_db must not run after a Rust schema refusal")
+
+    monkeypatch.setattr(fleet_hub_engine, "ensure_schema_with_rust", refusing_rust_ensure)
+    monkeypatch.setattr(fleet_hub, "init_db", forbidden_init_db)
+    with pytest.raises(backup.BackupError, match="corrupt claim fence"):
+        backup.restore(copy, target, ledgers=_ledgers(tmp_path), now=T0)
+    assert not target.exists()

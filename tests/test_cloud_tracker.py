@@ -518,47 +518,6 @@ def test_cli_run_cloud_register_and_adopt(tmp_path: Path, capsys):
     assert json.loads(capsys.readouterr().out)["source"] == "adopt-branch"
 
 
-def test_center_cloud_card_uses_registry_rows(tmp_path: Path):
-    from brigade.center_cmd.dashboard.views import agent_activity as view
-
-    cloud_tracker.register(
-        tmp_path,
-        provider="cursor-cloud",
-        task_id="t-center",
-        label="center-row",
-        prompt_hash=_prompt_hash("z"),
-        dispatched_at=_iso(NOW),
-    )
-    records = cloud_tracker.center_activity_records(
-        tmp_path,
-        now=NOW,
-        provider_tasks={"t-center": {"state": "ready", "ready_at": _iso(NOW - timedelta(hours=1))}},
-        github={"branches": [], "prs": []},
-    )
-    assert records
-    assert all(r["host"] == "cloud" for r in records)
-    fragment = view.render(
-        {
-            "agent_activity_summary": [],
-            "agent_activity": records,
-            "completed_window_seconds": 3600,
-        },
-        "nonce",
-    )
-    assert "cloud tracking not wired" not in fragment.lower()
-    assert "center-row" in fragment
-    assert 'data-host="cloud"' in fragment
-
-
-def test_classic_brigade_run_task_still_parses(tmp_path: Path, monkeypatch, capsys):
-    # Ensure argv rewrite does not steal normal run tasks that happen to start with words.
-    # We only check argparse routing: unknown roster should fail before dispatch, not as cloud.
-    rc = cli.main(["run", "not-a-cloud-subcommand", "--cwd", str(tmp_path), "--dry-run"])
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "cloud" not in err.lower() or "roster" in err.lower() or "error" in err.lower()
-
-
 def test_provider_normalization_contract_accepts_active_cloud_providers(tmp_path: Path):
     for provider in ("cursor-cloud", "claude-cloud"):
         entry = cloud_tracker.register(

@@ -73,18 +73,18 @@ def test_top_level_help_includes_setup():
     assert "Install pinned native Brigade components." in help_text
 
 
-def test_setup_registered_immediately_after_add():
+def test_setup_registered_immediately_before_update():
     parser = cli._build_parser()
     sub = _subparsers_action(parser)
     choices = list(sub.choices)
-    assert choices.index("setup") == choices.index("add") + 1
+    assert choices.index("update") == choices.index("setup") + 1
 
 
 def test_setup_appears_once_in_command_groups():
     grouped = [name for _, names in cli.COMMAND_GROUPS for name in names]
     assert grouped.count("setup") == 1
-    stations_group = next(names for title, names in cli.COMMAND_GROUPS if title == "Components and tools")
-    assert stations_group.index("setup") == stations_group.index("add") + 1
+    shell_group = next(names for title, names in cli.COMMAND_GROUPS if title == "Shell")
+    assert shell_group.index("update") == shell_group.index("setup") + 1
 
 
 @pytest.mark.parametrize(

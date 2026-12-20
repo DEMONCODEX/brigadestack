@@ -46,7 +46,7 @@ def test_export_payload_schema_and_module_map_from_jsonl(monkeypatch, tmp_path):
         return proc.Result(1, "", "unexpected")
 
     monkeypatch.setattr(code_export.proc, "run", fake_run)
-    monkeypatch.setattr(code_export.context_cmd, "_graphtrail_bin", lambda: "/bin/graphtrail")
+    monkeypatch.setattr(code_export.code_graph_delta, "_graphtrail_bin", lambda: "/bin/graphtrail")
 
     payload = code_export.export_payload(tmp_path)
     assert payload["schema"] == "brigade.code-graph-export.v1"
@@ -77,7 +77,7 @@ def test_export_truncation_labels_hidden_modules(monkeypatch, tmp_path):
         return proc.Result(1, "", "")
 
     monkeypatch.setattr(code_export.proc, "run", fake_run)
-    monkeypatch.setattr(code_export.context_cmd, "_graphtrail_bin", lambda: "/bin/graphtrail")
+    monkeypatch.setattr(code_export.code_graph_delta, "_graphtrail_bin", lambda: "/bin/graphtrail")
 
     payload = code_export.export_payload(tmp_path)
     trunc = payload["module_map"]["truncation"]
@@ -132,7 +132,7 @@ def test_export_impact_section_matches_graphtrail_edges(monkeypatch, tmp_path):
         return proc.Result(1, "", "")
 
     monkeypatch.setattr(code_export.proc, "run", fake_run)
-    monkeypatch.setattr(code_export.context_cmd, "_graphtrail_bin", lambda: "/bin/graphtrail")
+    monkeypatch.setattr(code_export.code_graph_delta, "_graphtrail_bin", lambda: "/bin/graphtrail")
 
     payload = code_export.export_payload(tmp_path, symbol="target_fn")
     assert payload["impact"]["edges"] == impact_edges
@@ -163,7 +163,7 @@ def test_export_impact_section_skips_module_pseudo_symbol(monkeypatch, tmp_path)
         return proc.Result(1, "", "")
 
     monkeypatch.setattr(code_export.proc, "run", fake_run)
-    monkeypatch.setattr(code_export.context_cmd, "_graphtrail_bin", lambda: "/bin/graphtrail")
+    monkeypatch.setattr(code_export.code_graph_delta, "_graphtrail_bin", lambda: "/bin/graphtrail")
 
     payload = code_export.export_payload(tmp_path, symbol="app.py")
     impact = payload["impact"]
@@ -418,7 +418,7 @@ def test_export_impact_section_reads_graph_query_object(monkeypatch, tmp_path):
         return proc.Result(1, "", "")
 
     monkeypatch.setattr(code_export.proc, "run", fake_run)
-    monkeypatch.setattr(code_export.context_cmd, "_graphtrail_bin", lambda: "/bin/graphtrail")
+    monkeypatch.setattr(code_export.code_graph_delta, "_graphtrail_bin", lambda: "/bin/graphtrail")
 
     payload = code_export.export_payload(tmp_path, symbol="target_fn")
     assert payload["impact"]["edges"] == [edge]

@@ -558,15 +558,7 @@ def _approval_reference_from_record(source: str, record: Mapping[str, Any]) -> d
     contract_fingerprint: object
     evidence_fingerprint: object
     fingerprint_fn: Callable[[Any], str]
-    if source == "daily":
-        from .daily_cmd import config as daily_config
-
-        approval_id = record.get("approval_id")
-        source_fingerprint = record.get("source_fingerprint")
-        contract_fingerprint = record.get("config_fingerprint")
-        evidence_fingerprint = daily_config._fingerprint(record.get("evidence_refs", []))
-        fingerprint_fn = daily_config._fingerprint
-    elif source == "tool":
+    if source == "tool":
         from .tools_cmd import helpers as tool_helpers
 
         approval_id = record.get("id")
@@ -730,19 +722,9 @@ def _bind_approval_pause_request(
         raise ApprovalResumeError("approval pause requester binding requires an active run")
     run_dir, owner_token = binding
     correlation_fingerprint = _request_digest(correlation_marker)
-    from .daily_cmd import approvals as daily_approvals
     from .tools_cmd import calls as tool_calls
 
     candidates: list[tuple[str, str]] = []
-    daily_records, _ = daily_approvals._read_approvals(workspace)
-    for daily_record in daily_records:
-        request = daily_record.get(_APPROVAL_PAUSE_REQUEST_FIELD)
-        if (
-            isinstance(request, Mapping)
-            and _request_matches_active_binding(request, run_dir=run_dir, owner_token=owner_token)
-            and request.get("correlation_fingerprint") == correlation_fingerprint
-        ):
-            candidates.append(("daily", str(daily_record.get("approval_id") or "")))
     for tool_record in tool_calls._read_calls(workspace):
         request = tool_record.get(_APPROVAL_PAUSE_REQUEST_FIELD)
         if (
@@ -755,23 +737,6 @@ def _bind_approval_pause_request(
         raise ApprovalResumeError("approval pause correlation did not match exactly one request")
     source, approval_id = candidates[0]
     coordinate_fields = ("requester_worker", "requester_thread_id", "requester_turn_id")
-    if source == "daily":
-        with daily_approvals._approval_store_lock(workspace, approval_id):
-            bound_daily_record = daily_approvals._find_approval(workspace, approval_id)
-            if bound_daily_record is None:
-                raise ApprovalResumeError("daily approval disappeared during requester binding")
-            request = _unbound_request_for_update(
-                workspace,
-                bound_daily_record.get(_APPROVAL_PAUSE_REQUEST_FIELD),
-                source=source,
-                record=bound_daily_record,
-                run_dir=run_dir,
-                owner_token=owner_token,
-                correlation_fingerprint=correlation_fingerprint,
-            )
-            request.update(dict(zip(coordinate_fields, coordinates, strict=True)))
-            daily_approvals._write_approval_unlocked(workspace, bound_daily_record)
-        return
     with tool_calls._calls_store_lock(workspace):
         bound_tool_record, calls, error = tool_calls._resolve_call(workspace, approval_id)
         if bound_tool_record is None:
@@ -846,7 +811,6 @@ def _request_reference_for_owned_run(
 def _approval_pause_reference_for_owned_run(workspace: Path, run_dir: Path) -> _ApprovalPauseReference | None:
     """Resolve one child request while the current process owns the run lock."""
     from . import runguard
-    from .daily_cmd import approvals as daily_approvals
     from .tools_cmd import calls as tool_calls
 
     workspace = workspace.expanduser().resolve()
@@ -859,17 +823,6 @@ def _approval_pause_reference_for_owned_run(workspace: Path, run_dir: Path) -> _
         raise ApprovalResumeError("active run lock has no owner token")
 
     candidates: list[_ApprovalPauseReference] = []
-    daily_records, _ = daily_approvals._read_approvals(workspace)
-    for record in daily_records:
-        reference = _request_reference_for_owned_run(
-            record.get(_APPROVAL_PAUSE_REQUEST_FIELD),
-            source="daily",
-            record=record,
-            run_dir=run_dir,
-            owner_token=owner_token,
-        )
-        if reference is not None:
-            candidates.append(reference)
     for record in tool_calls._read_calls(workspace):
         reference = _request_reference_for_owned_run(
             record.get(_APPROVAL_PAUSE_REQUEST_FIELD),
@@ -894,60 +847,6 @@ def _approval_pause_reference_for_owned_run(workspace: Path, run_dir: Path) -> _
     if len(unique) != 1:
         raise ApprovalResumeError("multiple approval pause requests target the active run")
     return candidates[0]
-
-
-def _daily_authorization(
-    workspace: Path,
-    reference: Mapping[str, str],
-    *,
-    run_id: str,
-) -> _ApprovalAuthorization:
-    from .daily_cmd import approvals as daily_approvals
-    from .daily_cmd import config as daily_config
-
-    approval = daily_approvals._find_approval(workspace, reference["approval_id"])
-    if not isinstance(approval, dict):
-        raise ApprovalResumeError(f"daily approval not found: {reference['approval_id']}")
-    _reference_matches_record(reference, approval)
-    status = str(approval.get("status") or "")
-    decided_at = approval.get("reviewed_at")
-    decided_text = decided_at if isinstance(decided_at, str) and decided_at else None
-    consumed = approval.get("consumed_run_id")
-    consumed_by = consumed if isinstance(consumed, str) and consumed else None
-    claim = approval.get("approval_claim")
-    if isinstance(claim, Mapping):
-        claim_run_id = claim.get("run_id")
-        claim_state = claim.get("state")
-        claim_time = claim.get("redeemed_at") if claim_state == "redeemed" else claim.get("reserved_at")
-        return _ApprovalAuthorization(
-            status=str(claim_state or ""),
-            decided_at=decided_text,
-            consumed_by=claim_run_id if isinstance(claim_run_id, str) else None,
-            claimed_at=claim_time if isinstance(claim_time, str) else None,
-        )
-    if status == "approved":
-        config, _ = daily_config._load_config(workspace)
-        blockers = daily_approvals._approval_blockers(workspace, approval, config)
-        if blockers:
-            raise ApprovalResumeError(f"daily approval is stale or blocked: {blockers[0]}")
-        return _ApprovalAuthorization(
-            status=status,
-            decided_at=decided_text,
-            consumed_by=None,
-        )
-    if status == "consumed" and consumed_by == run_id:
-        config, _ = daily_config._load_config(workspace)
-        revalidation = dict(approval)
-        revalidation["status"] = "approved"
-        revalidation["consumed_run_id"] = None
-        blockers = daily_approvals._approval_blockers(workspace, revalidation, config)
-        if blockers:
-            raise ApprovalResumeError(f"daily approval is stale or blocked: {blockers[0]}")
-    return _ApprovalAuthorization(
-        status=status,
-        decided_at=decided_text,
-        consumed_by=consumed_by,
-    )
 
 
 def _tool_authorization(
@@ -1013,8 +912,6 @@ def _load_approval_authorization(
     run_id: str,
 ) -> _ApprovalAuthorization:
     source = reference["source"]
-    if source == "daily":
-        return _daily_authorization(workspace, reference, run_id=run_id)
     if source == "tool":
         return _tool_authorization(workspace, reference, run_id=run_id)
     raise ApprovalResumeError(f"unsupported approval source: {source}")
@@ -1029,25 +926,7 @@ def _reserve_approval(
     token = secrets.token_urlsafe(32)
     token_fingerprint = _request_digest(token)
     source = reference["source"]
-    if source == "daily":
-        from .daily_cmd import approvals as daily_approvals
-
-        try:
-            claim = daily_approvals.reserve_for_run(
-                workspace,
-                reference["approval_id"],
-                reference,
-                run_id,
-                token_fingerprint,
-            )
-        except daily_approvals.ApprovalClaimError as exc:
-            raise ApprovalResumeError(str(exc)) from exc
-        return _ApprovalReservation(
-            decided_at=claim.decided_at,
-            reserved_at=claim.claimed_at,
-            token=token,
-        )
-    elif source == "tool":
+    if source == "tool":
         from .tools_cmd import calls as tool_calls
 
         try:
@@ -1200,26 +1079,6 @@ def _finalize_redeemed_approval(
     """Validate and commit outcome facts in one source-store transaction."""
     run_id = run_dir.name
     source = reference["source"]
-    if source == "daily":
-        from .daily_cmd import approvals as daily_approvals
-
-        try:
-            with daily_approvals.redeemed_reconciliation_guard(
-                workspace,
-                reference["approval_id"],
-                reference,
-                run_id,
-            ) as claim:
-                _commit_redeemed_approval_facts(
-                    run_dir,
-                    workspace,
-                    reference,
-                    decided_at=claim.decided_at,
-                    claimed_at=claim.claimed_at,
-                )
-        except daily_approvals.ApprovalClaimError as exc:
-            raise ApprovalResumeError(str(exc)) from exc
-        return
     if source == "tool":
         from .tools_cmd import calls as tool_calls
 
@@ -1241,118 +1100,6 @@ def _finalize_redeemed_approval(
             raise ApprovalResumeError(str(exc)) from exc
         return
     raise ApprovalResumeError(f"unsupported approval source: {source}")
-
-
-def resume(run_dir: Path) -> int:
-    """Resume a durable child, a legacy run, or an approval-paused continuation."""
-    from . import run_lifecycle, run_resume, runguard
-
-    run_dir = run_dir.expanduser().resolve()
-    try:
-        meta = _read_json(run_dir / "run.json")
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    if meta is not None and runs_status.refuse_resume(meta):
-        return 2
-    if meta is not None and _durable_child_lineage(meta) is not None:
-        return _resume_durable_child(run_dir, meta)
-    if meta is None or _approval_resume_state(meta) is None:
-        return run_resume.resume(run_dir)
-    raw_reference = meta.get("approval_reference")
-    if not isinstance(raw_reference, Mapping):
-        print("error: approval-paused run has no approval reference", file=sys.stderr)
-        return 2
-    try:
-        reference = run_lifecycle.normalize_approval_reference(raw_reference)
-    except run_lifecycle.LifecycleJournalError as exc:
-        print(f"error: invalid approval reference: {exc}", file=sys.stderr)
-        return 2
-    workspace = runguard.resolve_run_lock_workspace(meta, run_dir)
-    if workspace is None:
-        print("error: run artifact has no workspace cwd; cannot acquire resume lock", file=sys.stderr)
-        return 2
-    state = runguard.run_lock_state(workspace, run_dir)
-    if state != "absent":
-        print(
-            f"error: approval-paused run requires an absent lock before resume; found {state}",
-            file=sys.stderr,
-        )
-        return 2
-    try:
-        with runguard.run_lock(workspace, run_dir=run_dir):
-            current = _read_json(run_dir / "run.json")
-            if current is None or _approval_resume_state(current) is None:
-                raise ApprovalResumeError("approval-paused run changed before resume lock acquisition")
-            current_raw_reference = current.get("approval_reference")
-            if not isinstance(current_raw_reference, Mapping):
-                raise ApprovalResumeError("approval-paused run lost its approval reference")
-            current_reference = run_lifecycle.normalize_approval_reference(current_raw_reference)
-            if current_reference != reference:
-                raise ApprovalResumeError("approval reference changed before resume lock acquisition")
-            current_decision_state = _approval_resume_state(current)
-            if current_decision_state == "rejected":
-                raise ApprovalResumeError("approval is rejected")
-            authorization = _load_approval_authorization(
-                workspace,
-                reference,
-                run_id=run_dir.name,
-            )
-            if authorization.status in {"rejected", "held"}:
-                _record_approval_decision(run_dir, workspace, reference, authorization)
-                _refresh_paused_snapshot(
-                    run_dir,
-                    current,
-                    reference,
-                    decision_state=authorization.status,
-                    decided_at=authorization.decided_at,
-                )
-                raise ApprovalResumeError(f"approval is {authorization.status}")
-            if authorization.status == "redeemed":
-                _finalize_redeemed_approval(run_dir, workspace, reference)
-                return 0
-            if authorization.status in {"consumed", "reserved"}:
-                if authorization.consumed_by != run_dir.name:
-                    owner = authorization.consumed_by or "another run"
-                    raise ApprovalResumeError(f"approval was already consumed by {owner}")
-            elif authorization.status != "approved":
-                raise ApprovalResumeError(f"approval is {authorization.status or 'pending'}")
-            reservation = _reserve_approval(
-                workspace,
-                reference,
-                run_id=run_dir.name,
-            )
-            _record_approval_decision(
-                run_dir,
-                workspace,
-                reference,
-                _ApprovalAuthorization(
-                    status="approved",
-                    decided_at=reservation.decided_at,
-                    consumed_by=run_dir.name,
-                ),
-            )
-            _refresh_paused_snapshot(
-                run_dir,
-                current,
-                reference,
-                decision_state="approved",
-                decided_at=reservation.decided_at,
-            )
-            return run_resume._resume_locked(
-                run_dir,
-                approval_resume=True,
-                approval_token=reservation.token,
-            )
-    except (
-        ApprovalResumeError,
-        ValueError,
-        OSError,
-        runguard.RunGuardError,
-        run_lifecycle.LifecycleJournalError,
-    ) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
 
 
 def _failure_fields(meta: dict[str, Any]) -> tuple[object, object, object]:
@@ -2692,103 +2439,6 @@ def _validate_child_branch_point(
     ):
         return None, None, "corrupt branch point event: shared-prefix digest does not match the parent event"
     return branch_event, parent_run_dir, None
-
-
-def _child_can_continue_execution(run_dir: Path) -> bool:
-    """True when the existing app-server resume path can continue this child."""
-    from . import run_resume
-
-    if not (run_dir / "roster.json").is_file():
-        return False
-    if _resume_available(run_dir):
-        return True
-    return run_resume._interrupted_appserver_results(run_dir) is not None
-
-
-def _continue_child_execution(run_dir: Path, meta: Mapping[str, Any]) -> int:
-    """Continue a durable child through the same locked resume path as a normal run."""
-    from . import aboyeur, run_resume
-
-    status = meta.get("status") if isinstance(meta.get("status"), str) else None
-    if status in run_resume._NONTERMINAL_RUN_STATUSES:
-        interrupted = run_resume._interrupted_appserver_results(run_dir)
-        if interrupted is None:
-            print(
-                "error: child run is not terminal; no durable app-server thread coordinates are available",
-                file=sys.stderr,
-            )
-            return 2
-        salvage_error = run_resume._interrupted_salvage_blocked(
-            run_dir,
-            dict(meta),
-            worker_data=run_resume._load_json(run_dir, "worker-results.json"),
-            interrupted_data=interrupted,
-        )
-        if salvage_error is not None:
-            print(f"error: {salvage_error}", file=sys.stderr)
-            return 2
-        aboyeur.record_run_termination(
-            run_dir,
-            status="failed",
-            failure_phase=status,
-            failure_kind="owner-process-exited",
-            detail="run owner exited before recording a terminal state",
-        )
-    return run_resume._resume_locked(run_dir)
-
-
-def _resume_durable_child(run_dir: Path, meta: Mapping[str, Any]) -> int:
-    """Resume a durable child from its recorded branch-point on its own journal.
-
-    When the child has a roster and resumable app-server coordinates, work
-    continues through ``run_resume._resume_locked`` (the same continuation
-    ``brigade runs resume`` already uses). A fresh ``runs child`` snapshot
-    without those artifacts is not re-executed: Brigade confirms the
-    branch-point and leaves status unchanged instead of stamping ``running``.
-    """
-    from . import run_journal, run_lifecycle, runguard
-
-    lineage = _durable_child_lineage(meta)
-    if lineage is None:
-        print("error: run is not a durable child", file=sys.stderr)
-        return 2
-    branch_event, _parent_run_dir, error = _validate_child_branch_point(run_dir, lineage)
-    if error is not None:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
-    assert branch_event is not None
-    workspace = runguard.resolve_run_lock_workspace(dict(meta), run_dir)
-    if workspace is None:
-        print("error: child run has no lock workspace", file=sys.stderr)
-        return 2
-    resume_errors = (
-        OSError,
-        ValueError,
-        RuntimeError,
-        runguard.RunGuardError,
-        run_lifecycle.LifecycleJournalError,
-        run_journal.RunJournalError,
-    )
-    try:
-        with runguard.run_lock(workspace, run_dir=run_dir):
-            current = _read_json(run_dir / "run.json")
-            current_lineage = _durable_child_lineage(current)
-            if current is None or current_lineage is None:
-                raise RuntimeError("child lineage changed before resume lock acquisition")
-            _locked_event, _locked_parent, locked_error = _validate_child_branch_point(run_dir, current_lineage)
-            if locked_error is not None:
-                raise RuntimeError(locked_error)
-            if _child_can_continue_execution(run_dir):
-                return _continue_child_execution(run_dir, current)
-            print(f"restored: {run_dir}")
-            print(
-                "resume: confirmed durable child branch-point state; "
-                "did not re-execute (no resumable worker continuation on this child)"
-            )
-            return 0
-    except resume_errors as exc:
-        print(f"error: could not resume child run: {exc}", file=sys.stderr)
-        return 2
 
 
 def show_latest(*, cwd: Path, runs_dir: Path | None = None, json_output: bool = False, show_task: bool = False) -> int:

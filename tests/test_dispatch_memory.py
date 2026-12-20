@@ -582,30 +582,6 @@ def test_no_block_leaves_shared_dispatch_packet_unchanged(tmp_path, monkeypatch)
 # Packet builders
 
 
-def test_aboyeur_prompts_carry_a_connector_block_even_on_a_local_capable_host(tmp_path, monkeypatch, hub_memory):
-    from brigade.aboyeur import planning, prompts
-    from brigade.roster import Agent, Roster
-    from brigade.run_transport import Assignment, WorkerResult
-
-    # A host where a later local wiring would pick the local audience by default.
-    monkeypatch.setattr(dispatch_memory, "DEFAULT_AUDIENCE", LOCAL)
-    target = _private_hub(tmp_path, hub_memory)
-    evidence = briefs.with_memory_context(briefs.EvidenceBrief(attached=False), target, "fix the hub deploy")
-    agent = Agent(name="coder", cli="claude", role="Write code.")
-    orchestrator = Agent(name="chef", cli="claude", role="Plan.")
-    roster = Roster(orchestrator="chef", agents={"chef": orchestrator, "coder": agent}, max_workers=2)
-    result = WorkerResult(worker="coder", task="fix the hub deploy", text="done", ok=True)
-
-    planner = briefs.build_plan_prompt("fix the hub deploy", roster, evidence=evidence)
-    worker = planning._worker_prompt(agent, Assignment(worker="coder", task="fix the hub deploy"), evidence=evidence)
-    synthesis = prompts.build_synth_prompt("fix the hub deploy", [result], evidence=evidence)
-
-    for prompt in (planner, worker, synthesis):
-        assert dispatch_memory.HEADING in prompt and BODY_MARKER not in prompt
-        assert "card_id: deploy-notes" in prompt
-        _assert_private_withheld(prompt)
-
-
 def test_worklore_prepared_handoff_gains_memory_context_on_the_consumer_side(
     tmp_path,
     monkeypatch,

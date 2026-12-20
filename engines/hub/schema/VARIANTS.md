@@ -1,10 +1,29 @@
 # Hub schema variants
 
-Python owns all migrations. Rust accepts a complete recorded table variant,
-including column order, normalized DDL, nullability, defaults, checks, keys,
-foreign keys, and indexes. It never combines per-column alternatives.
-`required.json` contains the accepted structures. `variant-inventory.json`
-records every differing field with its fresh and upgraded values and sources.
+Rust owns fresh v51 creation, pre-v51 historical migrations, current-v51
+validation, same-version v51 additive repairs mirrored from Python's
+`_missing_additive_columns`, `fleet_hub_events.ensure_schema`, and
+`fleet_hub_claims.validate_schema`, offline schema preparation via
+`brigade-hub ensure-schema --db <PATH>` (used by `fleet_hub_backup` restore
+staging and `scripts/benchmark_fleet_paging.py` when a verified Linux binary is
+available), the reviewed lazy-family DDL catalog in `lazy-v51.json`, and
+creation of proxied lazy families requested by an authorized Python handler
+through the internal schema-required handshake: the front ensures the family in
+the audited shared writer, refreshes maintenance readiness, and retries the
+buffered request with the internal ensured-family header so Python verifies the
+objects read-only and skips local DDL. Python retains `init_db` and on-demand
+`ensure_schema` for standalone `--engine python` rollback, cross-platform or
+no-binary fallback in backup staging/scripts, lockstep/fixture capture tooling,
+direct library/test callers, and non-managed upstreams.
+`migrate-v51.json` is generated from Python's schema modules by
+`lockstep.py --capture-migrate`, `repair-v51.json` by
+`lockstep.py --capture-repair`, and `lazy-v51.json` by
+`lockstep.py --capture-lazy` (`--generate` rewrites all four contracts). Rust accepts a
+complete recorded table variant, including column order, normalized DDL,
+nullability, defaults, checks, keys, foreign keys, and indexes. It never
+combines per-column alternatives. `required.json` contains the accepted
+structures. `variant-inventory.json` records every differing field with its
+fresh and upgraded values and sources.
 DDL normalization is one pass. Quoted text (`'..'`, `".."` and backticks,
 with doubled-quote escapes, and `[..]`) and comments (`--` through its newline,
 `/* .. */`) are copied unchanged, so a CHECK, default or trigger body that
@@ -81,11 +100,38 @@ before they allocate a generation.
 Lazy families remain optional only by absence: work_edges, fleet_mcp_reports,
 fleet_model_inventory_{observations,projections,aliases},
 fleet_skill_{reports,review_drafts,review_events}, fleet_project_boards,
+fleet_node_projects, fleet_node_project_snapshots, fleet_t3_observations,
 fleet_policy_migration and the twelve fleet_policy_guard triggers.
-Their indexes and complete structures remain mandatory when present.
-CI-node cache and fleet-export DDL belong to separate databases.
+Their indexes and complete structures remain mandatory when present. Fresh v51
+leaves them absent; `lazy-v51.json` records the exact Python `ensure_schema`
+statements and objects for each family, including the `memory_used` additive
+column upgrade for a pre-memory `fleet_t3_observations` table. Lockstep
+verifies the catalog recreates the exact `required.json` optional shapes,
+covers every optional table and trigger not created at startup, and is
+idempotent. Native Rust paths create `work_edges` on first edge write and the
+model inventory family on first native inventory read; on proxied routes
+Python keeps route authorization, path normalization, and body validation, and
+an authorized handler that reaches lazy `ensure_schema` raises the internal
+schema-required signal instead of running DDL. The managed front ensures that
+reviewed family through the audited shared writer, refreshes maintenance
+readiness without closing concurrent admission, and retries the buffered
+request with the internal ensured mark so Python skips local DDL only after
+verifying the objects exist. This covers all catalog families on any proxied
+route/action that reaches them, including `work_edges` under `work=proxy` and
+model inventory under `policy=proxy`/`inventory-ingest`/non-native paths.
+Requests Python refuses or rejects before that call, direct callers, and
+standalone `--engine python` keep normal Python behavior.
+`fleet_policy_migration` (and its twelve guard
+triggers) has no HTTP first-use route in this revision, so direct library
+callers still run Python DDL. CI-node cache and fleet-export DDL belong to
+separate databases.
+
+`required.json` variants include the output of every subset of registered
+additive columns repaired on a same-version v51 database (`repair_variants`),
+so Rust's repair path accepts every layout Python's `_missing_additive_columns`
+can produce.
 
 Regenerate through `brigade work verify run`: run `capture_upgrades.py` from
 the repository root for history captures (`--chains` for chain fixtures), `lockstep.py --generate` for the
-contract, and `inventory.py` for exact differences. Lockstep tests consume
+contracts (including `repair-v51.json` and `lazy-v51.json`), and `inventory.py` for exact differences. Lockstep tests consume
 recorded fixtures and compare against the reviewed contract, without updating it.

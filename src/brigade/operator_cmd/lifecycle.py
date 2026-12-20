@@ -8,7 +8,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-from .. import center_cmd, doctor as core_doctor, engine_paths, handoff_cmd, security_cmd, skills_cmd, tools_cmd
+from .. import code_graph_delta, doctor as core_doctor, engine_paths, handoff_cmd, security_cmd, skills_cmd, tools_cmd
 from ..install import install_selection
 from ..selection import KNOWN_HARNESSES, WRITER_INBOXES, Selection, resolve_owner
 from ..work_mode import resolve_mode
@@ -27,7 +27,6 @@ def init(
     handoff_inboxes: list[str] | None = None,
     force: bool = False,
     dry_run: bool = False,
-    waive_public_release: bool = False,
     default_tools: bool = True,
     json_output: bool = False,
 ) -> int:
@@ -43,7 +42,6 @@ def init(
     if dry_run:
         payload = plan_payload(target, profile=profile, handoff_inboxes=handoff_inboxes)
         payload["dry_run"] = True
-        payload["waive_public_release"] = waive_public_release
         if json_output:
             print(json.dumps(payload, indent=2, sort_keys=True))
             return 0
@@ -96,7 +94,7 @@ def init(
                 result["status"] = "skipped"
                 result["reason"] = "source coverage already current"
         results.append(result)
-    post_actions = _post_init_actions(target, profile=profile, waive_public_release=waive_public_release)
+    post_actions = _post_init_actions(target, profile=profile)
     payload = {
         "target": str(target),
         "profile": profile,
@@ -122,7 +120,7 @@ def _bootstrap_ok(results: list[dict[str, Any]], post_actions: list[dict[str, An
     )
 
 
-def _post_init_actions(target: Path, *, profile: str, waive_public_release: bool) -> list[dict[str, Any]]:
+def _post_init_actions(target: Path, *, profile: str) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
     actions.append(_ensure_initial_handoff_ingest_log(target))
     if profile == "internal-dogfood":
@@ -140,8 +138,6 @@ def _post_init_actions(target: Path, *, profile: str, waive_public_release: bool
                 "output": output.getvalue().strip().splitlines(),
             }
         )
-    if waive_public_release:
-        actions.append(_waive_public_release_readiness(target))
     return actions
 
 
@@ -155,38 +151,6 @@ def _ensure_initial_handoff_ingest_log(target: Path) -> dict[str, Any]:
     except OSError as exc:
         return {"id": "handoff-ingest-log", "status": "error", "path": str(path), "return_code": 1, "detail": str(exc)}
     return {"id": "handoff-ingest-log", "status": "written", "path": str(path), "return_code": 0}
-
-
-def _waive_public_release_readiness(target: Path) -> dict[str, Any]:
-    payload = center_cmd._readiness_payload(target)
-    finding = next(
-        (item for item in payload.get("findings", []) if item.get("name") == "missing_release_readiness"), None
-    )
-    if not isinstance(finding, dict):
-        return {
-            "id": "public-release-readiness-waiver",
-            "status": "skipped",
-            "reason": "missing_release_readiness not present",
-        }
-    output = StringIO()
-    with redirect_stdout(output):
-        rc = center_cmd.readiness_closeout(
-            target=target,
-            status="reviewed",
-            reason="internal dogfood bootstrap: public release readiness is out of scope for local production use",
-            waive_finding_ids=[str(finding["finding_id"])],
-            json_output=False,
-        )
-    # readiness_closeout returns 1 when unrelated blockers remain, even though
-    # the requested waiver was written. Keep bootstrap success tied to the write.
-    return {
-        "id": "public-release-readiness-waiver",
-        "status": "written" if rc in {0, 1} else "error",
-        "return_code": 0 if rc in {0, 1} else rc,
-        "readiness_return_code": rc,
-        "finding_id": finding.get("finding_id"),
-        "output": output.getvalue().strip().splitlines(),
-    }
 
 
 def sync_tools(*, target: Path, dry_run: bool = False, force: bool = False, json_output: bool = False) -> int:
@@ -618,7 +582,6 @@ def _quickstart_care(target: Path, *, enabled: bool, dry_run: bool) -> dict[str,
         "id": "care-schedule",
         "status": "planned" if care["status"] == init_care.DRY_RUN else care["status"],
         "return_code": 0,
-        "extras": result["extras"],
         "care": care,
     }
     note = init_care.step_note(result)
@@ -1199,9 +1162,9 @@ def _loop_stations_payload(target: Path) -> dict[str, Any]:
     Optional stations do not block checkup readiness. The point is one glance:
     graph ok, ledger ok, last evidence brief hit rate.
     """
-    from .. import context_cmd, evidence_brief
+    from .. import evidence_brief
 
-    graph_bin = context_cmd._graphtrail_bin()
+    graph_bin = code_graph_delta._graphtrail_bin()
     try:
         graph_db: Path | None = engine_paths.code_graph_db(target).path
         graph_db_error = None

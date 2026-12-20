@@ -506,12 +506,11 @@ def test_explicit_run_child_shares_derivation(workspace, capsys):
 
 
 def test_preview_does_not_initialize(tmp_path, capsys, monkeypatch):
-    from brigade import bug_last_error, update_notify
+    from brigade import update_notify
 
     def unexpectedly_called(*args, **kwargs):
         pytest.fail("read-only preview ran a global side effect")
 
-    monkeypatch.setattr(bug_last_error, "record", unexpectedly_called)
     monkeypatch.setattr(update_notify, "maybe_notify", unexpectedly_called)
     result = _preview(tmp_path, capsys)
     assert result["paths"] == []

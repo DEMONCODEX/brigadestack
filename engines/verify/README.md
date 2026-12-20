@@ -1,33 +1,58 @@
 # Brigade Verify Engine (`engines/verify`)
 
-Phase 1A-1E, Phase 2A, Phase 2B, Phase 2C, and Phase 3A of epic #3569: a shadow-mode
-incremental test planner, SQLite receipt index, structured per-nodeid JSONL
-protocol ingestion, shared shadow verdict core in Rust, the Python pytest plugin
-that emits the protocol with dynamic `touched`/`covered` edges, the
-`brigade-verify serve` daemon holding a stat-cached snapshot, the hermetic
-snapshot substrate (read-only snapshot materialization, base-pinned control
-directory, scrubbed environment), Verifier Principal custody with Ed25519
-receipt signing and generation-bound policy publication, deterministic TIA
-canary guardrails with shadow cutover-readiness metrics, and the Phase 3A
-local per-nodeid content-addressed cache core, alongside `engines/hub/` and
-`engines/code-graph/`. Design source:
+Phase 1A-1E, Phase 2A, Phase 2B, Phase 2C, Phase 3A, and Phase 3B of epic #3569 plus the first
+real Rust gate execution core: a shadow-mode incremental test planner, SQLite
+receipt index, structured per-nodeid JSONL protocol ingestion, shared verdict
+core in Rust, the Python pytest plugin that emits the protocol with dynamic
+`touched`/`covered` edges, the `brigade-verify serve` daemon holding a
+stat-cached snapshot, the hermetic snapshot substrate (read-only snapshot
+materialization, base-pinned control directory, scrubbed environment), Verifier
+Principal custody with Ed25519 receipt signing and generation-bound policy
+publication, deterministic TIA canary guardrails with shadow cutover-readiness
+metrics, the Phase 3A local per-nodeid content-addressed cache core, the Phase
+3B changed-line coverage signal, and the opt-in `gate` command runner alongside
+`engines/hub/` and `engines/code-graph/`. Design source:
 `docs/proposals/verify-engine-architecture.md` (RFC sections 3.1, 3.2, 3.3, 3.4,
 the threat model in section 4, and the Phase 1/2 gates in section 6).
 
-## Status: shadow mode only
+## Status: shadow mode plus the work-verify gate cutover
 
 This crate computes plans, ingests runner events into dynamic edges, and
-evaluates evidence against a plan in shadow. Phase 2A adds hermetic
-snapshot materialization and a scrubbed-environment builder, still
-without executing checks. Phase 2C adds deterministic canary sampling and
-canary-aware escape and selection-rate accounting, still shadow/opt-in
-only. Phase 3A adds a local per-nodeid CAS store and pure key computation,
-still shadow/opt-in only and never serving a cache hit to a gate. It does
-not run tests and
-does not replace any legacy selector. The Python gate keeps deciding until
-the RFC Phase 1/2 exit gates pass on measured data. Retiring the five
-legacy selectors is later work, gated on the escape-rate measurements this
-crate exists to produce.
+evaluates evidence against a plan. The shadow commands remain shadow:
+Phase 2A adds hermetic snapshot materialization and a scrubbed-environment
+builder, still without executing checks. Phase 2C adds deterministic canary
+sampling and canary-aware escape and selection-rate accounting, still
+shadow/opt-in only. Phase 3A adds a local per-nodeid CAS store and pure key
+computation, still shadow/opt-in only and never serving a cache hit to a
+gate. Phase 3B adds a changed-line coverage report that is data only and
+enforced by no gate.
+
+The `gate` subcommands are the first real execution core: `gate run`
+executes only explicit argv commands supplied by the caller (never through
+a shell, never a daemon), applies the Phase 2A scrubbed environment and
+per-command timeouts, ingests per-nodeid JSONL through the shared parser,
+evaluates fail-closed through the shared `evaluate` core, and can store a
+`gate_<verdict>` receipt in the existing receipt index. It does not yet
+run commands inside a materialized hermetic snapshot, enforce base-pinned
+control files, serve CAS hits, write CAS entries, or replace any Python
+selector.
+
+The `gate work` subcommands are the first production cutover of the Python
+work-verify gate. `gate work required` is the base-pinned required-test
+planner (config and planner files read from the resolved base, head or
+working-tree snapshot materialized, planner output validated against the
+head tree, `.brigade/work/verify-required/` record written). `gate work
+stamp` computes the required-check gating verdict for a receipt, including
+plan coverage, and `gate work reuse` decides whether an older passing
+receipt may be reused. `gate work run` combines those decisions with
+execution. The Python `brigade work verify required` and `brigade work
+verify run` commands are thin callers of this surface; they keep the
+receipt/identity/capture/code-graph plumbing, not the verification decision.
+
+The push gate, Stop/closeout policy evaluation, CI selection scripts, and
+the hermetic snapshot execution path remain Python (or shadow) for now: they
+are the next cutover, not a silent fallback of these commands.
+
 
 ## What Phase 1A delivers
 
@@ -544,6 +569,215 @@ crate exists to produce.
   scrubbed-env fingerprint wiring) plus `engines/verify/tests/phase3a.rs`
   driving the real CLI on Windows and Linux.
 
+## What Phase 3B adds
+
+- **Unified diff parser (`src/changed_lines.rs`)**: `parse_unified_diff`
+  reads `git diff --unified=0 <base> <head>` output (default `a/` and `b/`
+  prefixes) and collects added/modified line numbers on the new-file side
+  from hunk headers and `+` lines. It handles multiple hunks, zero-context
+  hunks, context lines, renames and copies (reported with `old_path`),
+  quoted C-escaped paths, mode changes, binary markers (`Binary files ...
+  differ` and `GIT binary patch`, listed under `binary_files`), `\ No
+  newline at end of file`, CRLF line endings, and a UTF-8 BOM. Deleted
+  files are listed under `deleted_files` and removed lines are ignored.
+  Pure renames/copies without hunks contribute no changed lines. Hunk
+  counts are checked exactly: a hunk that ends early, runs long, overlaps
+  or precedes the previous hunk on either the old or new side, has a
+  malformed or empty header, or is truncated at end of input is refused, as
+  is a file section with `---`/`+++` headers but no hunk. Combined (`diff --cc`) diffs,
+  unknown headers, preamble text, duplicate file sections, `--no-prefix`
+  output, and absolute or escaping paths are also refused. An empty diff is
+  valid and has no changed lines.
+- **Covered-range union**: `CoveredUnion` accepts RFC 3.3
+  `NodeEvent.covered` ranges from any number of parsed event streams
+  (shards, retries, reruns), normalizes paths, deduplicates, and merges
+  overlapping or adjacent ranges per path. The result does not depend on
+  input order.
+- **Executable-line rule (`v1`)**: only `.py`, `.rs`, and `.go` files are
+  measured; every other changed text file is listed under
+  `unmeasured_files` with its changed line numbers and never counts. In a
+  measured file a changed line is non-executable when, after trimming
+  whitespace, it is empty, is a line comment (`#` for Python, `//` for Rust
+  and Go, including doc comments), or consists only of the characters
+  `{}()[],;:`. Every other changed line is executable, including block
+  comments, docstrings, decorators, attributes, and keyword-only lines such
+  as `else:`. The rule can therefore under-report coverage for lines no
+  tracer marks as executed, but it never counts an uncovered line as
+  covered. The rule identifier is echoed as `executable_rule` in every
+  report.
+- **Report**: per file, `changed_lines`, `executable_lines`,
+  `covered_lines`, `rate_bps`, `coverage_observed` (whether any covered
+  range exists for the path), sorted `uncovered_lines`, sorted
+  `non_executable_lines`, and the matching `waiver`. Overall `gated`
+  totals (non-waived measured files) drive the status and `all_measured`
+  totals include waived files. Rates are integer basis points rounded down,
+  `null` when there are no executable lines. `unused_waivers` lists policy
+  patterns that matched no changed file, and `coverage` counts the event
+  streams and ranges consumed. The CLI adds `diff.sha256` over the raw diff
+  bytes plus optional caller-supplied `--base`/`--head` labels, and
+  `policy.path`, `policy.sha256`, and `policy.authority` when a policy is
+  given. Output is pretty JSON with a fixed field order and sorted lists.
+- **Policy and waivers**: an optional policy JSON file
+  (`{"schema": "brigade.verify-changed-lines-policy.v1", "threshold_bps":
+  8000, "waivers": [{"path": "src/x.py", "reason": "..."}, {"prefix":
+  "engines/gen/", "reason": "..."}]}`) is validated strictly: unknown or
+  duplicate fields, a wrong schema, a threshold outside 0-10000, a waiver
+  without exactly one of `path`/`prefix`, an empty reason, glob characters,
+  a prefix without a trailing `/`, a non-canonical, absolute, or escaping
+  path, and duplicate patterns are all refused. An exact `path` beats a
+  `prefix`, and the longest prefix wins. A waiver only removes the file
+  from the `gated` totals; its changed and uncovered lines stay in `files`
+  and `all_measured`. The engine records the policy digest with
+  `authority: "caller_supplied"` and does not resolve or trust any policy
+  location itself; a caller that wants base-pinned provenance passes the
+  policy file materialized from the Phase 2A base-pinned control
+  directory.
+- **Threshold and statuses**: the floor defaults to the RFC 3.6 proposal
+  of 8000 bps (80%). Precedence is `--threshold-bps`, then the policy
+  `threshold_bps`, then the default, echoed as `threshold_source`
+  (`cli`, `policy`, `default`). A rate equal to the threshold passes.
+
+  | Status | Meaning | Exit |
+  | --- | --- | --- |
+  | `pass` | gated rate is at or above the threshold | 0 |
+  | `below_threshold` | gated rate is below the threshold | 6 |
+  | `no_changed_lines` | no executable changed lines in measured files | 7 |
+  | `all_waived` | every executable changed line is in a waived file | 7 |
+  | (error) | invalid diff, events, policy, or threshold; no report printed | 1 |
+  | (usage) | clap argument error | 2 |
+
+  Exit codes 3, 4, and 5 stay reserved for `shadow` and `evaluate`.
+- **Opt-in CLI (`brigade-verify changed-lines`)**: `--diff PATH` (`-` for
+  stdin), repeatable `--events PATH`, optional `--policy PATH`,
+  `--threshold-bps N`, and `--base`/`--head` labels. All inputs are
+  validated before anything is printed. No existing command, the Python
+  gate, `verify/required-check.json`, selectors, or workflows change, and
+  nothing reads the status as a gate.
+- **Limitations**: the diff must already be computed between a resolved
+  base and head (the engine does not run git). Line attribution is only as
+  good as the tracer's `covered` ranges, which the Python plugin emits for
+  Python files; Rust and Go changed lines stay uncovered until a runner
+  emits ranges for them. Languages outside the measured set are reported
+  but not scored. The rule does not parse multi-line strings or block
+  comments. Mutation scoring, flake quarantine, and held-out checks from
+  RFC 3.6 remain later Phase 3 slices.
+- **Coverage**: Rust unit tests in `src/changed_lines.rs` (multi-hunk and
+  zero-context parsing, CRLF/BOM equivalence, renames, copies, deletions,
+  binary markers, quoted paths, malformed diff refusal, range union across
+  shards and retries, the executable-line rule, threshold boundaries,
+  waiver precedence and preserved reporting, invalid policy refusal, empty
+  input, and deterministic JSON) plus `engines/verify/tests/phase3b.rs`
+  driving the real CLI on Windows and Linux (file and stdin input, exit
+  codes, waivers, threshold override, and refusal without output).
+
+## Gate execution core (`src/gate.rs`, `brigade-verify gate`)
+
+- **Plan input and gate plans**: `gate plan` prints a
+  `brigade.verify_gate_plan.v1` document containing the computed plan
+  (same planner/canary semantics as `plan`) and command specs. `gate run`
+  accepts that document, existing `brigade-verify plan` JSON output
+  (`changed_files`, `selected` strings or selection objects,
+  `source_counts`), or raw planner-input JSON (`changed_files`,
+  `dynamic_edges`/`dynamic`, `static_edges`/`static`,
+  `static_affected_files`, `known_nodeids`/`known`, `ownership`, canary
+  settings; raw input defaults to the planner's 100 bps canary and accepts
+  `"canary": null`). A schema-bearing gate plan must include `"plan"`;
+  empty objects, unknown keys, and unrecognized JSON shapes are rejected
+  instead of defaulting to an empty plan. `--derive-static-imports`
+  optionally adds simple line-based Python import edges for the test files
+  named by known nodeids; it is a helper, not a Python AST or code-graph
+  replacement. `--plan` is mutually exclusive with planner flags,
+  including an explicit `--canary-bps`.
+- **Direct execution**: commands are argv arrays (or `CommandSpec`
+  objects with `id`, `argv`, `nodeids`, `timeout_s`, repo-relative `cwd`),
+  executed directly without a shell, with stdin closed, per-run scratch
+  `HOME`/`TEMP` for the child, the Phase 2A scrubbed environment, and a
+  per-command or default timeout that kills the whole process group on
+  Unix. Output is captured with a 64 KiB bound per stream, stripped of
+  ANSI/control sequences, and secret-looking argv values are redacted from
+  the report and captured output. Output-pipe read failures or descendants
+  holding the pipes open past the grace period mark the command failed,
+  never passed. Unknown command-spec fields (such as `env` or `shell`) are
+  refused. `{events}` in argv resolves to a per-command JSONL events path.
+  The report `env_fingerprint` and CAS keys are computed from the
+  configured `EnvSpec` (honoring a caller `scratch_dir`), not from the
+  random per-run tempdir, so identical inputs produce stable fingerprints.
+- **Fail-closed verdict**: commands with `{events}` are expected to write
+  valid per-nodeid JSONL; missing or malformed events, skipped/conflicted/
+  missing selected nodeids, and empty plans/commands yield
+  `indeterminate` (exit 5). Any non-zero exit, spawn error, or timeout
+  yields `fail` (exit 4), even if events claim a pass. Commands with no
+  events are command-level evidence only: they pass when the plan is
+  empty, and never fabricate per-nodeid passes for a non-empty selection.
+  Selected nodeids and event evidence always go through the existing
+  `parse_batch` + `evaluate` semantics. Empty command lists are
+  `indeterminate` (`no_commands`).
+- **Receipts and CAS metadata**: `--db/--id/--head` store the gate report
+  through the existing SQLite receipt index with status `gate_<verdict>`
+  and payload `mode: "gate"`, schema, reasons, event verdict, selection,
+  sanitized command reports, dynamic edges, env fingerprint, and CAS keys.
+  Existing shadow receipts and formats are unchanged. CAS keys are computed
+  best-effort with the existing `cas_key` tuple for selected/observed
+  nodeids whose closure files exist under the root, using an unambiguous
+  `runner_version` from batch meta events when present; nothing is written
+  to or served from a CAS store. `--id`/`--head` pairing and non-empty
+  values are validated before any command executes, so a bad invocation
+  never runs commands. Forwarded SIGINT/SIGTERM/SIGHUP first kill the active
+  command's process group and descendants, then re-deliver the signal, so a
+  canceled gate leaves no test tree behind. Exit codes are 0 pass, 4 fail, 5
+  indeterminate, 1 invalid input/receipt error, 2 clap usage.
+- **Work-verify cutover (`gate work`)**: `gate work required` resolves the
+  base and runs the repository planner with the same materialization,
+  restricted environment, validation and record format as the Python
+  planner it replaces (exit 0 planned, 1 error, 3 unconfigured). The
+  planner process group is killed on timeout and after exit, so planner
+  descendants cannot outlive a plan or hold its output pipes open. `gate work
+  stamp` reads a receipt JSON and prints the required-check stamp
+  (`mode`, `eligible`, `reason`, declaration digest, base, fallback source,
+  and the plan when coverage applies). `gate work reuse` takes candidate
+  receipts newest first and returns the index of a reusable one plus its
+  gating stamp. `gate work run` ties reuse, execution and stamping together
+  for one work-verify run. Python keeps the receipt directory, identity,
+  capture/outcome, code-graph delta, and signing; it no longer decides
+  whether a command passed, what pytest printed, or whether a plan was
+  covered.
+
+## What Phase 3C adds
+
+- **Flake quarantine SLO core (`src/quarantine.rs`, RFC 3.3 / 3.6 item 3)**:
+  opt-in, shadow-only tracking of intermittent nodeids derived from parsed
+  RFC 3.3 retry lineage (and legacy `recovered_on_retry` telemetry). A
+  non-conflicted nodeid is classified as `intermittent` when its final outcome
+  is `pass` with an earlier `fail`/`error` retry or `recovered_on_retry: true`,
+  or when its retry lineage contains both a `pass` and a `fail`/`error` across
+  different retries (`skip` followed by `pass` is a clean pass; same-retry
+  conflicts are recorded as `conflicted`).
+- **Additive schema-versioned SQLite store (`.brigade/verify/quarantine.db`
+  by default)**: WAL-mode store (`QUARANTINE_SCHEMA_VERSION = 1`) with
+  `quarantine_meta`, `quarantine_ingests`, `quarantine_nodeids`, and
+  append-only `quarantine_history` tables that can also coexist additively in
+  an existing receipt or CAS SQLite database. Multi-stream ingests are
+  transactional and idempotent by `run_id` (or stream-order-independent content
+  SHA-256 when `--run-id` is omitted); conflicting content for an existing
+  `run_id` is refused and rolled back. History is never deleted.
+- **Lifecycle, clean streak, and SLO reporting**: intermittent failures
+  transition a nodeid from `observed` to `quarantined` once
+  `intermittent_threshold` (default `1`) is reached. A quarantined nodeid still
+  runs; its failures are recorded for SLO/reporting and marked `non_blocking`
+  while its pass results do not restore gate eligibility until
+  `clean_streak_to_release` consecutive clean passes (default `50`) or an
+  explicit `release` command. Any failure or intermittent run resets the clean
+  streak to `0`. Quarantines older than `stale_after_days` (default `30`,
+  strictly `> 30 * 86400` s) are flagged stale with `action: "fix_or_delete"`.
+  `status` reports totals, distinct nodeids, quarantined share in basis points
+  and percent (`null` when suite size is zero), budget compliance (default
+  `200` bps = `2%`), and sorted stale/quarantined lists.
+- **Opt-in CLI (`brigade-verify quarantine`)**: `update`, `status`, `release`,
+  and `list`. `status` and `list` open read-only and do not create an absent
+  store; `update` validates policy and parses all event streams before opening
+  the store. Existing commands, the daemon, Python gates, selectors, and
+  workflows are unchanged.
+
 ## CLI
 
 ```text
@@ -582,6 +816,37 @@ brigade-verify evaluate <same plan flags> \
   # in the payload, so they can never be mistaken for gate receipts
   # exit 0 pass, 4 fail, 5 indeterminate (shadow measurement only;
   # the Python gate still decides in Phase 1)
+
+brigade-verify gate plan \
+  --changed src/pkg/foo.py --known known-nodeids.txt --canary-bps 0 \
+  --root . --derive-static-imports \
+  --command-json '{"id":"pytest","argv":["python3","-m","pytest","{events}","--brigade-verify-events-out"]}'
+  # prints a brigade.verify_gate_plan.v1 document for gate run --plan
+
+brigade-verify gate run --root . \
+  --changed src/pkg/foo.py --known known-nodeids.txt --canary-bps 0 \
+  --command-json '{"id":"pytest","argv":["sh","run.sh","{events}"],"timeout_s":600}' \
+  --db .brigade/verify/receipts.db --id gate-<sha>-<run> --head <sha>
+  # explicit argv execution only (no shell); scrubbed env, timeout,
+  # bounded/sanitized output; events via {events} placeholder; commands
+  # without events are command-level evidence only
+  # exit 0 pass, 4 fail, 5 indeterminate, 1 input/receipt error;
+  # receipts use status gate_<verdict> and payload mode "gate"
+
+brigade-verify gate run --plan gate-plan.json --root . --timeout-s 900 \
+  --path-entry /usr/bin --pythonhashseed 0
+
+brigade-verify gate work required --root . [--worktree]
+  # base-pinned required-test plan; exit 0 planned, 1 error, 3 unconfigured
+
+brigade-verify gate work stamp --root . --receipt receipt.json
+  # required-check gating stamp for one receipt (plans coverage itself)
+
+brigade-verify gate work reuse --request reuse-request.json
+  # candidate_index/receipt/gating for the first reusable receipt
+
+brigade-verify gate work run --request work-run.json
+  # reuse decision, execution, gating stamp, and receipt-shaped commands
 
 brigade-verify serve --root . --db .brigade/verify/receipts.db \
   --bind 127.0.0.1:0 --idle-timeout-secs 300
@@ -647,6 +912,61 @@ brigade-verify cas --db .brigade/verify/cas.db get --key-hex <sha256>
 brigade-verify cas --db .brigade/verify/cas.db lookup --input-file cas-key-input.json
 brigade-verify cas --db .brigade/verify/cas.db stats
   # read commands open read-only and print null/zero stats if absent
+
+brigade-verify cas --db .brigade/verify/cas.db export-bundle \
+  --custody-db .brigade/verify/receipts.db --principal-id verifier-1 \
+  --out-file cas-bundle.json
+brigade-verify cas --db .brigade/verify/cas.db verify-bundle \
+  --bundle-file cas-bundle.json --custody-db .brigade/verify/receipts.db
+brigade-verify cas --db .brigade/verify/cas.db import-bundle \
+  --bundle-file cas-bundle.json --custody-db .brigade/verify/receipts.db
+brigade-verify cas --db .brigade/verify/cas.db audit-escapes \
+  --hits-file cas-hits.json --rerun-jsonl fresh-outcomes.jsonl \
+  --apply-purge --out-file escape-audit.json
+brigade-verify cas --db .brigade/verify/cas.db volatile-list
+brigade-verify cas --db .brigade/verify/cas.db volatile-clear --nodeid tests/test_a.py::test_one
+  # opt-in shadow only; escape audit exits non-zero on escapes or incomplete evidence
+
+git diff --unified=0 <base> <head> | brigade-verify changed-lines --diff - \
+  --events shard0.jsonl --events shard1.jsonl \
+  --policy changed-lines-policy.json --threshold-bps 8000 \
+  --base <base-sha> --head <head-sha>
+  # shadow signal only; exit 0 pass, 6 below_threshold,
+  # 7 no_changed_lines/all_waived, 1 invalid input
+
+brigade-verify quarantine --db .brigade/verify/quarantine.db update \
+  --events shard0.jsonl --events shard1.jsonl --run-id run-123
+brigade-verify quarantine --db .brigade/verify/quarantine.db status
+brigade-verify quarantine --db .brigade/verify/quarantine.db list --state quarantined --stale-only
+brigade-verify quarantine --db .brigade/verify/quarantine.db release \
+  --nodeid tests/test_foo.py::test_bar --reason "fixed race" --actor maintainer
+  # shadow/opt-in only; status/list open read-only and do not create an absent DB
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out seal \
+  --source-dir /path/to/held-out-checks --set-id acceptance --version v1 \
+  --owner reviewer
+  # seals a held-out check set under Verifier Principal custody (outside
+  # worktree, never under .brigade/, 0700/0600 on Unix, readonly on Windows)
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out inject \
+  --snapshot-dir /tmp/snap-2a --out /tmp/review-snap \
+  --set-id acceptance --version v1
+  # verifies the Phase 2A snapshot and writes a read-only review snapshot
+  # with held-out files under control/held-out/; prints redacted summary
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out record \
+  --db .brigade/verify/receipts.db --custody-dir ~/.brigade-verifier \
+  --principal-id verifier-a --input-file held-out-run.json --store
+  # signs the third closeout fact (fact_kind: held_out_check) with Phase 2B
+  # Ed25519 custody; per-case details stay in the principal store only
+
+brigade-verify held-out verify --db .brigade/verify/receipts.db \
+  --custody-dir ~/.brigade-verifier --id ho-run-1
+  # verifies signature and redaction (author view); add --with-principal-detail
+  # and --store-dir for principal-side audit of withheld per-case details
+
+brigade-verify held-out --store-dir ~/.brigade-verifier/held-out status
+  # validates store custody/permissions and sealed set integrity
 ```
 
 `--events` is repeatable and files merge in order, so per-shard JSONL
@@ -686,8 +1006,9 @@ absolute by normalization and will not match repo-relative edges.
 - Phase 3A ships the local per-nodeid CAS core, pure key computation, and
   hermetic-only local store in shadow/opt-in mode; it never serves a hit
   to a gate. Signed Hub-side CAS entries, cache-hit serving and escape
-  audits, and changed-line/mutation/quarantine signals remain later Phase 3
-  slices (RFC Phase 3).
+  audits, and mutation/quarantine signals remain later Phase 3 slices (RFC
+  Phase 3). Phase 3B ships the changed-line coverage signal as a report
+  only; wiring it into any gate is later work.
 - Retiring the five legacy selectors after the escape-rate gate passes
   (post-gate Phase 1F). This slice adds path-filtered `verify-engine-*` CI
   jobs (MSRV check, build/test on Linux, test on Windows) to `.github/workflows/ci.yml`
@@ -695,6 +1016,28 @@ absolute by normalization and will not match repo-relative edges.
   retires a selector.
 - A per-nodeid static-edge exporter in `engines/code-graph` would remove
   the file-part mapping approximation used for its `affected` report.
+
+## Phase 1 latency exit-gate tooling (opt-in DAG + benchmark)
+
+- **Opt-in cached static-check DAG** (`scripts/verify_dag.py`, wired into
+  `scripts/verify_focused.py` behind `--dag` or `BRIGADE_VERIFY_DAG=1`):
+  executes the static checks (`ruff check`, `ruff format --check`, `mypy`,
+  snapshot checks, module size ratchet) as a validated DAG with dependency
+  ordering, bounded concurrency (`--dag-jobs`), per-node timeouts
+  (`--dag-timeout`), process-group cancellation, deterministic output replay,
+  optional JSON reporting (`--dag-report PATH`), and SHA-256 input-closure
+  caching under `.brigade/verify-dag-cache` (never trusting mtime alone;
+  disable with `--dag-no-cache` or `BRIGADE_VERIFY_DAG_NO_CACHE=1`). Default
+  `./scripts/verify-focused` behavior without the flag/env is unchanged.
+- **Reproducible latency benchmark** (`scripts/verify_latency_bench.py`):
+  measures warm `brigade-verify serve` snapshot refresh + `plan` on a
+  one-file edit (p50/p95 against the 100 ms Phase 1 target) and
+  `verify-focused` static-check serial vs cold DAG vs cached DAG timings
+  (against the < 6 s cold / < 2 s cached targets). Defaults to isolated
+  temporary fixtures (`--mode fixture`) and non-failing measurement mode
+  (exit 0); pass `--mode repo` to measure this checkout, `--json-out PATH`
+  for a machine-readable report, and `--fail-on-target-miss` to exit 1 on a
+  missed threshold.
 
 ## Build and test
 

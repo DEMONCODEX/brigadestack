@@ -230,6 +230,11 @@ class Transport(unittest.TestCase):
                     def forbidden_checkpoint(*args, **kwargs):
                         raise RuntimeError("duplicate Python checkpointer")
                     u.CheckpointMaintenance = forbidden_checkpoint
+                if os.environ.get("BRIGADE_HUB_SCHEMA_OWNER") == "rust":
+                    import brigade.fleet_hub as h
+                    def forbidden_init_db(*args, **kwargs):
+                        raise RuntimeError("Python init_db ran under the Rust schema owner")
+                    h.init_db = forbidden_init_db
                 mode, payload, *tail = sys.argv[1:]
                 sys.argv = [payload if mode == "-m" else "-c", *tail]
                 if mode == "-m":

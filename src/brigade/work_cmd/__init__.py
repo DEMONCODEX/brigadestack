@@ -51,7 +51,6 @@ _SUBMODULES = frozenset(
         "verify_ci",
         "verify_gate",
         "verify_ranking",
-        "verify_reaper",
         "verify_receipt_details",
         "verify_required",
         "verify_runtime",

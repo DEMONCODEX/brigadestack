@@ -2,10 +2,6 @@ import json
 import subprocess
 from pathlib import Path
 
-from brigade import context_cmd
-from brigade import learn_cmd
-from brigade import release_cmd
-from brigade import repos_cmd
 from brigade import security_cmd
 from brigade import work_cmd
 
@@ -103,64 +99,3 @@ enabled = true
     assert secret_value not in _rendered(security_payload)
     assert secret_value not in (tmp_path / ".brigade" / "security" / "latest" / "security-report.json").read_text()
     assert secret_value not in _rendered(work_cmd._read_imports(tmp_path))
-
-
-def test_repo_context_learning_and_release_outputs_do_not_copy_private_values(tmp_path, capsys):
-    _init_git_repo(tmp_path)
-    (tmp_path / "AGENTS.md").write_text(f"private guidance {PRIVATE_SENTINEL}\n")
-    (tmp_path / "README.md").write_text(f"private readme {PRIVATE_SENTINEL}\n")
-    _write_json(
-        tmp_path / ".brigade" / "work" / "tasks.json",
-        {
-            "version": 1,
-            "tasks": [
-                {
-                    "id": "task-one",
-                    "text": "Build privacy regression",
-                    "status": "pending",
-                    "acceptance": ["Private raw evidence stays out of generated artifacts."],
-                    "created_at": "2026-05-30T12:00:00+00:00",
-                }
-            ],
-        },
-    )
-
-    assert repos_cmd.init(target=tmp_path, force=True, update_gitignore=False, json_output=True) == 0
-    capsys.readouterr()
-    assert repos_cmd.scan(target=tmp_path, json_output=True) == 0
-    assert PRIVATE_SENTINEL not in capsys.readouterr().out
-    assert repos_cmd.import_issues(target=tmp_path, json_output=True) == 0
-    assert PRIVATE_SENTINEL not in capsys.readouterr().out
-
-    assert context_cmd.build(target=tmp_path, kind="task", task_id="task-one", json_output=True) == 0
-    context_payload = json.loads(capsys.readouterr().out)
-    context_dir = Path(context_payload["path"])
-    assert PRIVATE_SENTINEL not in _rendered(context_payload)
-    assert PRIVATE_SENTINEL not in (context_dir / "context.json").read_text()
-    assert PRIVATE_SENTINEL not in (context_dir / "CONTEXT.md").read_text()
-
-    private_import = work_cmd._make_import(
-        f"Security finding includes {PRIVATE_SENTINEL}",
-        kind="finding",
-        source="security-scan",
-        metadata={"source_item_key": "security:private", "source_fingerprint": "private-fp"},
-    )
-    work_cmd._write_imports(tmp_path, [private_import])
-    assert learn_cmd.plan(target=tmp_path, json_output=True) == 0
-    learning_payload = json.loads(capsys.readouterr().out)
-    assert PRIVATE_SENTINEL not in _rendered(learning_payload)
-    assert learn_cmd.import_issues(target=tmp_path, dry_run=True, json_output=True) == 0
-    assert PRIVATE_SENTINEL not in capsys.readouterr().out
-
-    private_release_value = "release" + "secret" + "1234567890"
-    (tmp_path / "CHANGELOG.md").write_text(
-        "## [Unreleased]\n\n- Rotate SERVICE_" + "TOKEN=" + private_release_value + "\n"
-    )
-    subprocess.run(["git", "add", "README.md", "AGENTS.md", "CHANGELOG.md"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "commit", "-m", "update local docs"], cwd=tmp_path, check=True, stdout=subprocess.DEVNULL)
-    assert release_cmd.candidate_build(target=tmp_path, base_ref=None, json_output=True) == 0
-    candidate = json.loads(capsys.readouterr().out)
-    candidate_dir = Path(candidate["path"])
-    assert private_release_value not in _rendered(candidate)
-    assert private_release_value not in (candidate_dir / "RELEASE_NOTES_DRAFT.md").read_text()
-    assert private_release_value not in (candidate_dir / "EVIDENCE.json").read_text()

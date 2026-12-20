@@ -1,11 +1,13 @@
-//! Rust-owned schema readiness for fresh and current-v51 hub databases.
+//! Rust-owned schema readiness for fresh, pre-v51, and current-v51 hub databases.
 //!
 //! Fresh databases are created from the canonical DDL and default rows captured
 //! from Python's fresh `init_db` (`schema/fresh-v51.sql` and
-//! `schema/fresh-v51-seed.sql`, checked by `lockstep.py`). Current v51
-//! databases are validated against the reviewed `required.json` contract.
-//! Pre-v51 databases are left untouched for Python's historical migrations and
-//! reported as `Ensured::Legacy`.
+//! `schema/fresh-v51-seed.sql`, checked by `lockstep.py`). Pre-v51 databases are
+//! migrated in place in one write transaction from `schema/migrate-v51.json`
+//! and `schema/repair-v51.json`, then validated against `required.json` before
+//! commit so any failure rolls back whole. Current v51 databases are validated
+//! against the reviewed `required.json` contract and receive the same
+//! same-version additive repairs as Python's `init_db`.
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,7 +22,7 @@ pub const FRESH_V51_SEED_SQL: &str = include_str!("../../schema/fresh-v51-seed.s
 /// included, so seeded rows carry no fraction at a whole-second clock value
 /// and carry microseconds otherwise, exactly as Python would stamp them.
 const SEED_NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')";
-const BUSY_TIMEOUT: Duration = Duration::from_millis(30_000);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(30_000);
 
 /// The seed script with every seeded timestamp stamped from `clock` (the
 /// `--test-clock-file` path, if any) instead of SQLite's wall-clock `'now'`.
@@ -35,19 +37,22 @@ pub enum Ensured {
     Created,
     /// The database already held a contract-valid v51 schema.
     Current,
-    /// A pre-v51 database that still needs Python's historical migrations.
-    Legacy(i64),
+    /// Rust applied same-version v51 additive repairs in one write transaction.
+    Repaired,
+    /// Rust migrated a pre-v51 database to canonical v51 in one write transaction.
+    Migrated(i64),
 }
 
 /// Ensure schema readiness for `path`.
 ///
 /// A missing, empty, or schema-less database gets the canonical v51 schema,
-/// WAL mode, and `user_version=51` in one write transaction. A v51 database is
-/// validated against the reviewed contract and switched to WAL if needed. A
-/// newer database is refused. A pre-v51 database is not modified. `clock` is
-/// the acceptance clock file (`--test-clock-file`), when configured: fresh
-/// seeding stamps its default rows from that clock, as Python's `init_db`
-/// does under `hub_clock.py`, instead of the wall clock.
+/// WAL mode, and `user_version=51` in one write transaction. A pre-v51 database
+/// is migrated in place to canonical v51 in one write transaction and validated
+/// before commit. A v51 database is validated against the reviewed contract and
+/// switched to WAL if needed. A newer database is refused. `clock` is the
+/// acceptance clock file (`--test-clock-file`), when configured: fresh seeding
+/// and migration timestamps stamp from that clock, as Python's `init_db` does
+/// under `hub_clock.py`, instead of the wall clock.
 pub fn ensure(path: &Path, clock: Option<&str>) -> Result<Ensured, String> {
     // Follow the same audit route as `ensure_open`; never touch the configured
     // path when the read-only audit redirects database access elsewhere.
@@ -79,22 +84,20 @@ fn ensure_open(path: &Path, clock: Option<&str>) -> Result<Ensured, String> {
         ));
     }
     if version == supported {
-        super::check(&conn)?;
-        ensure_wal(&conn)?;
-        return Ok(Ensured::Current);
+        return ensure_current(&conn, path, supported, clock);
     }
-    if version != 0 || schema_objects(&conn)? != 0 {
-        return Ok(Ensured::Legacy(version));
-    }
-    // Fresh database: WAL is a file-level mode and cannot change inside the
-    // transaction that creates the schema.
+    // Fresh or pre-v51 database: WAL is a file-level mode and cannot change
+    // inside the transaction that creates or migrates the schema.
     ensure_wal(&conn)?;
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|error| error.to_string())?;
-    let result = create_fresh(&conn, path, supported, clock);
+    let result = create_or_migrate(&conn, path, supported, clock);
     match result {
         Ok(outcome) => {
-            if outcome == Ensured::Created {
+            if matches!(
+                outcome,
+                Ensured::Created | Ensured::Repaired | Ensured::Migrated(_)
+            ) {
                 conn.execute_batch("COMMIT")
                     .map_err(|error| error.to_string())?;
             } else {
@@ -109,7 +112,47 @@ fn ensure_open(path: &Path, clock: Option<&str>) -> Result<Ensured, String> {
     }
 }
 
-fn create_fresh(
+/// Current v51 path: validate claims, inspect additive repairs read-only, and
+/// only take the write lock when a repair is needed. The fast path stays
+/// read-only apart from ensuring WAL, matching Python's no-DDL fast path.
+fn ensure_current(
+    conn: &Connection,
+    path: &Path,
+    supported: i64,
+    clock: Option<&str>,
+) -> Result<Ensured, String> {
+    super::repair::validate_claims(conn)?;
+    let missing = super::repair::missing_additive(conn)?;
+    if missing.is_empty() {
+        super::check(conn)?;
+        ensure_wal(conn)?;
+        return Ok(Ensured::Current);
+    }
+    ensure_wal(conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|error| error.to_string())?;
+    let result = repair_current(conn, path, supported, clock);
+    match result {
+        Ok(outcome) => {
+            if matches!(
+                outcome,
+                Ensured::Created | Ensured::Repaired | Ensured::Migrated(_)
+            ) {
+                conn.execute_batch("COMMIT")
+                    .map_err(|error| error.to_string())?;
+            } else {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            Ok(outcome)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn repair_current(
     conn: &Connection,
     path: &Path,
     supported: i64,
@@ -120,25 +163,85 @@ fn create_fresh(
     if version > supported {
         return Err(unsupported(path, version, supported));
     }
-    if version == supported {
+    if version < 0 {
+        return Err(format!(
+            "fleet hub database {} has invalid schema version {version}",
+            path.display()
+        ));
+    }
+    if version != supported {
+        return create_or_migrate(conn, path, supported, clock);
+    }
+    let missing = super::repair::missing_additive(conn)?;
+    if missing.is_empty() {
+        super::repair::validate_claims(conn)?;
         super::check(conn)?;
         return Ok(Ensured::Current);
     }
-    if version != 0 || schema_objects(conn)? != 0 {
-        return Ok(Ensured::Legacy(version));
+    for ddl in missing {
+        conn.execute_batch(&ddl)
+            .map_err(|error| format!("same-version v51 schema repair: {error}"))?;
     }
-    conn.execute_batch(FRESH_V51_SQL)
-        .map_err(|error| format!("fresh v51 schema: {error}"))?;
-    conn.execute_batch(&seed_sql(clock))
-        .map_err(|error| format!("fresh v51 schema defaults: {error}"))?;
-    conn.pragma_update(None, "user_version", supported)
-        .map_err(|error| error.to_string())?;
-    // Validate before committing so a damaged canonical script rolls back whole.
+    super::repair::ensure_events(conn)?;
+    super::repair::validate_claims(conn)?;
     super::check(conn)?;
-    Ok(Ensured::Created)
+    Ok(Ensured::Repaired)
 }
 
-fn user_version(conn: &Connection) -> Result<i64, String> {
+fn create_or_migrate(
+    conn: &Connection,
+    path: &Path,
+    supported: i64,
+    clock: Option<&str>,
+) -> Result<Ensured, String> {
+    // Re-check under the write lock: another process may have finished first.
+    let version = user_version(conn)?;
+    if version > supported {
+        return Err(unsupported(path, version, supported));
+    }
+    if version < 0 {
+        return Err(format!(
+            "fleet hub database {} has invalid schema version {version}",
+            path.display()
+        ));
+    }
+    if version == supported {
+        let missing = super::repair::missing_additive(conn)?;
+        if missing.is_empty() {
+            super::repair::validate_claims(conn)?;
+            super::check(conn)?;
+            return Ok(Ensured::Current);
+        }
+        for ddl in missing {
+            conn.execute_batch(&ddl)
+                .map_err(|error| format!("same-version v51 schema repair: {error}"))?;
+        }
+        super::repair::ensure_events(conn)?;
+        super::repair::validate_claims(conn)?;
+        super::check(conn)?;
+        return Ok(Ensured::Repaired);
+    }
+    if version == 0 && schema_objects(conn)? == 0 {
+        conn.execute_batch(FRESH_V51_SQL)
+            .map_err(|error| format!("fresh v51 schema: {error}"))?;
+        conn.execute_batch(&seed_sql(clock))
+            .map_err(|error| format!("fresh v51 schema defaults: {error}"))?;
+        conn.pragma_update(None, "user_version", supported)
+            .map_err(|error| error.to_string())?;
+        // Validate before committing so a damaged canonical script rolls back whole.
+        super::check(conn)?;
+        return Ok(Ensured::Created);
+    }
+    super::migrate::migrate_legacy(conn, clock)?;
+    conn.pragma_update(None, "user_version", supported)
+        .map_err(|error| error.to_string())?;
+    super::repair::validate_claims(conn)?;
+    // Validate before committing so any unsupported/corrupt schema rolls back whole.
+    super::check(conn)?;
+    Ok(Ensured::Migrated(version))
+}
+
+pub(crate) fn user_version(conn: &Connection) -> Result<i64, String> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| error.to_string())
 }
@@ -153,7 +256,7 @@ fn schema_objects(conn: &Connection) -> Result<i64, String> {
     .map_err(|error| error.to_string())
 }
 
-fn unsupported(path: &Path, version: i64, supported: i64) -> String {
+pub(crate) fn unsupported(path: &Path, version: i64, supported: i64) -> String {
     format!(
         "{}: fleet hub database {} has schema version {version}; this brigade supports {supported}",
         super::NEWER_SCHEMA,
@@ -161,7 +264,7 @@ fn unsupported(path: &Path, version: i64, supported: i64) -> String {
     )
 }
 
-fn ensure_wal(conn: &Connection) -> Result<(), String> {
+pub(crate) fn ensure_wal(conn: &Connection) -> Result<(), String> {
     let current: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(|error| error.to_string())?;
@@ -182,7 +285,7 @@ fn ensure_wal(conn: &Connection) -> Result<(), String> {
 
 /// Match Python's `_secure_hub_database_storage`: private parent when created,
 /// regular database/sidecar files, and mode 0600 for the database files.
-fn secure_storage(path: &Path) -> Result<(), String> {
+pub(crate) fn secure_storage(path: &Path) -> Result<(), String> {
     if path.file_name().is_none() {
         return Err(format!(
             "fleet hub database path has no file name: {}",
@@ -481,34 +584,29 @@ mod tests {
     }
 
     #[test]
-    fn legacy_schema_is_reported_and_left_untouched() {
-        for (name, version) in [("legacy42", 42_i64), ("legacy0", 0_i64)] {
-            let path = temp_path(name);
-            cleanup(&path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            {
-                let conn = open(&path);
-                conn.execute_batch("CREATE TABLE legacy_probe (value TEXT)")
-                    .unwrap();
-                conn.pragma_update(None, "user_version", version).unwrap();
-            }
-            assert_eq!(ensure(&path, None).unwrap(), Ensured::Legacy(version));
+    fn legacy_schema_is_migrated_to_current_v51() {
+        let fixture = include_str!("../../schema/upgrade-fixtures/schema-45.sql");
+        let path = temp_path("legacy45");
+        cleanup(&path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
             let conn = open(&path);
-            assert_eq!(pragma_i64(&conn, "user_version"), version);
-            let tables: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE name='legacy_probe'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(tables, 1);
-            cleanup(&path);
+            conn.execute_batch(fixture).unwrap();
         }
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Migrated(45));
+        let conn = open(&path);
+        assert_eq!(pragma_i64(&conn, "user_version"), 51);
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        super::super::check(&conn).unwrap();
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Current);
+        cleanup(&path);
     }
 
     #[test]
-    fn current_v51_is_validated_against_the_reviewed_contract() {
+    fn current_v51_repairs_additive_objects_and_validates_the_reviewed_contract() {
         let path = temp_path("contract");
         cleanup(&path);
         ensure(&path, None).unwrap();
@@ -516,15 +614,43 @@ mod tests {
             let conn = open(&path);
             conn.execute_batch("DROP TABLE ci_local_gates").unwrap();
         }
-        // Optional objects may be absent from an older v51 hub.
-        assert_eq!(ensure(&path, None).unwrap(), Ensured::Current);
+        // Additive repair recreates an older v51 object in one transaction.
+        assert_eq!(ensure(&path, None).unwrap(), Ensured::Repaired);
         {
             let conn = open(&path);
-            conn.execute_batch("DROP TRIGGER fleet_questions_reply")
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='ci_local_gates'",
+                    [],
+                    |row| row.get(0),
+                )
                 .unwrap();
+            assert_eq!(count, 1);
+            conn.execute_batch("DROP TABLE fleet_findings").unwrap();
         }
         let error = ensure(&path, None).unwrap_err();
         assert!(error.contains("schema-changed"), "{error}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn current_v51_refuses_damaged_claim_fence_structures() {
+        let path = temp_path("fence");
+        cleanup(&path);
+        ensure(&path, None).unwrap();
+        {
+            let conn = open(&path);
+            conn.execute_batch(
+                "DROP TABLE claim_fences; \
+                 CREATE TABLE claim_fences (target TEXT NOT NULL PRIMARY KEY, generation INTEGER NOT NULL)",
+            )
+            .unwrap();
+        }
+        let error = ensure(&path, None).unwrap_err();
+        assert!(
+            error.contains("claim generation fence storage has an unsupported definition"),
+            "{error}"
+        );
         cleanup(&path);
     }
 

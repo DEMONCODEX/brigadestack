@@ -16,7 +16,7 @@ from brigade import dogfood_cmd
 from brigade import work_cmd
 from brigade.work_cmd import edges as edges_mod
 
-from tests.work_cmd_test_helpers import add_dependency_edge, _init_git_repo, _plan_task_id
+from tests.work_cmd_test_helpers import _init_git_repo, _plan_task_id
 from tests.test_work_cmd_work_graph_hardening import _write_raw_ledger
 
 
@@ -115,107 +115,6 @@ def test_whitespace_wrapped_blocks_is_not_migrated_on_rewrite(tmp_path):
 
     resolution = edges_mod.resolve_readiness(rewritten)
     assert dependent["id"] not in {item["id"] for item in resolution.ready}
-
-
-def test_work_run_task_id_refuses_blocked_dependency(tmp_path, monkeypatch, capsys):
-    """#1034: work run --task-id must not start or complete a blocked task."""
-    _init_git_repo(tmp_path)
-    artifacts_dir = tmp_path / ".brigade" / "runs"
-    dogfood_cmd.init(target=tmp_path, artifacts_dir=artifacts_dir)
-    _ticking_clock(monkeypatch)
-    blocker = _add(tmp_path, "Blocker remains open")
-    blocked = _add(tmp_path, "Blocked work")
-    assert (
-        add_dependency_edge(
-            target=tmp_path,
-            edge_type="blocks",
-            source=blocker["id"],
-            target_id=blocked["id"],
-        )
-        == 0
-    )
-    seen: dict = {}
-    _fake_successful_dogfood(monkeypatch, seen)
-
-    rc = work_cmd.run(None, target=tmp_path, task_id=blocked["id"], output_dir=artifacts_dir / "blocked", handoff=False)
-    assert rc != 0
-    assert "not ready" in capsys.readouterr().err
-    assert seen.get("called") is not True
-    ledger = json.loads(_tasks_path(tmp_path).read_text())
-    stored = next(task for task in ledger["tasks"] if task["id"] == blocked["id"])
-    assert stored["status"] == "pending"
-    assert "completed_at" not in stored
-
-
-@pytest.mark.parametrize("start_path", ["claim", "run"])
-def test_deleted_dependency_refuses_start_and_survives_mutation(tmp_path, monkeypatch, capsys, start_path):
-    """#1857: deleting a blocker must not authorize a claim or explicit run."""
-    _init_git_repo(tmp_path)
-    artifacts_dir = tmp_path / ".brigade" / "runs"
-    dogfood_cmd.init(target=tmp_path, artifacts_dir=artifacts_dir)
-    blocker = _add(tmp_path, "Dependency removed by partial restore")
-    dependent = _add(tmp_path, "Dependent must stay pending")
-    assert (
-        add_dependency_edge(target=tmp_path, edge_type="blocks", source=blocker["id"], target_id=dependent["id"]) == 0
-    )
-    ledger = json.loads(_tasks_path(tmp_path).read_text())
-    original_edges = ledger["edges"]
-    ledger["tasks"] = [task for task in ledger["tasks"] if task["id"] != blocker["id"]]
-    _write_raw_ledger(tmp_path, ledger)
-    _add(tmp_path, "Unrelated mutation preserves the dangling edge")
-    assert json.loads(_tasks_path(tmp_path).read_text())["edges"] == original_edges
-    capsys.readouterr()
-    seen: dict = {}
-    _fake_successful_dogfood(monkeypatch, seen)
-
-    if start_path == "run":
-        rc = work_cmd.run(None, target=tmp_path, task_id=dependent["id"], handoff=False)
-    else:
-        rc = work_cmd.claim(target=tmp_path, task_id=dependent["id"], actor="ops")
-    assert rc != 0
-    assert "missing_dependency" in capsys.readouterr().err
-    assert seen.get("called") is not True
-    ledger = json.loads(_tasks_path(tmp_path).read_text())
-    stored = next(task for task in ledger["tasks"] if task["id"] == dependent["id"])
-    assert stored["status"] == "pending"
-    assert "claim" not in stored
-    assert "completed_at" not in stored
-    assert ledger["edges"] == original_edges
-
-
-def test_work_run_task_id_and_default_refuse_unresolved_decision(tmp_path, monkeypatch, capsys):
-    """#1034: explicit and default run must honor decision checkpoints."""
-    _init_git_repo(tmp_path)
-    artifacts_dir = tmp_path / ".brigade" / "runs"
-    dogfood_cmd.init(target=tmp_path, artifacts_dir=artifacts_dir)
-    _ticking_clock(monkeypatch)
-    task_id = _plan_task_id(tmp_path, capsys)
-    assert (
-        work_cmd.task_plan(
-            target=tmp_path,
-            task_id=task_id[:12],
-            write=True,
-            decision="store",
-            decision_prompt="Which store?",
-            decision_options=["sqlite", "postgres"],
-        )
-        == 0
-    )
-    capsys.readouterr()
-    seen: dict = {}
-    _fake_successful_dogfood(monkeypatch, seen)
-
-    rc = work_cmd.run(None, target=tmp_path, task_id=task_id[:12], output_dir=artifacts_dir / "explicit", handoff=False)
-    assert rc != 0
-    assert "unresolved plan decision" in capsys.readouterr().err
-    assert seen.get("called") is not True
-
-    rc = work_cmd.run(None, target=tmp_path, output_dir=artifacts_dir / "default", handoff=False)
-    assert rc == 0
-    ledger = json.loads(_tasks_path(tmp_path).read_text())
-    stored = next(task for task in ledger["tasks"] if task["id"] == task_id)
-    assert stored["status"] == "pending"
-    assert "completed_at" not in stored
 
 
 def test_deleted_plan_receipt_blocks_claim(tmp_path, capsys):

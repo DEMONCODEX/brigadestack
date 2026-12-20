@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SLICE1_HARNESS_IDS = ("claude", "codex")
 HARNESS_IDS = SLICE1_HARNESS_IDS
-SLICE2_HARNESS_IDS = ("openclaw", "kimi", "grok", "cursor", "opencode")
+SLICE2_HARNESS_IDS = ("openclaw", "kimi", "grok", "cursor", "opencode", "devin")
 USER_SCOPE_HARNESS_IDS = (*SLICE1_HARNESS_IDS, *SLICE2_HARNESS_IDS)
 USER_SCOPE_SLICE1_TARGETS = (*SLICE1_HARNESS_IDS, "all")
 USER_SCOPE_TARGETS = (*USER_SCOPE_HARNESS_IDS, "all")
@@ -112,6 +114,23 @@ def _kimi_root(home: Path) -> Path:
     return newer if newer.exists() else home / ".kimi-code"
 
 
+def devin_config_root(
+    home: Path,
+    *,
+    os_name: str | None = None,
+    platform: str | None = None,
+    appdata: str | None = None,
+) -> Path:
+    """Devin CLI user config dir: ~/.config/devin, or %APPDATA%\\devin on Windows."""
+    host_os = os_name if os_name is not None else os.name
+    host_platform = platform if platform is not None else sys.platform
+    if host_os == "nt" or host_platform == "win32":
+        appdata_value = appdata if appdata is not None else os.environ.get("APPDATA")
+        base = Path(appdata_value) if appdata_value else home / "AppData" / "Roaming"
+        return base / "devin"
+    return home / ".config" / "devin"
+
+
 def _cursor_generated() -> tuple[GeneratedFile, ...]:
     """Whole-file Cursor artifacts; the rule file itself is the instruction surface."""
     from . import cursor_user_cmd
@@ -189,6 +208,18 @@ def resolve_user_profiles(*, harness: str, home: Path, workspace: Path) -> tuple
                     "AGENTS.md",
                     "opencode-user",
                     "restart OpenCode",
+                )
+            )
+        elif profile_id == "devin":
+            root = devin_config_root(home)
+            profiles.append(
+                _profile(
+                    "devin",
+                    root,
+                    "AGENTS.md",
+                    "devin-user",
+                    "restart Devin CLI",
+                    mcp_path=root / "mcp_config.json",
                 )
             )
     return tuple(profiles)

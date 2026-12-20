@@ -1,6 +1,5 @@
 //! Shadow comparison never receives a writable connection. Rules are shared with the drive.
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 pub const RULES: &str =
     include_str!("../../../registry/skills/verify-brigade/hub-shadow-rules.json");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +137,7 @@ pub fn record(
     path: &str,
     bodies: (&[u8], &[u8]),
 ) -> Value {
-    serde_json::json!({"event":"shadow","route":route,"action":action,"python_status":statuses.0,"rust_status":statuses.1,"result":class.label(),"path":path,"python_sha256":format!("{:x}",Sha256::digest(bodies.0)),"rust_sha256":format!("{:x}",Sha256::digest(bodies.1))})
+    serde_json::json!({"event":"shadow","route":route,"action":action,"python_status":statuses.0,"rust_status":statuses.1,"result":class.label(),"path":path,"python_sha256":crate::memory::ids::sha256_hex(bodies.0),"rust_sha256":crate::memory::ids::sha256_hex(bodies.1)})
 }
 
 /// Return the exception as a comparator result only with handler evidence.

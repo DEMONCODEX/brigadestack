@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -10,8 +9,6 @@ import pytest
 from brigade import component_paths
 from brigade.guard.engine import scan_text
 from brigade.guard.policy import load_policy
-from brigade.research.doctor import doctor_payload
-from tests.test_research_doctor import doctor_roster
 
 _CHECKOUT_PLACEHOLDER = "{{PRIVATE_CHECKOUT_PATH}}"
 _REPO = Path(__file__).resolve().parents[2]
@@ -41,26 +38,6 @@ def test_materialized_draft_fixture_still_blocks_and_redacts_home_path(policy_na
     assert result.redacted_text == materialized.replace(private_path, "<PRIVATE_HOME_PATH>")
     assert private_path not in result.redacted_text
     assert not scan_text(result.redacted_text, policy=policy).blocked
-
-
-def test_generated_probe_detail_still_keeps_profile_paths_private(monkeypatch, tmp_path):
-    monkeypatch.setattr("brigade.research.doctor.shutil.which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr("brigade.research.llm.shutil.which", lambda name: f"/usr/bin/{name}")
-    profile = _synthetic_home(".config", "browser")
-    payload = doctor_payload(
-        tmp_path,
-        roster=doctor_roster(),
-        probe=lambda _agent: {
-            "auth_status": "authenticated",
-            "detail": f"profile={profile} secret-cookie-value Bearer abcdef",
-        },
-    )
-    serialized = json.dumps(payload)
-    assert profile not in serialized
-    assert "/" + "home" + "/" not in serialized
-    assert "secret-cookie-value" not in serialized
-    assert "Bearer " not in serialized
-    assert payload["schema"] == "brigade.research.doctor.v1"
 
 
 def test_documented_neutral_home_retains_component_state_layout():

@@ -5,9 +5,7 @@ import json
 from pathlib import Path
 
 from brigade import install as install_mod
-from brigade.config import load_config
 from brigade.install import install_selection, prune_legacy_antigravity_projections
-from brigade.reconfigure import reconfigure
 from brigade.selection import Selection
 from brigade.skills_cmd import HARNESS_ADAPTERS
 from brigade.templates import template_root
@@ -108,20 +106,6 @@ def test_init_prunes_only_brigade_owned_legacy_projections(tmp_path, capsys):
     assert (handoffs / "TEMPLATE.md").is_file()
     out = capsys.readouterr().out
     assert "removed legacy Antigravity projection: .antigravity/skills/brigade-work/SKILL.md" in out
-
-
-def test_reconfigure_adding_antigravity_prunes_legacy_projections(tmp_path):
-    assert install_selection(tmp_path, _sel("claude")) == 0
-    files = _seed_legacy(tmp_path)
-    _seed_replacements(tmp_path)
-
-    assert reconfigure(tmp_path, new_selection=_sel("claude", "antigravity"), prune=False) == 0
-
-    assert "antigravity" in load_config(tmp_path).selection.harnesses
-    assert not files["pristine_skill"].exists()
-    assert not files["owned_command"].exists()
-    assert files["user_command"].is_file()
-    assert (tmp_path / ".agents" / "skills" / "brigade-work" / "SKILL.md").is_file()
 
 
 def test_prune_skips_legacy_skill_recorded_in_wired_json_only_when_unedited(tmp_path):

@@ -1,4 +1,4 @@
-"""`brigade init` turns on extras and installs the care schedule by default (#2589).
+"""`brigade init` installs the care schedule by default (#2589).
 
 The suite never reaches a real scheduler: conftest points HOME and
 XDG_CONFIG_HOME at per-test temp dirs and replaces ``care_enable.run_systemctl``
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import care_cmd, care_enable, cli, extras, init_care
+from brigade import care_cmd, care_enable, cli, init_care
 
 
 @pytest.fixture(autouse=True)
@@ -41,15 +41,12 @@ def _timers(target: Path) -> list[Path]:
 
 
 @pytest.mark.parametrize("depth", ["repo", "workspace"])
-def test_init_turns_on_extras_and_installs_care(tmp_path, systemctl_calls, capsys, depth):
+def test_init_installs_care(tmp_path, systemctl_calls, capsys, depth):
     target = tmp_path / "ws"
-    assert not extras.marker_path().exists()
 
     assert _init(target, depth=depth) == 0
 
     out = capsys.readouterr().out
-    assert extras.marker_path().is_file()
-    assert "brigade: extras enabled" in out
     assert "brigade: care schedule installed (systemd, 6 entries)" in out
     names = [timer.name for timer in _timers(target)]
     assert any(name.endswith("-weekly-outcome-ratchet.timer") for name in names)
@@ -58,17 +55,15 @@ def test_init_turns_on_extras_and_installs_care(tmp_path, systemctl_calls, capsy
     assert [call[0] for call in systemctl_calls[1:]] == ["start"] * len(names)
 
 
-def test_no_care_skips_extras_and_schedule(tmp_path, systemctl_calls, capsys):
+def test_no_care_skips_schedule(tmp_path, systemctl_calls, capsys):
     target = tmp_path / "ws"
 
     assert _init(target, "--no-care") == 0
 
     out = capsys.readouterr().out
-    assert not extras.marker_path().exists()
     assert not _unit_dir().exists()
     assert systemctl_calls == []
     assert "care schedule skipped (--no-care)" in out
-    assert "`brigade extras on`" in out
     assert f"`{init_care.care_command(target.resolve())}`" in out
 
 
@@ -78,11 +73,10 @@ def test_dry_run_reports_the_plan_and_writes_nothing(tmp_path, systemctl_calls, 
     assert _init(target, "--dry-run") == 0
 
     out = capsys.readouterr().out
-    assert "[dry-run] would turn on extras and install the care schedule" in out
+    assert "[dry-run] would install the care schedule" in out
     assert init_care.care_command(target.resolve()) in out
     assert "--no-care" in out
     assert not target.exists()
-    assert not extras.marker_path().exists()
     assert not _unit_dir().exists()
     assert systemctl_calls == []
 
@@ -97,7 +91,6 @@ def test_second_init_is_idempotent(tmp_path, systemctl_calls, capsys):
     assert _init(target, "--json") == 0
 
     payload = json.loads(capsys.readouterr().out)
-    assert payload["extras"]["status"] == "already-enabled"
     assert payload["care"]["status"] == "installed"
     assert {path.name: path.read_bytes() for path in _unit_dir().iterdir() if path.is_file()} == first_units
     assert systemctl_calls == calls_after_first, "a repeat install must not restart already linked timers"
@@ -112,7 +105,6 @@ def test_json_stdout_is_one_object_with_both_step_statuses(tmp_path, capsys):
     payload = json.loads(captured.out)
     assert payload["exit_code"] == 0
     assert payload["target"] == str(target.resolve())
-    assert payload["extras"]["status"] == "enabled"
     assert payload["care"]["status"] == "installed"
     assert payload["care"]["backend"] == "systemd"
     assert "brigade: installed depth=repo" in captured.err
@@ -166,21 +158,6 @@ def test_timers_that_cannot_start_warn_with_the_commands_to_run(tmp_path, monkey
     assert "systemctl --user daemon-reload" in err
 
 
-def test_extras_failure_is_a_warning_and_care_still_installs(tmp_path, monkeypatch, capsys):
-    target = tmp_path / "ws"
-
-    def read_only(*args, **kwargs):
-        raise OSError("read-only file system")
-
-    monkeypatch.setattr(extras, "enable", read_only)
-
-    assert _init(target) == 0
-
-    captured = capsys.readouterr()
-    assert "warning: could not turn on extras (read-only file system); run `brigade extras on` later" in captured.err
-    assert "brigade: care schedule installed" in captured.out
-
-
 def test_a_real_init_failure_is_not_masked_and_skips_the_care_step(monkeypatch, capsys):
     def never(*args, **kwargs):
         raise AssertionError("care step must not run after a failed init")
@@ -203,7 +180,7 @@ def test_failed_init_json_reports_the_care_step_as_not_run(monkeypatch, capsys):
     assert payload["care"]["status"] == "not-run"
 
 
-def test_unsupported_windows_scheduler_reports_it_and_still_turns_on_extras(tmp_path, monkeypatch, capsys):
+def test_unsupported_windows_scheduler_reports_it(tmp_path, monkeypatch, capsys):
     target = tmp_path / "ws"
     monkeypatch.setattr(care_cmd, "_resolve_backend", lambda backend: care_cmd.SCHTASKS_BACKEND)
 
@@ -215,9 +192,7 @@ def test_unsupported_windows_scheduler_reports_it_and_still_turns_on_extras(tmp_
     assert _init(target) == 0
 
     captured = capsys.readouterr()
-    assert extras.marker_path().is_file()
     assert "brigade: care schedule: not supported on Windows yet, nothing was scheduled" in captured.out
-    assert "brigade: extras enabled" in captured.out
     assert "brigade care install" not in captured.out + captured.err
     assert "warning:" not in captured.err
 
@@ -230,7 +205,6 @@ def test_unsupported_windows_scheduler_status_in_json(tmp_path, monkeypatch, cap
 
     payload = json.loads(capsys.readouterr().out)
     assert payload["exit_code"] == 0
-    assert payload["extras"]["status"] == "enabled"
     assert payload["care"]["status"] == "unsupported"
     assert payload["care"]["backend"] == "schtasks"
     assert "command" not in payload["care"], "no command can help, so none is suggested"
@@ -265,29 +239,12 @@ def test_unstarted_timers_do_not_read_as_a_clean_install_in_prose(tmp_path, monk
     assert f"brigade care status --target {target.resolve()}" in err
 
 
-def test_a_malformed_config_home_never_fails_init(tmp_path, monkeypatch, capsys):
-    target = tmp_path / "ws"
-
-    def malformed(*args, **kwargs):
-        raise ValueError("embedded null byte")
-
-    monkeypatch.setattr(extras, "enable", malformed)
-
-    assert _init(target, "--json") == 0
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["exit_code"] == 0
-    assert payload["extras"]["status"] == "failed"
-    assert "embedded null byte" in payload["extras"]["reason"]
-
-
 def test_any_exception_in_the_step_becomes_a_failed_status(tmp_path, monkeypatch, capsys):
     target = tmp_path / "ws"
 
     def boom(*args, **kwargs):
         raise RuntimeError("marker path exploded")
 
-    monkeypatch.setattr(extras, "marker_path", boom)
     monkeypatch.setattr(init_care, "_install_care", boom)
 
     assert _init(target, "--json") == 0
@@ -295,7 +252,6 @@ def test_any_exception_in_the_step_becomes_a_failed_status(tmp_path, monkeypatch
     payload = json.loads(capsys.readouterr().out)
     assert payload["care"]["status"] == "failed"
     assert "marker path exploded" in payload["care"]["reason"]
-    assert payload["extras"]["status"] == "failed"
     assert (target / ".brigade/config.json").is_file()
 
 
@@ -304,7 +260,7 @@ def test_interrupts_still_propagate_out_of_the_step(tmp_path, monkeypatch, inter
     def stop(*args, **kwargs):
         raise interrupt()
 
-    monkeypatch.setattr(extras, "enable", stop)
+    monkeypatch.setattr(init_care, "_install_care", stop)
 
     with pytest.raises(interrupt):
         init_care.run(tmp_path)
@@ -328,7 +284,6 @@ def test_quickstart_installs_care_after_a_successful_install(tmp_path, systemctl
     step = _care_step(payload)
     assert step["status"] == "installed"
     assert step["care"]["backend"] == "systemd"
-    assert extras.marker_path().is_file()
     assert _timers(target)
     assert systemctl_calls[0] == ["daemon-reload"]
 
@@ -341,10 +296,8 @@ def test_quickstart_no_care_skips_both_steps_and_names_the_commands(tmp_path, sy
 
     payload = json.loads(capsys.readouterr().out)
     assert _care_step(payload)["status"] == "skipped"
-    assert not extras.marker_path().exists()
     assert not _unit_dir().exists()
     assert systemctl_calls == []
-    assert "brigade extras on" in payload["next_commands"]
     assert init_care.care_command(target.resolve()) in payload["next_commands"]
 
 
@@ -356,7 +309,6 @@ def test_quickstart_dry_run_plans_the_care_step_and_writes_nothing(tmp_path, sys
 
     payload = json.loads(capsys.readouterr().out)
     assert _care_step(payload)["status"] == "planned"
-    assert not extras.marker_path().exists()
     assert not _unit_dir().exists()
     assert systemctl_calls == []
 

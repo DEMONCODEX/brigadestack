@@ -10,13 +10,10 @@ import brigade.operator_cmd as _pkg
 
 from .. import (
     __version__,
-    center_cmd,
     cloud_tracker,
-    daily_cmd,
     dogfood_cmd,
     handoff_cmd,
     localio,
-    notifications_cmd,
     scrub,
     security_cmd,
     tools_cmd,
@@ -40,10 +37,7 @@ def status_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
         )
     codex_path = shutil.which("codex")
     brigade_path = shutil.which("brigade")
-    daily_health = daily_cmd.health(target)
     security_health = security_cmd.health(target)
-    readiness = center_cmd._readiness_payload(target)
-    notification_health = notifications_cmd.health(target)
     content_guard_health = scrub.hook_status(target)
     dogfood_ready = dogfood_cmd.config_path(target).exists() and codex_path is not None
     issues = []
@@ -62,14 +56,6 @@ def status_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
                 "status": "warn",
                 "name": "security_health",
                 "detail": str((security_health.get("top_issue") or {}).get("detail") or "security health issue"),
-            }
-        )
-    if profile == "internal-dogfood" and readiness.get("blocker_count"):
-        issues.append(
-            {
-                "status": "warn",
-                "name": "operator_readiness_blocked",
-                "detail": str((readiness.get("blockers") or [{}])[0].get("safe_summary") or "readiness blocker"),
             }
         )
     # "Configured" means the operator wired a hook for this repo. Scanner
@@ -109,9 +95,6 @@ def status_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
         "brigade": {"version": __version__, "path": brigade_path},
         "machine": {
             "codex_path": codex_path,
-            "agent_notify_installed": notification_health.get("installed"),
-            "agent_notify_configured": notification_health.get("configured"),
-            "notification_config_path": notification_health.get("config_path"),
             "content_guard_installed": content_guard_health.get("available"),
             "content_guard_dir": content_guard_health.get("scanner_dir"),
         },
@@ -121,12 +104,6 @@ def status_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
             "not_gitignored_count": sum(1 for row in config_rows if row["exists"] and row["gitignored"] == "no"),
         },
         "dogfood": {"ready": dogfood_ready, "config_path": str(dogfood_cmd.config_path(target))},
-        "daily": {
-            "issue_count": daily_health.get("issue_count"),
-            "top_issue": daily_health.get("top_issue"),
-            "latest_plan": daily_health.get("latest_plan"),
-            "latest_run": daily_health.get("latest_run"),
-        },
         "legacy_cloud_rows": cloud_tracker.legacy_cloud_rows(target),
         "security": {
             "issue_count": security_health.get("issue_count"),
@@ -134,13 +111,6 @@ def status_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
             "evidence": security_health.get("evidence"),
         },
         "content_guard": content_guard_health,
-        "readiness": {
-            "status": readiness.get("status"),
-            "blocker_count": readiness.get("blocker_count"),
-            "warning_count": readiness.get("warning_count"),
-            "waived_count": readiness.get("waived_count"),
-            "top_blocker": (readiness.get("blockers") or [None])[0] if readiness.get("blockers") else None,
-        },
         "issue_count": len(issues),
         "top_issue": issues[0] if issues else None,
         "checks": issues,
@@ -173,10 +143,6 @@ def status(*, target: Path, profile: str = "internal-dogfood", json_output: bool
     )
     for command in content_guard.get("suggested_commands") or []:
         print(f"content_guard_next: {command}")
-    print(f"daily_issues: {payload['daily']['issue_count']}")
-    print(
-        f"readiness: {payload['readiness']['status']} blockers={payload['readiness']['blocker_count']} warnings={payload['readiness']['warning_count']}"
-    )
     top = payload.get("top_issue")
     if isinstance(top, dict):
         print(f"top_issue: {top.get('name')} {top.get('detail')}")
@@ -186,7 +152,6 @@ def status(*, target: Path, profile: str = "internal-dogfood", json_output: bool
 def doctor_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[str, Any]:
     status = _pkg.status_payload(target, profile=profile)
     target_path = Path(str(status["target"]))
-    daily_status = daily_cmd.status_payload(target_path)
     tool_health = tools_cmd.health(target_path)
     blockers: list[dict[str, Any]] = []
     for item in status.get("checks") or []:
@@ -217,7 +182,7 @@ def doctor_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
             first.get("suggested_next_command") or "brigade operator status --profile internal-dogfood --target ."
         )
     else:
-        next_command = _operator_doctor_next_command(profile, daily_status)
+        next_command = "brigade work brief --target ."
     return {
         "target": status["target"],
         "profile": profile,
@@ -239,9 +204,6 @@ def doctor_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
             "security_issue_count": (status.get("security") or {}).get("issue_count")
             if isinstance(status.get("security"), dict)
             else None,
-            "daily_issue_count": (status.get("daily") or {}).get("issue_count")
-            if isinstance(status.get("daily"), dict)
-            else None,
         },
         "content_guard": status.get("content_guard"),
         "tool_health": {
@@ -249,36 +211,16 @@ def doctor_payload(target: Path, *, profile: str = "internal-dogfood") -> dict[s
             "tool_count": tool_health.get("tool_count"),
             "top_issue": tool_health.get("top_issue"),
         },
-        "daily": {
-            "issue_count": (daily_status.get("daily_health") or {}).get("issue_count")
-            if isinstance(daily_status.get("daily_health"), dict)
-            else None,
-            "selected_action": daily_status.get("selected_action"),
-            "next_recommended_command": daily_status.get("next_recommended_command"),
-        },
         "local_only_notes": [
             ".brigade/ stores local config, receipts, scans, reports, waivers, and run artifacts.",
             "Brigade does not run automatically, start daemons, activate hooks, send notifications, publish, push, tag, or mutate remotes.",
         ],
         "tracked_vs_generated": [
             "Track reviewed cross-harness source docs under tools/.",
-            "Generated harness projections and session handoff files under .claude/, .codex/, .opencode/, .antigravity/, .pi/, .cursor/, .aider/, .goose/, .continue/, .copilot/, .qwen/, .kimi/, .adal/, .openhands/, .grok/, .amp/, .crush/, .hermes/, .openclaw/, .mcp/, and scripts/ stay local; each selected writer inbox's managed TEMPLATE.md is deliberately un-ignored so the handoff format travels with the repo.",
+            "Generated harness projections and session handoff files under .claude/, .codex/, .opencode/, .antigravity/, .pi/, .cursor/, .aider/, .goose/, .continue/, .copilot/, .qwen/, .kimi/, .adal/, .openhands/, .grok/, .amp/, .crush/, .hermes/, .devin/, .openclaw/, .mcp/, and scripts/ stay local; each selected writer inbox's managed TEMPLATE.md is deliberately un-ignored so the handoff format travels with the repo.",
             "Run brigade operator sync-tools --target . after changing tracked tool sources.",
         ],
     }
-
-
-def _operator_doctor_next_command(profile: str, daily_status: dict[str, Any]) -> str:
-    command = str(daily_status.get("next_recommended_command") or "brigade daily plan --target .")
-    selected = daily_status.get("selected_action") if isinstance(daily_status.get("selected_action"), dict) else {}
-    if (
-        profile == "local-operator"
-        and selected.get("source_subsystem") == "center-readiness"
-        and selected.get("action_type") == "import-readiness-issues"
-        and selected.get("safe_summary") == "release readiness receipt is missing"
-    ):
-        return "brigade daily plan --target ."
-    return command
 
 
 def doctor(*, target: Path, profile: str = "internal-dogfood", json_output: bool = False) -> int:
@@ -345,7 +287,7 @@ def verify_harness_payload(target: Path, *, harness: str) -> dict[str, Any]:
             "checks": checks,
             "issue_count": 1,
             "ready": False,
-            "next_command": "choose a writer harness: claude, codex, opencode, antigravity, pi, cursor, aider, goose, continue, copilot, qwen, kimi, adal, openhands, grok, amp, crush, hermes",
+            "next_command": "choose a writer harness: claude, codex, opencode, antigravity, pi, cursor, aider, goose, continue, copilot, qwen, kimi, adal, openhands, grok, amp, crush, hermes, devin",
         }
 
     health = handoff_cmd.inspect(target)

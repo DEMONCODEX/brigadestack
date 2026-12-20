@@ -1,11 +1,23 @@
+pub(crate) mod admin_stats;
 pub mod audit;
+pub mod cli;
+pub mod lazy;
+pub(crate) mod migrate;
 pub mod ownership;
-// Python owns DDL during rollback. This module only inspects structure.
-use rusqlite::{Connection, OptionalExtension, types::ValueRef};
+pub mod proxy;
+pub(crate) mod repair;
+// Rust owns fresh v51 creation, pre-v51 historical migration, same-version v51
+// additive repair, and lazy-family creation on managed native paths; Python
+// keeps init_db for standalone --engine python rollback and direct callers.
+use rusqlite::{Connection, types::ValueRef};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const REQUIRED: &str = include_str!("../../schema/required.json");
+pub(crate) fn required_value() -> &'static Value {
+    static VALUE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    VALUE.get_or_init(|| serde_json::from_str(REQUIRED).expect("required.json is valid JSON"))
+}
 /// Python's `FleetHubUnsupportedSchema.public_message`, sent with 503.
 pub const NEWER_SCHEMA: &str = "fleet hub database schema is newer than supported";
 /// The newest hub schema this build supports: required.json's `user_version`.
@@ -147,9 +159,66 @@ fn checks(sql: &str) -> Vec<String> {
     result.sort();
     result
 }
-pub fn snapshot(c: &Connection) -> rusqlite::Result<Value> {
+fn sqlite_value(value: rusqlite::types::Value) -> rusqlite::Result<Value> {
+    Ok(match value {
+        rusqlite::types::Value::Null => Value::Null,
+        rusqlite::types::Value::Integer(v) => json!(v),
+        rusqlite::types::Value::Real(v) => json!(v),
+        rusqlite::types::Value::Text(v) => json!(v),
+        rusqlite::types::Value::Blob(_) => return Err(rusqlite::Error::InvalidQuery),
+    })
+}
+
+fn rows_tx<R: crate::writer::ReadTx + ?Sized>(tx: &R, sql: &str) -> rusqlite::Result<Vec<Value>> {
+    tx.query(sql, &[])?
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(sqlite_value)
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map(Value::Array)
+        })
+        .collect()
+}
+
+fn table_snapshot_rows<F>(rows: &mut F, name: &str, sql: &str) -> rusqlite::Result<Value>
+where
+    F: FnMut(&str) -> rusqlite::Result<Vec<Value>>,
+{
+    let mut columns: Vec<Value> = rows(&format!("PRAGMA table_xinfo({})", quoted(name)))?
+        .into_iter()
+        .map(|r| Value::Array(r.as_array().unwrap()[1..].to_vec()))
+        .collect();
+    columns.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    let mut indexes = serde_json::Map::new();
+    for index in rows(&format!("PRAGMA index_list({})", quoted(name)))? {
+        let n = index[1].as_str().unwrap();
+        let ddl: Option<String> = {
+            let stmt_rows = rows(&format!(
+                "SELECT sql FROM sqlite_schema WHERE name='{}'",
+                n.replace('\'', "''")
+            ))?;
+            stmt_rows
+                .first()
+                .and_then(|r| r.as_array())
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        indexes.insert(n.into(), json!({"unique":index[2], "origin":index[3], "partial":index[4],
+            "columns": rows(&format!("PRAGMA index_xinfo({})", quoted(n)))?.into_iter().map(|r| { let a=r.as_array().unwrap(); let mut v=vec![a[0].clone()]; v.extend_from_slice(&a[2..]); Value::Array(v) }).collect::<Vec<_>>(), "sql":normalize(&ddl.unwrap_or_default())}));
+    }
+    Ok(json!({"columns":columns, "indexes":indexes,
+        "foreign_keys":rows(&format!("PRAGMA foreign_key_list({})", quoted(name)))?,
+        "checks":checks(sql), "autoincrement":sql.to_uppercase().contains("AUTOINCREMENT"),
+        "sql":normalize(sql), "column_order":rows(&format!("PRAGMA table_xinfo({})", quoted(name)))?.into_iter().map(|r| r[1].clone()).collect::<Vec<_>>()}))
+}
+
+fn snapshot_rows<F>(mut rows: F) -> rusqlite::Result<Value>
+where
+    F: FnMut(&str) -> rusqlite::Result<Vec<Value>>,
+{
     let objects = rows(
-        c,
         "SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
     )?;
     let mut tables = serde_json::Map::new();
@@ -162,35 +231,65 @@ pub fn snapshot(c: &Connection) -> rusqlite::Result<Value> {
                 triggers.insert(name.into(), json!(normalize(sql)));
             }
             "table" => {
-                let mut columns: Vec<Value> =
-                    rows(c, &format!("PRAGMA table_xinfo({})", quoted(name)))?
-                        .into_iter()
-                        .map(|r| Value::Array(r.as_array().unwrap()[1..].to_vec()))
-                        .collect();
-                columns.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
-                let mut indexes = serde_json::Map::new();
-                for index in rows(c, &format!("PRAGMA index_list({})", quoted(name)))? {
-                    let n = index[1].as_str().unwrap();
-                    let ddl: Option<String> = c
-                        .query_row("SELECT sql FROM sqlite_schema WHERE name=?", [n], |r| {
-                            r.get::<_, Option<String>>(0)
-                        })
-                        .optional()?
-                        .flatten();
-                    indexes.insert(n.into(), json!({"unique":index[2], "origin":index[3], "partial":index[4],
-                        "columns": rows(c, &format!("PRAGMA index_xinfo({})", quoted(n)))?.into_iter().map(|r| { let a=r.as_array().unwrap(); let mut v=vec![a[0].clone()]; v.extend_from_slice(&a[2..]); Value::Array(v) }).collect::<Vec<_>>(), "sql":normalize(&ddl.unwrap_or_default())}));
-                }
-                tables.insert(name.into(), json!({"columns":columns, "indexes":indexes,
-                    "foreign_keys":rows(c, &format!("PRAGMA foreign_key_list({})", quoted(name)))?,
-                    "checks":checks(sql), "autoincrement":sql.to_uppercase().contains("AUTOINCREMENT"),
-                    "sql":normalize(sql), "column_order":rows(c, &format!("PRAGMA table_xinfo({})", quoted(name)))?.into_iter().map(|r| r[1].clone()).collect::<Vec<_>>()}));
+                tables.insert(name.into(), table_snapshot_rows(&mut rows, name, sql)?);
             }
             _ => {}
         }
     }
-    Ok(
-        json!({"user_version": c.pragma_query_value(None,"user_version",|r| r.get::<_,i64>(0))?, "tables":tables,"triggers":triggers}),
-    )
+    let version_rows = rows("PRAGMA user_version")?;
+    let user_version = version_rows
+        .first()
+        .and_then(|r| r.as_array())
+        .and_then(|r| r.first())
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Ok(json!({"user_version": user_version, "tables":tables,"triggers":triggers}))
+}
+
+pub fn snapshot(c: &Connection) -> rusqlite::Result<Value> {
+    snapshot_rows(|sql| rows(c, sql))
+}
+
+/// Exact snapshots of just the named lazy-family tables and triggers. Used by
+/// the shared-writer EnsureCommand so a present family is still validated
+/// without snapshotting the entire hub schema on every request.
+pub(crate) fn family_snapshot_tx<R: crate::writer::ReadTx + ?Sized>(
+    tx: &R,
+    tables: &[String],
+    triggers: &[String],
+) -> rusqlite::Result<Value> {
+    let mut rows = |sql: &str| rows_tx(tx, sql);
+    let mut found_tables = serde_json::Map::new();
+    for name in tables {
+        let escaped = name.replace('\'', "''");
+        let object = rows(&format!(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='{escaped}'"
+        ))?;
+        if let Some(sql) = object
+            .first()
+            .and_then(|r| r.as_array())
+            .and_then(|r| r.first())
+            .and_then(Value::as_str)
+        {
+            found_tables.insert(name.clone(), table_snapshot_rows(&mut rows, name, sql)?);
+        }
+    }
+    let mut found_triggers = serde_json::Map::new();
+    for name in triggers {
+        let escaped = name.replace('\'', "''");
+        let object = rows(&format!(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='{escaped}'"
+        ))?;
+        if let Some(sql) = object
+            .first()
+            .and_then(|r| r.as_array())
+            .and_then(|r| r.first())
+            .and_then(Value::as_str)
+        {
+            found_triggers.insert(name.clone(), json!(normalize(sql)));
+        }
+    }
+    Ok(json!({"user_version": 0, "tables": found_tables, "triggers": found_triggers}))
 }
 pub fn check(c: &Connection) -> Result<(), String> {
     let _snapshot = if c.is_autocommit() {
@@ -216,7 +315,7 @@ pub fn status_projection_ready(tx: &dyn crate::writer::ReadTx) -> rusqlite::Resu
 
 // Compare everything exactly except for missing indexes from the projection
 // group. A surviving index must still match its reviewed DDL and columns.
-fn matches_table(snapshot: &Value, variant: &Value) -> bool {
+pub(crate) fn matches_table(snapshot: &Value, variant: &Value) -> bool {
     if snapshot == variant {
         return true;
     }
@@ -307,6 +406,22 @@ impl SchemaGate {
         c.flush_prepared_statement_cache();
         self.0.store(true, Ordering::Release);
         Ok(())
+    }
+    /// Revalidate a schema change the shared writer already validated. Keep
+    /// admitting concurrent requests while the check runs; only close the gate
+    /// if validation actually fails.
+    pub fn refresh(&self, c: &Connection) -> Result<(), String> {
+        match check(c) {
+            Ok(()) => {
+                c.flush_prepared_statement_cache();
+                self.0.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(error) => {
+                self.0.store(false, Ordering::Release);
+                Err(error)
+            }
+        }
     }
     pub fn on_error(&self, c: &Connection, error: &rusqlite::Error) -> Result<(), String> {
         if matches!(error, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::SchemaChanged)

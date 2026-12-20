@@ -1,10 +1,14 @@
 # brigade-hub
 
 A Rust HTTP front for the Python Fleet Hub. Operators run it through
-`brigade fleet serve --engine rust` (S10), which prepares the database schema
-(Rust creates or validates fresh/current v51 files; legacy pre-v51 files use
-Python's `init_db` migration fallback), checks the binary against its recorded
-checksum and supervises it. Install it with
+`brigade fleet serve --engine rust` (S10), which delegates database schema
+readiness to `brigade-hub` (Rust creates canonical v51 for fresh files,
+migrates supported pre-v51 legacy files to canonical v51 using the reviewed
+`migrate-v51.json` contract, validates or applies same-version additive repairs
+to current v51 files, and lazily creates optional families from the reviewed
+`lazy-v51.json` catalog on first native use or through the post-authorization
+internal schema handshake on proxied routes), checks the binary
+against its recorded checksum and supervises it. Install it with
 `brigade setup --component brigade-hub` (Linux only). Cutover and rollback:
 [docs/runbooks/fleet-hub-rust-engine.md](../../docs/runbooks/fleet-hub-rust-engine.md).
 `brigade-hub --version` prints the version and starts nothing. Install the matching Python package
@@ -39,7 +43,23 @@ which suppresses Python's checkpoint thread. Rust maintenance is the sole
 checkpoint owner in this mode. Without Rust maintenance, a keyed upstream
 keeps its Python checkpoint thread. Standalone Python keeps automatic
 checkpoints. External `--upstream` mode starts no Rust maintenance, so its
-operator must retain the upstream's checkpoint owner.
+operator must retain the upstream's checkpoint owner. Managed Rust also sets
+`BRIGADE_HUB_SCHEMA_OWNER=rust` alongside the per-start loopback key. The
+Python startup helper verifies current v51, WAL journal mode, complete additive
+repairs, and valid claim fences read-only before skipping `hub.init_db`; any
+failed check refuses to start instead of silently falling back to `hub.init_db`.
+When an
+authorized proxied handler reaches a lazy `ensure_schema` in managed mode, the
+Python child returns the internal `X-Brigade-Schema-Required` signal instead of
+running DDL; the front ensures that reviewed family in the audited shared
+writer transaction, refreshes the maintenance schema gate without closing
+concurrent admission, and retries the buffered request with the internal
+`X-Brigade-Schema-Ensured` header (client-supplied internal headers are
+stripped). The Python child trusts the ensured header only with the verified
+managed handshake, checks the family objects are present, and skips its local
+`ensure_schema` DDL for that request; requests refused or rejected before the
+handler's lazy schema call, unclassified paths, direct callers, and standalone
+Python keep their existing behavior.
 
 Rust resolves the database path through the matching Python runtime before
 starting either storage or the managed child, using `Path.home()` for the
@@ -194,10 +214,14 @@ batches read the writer's atomics when the process starts a writer and passes
 the writer finished, except aborted batches, a counter. Lock wait runs from taking a
 command off the queue to holding the hub write lock, the arbiter turn included, and
 is recorded when the wait fails too. With `registration`, `heartbeat`,
-`claims`, `messages`, `policy` and `work` all proxied, the front starts
-no writer, because the Python upstream commits every write, so these six stay
-`NaN` with a help line that says so. A native `registration`, `heartbeat`,
-`claims`, `messages`, `policy` or `work` family starts that writer, and the six read it. Reader
+`claims`, `messages`, `policy` and `work` all proxied, the front starts no
+writer at startup, because the Python upstream commits every write, so these
+six stay `NaN` with a help line that says so. A native `registration`,
+`heartbeat`, `claims`, `messages`, `policy` or `work` family starts that
+writer, and the six read it. In managed mode, the first authorized proxied
+handler that requests a lazy family through the internal schema-required
+handshake starts the shared writer then (once) to ensure that family; a pure
+proxy with no lazy traffic stays writer-free. Reader
 queue depth sums the jobs waiting in the handler and memory reader pools, as it
 did before the credential pool split; it does not include credential lookups.
 The reader counters, `brigade_hub_reader_jobs_total`,
@@ -269,13 +293,18 @@ memory policy prechecks (`422 invalid-memory-policy`), stale versions
 (`409 revision-conflict`) and verifier refusals match Python's status and
 payload bytes.
 
-Three Python-only edges leave the request to the upstream instead of guessing:
-an out-of-range history `limit` (`list_revisions` currently raises an uncaught
-`FleetHubError` there), `GET /policy/status` while `work_items` has rows (the
-Worklore burn evaluator is not ported yet), and `GET /policy/inventory` before
-Python's optional `fleet_model_inventory_*` tables exist (the reader cannot
-create them). `GET /policy/status` still reports the empty/unknown queue shape
-when `work_items` is empty, including pending autotick rows and route denials.
+`GET /policy/inventory` lazily creates the optional
+`fleet_model_inventory_observations`, `fleet_model_inventory_projections`,
+`fleet_model_inventory_aliases` tables and `idx_fmi_obs_coverage` index on its
+first native use through the shared writer, validating the exact reviewed shape
+before commit; a read-only reader never creates schema, and without a writer
+the route keeps its proxy fallback. Two Python-only edges leave the request to
+the upstream instead of guessing: an out-of-range history `limit`
+(`list_revisions` currently raises an uncaught `FleetHubError` there) and
+`GET /policy/status` while `work_items` has rows (the Worklore burn evaluator
+is not ported yet). `GET /policy/status` still reports the empty/unknown queue
+shape when `work_items` is empty, including pending autotick rows and route
+denials.
 
 ### Native Worklore reads and mutations (opt-in)
 
@@ -421,7 +450,9 @@ the lookup pool. A lookup timeout returns 503 `credential-lookup` and a reader
 timeout returns 503 `reader-timeout`. Native reads never write or create
 schema. `work_edges` is treated as absent when the optional table is missing,
 matching Python's lazy Worklore edge schema, and a native edge write creates it
-on first insert.
+from the reviewed `lazy-v51.json` catalog on first insert, validating the exact
+table and index shape in the shared writer transaction and rolling back on
+failure.
 
 The native phase-5 ownership action route is `POST /work/items/:id/ownership`
 for all nine Python actions (`offer`, `withdraw`, `accept`, `take`,
@@ -469,7 +500,7 @@ native families.
 
 S5 registration handlers run natively by default; `--route-mode registration=proxy`
 rolls the family back to the Python upstream. This serves `GET /nodes`, `POST /nodes` and `POST /message-principals`
-natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh/current-v51 databases; Python's `init_db` remains the migration fallback for pre-v51 files and owns same-version additive repairs and optional/lazy families until the follow-up schema cutover.
+natively. Registration flips last in cutover phase 3. Rust owns schema readiness for fresh, supported pre-v51 historical, and current-v51 databases, same-version v51 additive repairs, and the reviewed lazy-family catalog (`lazy-v51.json`), both at managed startup and offline via `brigade-hub ensure-schema --db <PATH>` (used by `fleet_hub_backup` staging and `scripts/benchmark_fleet_paging.py` when a verified Linux binary is present, with Python `init_db` retained only as the cross-platform/no-binary fallback); the managed Python upstream verifies the handoff read-only and refuses to start if Rust did not produce a valid current v51 WAL database. Native Worklore edge writes and native policy inventory reads create their optional families themselves; on proxied routes Python keeps authorization and validation and raises its internal schema-required signal only when an authorized handler reaches lazy `ensure_schema`, after which the managed front creates the family through the shared writer, refreshes maintenance readiness, and retries with the keyed `X-Brigade-Schema-Ensured` mark so Python skips local DDL. Refused, malformed, or unclassified requests, direct callers, and standalone `--engine python` keep normal Python behavior, as listed in the Rust engine runbook.
 
 S7 claims handlers run natively by default (`--route-mode claims=proxy` rolls back).
 This serves `GET /claims` and every `POST /claims` action natively, with
@@ -664,3 +695,26 @@ The S6 load procedure and deployment observation are in
 cumulative histogram buckets for every COMMIT attempt, failed commits included.
 Subtract the buckets at the run boundaries to bound commit p99. The existing
 last-batch gauges keep their meaning and cannot measure every commit.
+
+### Opt-in shadow verify CAS (`/verify-cas`, RFC 3.5 Phase 3)
+
+Passing `--verify-cas-config PATH` (or setting `BRIGADE_VERIFY_CAS_CONFIG`)
+enables an additive, self-contained SQLite store and authenticated `POST
+/verify-cas` route for signed per-nodeid verify CAS entries and bundles
+(`brigade.hub-verify-cas-config.v1`). Absent this flag, default Hub behavior
+and existing Hub schema ownership are unchanged.
+
+- Authentication happens before reading body bytes via `Authorization: Bearer`
+  compared in constant time against SHA-256 token digests; query tokens are
+  refused.
+- Only `VerifierPrincipal` tokens may write entries/bundles (`put_entry`,
+  `put_bundle`), purge escape siblings (`purge_escape`), or clear volatile
+  flags (`volatile_clear`). `Reader` tokens are read-only (`get`,
+  `export_bundle`, `stats`, `volatile_list`, `audit_log`).
+- Every write and every read verifies the Ed25519 signature, signer principal,
+  key id, active generation, optional policy digest, hermetic proof, and row
+  integrity digest; unsigned, tampered, wrong-generation, or volatile entries
+  are refused.
+- All writes, purges, and volatile state changes append structured rows to
+  `hub_cas_audit_log`. No gate or selector cutover is enabled.
+

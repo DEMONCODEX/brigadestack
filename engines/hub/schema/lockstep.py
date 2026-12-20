@@ -1,14 +1,18 @@
 """Compare Python's fresh and migrated schema with the reviewed Rust contract.
 
-Also owns the canonical fresh v51 DDL (`fresh-v51.sql`) and default rows
+Also owns the canonical fresh v51 DDL (`fresh-v51.sql`), default rows
 (`fresh-v51-seed.sql`) that Rust applies when brigade-hub creates a new
-database. Regenerate them after a reviewed schema change with
-`python3 engines/hub/schema/lockstep.py --capture-fresh`.
+database, the same-version additive repair contract (`repair-v51.json`) that
+Rust mirrors for current v51 files, and the lazy-family DDL contract
+(`lazy-v51.json`) captured from Python's on-demand `ensure_schema` functions.
+Regenerate them after a reviewed schema change with
+`python3 engines/hub/schema/lockstep.py --generate`.
 """
 
 import ast
 from contextlib import closing
 import importlib
+import itertools
 import json
 import re
 import sqlite3
@@ -29,6 +33,23 @@ FRESH_HEADER = (
     "--   python3 engines/hub/schema/lockstep.py --capture-fresh\n\n"
 )
 FRESH_SEED_SQL = Path(__file__).with_name("fresh-v51-seed.sql")
+REPAIR_CONTRACT = Path(__file__).with_name("repair-v51.json")
+LAZY_CONTRACT = Path(__file__).with_name("lazy-v51.json")
+MIGRATE_CONTRACT = Path(__file__).with_name("migrate-v51.json")
+LAZY_FAMILIES = {
+    "work_edges": "brigade.worklore_edges",
+    "fleet_mcp_reports": "brigade.fleet_mcp_inventory",
+    "fleet_model_inventory": "brigade.fleet_model_inventory",
+    "fleet_skills_review": "brigade.fleet_skills_review",
+    "fleet_project_boards": "brigade.fleet_project_board",
+    "fleet_node_projects": "brigade.fleet_node_projects",
+    "fleet_t3_observations": "brigade.fleet_t3_health",
+    "fleet_policy_migration": "brigade.fleet_policy_migration",
+}
+LAZY_COLUMN_UPGRADES = {
+    "fleet_t3_observations": ("fleet_t3_observations", "memory_used"),
+}
+_LAZY_DDL = re.compile(r"\s*(?:CREATE|ALTER)\b", re.IGNORECASE)
 FRESH_SEED_HEADER = (
     "-- Canonical default rows Python fresh init_db seeds (user_version 51).\n"
     "-- Do not edit by hand; regenerate with:\n"
@@ -121,6 +142,30 @@ def checks(sql: str) -> list[str]:
     return sorted(result)
 
 
+def table_snapshot(conn: sqlite3.Connection, name: str, sql: str) -> dict:
+    columns = sorted([list(row)[1:] for row in conn.execute(f'PRAGMA table_xinfo("{name}")')])
+    indexes = {}
+    for row in conn.execute(f'PRAGMA index_list("{name}")'):
+        index = row[1]
+        ddl = conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (index,)).fetchone()
+        indexes[index] = {
+            "unique": row[2],
+            "origin": row[3],
+            "partial": row[4],
+            "columns": [[r[0], *r[2:]] for r in conn.execute(f'PRAGMA index_xinfo("{index}")')],
+            "sql": normalize((ddl[0] if ddl else None) or ""),
+        }
+    return {
+        "columns": columns,
+        "indexes": indexes,
+        "foreign_keys": [list(r) for r in conn.execute(f'PRAGMA foreign_key_list("{name}")')],
+        "checks": checks(sql),
+        "autoincrement": "AUTOINCREMENT" in sql.upper(),
+        "column_order": [r[1] for r in conn.execute(f'PRAGMA table_xinfo("{name}")')],
+        "sql": normalize(sql),
+    }
+
+
 def snapshot(conn: sqlite3.Connection) -> dict:
     objects = conn.execute(
         "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name"
@@ -132,27 +177,7 @@ def snapshot(conn: sqlite3.Connection) -> dict:
             triggers[name] = normalize(sql)
         if kind != "table":
             continue
-        columns = sorted([list(row)[1:] for row in conn.execute(f'PRAGMA table_xinfo("{name}")')])
-        indexes = {}
-        for row in conn.execute(f'PRAGMA index_list("{name}")'):
-            index = row[1]
-            ddl = conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (index,)).fetchone()
-            indexes[index] = {
-                "unique": row[2],
-                "origin": row[3],
-                "partial": row[4],
-                "columns": [[r[0], *r[2:]] for r in conn.execute(f'PRAGMA index_xinfo("{index}")')],
-                "sql": normalize((ddl[0] if ddl else None) or ""),
-            }
-        tables[name] = {
-            "columns": columns,
-            "indexes": indexes,
-            "foreign_keys": [list(r) for r in conn.execute(f'PRAGMA foreign_key_list("{name}")')],
-            "checks": checks(sql),
-            "autoincrement": "AUTOINCREMENT" in sql.upper(),
-            "column_order": [r[1] for r in conn.execute(f'PRAGMA table_xinfo("{name}")')],
-            "sql": normalize(sql),
-        }
+        tables[name] = table_snapshot(conn, name, sql)
     return {
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
         "tables": tables,
@@ -466,6 +491,63 @@ def databases(directory: Path):
         conn.close()
 
 
+def repair_variants(directory: Path):
+    """Same-version v51 repair outputs for every subset of additive columns.
+
+    Each combination is applied to a copy of a fresh v51 database without
+    changing ``user_version``, then repaired by Python's ``init_db``. The
+    resulting table layouts (column order/DDL) are recorded in required.json so
+    Rust's schema gate accepts every layout its own additive repair can
+    produce.
+    """
+    from brigade import fleet_hub_paging, fleet_hub_questions
+
+    groups: dict[str, list[str]] = {}
+    for table, column, _ddl in fleet_hub._ADDITIVE_COLUMNS:
+        groups.setdefault(table, []).append(column)
+    for name, _kind in fleet_hub_questions.ADDITIVE_COLUMNS:
+        groups.setdefault("fleet_questions", []).append(name)
+    groups.setdefault("fleet_read_snapshots", []).append(fleet_hub_paging._LAST_ACCESS_COLUMN)
+    cleanup = {
+        "fleet_messages": ["DROP INDEX IF EXISTS fleet_messages_sealed_acked"],
+        "interactive_sessions": ["DROP INDEX IF EXISTS interactive_sessions_active_observer"],
+        "fleet_message_principals": [
+            f"DROP TRIGGER IF EXISTS fleet_read_visibility_{table}_{event}"
+            for table in ("nodes", "fleet_message_principals", "fleet_message_send_grants")
+            for event in ("insert", "delete", "update")
+        ],
+        "fleet_questions": ["DROP TRIGGER IF EXISTS fleet_questions_reply"],
+        "fleet_events": ["DROP INDEX IF EXISTS fleet_events_producer"],
+    }
+    base = directory / "repair-base.db"
+    with closing(fleet_hub.init_db(base)):
+        pass
+    try:
+        for table, columns in sorted(groups.items()):
+            for size in range(1, len(columns) + 1):
+                for subset in itertools.combinations(columns, size):
+                    with closing(sqlite3.connect(base)) as source, closing(sqlite3.connect(":memory:")) as conn:
+                        source.backup(conn)
+                        for sql in cleanup.get(table, ()):
+                            conn.execute(sql)
+                        for column in subset:
+                            conn.execute(f'ALTER TABLE "{table}" DROP COLUMN "{column}"')
+                        conn.commit()
+                        # In-memory same-version repair: same statements as init_db,
+                        # without a per-combination file fsync.
+                        fleet_hub._init_schema(conn, Path("repair-work.db"))
+                        name = f"repair-{table}-{'-'.join(subset)}"
+                        sql = conn.execute(
+                            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)
+                        ).fetchone()[0]
+                        yield name, table, table_snapshot(conn, table, sql)
+    finally:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(f"{base}{suffix}")
+            if path.exists():
+                path.unlink()
+
+
 def generate(directory: Path) -> dict:
     snapshots = {name: snapshot(conn) for name, conn in databases(directory)}
     fresh = snapshots["fresh"]
@@ -498,6 +580,10 @@ def generate(directory: Path) -> dict:
             values = variants.setdefault(name, [])
             if table not in values:
                 values.append(table)
+    for source, table_name, table in repair_variants(directory):
+        values = variants.setdefault(table_name, [])
+        if table not in values:
+            values.append(table)
     required["variants"] = variants
     return required
 
@@ -598,6 +684,464 @@ def data_snapshot(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
     return snapshot_data
 
 
+def repair_contract() -> dict:
+    """The same-version v51 additive repair statements Rust applies, from Python."""
+    from brigade import (
+        fleet_ci_schema,
+        fleet_hub_claims,
+        fleet_hub_events,
+        fleet_hub_identity,
+        fleet_hub_message_keys,
+        fleet_hub_messages,
+        fleet_hub_paging,
+        fleet_hub_questions,
+        fleet_hub_schema_repair,
+        fleet_hub_status_projection,
+    )
+
+    def objects(items: list[tuple[str, str, str]]) -> list[dict]:
+        return [{"kind": kind, "name": name, "ddl": ddl} for kind, name, ddl in items]
+
+    schema_objects = objects(
+        [
+            *fleet_hub_events.SCHEMA_OBJECTS,
+            *fleet_ci_schema.LOCAL_GATE_SCHEMA_OBJECTS,
+            ("table", "fleet_master_roster_revisions", fleet_hub_schema_repair.MASTER_ROSTER_DDL),
+        ]
+    )
+    questions_objects = [
+        {"name": name, "ddl": ddl} for name, ddl in fleet_hub_questions._OBJECTS
+    ]
+    questions_columns = [
+        {
+            "name": name,
+            "ddl": f"ALTER TABLE fleet_questions ADD COLUMN {name} {kind}",
+        }
+        for name, kind in fleet_hub_questions.ADDITIVE_COLUMNS
+    ]
+    return {
+        "user_version": fleet_hub.SCHEMA_VERSION,
+        "additive_columns": [
+            {"table": table, "column": column, "ddl": ddl}
+            for table, column, ddl in fleet_hub._ADDITIVE_COLUMNS
+        ],
+        "additive_indexes": [
+            {"name": name, "ddl": ddl} for name, ddl in fleet_hub._ADDITIVE_INDEXES
+        ],
+        "reply_backfills": [
+            {"column": column, "sql": sql}
+            for column, sql in fleet_hub_messages.REPLY_BACKFILLS
+        ],
+        "sealed_acked_index": {
+            "name": fleet_hub_schema_repair.SEALED_ACKED_INDEX,
+            "ddl": fleet_hub_schema_repair.SEALED_ACKED_INDEX_DDL,
+        },
+        "schema_objects": schema_objects,
+        "status_projection": {
+            "legacy_active_index": fleet_hub_status_projection._LEGACY_ACTIVE_INDEX,
+            "table": fleet_hub_status_projection.TABLE,
+            "objects": objects(fleet_hub_status_projection._SCHEMA_OBJECTS),
+            "backfill": [
+                f"DELETE FROM {fleet_hub_status_projection.TABLE}",
+                fleet_hub_status_projection.BACKFILL_SQL,
+            ],
+        },
+        "questions": {
+            "objects": questions_objects,
+            "additive_columns": questions_columns,
+            "legacy_filter": fleet_hub_questions.LEGACY_FILTER,
+            "legacy_update": fleet_hub_questions.LEGACY_UPDATE,
+            "trigger_name": "fleet_questions_reply",
+            "trigger_ddl": fleet_hub_questions._TRIGGER,
+        },
+        "paging": {
+            "objects": objects(list(fleet_hub_paging._SCHEMA)),
+            "visibility_prefix": "fleet_read_visibility_",
+            "visible_update": f"UPDATE fleet_read_snapshot_rows SET visible={fleet_hub_paging._VISIBLE_SQL}",
+            "last_access_column": fleet_hub_paging._LAST_ACCESS_COLUMN,
+            "last_access_alter": fleet_hub_paging._LAST_ACCESS_ALTER,
+            "last_access_backfill": fleet_hub_paging._LAST_ACCESS_BACKFILL,
+        },
+        "message_keys": {"objects": objects(list(fleet_hub_message_keys.SCHEMA))},
+        "identity": {"objects": objects(list(fleet_hub_identity.SCHEMA))},
+        "events": {
+            "schema": list(fleet_hub_events._SCHEMA),
+            "producer_column": "producer",
+            "producer_column_ddl": fleet_hub_events.PRODUCER_COLUMN_DDL,
+            "generation_column": "generation",
+            "generation_column_ddl": fleet_hub_events.GENERATION_COLUMN_DDL,
+            "producer_index_ddl": fleet_hub_events.PRODUCER_INDEX_DDL,
+            "message_created": fleet_hub_events.MESSAGE_CREATED,
+        },
+        "claims": {
+            "max_claim_targets": fleet_hub_claims.MAX_CLAIM_TARGETS,
+            "max_retired_holders": fleet_hub_claims.MAX_RETIRED_HOLDERS,
+            "max_generation": fleet_hub_claims.MAX_GENERATION,
+            "fence_schema": fleet_hub_claims._FENCE_SCHEMA,
+            "retired_schema": fleet_hub_claims._RETIRED_SCHEMA,
+            "retired_legacy_schema": fleet_hub_claims._RETIRED_V33_SCHEMA,
+            "retired_indexes": list(fleet_hub_claims._RETIRED_INDEXES),
+        },
+    }
+
+
+def capture_repair() -> None:
+    REPAIR_CONTRACT.write_text(
+        json.dumps(repair_contract(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _lazy_schema_objects(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    return {
+        (kind, name)
+        for kind, name in conn.execute(
+            "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' "
+            "AND sql IS NOT NULL AND type IN ('table', 'index', 'trigger')"
+        )
+    }
+
+
+def _lazy_ddl(conn: sqlite3.Connection, ensure_schema) -> list[str]:
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        ensure_schema(conn)
+    finally:
+        conn.set_trace_callback(None)
+    return [statement for statement in statements if _LAZY_DDL.match(statement)]
+
+
+def _apply_lazy_spec(conn: sqlite3.Connection, spec: dict) -> None:
+    """Mirror Rust's lazy ensure: canonical DDL plus missing-column upgrades."""
+    for statement in spec["statements"]:
+        conn.execute(statement)
+    for upgrade in spec.get("column_upgrades", []):
+        columns = {
+            row[1]
+            for row in conn.execute(f'PRAGMA table_info("{upgrade["table"]}")')
+        }
+        if upgrade["column"] not in columns:
+            conn.execute(upgrade["ddl"])
+
+
+def lazy_contract() -> dict:
+    """Canonical lazy-family DDL captured from Python's ensure_schema functions."""
+    families: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory() as directory:
+        base_path = Path(directory) / "fresh.db"
+        with closing(fleet_hub.init_db(base_path)):
+            pass
+        for family, module_name in sorted(LAZY_FAMILIES.items()):
+            module = importlib.import_module(module_name)
+            ensure_schema = module.ensure_schema
+            with closing(sqlite3.connect(base_path)) as source, closing(
+                sqlite3.connect(":memory:")
+            ) as conn:
+                source.backup(conn)
+                before = _lazy_schema_objects(conn)
+                statements = _lazy_ddl(conn, ensure_schema)
+                after = _lazy_schema_objects(conn)
+            added = after - before
+            new_tables = sorted(name for kind, name in added if kind == "table")
+            new_indexes = sorted(name for kind, name in added if kind == "index")
+            new_triggers = sorted(name for kind, name in added if kind == "trigger")
+            upgrades = []
+            if family in LAZY_COLUMN_UPGRADES:
+                table, column = LAZY_COLUMN_UPGRADES[family]
+                with closing(sqlite3.connect(base_path)) as source, closing(
+                    sqlite3.connect(":memory:")
+                ) as legacy:
+                    source.backup(legacy)
+                    ensure_schema(legacy)
+                    legacy.execute(f'ALTER TABLE "{table}" DROP COLUMN "{column}"')
+                    legacy.commit()
+                    added_ddl = [
+                        statement
+                        for statement in _lazy_ddl(legacy, ensure_schema)
+                        if statement not in statements
+                    ]
+                assert len(added_ddl) == 1, (family, added_ddl)
+                upgrades.append({"table": table, "column": column, "ddl": added_ddl[0]})
+            objects = [
+                *({"kind": "table", "name": name} for name in new_tables),
+                *({"kind": "index", "name": name} for name in new_indexes),
+                *({"kind": "trigger", "name": name} for name in new_triggers),
+            ]
+            families[family] = {
+                "statements": statements,
+                "objects": objects,
+                "column_upgrades": upgrades,
+            }
+    return {"user_version": fleet_hub.SCHEMA_VERSION, "families": families}
+
+
+def capture_lazy() -> None:
+    LAZY_CONTRACT.write_text(
+        json.dumps(lazy_contract(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def check_lazy_contract(required: dict) -> None:
+    """Keep Python's lazy ensure_schema DDL and Rust's catalog in lockstep."""
+    recorded = json.loads(LAZY_CONTRACT.read_text(encoding="utf-8"))
+    assert recorded == lazy_contract(), (
+        "lazy-v51.json drifted from Python ensure_schema DDL; run lockstep.py --generate"
+    )
+    assert recorded["user_version"] == fleet_hub.SCHEMA_VERSION
+    families = recorded["families"]
+    assert set(families) == set(LAZY_FAMILIES)
+    # The fresh/repair startup add-ons are not lazy; every other optional
+    # object must belong to exactly one captured lazy family.
+    startup_tables = {
+        "ci_local_gates",
+        "fleet_latest_status",
+        "fleet_master_roster_revisions",
+    }
+    startup_triggers = {
+        "fleet_latest_status_insert",
+        "fleet_latest_status_update",
+        "fleet_latest_status_delete",
+    }
+    covered_tables = {
+        object["name"]
+        for spec in families.values()
+        for object in spec["objects"]
+        if object["kind"] == "table"
+    }
+    covered_triggers = {
+        object["name"]
+        for spec in families.values()
+        for object in spec["objects"]
+        if object["kind"] == "trigger"
+    }
+    assert covered_tables == set(required["optional"]["tables"]) - startup_tables, (
+        "lazy-v51.json does not cover every optional table"
+    )
+    assert covered_triggers == set(required["optional"]["triggers"]) - startup_triggers, (
+        "lazy-v51.json does not cover every optional trigger"
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        base_path = Path(directory) / "fresh.db"
+        with closing(fleet_hub.init_db(base_path)):
+            pass
+        with closing(sqlite3.connect(base_path)) as base:
+            for family, spec in families.items():
+                with closing(sqlite3.connect(":memory:")) as conn:
+                    base.backup(conn)
+                    before = snapshot(conn)
+                    _apply_lazy_spec(conn, spec)
+                    after = snapshot(conn)
+                    added_tables = set(after["tables"]) - set(before["tables"])
+                    added_triggers = set(after["triggers"]) - set(before["triggers"])
+                    assert added_tables == {
+                        object["name"]
+                        for object in spec["objects"]
+                        if object["kind"] == "table"
+                    }, f"lazy-v51.json table drift: {family}"
+                    assert added_triggers == {
+                        object["name"]
+                        for object in spec["objects"]
+                        if object["kind"] == "trigger"
+                    }, f"lazy-v51.json trigger drift: {family}"
+                    for name in added_tables:
+                        assert after["tables"][name] == required["optional"]["tables"][name], (
+                            f"lazy-v51.json differs from required.json: {name}"
+                        )
+                    for name in added_triggers:
+                        assert after["triggers"][name] == required["optional"]["triggers"][name], (
+                            f"lazy-v51.json differs from required.json: {name}"
+                        )
+                    assert compatible(after, required), f"lazy-v51.json drift: {family}"
+                    schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
+                    _apply_lazy_spec(conn, spec)
+                    assert (
+                        conn.execute("PRAGMA schema_version").fetchone()[0] == schema_version
+                    ), f"lazy-v51.json ensure is not idempotent: {family}"
+                    for upgrade in spec.get("column_upgrades", []):
+                        conn.execute(
+                            f'ALTER TABLE "{upgrade["table"]}" DROP COLUMN "{upgrade["column"]}"'
+                        )
+                        _apply_lazy_spec(conn, spec)
+                        assert (
+                            snapshot(conn)["tables"][upgrade["table"]]
+                            == required["optional"]["tables"][upgrade["table"]]
+                        ), f"lazy-v51.json column upgrade drift: {family}"
+                        assert compatible(snapshot(conn), required), (
+                            f"lazy-v51.json column upgrade drift: {family}"
+                        )
+
+
+_CREATE_DDL = re.compile(r"\s*CREATE\b", re.IGNORECASE)
+
+
+def _capture_create_statements(ensure_fn) -> list[str]:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        ensure_fn(conn)
+        return [statement.strip() for statement in statements if _CREATE_DDL.match(statement)]
+
+
+def migrate_contract() -> dict:
+    """Canonical pre-v51 migration DDL and constants captured from Python."""
+    from brigade import (
+        fleet_admin_stats,
+        fleet_ci_schema,
+        fleet_hub_actions,
+        fleet_hub_audit,
+        fleet_hub_claims,
+        fleet_hub_enrollment,
+        fleet_hub_findings,
+        fleet_hub_grokbot,
+        fleet_hub_messages,
+        fleet_hub_model_roster,
+        fleet_hub_policy,
+        fleet_hub_preference,
+        fleet_hub_routing,
+        fleet_hub_schema_repair,
+        fleet_hub_sessions,
+        fleet_model_roster,
+        fleet_policy,
+        fleet_policy_delegation,
+        worklore_campaigns,
+        worklore_store,
+    )
+
+    message_creates = _capture_create_statements(
+        lambda conn: fleet_hub_messages.ensure_schema(conn, prune_messages=False)
+    )
+    assert len(message_creates) == 13, len(message_creates)
+    admin_stats_creates = _capture_create_statements(
+        lambda conn: fleet_admin_stats.ensure_schema(conn, prune=False)
+    )
+    assert len(admin_stats_creates) == 3, len(admin_stats_creates)
+    actions_creates = _capture_create_statements(fleet_hub_actions.ensure_schema)
+    assert len(actions_creates) == 8, len(actions_creates)
+    empty_policy = fleet_policy.parse_document(fleet_policy.empty_document())
+
+    return {
+        "user_version": fleet_hub.SCHEMA_VERSION,
+        "events_schema": fleet_hub._SCHEMA.strip(),
+        "events_additive_columns": [
+            ["exit_status", "INTEGER"],
+            ["capability_fingerprint", "TEXT"],
+            ["repo_identity", "TEXT"],
+            ["context", "TEXT"],
+        ],
+        "claims_schema": fleet_hub._CLAIMS_SCHEMA.strip(),
+        "claims_additive_columns": [
+            ["harness", "TEXT"],
+            ["role", "TEXT"],
+            ["job", "TEXT"],
+            ["session", "TEXT"],
+            ["lock_token", "TEXT"],
+            ["lock_acquired_at", "TEXT"],
+            ["lock_run_dir", "TEXT"],
+        ],
+        "claim_fences_schema": fleet_hub_claims._FENCE_SCHEMA.strip(),
+        "claim_retired_schema": fleet_hub_claims._RETIRED_SCHEMA.strip(),
+        "claim_retired_indexes": [s.strip() for s in fleet_hub_claims._RETIRED_INDEXES],
+        "max_claim_targets": fleet_hub_claims.MAX_CLAIM_TARGETS,
+        "core_tables_and_indexes": [
+            "CREATE INDEX IF NOT EXISTS events_run_seq ON events (node_id, run_id, sequence)",
+            "CREATE INDEX IF NOT EXISTS events_received_at ON events (received_at)",
+            "CREATE INDEX IF NOT EXISTS events_grokbot_run_seq "
+            "ON events (run_id, sequence, received_at, digest) WHERE harness = 'grokbot'",
+            fleet_hub._NODES_SCHEMA.strip(),
+            fleet_hub_schema_repair.MASTER_ROSTER_DDL.strip(),
+            fleet_hub._CLOUD_LEASES_SCHEMA.strip(),
+            fleet_hub._CLOUD_PROVIDER_STATE_SCHEMA.strip(),
+            fleet_hub._CLOUD_GLOBAL_STATE_SCHEMA.strip(),
+            fleet_hub._MODEL_LEASES_SCHEMA.strip(),
+        ],
+        "cloud_provider_aliases": sorted(
+            [alias, canonical] for alias, canonical in fleet_hub.CLOUD_PROVIDER_ALIASES.items()
+        ),
+        "model_policy_schema": fleet_hub._MODEL_POLICY_SCHEMA.strip(),
+        "core_lease_indexes": [
+            "CREATE INDEX IF NOT EXISTS cloud_leases_active ON cloud_leases (provider, expires_at)",
+            "CREATE INDEX IF NOT EXISTS model_leases_active ON model_leases (seat, expires_at)",
+        ],
+        "grokbot_schema": fleet_hub_grokbot.GROKBOT_SCHEMA.strip(),
+        "grokbot_job_additive_columns": [
+            [col, kind] for col, kind in fleet_hub_grokbot._JOB_ADDITIVE_COLUMNS.items()
+        ],
+        "grokbot_operation_additive_columns": [
+            [col, kind] for col, kind in fleet_hub_grokbot._OPERATION_ADDITIVE_COLUMNS.items()
+        ],
+        "run_preference_schema": fleet_hub_preference._RUN_PREFERENCE_SCHEMA.strip(),
+        "run_preference_additive_columns": ["research", "security", "scout"],
+        "sessions_schema": fleet_hub_sessions.SCHEMA.strip(),
+        "sessions_additive_columns": ["cloud_context_json", "provider_link_json", "rex_metadata_json"],
+        "additive_indexes": [ddl.strip() for _, ddl in fleet_hub._ADDITIVE_INDEXES],
+        "model_roster": {
+            "roster_columns": [[col.split()[0], col] for col in fleet_hub_model_roster._ROSTER_COLUMNS],
+            "schemas": [
+                fleet_hub_model_roster._META_SCHEMA.strip(),
+                fleet_hub_model_roster._DEFAULTS_SCHEMA.strip(),
+                fleet_hub_model_roster._RETIRED_SCHEMA.strip(),
+                fleet_hub_model_roster._AUDIT_SCHEMA.strip(),
+                fleet_hub_model_roster._LAUNCH_PROOF_SCHEMA.strip(),
+            ],
+            "lease_linkage_columns": [
+                [col.split()[0], col] for col in fleet_hub_model_roster._LEASE_LINKAGE_COLUMNS
+            ],
+            "permanent_retired_families": [
+                [provider, family] for provider, family in fleet_model_roster.PERMANENT_RETIRED_FAMILIES
+            ],
+            "permanent_retired_reason": fleet_model_roster.PERMANENT_REASON,
+            "consumers": sorted(fleet_model_roster.CONSUMERS),
+        },
+        "worklore": {
+            "reconcile_version": worklore_store.WORKLORE_RECONCILE_VERSION,
+            "schema_statements": [s.strip() for s in worklore_store._SCHEMA_STATEMENTS],
+            "index_statements": [s.strip() for s in worklore_store._INDEX_STATEMENTS],
+            "import_link_types": sorted(worklore_store.IMPORT_LINK_TYPES),
+            "adapter_import_key_retention": worklore_store.ADAPTER_IMPORT_KEY_RETENTION,
+            "owner_import_key_retention": worklore_store.OWNER_IMPORT_KEY_RETENTION,
+            "adapter_sync_event_retention": worklore_store.ADAPTER_SYNC_EVENT_RETENTION,
+            "adapter_sync_event_types": sorted(worklore_store.ADAPTER_SYNC_EVENT_TYPES),
+        },
+        "worklore_campaigns_statements": [s.strip() for s in worklore_campaigns._SCHEMA_STATEMENTS],
+        "policy": {
+            "statements": _capture_create_statements(fleet_hub_policy.ensure_schema),
+            "revision_columns": fleet_hub_policy._REVISION_COLUMNS,
+            "policy_schema": fleet_policy.POLICY_SCHEMA,
+            "empty_document_json": fleet_policy.canonical_json(empty_policy),
+            "empty_document_digest": fleet_policy.document_digest(empty_policy),
+        },
+        "routing_statements": _capture_create_statements(fleet_hub_routing.ensure_schema),
+        "telemetry_additive_columns": [["memory_pressure", "REAL"], ["swap_pressure", "REAL"]],
+        "delegation_statements": _capture_create_statements(fleet_policy_delegation.ensure_schema),
+        "enrollment_statements": _capture_create_statements(fleet_hub_enrollment.ensure_schema),
+        "messages": {
+            "table_schema": message_creates[0],
+            "principal_schema": message_creates[1],
+            "sends_schema": message_creates[2],
+            "indexes": message_creates[3:12],
+            "grants_schema": message_creates[12],
+            "sender_daily_window_seconds": int(fleet_hub_messages.SENDER_DAILY_WINDOW.total_seconds()),
+        },
+        "audit_statements": _capture_create_statements(fleet_hub_audit.ensure_schema),
+        "admin_stats": {
+            "snapshots_statements": admin_stats_creates[:2],
+            "weeks_schema": admin_stats_creates[2],
+        },
+        "actions": {
+            "pre_column_statements": actions_creates[:6],
+            "post_column_statements": actions_creates[6:],
+        },
+        "ci_statements": _capture_create_statements(fleet_ci_schema.ensure_schema),
+        "findings_statements": _capture_create_statements(fleet_hub_findings.ensure_schema),
+    }
+
+
+def capture_migrate() -> None:
+    MIGRATE_CONTRACT.write_text(
+        json.dumps(migrate_contract(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
 def capture_fresh() -> None:
     with tempfile.TemporaryDirectory() as directory:
         conn = fleet_hub.init_db(Path(directory) / "fresh.db")
@@ -611,6 +1155,12 @@ def capture_fresh() -> None:
 def fixtures(directory: Path) -> None:
     required = json.loads(REQUIRED.read_text(encoding="utf-8"))
     assert required["user_version"] == fleet_hub.SCHEMA_VERSION, "Python schema bump needs Rust review"
+    assert json.loads(REPAIR_CONTRACT.read_text(encoding="utf-8")) == repair_contract(), (
+        "repair-v51.json drifted from Python additive repairs; run lockstep.py --generate"
+    )
+    assert json.loads(MIGRATE_CONTRACT.read_text(encoding="utf-8")) == migrate_contract(), (
+        "migrate-v51.json drifted from Python pre-v51 migrations; run lockstep.py --generate"
+    )
     for name, conn in databases(directory):
         actual = snapshot(conn)
         assert compatible(actual, required), f"schema drift: {name}.db"
@@ -622,6 +1172,11 @@ def fixtures(directory: Path) -> None:
         if name == "lazy":
             for kind, objects in required["optional"].items():
                 assert set(objects) <= set(actual[kind]), f"unexercised optional {kind}"
+    check_lazy_contract(required)
+    for name, table_name, table in repair_variants(directory):
+        assert any(matches_table(table, variant) for variant in required["variants"][table_name]), (
+            f"repair variant drift: {name}.db"
+        )
     # The checked-in fresh DDL Rust embeds must be byte-for-byte Python's
     # fresh schema and must produce a database snapshot identical to it.
     checked_in = FRESH_SQL.read_text(encoding="utf-8")
@@ -680,7 +1235,16 @@ if __name__ == "__main__":
                 json.dumps(generate(Path(directory)), indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
         capture_fresh()
+        capture_repair()
+        capture_lazy()
+        capture_migrate()
     elif sys.argv[1:] == ["--capture-fresh"]:
         capture_fresh()
+    elif sys.argv[1:] == ["--capture-repair"]:
+        capture_repair()
+    elif sys.argv[1:] == ["--capture-lazy"]:
+        capture_lazy()
+    elif sys.argv[1:] == ["--capture-migrate"]:
+        capture_migrate()
     else:
         fixtures(Path(sys.argv[1]))

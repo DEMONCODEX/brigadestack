@@ -98,7 +98,7 @@ def notify_entry(tmp_path, monkeypatch, version_listener):
         executable = Path(sysconfig.get_path("scripts")) / (entry + (".exe" if os.name == "nt" else ""))
         assert executable.is_file(), f"console entry point is not installed: {executable}"
         environment = dict(env)
-        if argv == ["extras", "status"]:
+        if argv == ["version"]:
             environment["TEST_HOSTILE_PYTHONPATH"] = "1"
         return subprocess.run(
             [str(executable), *argv],
@@ -272,7 +272,7 @@ def test_entry_never_executes_workspace_update_module(notify_entry, shadow, cach
         cache.write_text(json.dumps({"checked_at": 0.0, "latest": "0.0.1"}), encoding="utf-8")
     hook_args = ["--event", "Stop", "--package", PACKAGE_REF]
     argv = {
-        "normal": ["extras", "status"],
+        "normal": ["version"],
         "presence-stdin": ["work", "presence-hook", "--harness", "antigravity", "--stdin", "--event", "start"],
         "presence-publisher": [
             "work",
@@ -292,7 +292,7 @@ def test_entry_never_executes_workspace_update_module(notify_entry, shadow, cach
     result = run(argv, entry="brigade-hook" if command == "direct-hook" else "brigade")
     assert not executed.exists(), "refresh executed the workspace's Brigade copy"
     if command == "normal":
-        assert "extras:" in result.stdout
+        assert result.stdout.startswith("brigade ")
         assert launches.exists(), "enabled update checks never launched a refresh"
         # A successful cache write also proves -I can find the installed package.
         assert json.loads(cache.read_text(encoding="utf-8"))["checked_at"] > 0

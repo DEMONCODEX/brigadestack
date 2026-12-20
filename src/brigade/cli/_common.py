@@ -12,99 +12,12 @@ import argparse
 # Top-level help groups. Every canonical sub.add_parser command must appear in exactly
 # one group; tests/test_cli_help.py enforces full coverage.
 COMMAND_GROUPS: list[tuple[str, list[str]]] = [
-    (
-        "Start",
-        [
-            "version",
-            "init",
-            "doctor",
-            "status",
-            "work",
-            "handoff",
-            "ingest",
-            "memory",
-        ],
-    ),
-    (
-        "Memory and receipts",
-        [
-            "handoff-template",
-            "receipts",
-        ],
-    ),
-    (
-        "Daily operator loop",
-        [
-            "operator",
-            "daily",
-            "care",
-            "friction",
-            "workflow",
-            "center",
-            "runbook",
-            "budgets",
-            "notifications",
-        ],
-    ),
-    (
-        "Components and tools",
-        [
-            "add",
-            "setup",
-            "update",
-            "profiles",
-            "components",
-            "skills",
-            "harness",
-            "tools",
-            "mcp",
-            "projection",
-            "evidence",
-            "code",
-            "search",
-            "tokens",
-            "pantry",
-        ],
-    ),
-    (
-        "Review, security, and research",
-        [
-            "bug",
-            "security",
-            "guard",
-            "scrub",
-            "untrusted",
-            "research",
-            "learn",
-            "chat",
-            "context",
-            "projects",
-        ],
-    ),
-    (
-        "Advanced",
-        [
-            "fleet",
-            "node",
-            "hub",
-            "roster",
-            "run",
-            "route",
-            "runs",
-            "t3",
-            "orca",
-            "model",
-            "governance",
-            "outcome",
-            "dogfood",
-            "release",
-            "roadmap",
-            "repos",
-            "reconfigure",
-            "completions",
-            "extras",
-        ],
-    ),
+    ("Start", ["version", "init", "doctor", "status", "work", "handoff", "ingest", "memory"]),
+    ("Memory and receipts", ["handoff-template", "receipts", "evidence", "outcome"]),
+    ("Operator", ["operator", "care", "runbook", "proof", "code", "search", "tokens"]),
+    ("Security", ["security", "guard"]),
+    ("Fleet", ["fleet", "node", "hub", "run"]),
+    ("Shell", ["setup", "update", "completions"]),
 ]
 
 _START_HERE = """Brigade Stack: coordinate agents, shared context, and verified work.
@@ -129,24 +42,13 @@ class _TopLevelHelpFormatter(argparse.RawDescriptionHelpFormatter):
         return super()._iter_indented_subactions(action)
 
 
-def _grouped_epilog(sub: argparse._SubParsersAction, *, extras_enabled: bool = True) -> str:
-    from ..extras import EXTRAS_COMMANDS
-
+def _grouped_epilog(sub: argparse._SubParsersAction) -> str:
     helps = {action.dest: (action.help or "") for action in sub._choices_actions}
     lines = ["commands:"]
-    gated: list[str] = []
     for title, names in COMMAND_GROUPS:
-        shown = names if extras_enabled else [n for n in names if n not in EXTRAS_COMMANDS]
-        gated.extend(n for n in names if not extras_enabled and n in EXTRAS_COMMANDS)
-        if not shown:
-            continue
         lines.append("")
         lines.append(f"{title}:")
-        lines.extend(f"  {name:<22}{helps.get(name, '')}" for name in shown)
-    if gated:
-        lines.append("")
-        lines.append("Extras (disabled; run 'brigade extras on' to enable):")
-        lines.append("  " + ", ".join(sorted(gated)))
+        lines.extend(f"  {name:<22}{helps.get(name, '')}" for name in names)
     lines.append("")
     lines.append("Run 'brigade <command> --help' for details on any command.")
     return "\n".join(lines)

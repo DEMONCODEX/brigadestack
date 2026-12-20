@@ -90,6 +90,14 @@ class SkillsReportError(ValueError):
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(
+        conn,
+        "fleet_skills_review",
+        tables=("fleet_skill_reports", "fleet_skill_review_drafts", "fleet_skill_review_events"),
+    ):
+        return
     conn.execute(
         "CREATE TABLE IF NOT EXISTS fleet_skill_reports (node_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL, "
         "report TEXT NOT NULL, updated_at TEXT NOT NULL)"

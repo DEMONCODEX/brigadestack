@@ -597,6 +597,7 @@ fn write_error(error: super::write::WriteErr) -> WErr {
     match error {
         super::write::WriteErr::Domain(error) => error,
         super::write::WriteErr::Sql(error) => WErr::from(error),
+        super::write::WriteErr::Schema => WErr::new("internal-error", "internal error"),
     }
 }
 

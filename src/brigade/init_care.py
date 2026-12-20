@@ -1,4 +1,4 @@
-"""The scheduling step of `brigade init`: turn on extras and install the care schedule.
+"""The scheduling step of `brigade init`: install the care schedule.
 
 Setup registers its own schedules, so a person never has to run a second command
 for the weekly outcome ratchet to fire. This runs after the install itself
@@ -39,35 +39,15 @@ def care_command(target: Path) -> str:
 
 def plan(target: Path) -> dict[str, Any]:
     """What a dry run would do, with nothing written."""
-    return {
-        "extras": {"status": DRY_RUN, "command": "brigade extras on"},
-        "care": {"status": DRY_RUN, "command": care_command(target)},
-    }
+    return {"care": {"status": DRY_RUN, "command": care_command(target)}}
 
 
 def skipped(target: Path, reason: str) -> dict[str, Any]:
-    return {
-        "extras": {"status": SKIPPED, "reason": reason, "command": "brigade extras on"},
-        "care": {"status": SKIPPED, "reason": reason, "command": care_command(target)},
-    }
+    return {"care": {"status": SKIPPED, "reason": reason, "command": care_command(target)}}
 
 
 def not_run(reason: str) -> dict[str, Any]:
-    return {"extras": {"status": NOT_RUN, "reason": reason}, "care": {"status": NOT_RUN, "reason": reason}}
-
-
-def _enable_extras() -> dict[str, Any]:
-    """`brigade extras on`, without rewriting a marker that already exists."""
-    from . import extras
-
-    try:
-        marker = extras.marker_path()
-        if marker.is_file():
-            return {"status": "already-enabled", "path": str(marker)}
-        path = extras.enable()
-    except Exception as exc:  # fail open: OSError, or ValueError from a malformed XDG_CONFIG_HOME
-        return {"status": FAILED, "reason": str(exc), "command": "brigade extras on"}
-    return {"status": "enabled", "path": str(path)}
+    return {"care": {"status": NOT_RUN, "reason": reason}}
 
 
 def _last_error(stderr: str) -> str:
@@ -125,7 +105,7 @@ def _install_care(target: Path) -> dict[str, Any]:
 
 
 def run(target: Path) -> dict[str, Any]:
-    """Turn on extras, then install the care schedule.
+    """Install the care schedule.
 
     Never raises an ``Exception``: any failure becomes a ``failed`` status so init still exits 0.
     ``KeyboardInterrupt`` and ``SystemExit`` are not caught and propagate.
@@ -134,16 +114,11 @@ def run(target: Path) -> dict[str, Any]:
     try:
         target = target.expanduser().resolve()
         command = care_command(target)
-        # Extras first: the scheduled runbook entries are extras-gated.
-        extras_result = _enable_extras()
         care_result = _install_care(target)
     except Exception as exc:  # fail open: a scheduling problem must never fail init
         reason = f"{type(exc).__name__}: {exc}"
-        return {
-            "extras": {"status": FAILED, "reason": reason, "command": "brigade extras on"},
-            "care": {"status": FAILED, "reason": reason, "command": command},
-        }
-    return {"extras": extras_result, "care": care_result}
+        return {"care": {"status": FAILED, "reason": reason, "command": command}}
+    return {"care": care_result}
 
 
 def step_note(result: dict[str, Any]) -> str | None:
@@ -160,10 +135,8 @@ def step_note(result: dict[str, Any]) -> str | None:
 
 def follow_ups(result: dict[str, Any]) -> list[str]:
     """Commands to run later for the steps that did not complete."""
-    extras_result, care = result["extras"], result["care"]
+    care = result["care"]
     commands = []
-    if extras_result["status"] in {SKIPPED, FAILED}:
-        commands.append(extras_result["command"])
     if care["status"] in {SKIPPED, FAILED}:
         commands.append(care["command"])
     return commands
@@ -171,31 +144,21 @@ def follow_ups(result: dict[str, Any]) -> list[str]:
 
 def report(result: dict[str, Any], *, stdout, stderr) -> None:
     """Human output for the care step: a status line each, one warning on failure."""
-    extras_result = result["extras"]
     care = result["care"]
-    if extras_result["status"] == DRY_RUN:
+    if care["status"] == DRY_RUN:
         print(
-            f"brigade: [dry-run] would turn on extras and install the care schedule "
-            f"({care['command']}); skip with --no-care",
+            f"brigade: [dry-run] would install the care schedule ({care['command']}); skip with --no-care",
             file=stdout,
         )
         return
-    if extras_result["status"] == SKIPPED:
+    if care["status"] == SKIPPED:
         print(
-            f"brigade: care schedule skipped ({extras_result['reason']}). Turn on extras later with "
-            f"`{extras_result['command']}` and install the schedule with `{care['command']}`",
+            f"brigade: care schedule skipped ({care['reason']}). Install the schedule later with `{care['command']}`",
             file=stdout,
         )
         return
-    if extras_result["status"] == NOT_RUN:
+    if care["status"] == NOT_RUN:
         return
-    if extras_result["status"] == FAILED:
-        print(
-            f"warning: could not turn on extras ({extras_result['reason']}); run `{extras_result['command']}` later",
-            file=stderr,
-        )
-    else:
-        print(f"brigade: extras {extras_result['status'].replace('-', ' ')}", file=stdout)
     if care["status"] == UNSUPPORTED:
         print("brigade: care schedule: not supported on Windows yet, nothing was scheduled", file=stdout)
     elif care["status"] == INSTALLED:

@@ -64,6 +64,15 @@ CREATE TABLE IF NOT EXISTS fleet_node_project_snapshots (
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Optional tables, created on first report. Not part of the hub startup schema."""
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(
+        conn,
+        "fleet_node_projects",
+        tables=("fleet_node_projects", "fleet_node_project_snapshots"),
+        indexes=("fleet_node_projects_repo",),
+    ):
+        return
     conn.execute(_SCHEMA)
     conn.execute(_SNAPSHOT_SCHEMA)
     conn.execute("CREATE INDEX IF NOT EXISTS fleet_node_projects_repo ON fleet_node_projects (repo_key)")
@@ -186,24 +195,34 @@ def observe_projects(conn: sqlite3.Connection, body: Any, caller_node: str) -> d
         if machine is None:
             raise FleetHubError(f"projects node_id {node_id!r} is not a configured machine")
         bound_id = (document.get("machines", {}).get(machine) or {}).get("t3_environment_id")
-        ensure_schema(conn)
-        existing = conn.execute(
-            "SELECT observed_at, environment_id, ttl_seconds FROM fleet_node_project_snapshots WHERE node_id=?",
-            (node_id,),
-        ).fetchone()
+        try:
+            existing = conn.execute(
+                "SELECT observed_at, environment_id, ttl_seconds FROM fleet_node_project_snapshots WHERE node_id=?",
+                (node_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            existing = None
         previous = _parse_stamp(existing[0]) if existing is not None else None
         if bound_id and bound_id.casefold() != environment_id:
             # A report older than the stored snapshot changes nothing, like any stale report.
             if previous is None or stamp >= previous:
-                # Stop placement using a stale environment now.
-                conn.execute("DELETE FROM fleet_node_projects WHERE node_id=?", (node_id,))
-                conn.execute("DELETE FROM fleet_node_project_snapshots WHERE node_id=?", (node_id,))
+                # Stop placement using a stale environment now. Missing optional tables
+                # have no stored rows to clear; never create schema for this refusal.
+                for table in ("fleet_node_projects", "fleet_node_project_snapshots"):
+                    present = conn.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)
+                    ).fetchone()
+                    if present is not None:
+                        conn.execute(f"DELETE FROM {table} WHERE node_id=?", (node_id,))
                 # Commit before raising: handle_policy rolls back on any error, which would undo the
                 # clear, and it has written nothing else by this point.
                 conn.commit()
             raise FleetHubForbidden(
                 "environment-binding-mismatch: the reported T3 environment is not bound to this machine"
             )
+        ensure_schema(conn)
         bound = 1 if bound_id else 0
         if existing is not None:
             if previous is not None and stamp < previous:

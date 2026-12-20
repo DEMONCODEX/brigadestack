@@ -7,9 +7,7 @@ import argparse
 import json
 from pathlib import Path
 
-from ... import extras as _extras_mod
 from ...work_cmd import TASK_PRIORITIES, TASK_TYPES
-from .. import extras as _extras_cli
 
 
 def _register_phases(work_sub: argparse._SubParsersAction) -> None:

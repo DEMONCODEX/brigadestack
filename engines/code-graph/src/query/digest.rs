@@ -45,7 +45,7 @@ pub fn graph_digest(conn: &Connection) -> Result<GraphDigest> {
     Ok(GraphDigest {
         format_version: FORMAT_VERSION,
         schema_version: SCHEMA_VERSION,
-        sha256: format!("{:x}", hash.finalize()),
+        sha256: crate::extractors::common::hex_encode(&hash.finalize()),
     })
 }
 

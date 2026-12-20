@@ -1,0 +1,4 @@
+- Added `brigade proof sanity` to run isolated Kani reachability, false-control, and body-break mutation checks in a filtered temp copy with `CARGO_TARGET_DIR` isolated and pre/post real-repo immutability verification (#3657).
+- Added `SANITY_PASS` / `SANITY_FAIL` statuses, optional `receipt_kind` (`check` | `challenge` | `sanity`), and `sanity` / `sanity_failures` validation to `brigade.proof_receipt.v1`.
+- Excluded `sanity` receipts from `brigade proof gate`, `brigade proof doctor`, and `brigade work closeout` receipt freshness lookups so they never shadow `PROVED` check receipts while remaining visible to `proof show`, `proof runs`, and `receipts verify`.
+- Added `SanitySpec`, `parse_body_target`, and `parse_target_sanity` to `brigade.proof.policy` while keeping `TargetSpec.sanity` backward compatible.

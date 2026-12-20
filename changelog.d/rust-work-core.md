@@ -1,0 +1,1 @@
+- Add the `brigade-work` Rust library crate (`engines/work`): task-ledger reads and writes, readiness, claim/release/reassign with fencing, work-brief data, and outcome-ledger load/append, using the same on-disk paths, formats, and locks as the Python `brigade work` CLI. Not yet wired into a CLI.

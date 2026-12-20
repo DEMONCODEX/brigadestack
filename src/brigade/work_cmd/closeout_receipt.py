@@ -111,4 +111,6 @@ def write_markdown(path: Path, closeout: dict[str, Any]) -> None:
     for key in ("task", "scanner_sweep", "code_review", "handoff_drafts"):
         value = closeout.get(key)
         lines.append(f"- {key}: `{json.dumps(value, sort_keys=True, default=str)[:500]}`")
+    if isinstance(closeout.get("proof"), dict):
+        lines.append(f"- proof: `{json.dumps(closeout['proof'], sort_keys=True, default=str)[:500]}`")
     path.with_name("closeout.md").write_text("\n".join(lines) + "\n")

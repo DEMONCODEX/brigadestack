@@ -14,8 +14,6 @@ from io import StringIO
 import pytest
 
 from brigade import (
-    aboyeur,
-    agents,
     cli,
     fleet_client,
     fleet_hub,
@@ -90,51 +88,11 @@ def _roster() -> Roster:
     )
 
 
-def test_projected_native_binding_launches_exact_adapter_argv():
-    snapshot = _snapshot()
-    resolution = aboyeur.resolve_fleet_model_policy(_roster(), worker=SEAT, snapshot=snapshot)
-    assert resolution.error is None
-    agent = resolution.roster.agents[SEAT]
-    assert agent.model == NATIVE
-    assert agents.build_argv("opencode", "do work", model=agent.model) == [
-        "opencode",
-        "run",
-        "-m",
-        NATIVE,
-        "do work",
-    ]
-    decision = next(item for item in resolution.receipt["decisions"] if item["seat"] == SEAT)
-    assert decision["policy_model"] == CANONICAL
-    assert decision["launch_model"] == NATIVE
-    admission = decision["model_admission"]
-    assert admission["model"] == CANONICAL
-    assert admission["binding"]["model"] == NATIVE
-    assert admission["binding"]["instance_id"] == "opencode"
-
-
 def test_admission_decision_keeps_canonical_model_with_native_binding():
     decision = fleet_model_admission._resolve_from_roster(_snapshot(), consumer="brigade-run", seat=SEAT, source="hub")
     assert decision.ok is True
     assert decision.payload["model"] == CANONICAL
     assert decision.payload["binding"]["model"] == NATIVE
-
-
-def test_seat_without_native_binding_keeps_canonical_argv():
-    snapshot = _snapshot(native=None)
-    resolution = aboyeur.resolve_fleet_model_policy(_roster(), worker=SEAT, snapshot=snapshot)
-    assert resolution.error is None
-    agent = resolution.roster.agents[SEAT]
-    assert agent.model == CANONICAL
-    assert agents.build_argv("opencode", "do work", model=agent.model) == [
-        "opencode",
-        "run",
-        "-m",
-        CANONICAL,
-        "do work",
-    ]
-    decision = next(item for item in resolution.receipt["decisions"] if item["seat"] == SEAT)
-    assert decision["launch_model"] == CANONICAL
-    assert "model" not in decision["model_admission"]["binding"]
 
 
 def test_native_launch_is_never_inferred_from_the_canonical_slug():
@@ -197,22 +155,6 @@ def test_lease_request_keeps_canonical_model_and_records_native_launch(monkeypat
     fleet_session_bootstrap.authorize_launch(ctx, cli_ref="opencode", model=NATIVE)
     assert captured["model"] == CANONICAL
     assert captured["launch_model"] == NATIVE
-
-
-def test_model_override_denial_names_the_native_binding_fix():
-    resolution = aboyeur.resolve_fleet_model_policy(
-        _roster(), worker=SEAT, model_override=NATIVE, snapshot=_snapshot(native=None)
-    )
-    assert resolution.error is not None
-    assert "does not match Hub model" in resolution.error
-    assert f"--brigade-model {NATIVE}" in resolution.error
-    assert f"brigade fleet models set {PROVIDER} {CANONICAL} {SEAT}" in resolution.error
-
-
-def test_bound_native_override_is_admitted_without_remediation():
-    resolution = aboyeur.resolve_fleet_model_policy(_roster(), worker=SEAT, model_override=NATIVE, snapshot=_snapshot())
-    assert resolution.error is None
-    assert resolution.roster.agents[SEAT].model == NATIVE
 
 
 # --- Hub write path -------------------------------------------------------

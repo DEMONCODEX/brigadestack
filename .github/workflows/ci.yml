@@ -31,8 +31,10 @@ jobs:
       code_graph: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.code_graph }}
       evidence_ledger: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.evidence_ledger }}
       verify_engine: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.verify_engine }}
+      rust_workspace: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.rust_workspace }}
       notify: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.notify }}
       fleet_hub_container: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.fleet_hub_container }}
+      proof_kani: ${{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.proof_kani }}
       # Fail closed: only exactly 'false' skips the hub suite. Merge groups take
       # it from the trusted selector loaded from main (hub_merge_group);
       # pull requests and pushes from the hub_filter step. docs/adaptive-ci.
@@ -269,6 +271,16 @@ jobs:
             verify_engine:
               - 'engines/verify/**'
               - '.github/workflows/ci.yml'
+            rust_workspace:
+              - 'engines/brigade/**'
+              - 'engines/brigade-guard/**'
+              - 'engines/work/**'
+              - 'engines/memory/**'
+              - 'engines/fleet-client/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/ci.yml'
             notify:
               - 'stations/notify/**'
               - 'src/brigade/templates/components/manifest-v1.json'
@@ -278,6 +290,10 @@ jobs:
               - '.dockerignore'
               - 'ops/fleet-hub/**'
               - 'tests/fleet_hub_container_smoke.py'
+              - '.github/workflows/ci.yml'
+            proof_kani:
+              - 'src/brigade/proof/**'
+              - 'src/brigade/cli/proof.py'
               - '.github/workflows/ci.yml'
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         # Same action and diff source as the step above. The hub path list
@@ -447,6 +463,43 @@ jobs:
           workspaces: engines/verify
       - name: Test locked default features
         run: cargo test --locked
+
+  rust-workspace:
+    name: rust workspace (stable)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_workspace == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test workspace crates
+        run: cargo test --locked -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard
+
+  rust-workspace-msrv:
+    name: rust workspace MSRV (Rust 1.85)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_workspace == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.85.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Check locked workspace crates on Rust 1.85
+        run: cargo check --locked --all-targets --all-features -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard
 
   engine-rename-installer:
     needs: changes
@@ -667,6 +720,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install -e ".[dev,connector]"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Build brigade-verify
+        run: |
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Configure Windows test temp drive
         run: python scripts/windows_pytest.py --configure-temp-root
       - name: Probe SQLite flush latency
@@ -676,6 +739,7 @@ jobs:
         timeout-minutes: 45
         env:
           BASE_SHA: ${{ needs.windows-affected-plan.outputs.base }}
+          BRIGADE_VERIFY_BIN: ${{ github.workspace }}\target\debug\brigade-verify.exe
         run: >-
           python scripts/windows_pytest.py
           --files-from "$env:RUNNER_TEMP/windows-affected-results/files.txt"
@@ -817,6 +881,9 @@ jobs:
     needs: changes
     name: test shard (${{ matrix.python }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
+    env:
+      # The Rust work-verify gate is the authority; point Python at the build below.
+      BRIGADE_VERIFY_BIN: ${{ github.workspace }}/target/debug/brigade-verify
     strategy:
       fail-fast: false
       matrix:
@@ -850,8 +917,18 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,connector]"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Build brigade-verify
+        run: cargo build --locked -p brigade-verify-engine --bin brigade-verify
       - name: Pytest shard
         if: matrix.python != '3.12'
+        env:
+          BRIGADE_CI_SHARD_PLAN: ${{ hashFiles('scripts/ci_shard_plan.json') != '' && 'scripts/ci_shard_plan.json' || '' }}
         run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal
       - name: Pytest shard with coverage
         if: matrix.python == '3.12'
@@ -861,6 +938,7 @@ jobs:
           # Shadow test selection records per-test results on pull requests only.
           # An argument, not PYTEST_ADDOPTS, so tests that spawn pytest cannot overwrite it.
           SHADOW_JUNIT: ${{ github.event_name == 'pull_request' && format('--junitxml=shadow-junit-{0}.xml -o junit_family=xunit1', matrix.shard) || '' }}
+          BRIGADE_CI_SHARD_PLAN: ${{ hashFiles('scripts/ci_shard_plan.json') != '' && 'scripts/ci_shard_plan.json' || '' }}
         run: python scripts/ci_pytest_shard.py --retry-report --nodeid-events-out nodeid-events-${{ matrix.shard }}.jsonl --shard-index "${{ matrix.shard }}" --shard-count 6 -- -q -n 4 --dist=worksteal $SHADOW_JUNIT --cov="$PWD/src/brigade" --cov-report=
       - name: Assert connector MCP tests run without skips
         if: matrix.python == '3.12' && matrix.shard == 0
@@ -1107,6 +1185,8 @@ jobs:
       - verify-engine-msrv
       - verify-engine-build-and-test
       - verify-engine-windows
+      - rust-workspace
+      - rust-workspace-msrv
       - component-manifest-provenance
       - engine-rename-installer
       - content-guard
@@ -1137,7 +1217,10 @@ jobs:
               "verify-engine-msrv", "verify-engine-build-and-test",
               "verify-engine-windows",
           }
-          mandatory = code_graph_jobs | verify_engine_jobs | {
+          rust_workspace_jobs = {
+              "rust-workspace", "rust-workspace-msrv",
+          }
+          mandatory = code_graph_jobs | verify_engine_jobs | rust_workspace_jobs | {
               "changes", "lint", "test", "test-shards", "coverage",
               "cosign-integration", "fleet-hub-container", "hub-rust", "component-manifest-provenance", "engine-rename-installer",
               "content-guard", "repo-metadata", "changelog-fragments", "ledger-recompute", "install-from-source",
@@ -1155,7 +1238,7 @@ jobs:
           if docs_flag not in {"true", "false"}:
               errors.append("changes: required success, got missing/invalid docs classification")
           docs_only = changes.get("result") == "success" and docs_flag == "true"
-          docs_skips = code_graph_jobs | verify_engine_jobs | {
+          docs_skips = code_graph_jobs | verify_engine_jobs | rust_workspace_jobs | {
               "lint", "test", "test-shards", "coverage", "cosign-integration",
               "fleet-hub-container", "hub-rust", "component-manifest-provenance", "engine-rename-installer", "install-from-source",
               "quickstart-smoke", "windows-native-acceptance",
@@ -1184,6 +1267,11 @@ jobs:
               and changes.get("outputs", {}).get("verify_engine") == "false"
               and os.environ["EVENT_NAME"] in {"pull_request", "push"}
           )
+          rust_workspace_skip_allowed = (
+              changes.get("result") == "success"
+              and changes.get("outputs", {}).get("rust_workspace") == "false"
+              and os.environ["EVENT_NAME"] in {"pull_request", "push"}
+          )
           for name in sorted(mandatory):
               result = needs.get(name, {}).get("result")
               if docs_only and name in docs_skips and result == "skipped":
@@ -1196,12 +1284,40 @@ jobs:
                   continue
               if name in verify_engine_jobs and result == "skipped" and verify_engine_skip_allowed:
                   continue
+              if name in rust_workspace_jobs and result == "skipped" and rust_workspace_skip_allowed:
+                  continue
               if result != "success":
                   errors.append(f"{name}: required success, got {result!r}")
           if errors:
               raise SystemExit("\n".join(errors))
           print("All protected CI jobs and dependencies satisfied the shadow policy")
           PY
+
+  proof-kani-acceptance:
+    name: Proof Kani acceptance (Rust + Kani)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.proof_kani == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Brigade
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Install fixture Rust toolchain
+        run: rustup toolchain install 1.86.0 --profile minimal
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run real Rust + Kani acceptance
+        run: python -m pytest tests -q -k test_real_kani_proved_gate_and_security_matrix
 
   component-manifest-provenance:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' }}
@@ -1306,31 +1422,13 @@ jobs:
       - name: Command Inventory
         run: |
           set +e
-          brigade roadmap commands --check
+          python -m brigade.command_inventory --check
           status=$?
           set -e
           if [ "$status" -ne 0 ]; then
-            echo "::error file=docs/command-inventory.md::docs/command-inventory.md is stale; regenerate with BRIGADE_EXTRAS=1 brigade roadmap commands --write"
+            echo "::error file=docs/command-inventory.md::docs/command-inventory.md is stale; regenerate with python -m brigade.command_inventory --write"
           fi
           exit "$status"
-        env:
-          BRIGADE_EXTRAS: "1"
-      - name: Roadmap Version
-        run: |
-          if [ ! -f ROADMAP.md ]; then
-            echo "::error file=ROADMAP.md::ROADMAP.md is missing; this repo must ship a roadmap with a **vX.Y.x on main** headline"
-            exit 1
-          fi
-          set +e
-          brigade roadmap audit --check
-          status=$?
-          set -e
-          if [ "$status" -ne 0 ]; then
-            echo "::error file=ROADMAP.md::ROADMAP.md version headline is stale or unparseable; update the Where things stand headline to **vX.Y.x on main** matching pyproject.toml major.minor"
-          fi
-          exit "$status"
-        env:
-          BRIGADE_EXTRAS: "1"
       - name: Template Audit
         run: brigade security template-audit --target . --json
       # Ungated, so a documentation-only diff cannot add a retired engine name
@@ -1680,10 +1778,14 @@ jobs:
           go build -trimpath -o "$env:GITHUB_WORKSPACE/engine-bin/brigade-evidence.exe" ./cmd/brigade-evidence
           if ($LASTEXITCODE -ne 0) { throw "brigade-evidence build failed" }
           Pop-Location
+          cargo build --locked -p brigade-verify-engine --bin brigade-verify
+          if ($LASTEXITCODE -ne 0) { throw "verify engine build failed" }
+          Copy-Item "target/debug/brigade-verify.exe" "$env:GITHUB_WORKSPACE/engine-bin/brigade-verify.exe"
       - name: Run native Windows process containment
         shell: pwsh
         env:
           BRIGADE_TEST_WINDOWS_GRAPH_ENGINE: ${{ github.workspace }}/engine-bin/brigade-code-graph.exe
+          BRIGADE_VERIFY_BIN: ${{ github.workspace }}\engine-bin\brigade-verify.exe
         run: |
           $python = Join-Path $env:RUNNER_TEMP "containment-venv/Scripts/python.exe"
           @'
@@ -1698,12 +1800,14 @@ jobs:
               def pytest_collectreport(self, report):
                   self.skipped |= report.skipped
           guard = NoNativeSkips()
-          result = pytest.main(["-q", "-ra", "-o", "addopts=", "tests/test_windows_job.py::TestNativeContainment", "tests/test_proc.py::test_windows_job_reaps_live_descendant_after_leader_exit", "tests/test_skills_state_windows.py", "tests/test_claude_hooks_state_containment.py", "tests/test_dirfd.py::test_fsync_directory_accepts_native_windows_directory_handles", "tests/test_fleet_claim_loss_cancellation.py::test_native_windows_claim_loss_stops_silent_worker", "tests/test_nt_private_storage.py::TestNativePrivateStorage", "tests/test_proc.py::test_windows_verify_reaps_a_managed_graph_writer"], plugins=[guard])
+          result = pytest.main(["-q", "-ra", "-o", "addopts=", "tests/test_windows_job.py::TestNativeContainment", "tests/test_proc.py::test_windows_job_reaps_live_descendant_after_leader_exit", "tests/test_skills_state_windows.py", "tests/test_claude_hooks_state_containment.py", "tests/test_dirfd.py::test_fsync_directory_accepts_native_windows_directory_handles", "tests/test_nt_private_storage.py::TestNativePrivateStorage", "tests/test_proc.py::test_windows_verify_reaps_a_managed_graph_writer"], plugins=[guard])
           sys.exit(1 if guard.skipped else int(result))
           '@ | & $python -
           if ($LASTEXITCODE -ne 0) { throw "native containment failed or skipped" }
       - name: Run Windows native acceptance (source install)
         shell: powershell
+        env:
+          BRIGADE_VERIFY_BIN: ${{ github.workspace }}\engine-bin\brigade-verify.exe
         run: |
           & "${{ github.workspace }}\scripts\windows-native-acceptance.ps1" -InstallMode source -RepoRoot "${{ github.workspace }}" -EngineBinDir "${{ github.workspace }}\engine-bin" -ProveCanonicalMcpEncoding
       - name: Qualify the Python Fleet Hub under Task Scheduler

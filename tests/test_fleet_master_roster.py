@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import agents, bug_last_error, cli, fleet_master_roster, update_notify
+from brigade import agents, cli, fleet_master_roster, update_notify
 
 
 def _document() -> dict[str, object]:
@@ -292,7 +292,6 @@ def preview_files(tmp_path, monkeypatch):
     def unexpected_side_effect(*args, **kwargs):
         pytest.fail("preview entered a CLI hook that can write global state")
 
-    monkeypatch.setattr(bug_last_error, "record", unexpected_side_effect)
     monkeypatch.setattr(update_notify, "maybe_notify", unexpected_side_effect)
     path = tmp_path / "master.json"
     path.write_text(json.dumps(_document()), encoding="utf-8")

@@ -1,0 +1,2 @@
+- Rust now owns same-version v51 additive schema repairs: `brigade-hub` repairs missing additive columns, indexes, triggers, tables, and backfills in one audited transaction before serving, matching Python's `init_db`.
+- The managed Python upstream of a Rust hub verifies the schema handoff read-only and skips `init_db` on a current v51 database; legacy migration, missing additive repairs, and the `--engine python` rollback path still use Python's `init_db`.

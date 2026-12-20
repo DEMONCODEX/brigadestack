@@ -8,11 +8,9 @@ import argparse
 import json
 from pathlib import Path
 
-from ... import extras as _extras_mod
 from ...claude_hooks.package import MANAGED_EVENTS as _CLAUDE_HOOK_EVENTS
 from ...work_cmd import IMPORT_KINDS, TASK_PRIORITIES, TASK_SEAT_CLASSES, TASK_TYPES
 from ...work_cmd.verify_ci import DEFAULT_CHECK_NAME
-from .. import extras as _extras_cli
 from .dispatching import dispatch
 from .phases import _register_phases
 
@@ -553,12 +551,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--target", "-t", type=Path, default=Path("."), help="Repo or workspace to update."
     )
     p_work_review_closeout.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
-    if _extras_mod.enabled():
-        _register_phases(work_sub)
-    else:
-        # The phase-execution ledger is operator-suite surface; it gates
-        # like a top-level extras command.
-        _extras_cli.register_stub(work_sub, "phases", invocation="work phases")
+    _register_phases(work_sub)
     p_work_next = work_sub.add_parser("next", help="Show the next daily work task and suggested command.")
     p_work_next.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
     p_work_next.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
@@ -582,65 +575,6 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Partition the ready set into dispatch waves by footprint intersection.",
     )
     p_work_ready.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
-    p_work_dispatch = work_sub.add_parser("dispatch", help="Dispatch one ready wave into branch-backed worktrees.")
-    p_work_dispatch.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
-    p_work_dispatch.add_argument("--wave", type=int, default=None, help="Pin a zero-based dispatch wave.")
-    p_work_dispatch.add_argument(
-        "--max", dest="max_workers", type=int, default=None, help="Worker cap, default roster limits.max_workers."
-    )
-    p_work_dispatch.add_argument(
-        "--batch-size", type=int, default=None, help="Maximum tasks to select, default worker cap."
-    )
-    routing = p_work_dispatch.add_mutually_exclusive_group()
-    routing.add_argument("--worker", default=None, help="Explicit seat for all selected tasks.")
-    routing.add_argument(
-        "--seat-map", action="append", default=[], help="Explicit CLASS=SEAT mapping. May be repeated."
-    )
-    p_work_dispatch.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Write only session.json and plan.json without claiming or launching.",
-    )
-    p_work_dispatch.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
-    p_work_dispatch.add_argument("--base", default="HEAD", help="Committed base ref for child worktrees.")
-    p_work_dispatch.add_argument(
-        "--run-budget", type=Path, default=None, help="Budget declaration passed to each child."
-    )
-    p_work_dispatch.add_argument(
-        "--max-total", type=int, default=None, help="Maximum child launches per session, including retries."
-    )
-    p_work_dispatch.add_argument("--deadline", type=float, default=None, help="Session wall-clock limit in seconds.")
-    p_work_dispatch.add_argument("--spawn-delay", type=float, default=0, help="Seconds between child launches.")
-    p_work_dispatch.add_argument("--watch", action="store_true", help="Reconcile and refill capacity until stopped.")
-    p_work_dispatch.add_argument("--interval", type=float, default=5, help="Seconds between watch ticks, default 5.")
-    p_work_dispatch.add_argument(
-        "--drain-wait", action="store_true", help="Wait for running children when watch stops. Default detaches them."
-    )
-    p_work_dispatch.add_argument(
-        "--no-wait", action="store_true", help="Leave children running and return after launch."
-    )
-    p_work_dispatch.add_argument(
-        "--commit", action="store_true", help="Commit successful child changes locally after exit."
-    )
-    for name, help_text in (
-        ("dispatches", "List dispatch sessions and tripped task breakers."),
-        ("dispatch-show", "Show a dispatch session, intents, and event receipts."),
-        ("dispatch-reset", "Reset a task circuit breaker with a reason receipt."),
-    ):
-        parser = work_sub.add_parser(name, help=help_text)
-        parser.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
-        parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
-        if name == "dispatch-show":
-            parser.add_argument("dispatch_id", help="Dispatch id, unique prefix, or latest.")
-        if name == "dispatch-reset":
-            parser.add_argument("task_id", help="Task id or unique prefix.")
-            parser.add_argument("--reason", required=True, help="Reason for resetting the breaker.")
-            parser.add_argument(
-                "--release-unknown",
-                action="store_true",
-                help="Release inspected unknown intents only when their children have exited.",
-            )
-
     p_work_claim = work_sub.add_parser(
         "claim",
         help="Atomically claim a ready work task (pending → in_progress with assignee).",
@@ -1145,31 +1079,6 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_work_recap.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace to inspect.")
     p_work_recap.add_argument("--limit", type=int, default=5, help="Maximum sessions to include.")
     p_work_recap.add_argument("--since", default=None, help="Only include sessions since YYYY-MM-DD.")
-    p_work_run = work_sub.add_parser("run", help="Start a work session, run dogfood, end it, and recap.")
-    p_work_run.add_argument("task", nargs="*", help="Dogfood task. Defaults to the standard next-slice review.")
-    p_work_run.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace for the session.")
-    p_work_run.add_argument("--title", default=None, help="Work session title. Defaults to the task text.")
-    p_work_run.add_argument("--output-dir", type=Path, default=None, help="Directory for dogfood run artifacts.")
-    p_work_run.add_argument("--handoff-inbox", type=Path, default=None, help="Memory Handoff inbox.")
-    p_work_run.add_argument("--no-handoff", action="store_true", help="Do not write a work-session Memory Handoff.")
-    p_work_run.add_argument(
-        "--dogfood-handoff",
-        action="store_true",
-        help="Also let the underlying dogfood run write its own Memory Handoff.",
-    )
-    p_work_run.add_argument("--no-inspect", action="store_true", help="Do not print the dogfood artifact summary.")
-    p_work_run.add_argument(
-        "--native-read-only-sandbox",
-        action="store_true",
-        help="Use Codex's native read-only sandbox for the underlying dogfood run.",
-    )
-    p_work_run.add_argument("--timeout-seconds", type=float, default=None, help="Per-agent timeout.")
-    p_work_run.add_argument(
-        "--recap-limit", type=int, default=1, help="Maximum sessions to include in the final recap."
-    )
-    p_work_run.add_argument(
-        "--queue-next", action="store_true", help="Queue the extracted next step after a successful run."
-    )
     p_work_start = work_sub.add_parser("start", help="Start a local Brigade work session.")
     p_work_start.add_argument("title", nargs="*", help="Optional session title.")
     p_work_start.add_argument("--target", "-t", type=Path, default=Path("."), help="Repo or workspace for the session.")

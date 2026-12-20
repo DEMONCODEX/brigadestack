@@ -37,6 +37,7 @@ from . import (
     fleet_deck_alerts,
     fleet_hub_grokbot,
     fleet_hub_messages,
+    fleet_hub_schema_handoff,
     fleet_hub_sealed,
     fleet_hub_identity,
     fleet_hub_sessions,
@@ -324,8 +325,10 @@ def make_handler(
         timeout = 30
 
         def parse_request(self) -> bool:
+            from . import fleet_hub_schema_handoff as handoff
             from .fleet_hub_upstream import authorize
 
+            handoff.set_request_ensured(())
             return super().parse_request() and authorize(self)
 
         def log_message(self, fmt: str, *log_args: Any) -> None:  # quiet by default
@@ -1640,12 +1643,27 @@ def make_handler(
             except (FleetHubError, sqlite3.Error) as exc:
                 self._send_json(500, {"error": f"hub database error: {exc}"})
 
+        def _send_schema_required(self, family: str) -> None:
+            """Internal managed-front handshake; never sent to a client."""
+            if family not in fleet_hub_schema_handoff.KNOWN_FAMILIES:
+                self._send_json(500, {"error": "schema handoff error"})
+                return
+            self.send_response(421)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.send_header("X-Brigade-Schema-Required", family)
+            self.end_headers()
+
         def _route(self, method: str, *, refuse_token_query: bool) -> None:
             path, _, query = self.path.partition("?")
             if refuse_token_query and self._refuse_token_query(query):
                 return
-            if not routes.dispatch(self, method, path, query):
-                self._send_json(404, {"error": "not found"})
+            try:
+                if not routes.dispatch(self, method, path, query):
+                    self._send_json(404, {"error": "not found"})
+            except fleet_hub_schema_handoff.RustSchemaRequired as exc:
+                self._send_schema_required(exc.family)
 
         def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
             self._route("GET", refuse_token_query=True)

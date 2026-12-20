@@ -76,6 +76,7 @@ def test_writer_inboxes_cover_known_writers():
     assert WRITER_INBOXES["amp"] == ".amp/memory-handoffs"
     assert WRITER_INBOXES["crush"] == ".crush/memory-handoffs"
     assert WRITER_INBOXES["hermes"] == ".hermes/memory-handoffs"
+    assert WRITER_INBOXES["devin"] == ".devin/memory-handoffs"
 
 
 def test_harness_priority_order():
@@ -160,6 +161,7 @@ def test_known_constants():
         "crush",
         "openclaw",
         "hermes",
+        "devin",
     }
     assert set(KNOWN_DEPTHS) == {"repo", "workspace"}
     assert set(KNOWN_INCLUDES) == {"publisher", "repo-extras"}

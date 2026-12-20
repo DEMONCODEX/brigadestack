@@ -21,7 +21,7 @@ mod prepared_handoff;
 mod query;
 mod report;
 mod scope;
-mod stamp;
+pub(crate) mod stamp;
 mod store;
 mod verification;
 mod verification_write;

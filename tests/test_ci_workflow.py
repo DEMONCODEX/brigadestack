@@ -203,7 +203,7 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
     assert "jobs:\n  changes:" in text
     assert "runs-on: ubuntu-latest" in changes
     assert f"uses: {PATHS_FILTER_ACTION}" in changes
-    for flag in ("code_graph", "evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
+    for flag in ("code_graph", "evidence_ledger", "verify_engine", "rust_workspace", "notify", "fleet_hub_container"):
         assert (
             f"{flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}"
             in changes
@@ -224,6 +224,19 @@ def test_ci_workflow_path_filter_has_valid_structure_and_engine_paths():
         ".github/workflows/ci.yml",
     ):
         assert path in changes
+    workspace_paths = changes.split("            rust_workspace:\n", 1)[1].split("            notify:\n", 1)[0]
+    for path in (
+        "engines/brigade/**",
+        "engines/brigade-guard/**",
+        "engines/work/**",
+        "engines/memory/**",
+        "engines/fleet-client/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/**",
+        ".github/workflows/ci.yml",
+    ):
+        assert f"- '{path}'\n" in workspace_paths
 
 
 def test_ci_workflow_path_filter_can_read_pull_request_files():
@@ -494,39 +507,14 @@ def test_repo_metadata_command_inventory_failure_is_actionable_and_preserves_sta
     section = _workflow_job_section(text, "repo-metadata")
 
     assert "set +e" in section
-    assert "brigade roadmap commands --check" in section
+    assert "python -m brigade.command_inventory --check" in section
     assert "status=$?" in section
     assert "set -e" in section
     assert (
         'echo "::error file=docs/command-inventory.md::docs/command-inventory.md is stale; '
-        'regenerate with BRIGADE_EXTRAS=1 brigade roadmap commands --write"'
+        'regenerate with python -m brigade.command_inventory --write"'
     ) in section
     assert 'exit "$status"' in section
-
-
-def test_repo_metadata_roadmap_version_failure_is_actionable_and_preserves_status():
-    text = (ROOT / ".github/workflows/ci.yml").read_text()
-    section = _workflow_job_section(text, "repo-metadata")
-
-    assert "brigade roadmap audit --check" in section
-    assert (
-        'echo "::error file=ROADMAP.md::ROADMAP.md version headline is stale or unparseable; '
-        'update the Where things stand headline to **vX.Y.x on main** matching pyproject.toml major.minor"'
-    ) in section
-
-
-def test_repo_metadata_roadmap_version_step_fails_when_roadmap_is_missing():
-    """Regression for #1005: `roadmap audit --check` exits 0 with no ROADMAP.md.
-
-    That is deliberate for downstream repos, so the CI step closes the
-    fail-open locally instead of changing the audit's exit semantics.
-    """
-    text = (ROOT / ".github/workflows/ci.yml").read_text()
-    section = _workflow_job_section(text, "repo-metadata")
-
-    guard = "if [ ! -f ROADMAP.md ]; then"
-    assert guard in section
-    assert section.index(guard) < section.index("brigade roadmap audit --check")
 
 
 def test_ci_component_manifest_provenance_job_installs_dev_test_dependencies():
@@ -753,6 +741,13 @@ def test_ci_workflow_runs_six_shards_on_every_supported_python():
     assert '--shard-index "${{ matrix.shard }}" --shard-count 6' in shards
     # Each 4-vCPU shard runs its selection across four xdist workers.
     assert shards.count("--shard-count 6 -- -q -n 4 --dist=worksteal") == 2
+    # Both Python shard steps consume the optional duration-weighted plan when present.
+    assert (
+        shards.count(
+            "BRIGADE_CI_SHARD_PLAN: ${{ hashFiles('scripts/ci_shard_plan.json') != '' && 'scripts/ci_shard_plan.json' || '' }}"
+        )
+        == 2
+    )
 
 
 def test_ci_workflow_combines_python312_coverage_and_preserves_required_checks():
@@ -801,6 +796,11 @@ VERIFY_ENGINE_JOBS = {
     "verify-engine-windows",
 }
 
+RUST_WORKSPACE_JOBS = {
+    "rust-workspace",
+    "rust-workspace-msrv",
+}
+
 
 @pytest.mark.parametrize("job", sorted(CODE_GRAPH_JOBS | VERIFY_ENGINE_JOBS))
 @pytest.mark.parametrize(
@@ -845,6 +845,78 @@ def test_ci_gate_accepts_only_classified_code_graph_skips(job, event, docs, flag
         assert f"{job}: required success, got {job_result!r}" in result.stderr
 
 
+@pytest.mark.parametrize("job", sorted(RUST_WORKSPACE_JOBS))
+@pytest.mark.parametrize(
+    ("event", "docs", "flag", "job_result", "passes"),
+    [
+        ("pull_request", "false", "true", "success", True),
+        ("pull_request", "false", "true", "skipped", False),
+        ("pull_request", "false", "false", "skipped", True),
+        ("push", "false", "false", "skipped", True),
+        ("pull_request", "false", "false", "failure", False),
+        ("pull_request", "false", "false", "cancelled", False),
+        ("pull_request", "false", "", "skipped", False),
+        ("pull_request", "false", None, "skipped", False),
+        ("merge_group", "false", "false", "skipped", False),
+        ("workflow_dispatch", "false", "false", "skipped", False),
+        ("merge_group", "true", "true", "skipped", True),
+        ("pull_request", "true", "true", "failure", False),
+    ],
+)
+def test_ci_gate_accepts_only_classified_rust_workspace_skips(job, event, docs, flag, job_result, passes):
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    gate = _workflow_job_section(text, "ci-gate")
+    names = re.findall(r"^      - ([a-z0-9-]+)$", gate, re.MULTILINE)
+    assert job in names
+    needs = {name: {"result": "success"} for name in names}
+    needs["changes"]["outputs"] = {"docs_only": docs}
+    if flag is not None:
+        needs["changes"]["outputs"]["rust_workspace"] = flag
+    needs[job]["result"] = job_result
+    script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+    result = subprocess.run(
+        _workflow_bash_command(script),
+        env=dict(os.environ, NEEDS_JSON=json.dumps(needs), EVENT_NAME=event),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == (0 if passes else 1), result.stdout + result.stderr
+    if not passes:
+        assert f"{job}: required success, got {job_result!r}" in result.stderr
+
+
+def test_rust_workspace_jobs_run_from_the_workspace_root():
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    for job in sorted(RUST_WORKSPACE_JOBS):
+        section = _workflow_job_section(text, job)
+        assert "needs: changes" in section
+        assert "needs.changes.outputs.docs_only != 'true'" in section
+        assert "needs.changes.outputs.rust_workspace == 'true'" in section
+        assert "runs-on: ubuntu-latest" in section
+        assert "uses: actions/checkout@v7" in section
+        assert "uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master" in section
+        assert "uses: Swatinem/rust-cache@v2" in section
+        assert "workspaces: ." in section
+        assert "working-directory:" not in section
+
+    stable = _workflow_job_section(text, "rust-workspace")
+    assert "toolchain: stable" in stable
+    assert "components: rustfmt, clippy" in stable
+    for command in (
+        "cargo fmt --all -- --check",
+        "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
+        "cargo test --locked -p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard",
+    ):
+        assert command in stable
+
+    msrv = _workflow_job_section(text, "rust-workspace-msrv")
+    assert "toolchain: 1.85.0" in msrv
+    assert (
+        "cargo check --locked --all-targets --all-features "
+        "-p brigade-cli -p brigade-work -p brigade-memory -p brigade-fleet-client -p brigade-guard" in msrv
+    )
+
+
 def test_ci_workflow_shadow_gate_covers_required_jobs_and_their_dependencies():
     text = (ROOT / ".github/workflows/ci.yml").read_text()
     gate = _workflow_job_section(text, "ci-gate")
@@ -867,7 +939,7 @@ def test_ci_workflow_shadow_gate_covers_required_jobs_and_their_dependencies():
         "quickstart-smoke",
         "windows-native-acceptance",
     }
-    assert needs == required_jobs | CODE_GRAPH_JOBS | VERIFY_ENGINE_JOBS | {
+    assert needs == required_jobs | CODE_GRAPH_JOBS | VERIFY_ENGINE_JOBS | RUST_WORKSPACE_JOBS | {
         "test-shards",
         "coverage",
         "cosign-integration",
@@ -1925,6 +1997,9 @@ def test_ci_migration_preserves_existing_job_names_and_hosted_routing():
         "shadow-plan",
         "shadow-selection",
         "hub-rust",
+        "rust-workspace",
+        "rust-workspace-msrv",
+        "proof-kani-acceptance",
     }
     for job, name in EXISTING_CI_JOBS.items():
         section = _workflow_job_section(text, job)
@@ -2026,7 +2101,7 @@ def test_ci_merge_groups_force_non_hub_component_checks_and_select_hub_from_trus
     assert "python3 -I -S - <<'PY'" in body
     assert f"      {HUB_OUTPUT_EXPRESSION}\n" in changes
     # Scope: every other component flag is still forced in merge groups.
-    for flag in ("code_graph", "evidence_ledger", "verify_engine", "notify", "fleet_hub_container"):
+    for flag in ("code_graph", "evidence_ledger", "verify_engine", "rust_workspace", "notify", "fleet_hub_container"):
         assert (
             f"      {flag}: ${{{{ steps.docs.outputs.uncertain != 'false' && 'true' || github.event_name == 'merge_group' && 'true' || steps.filter.outputs.{flag} }}}}\n"
             in changes

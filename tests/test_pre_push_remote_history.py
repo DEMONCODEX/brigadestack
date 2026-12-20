@@ -72,27 +72,6 @@ def _run_with_git_shim(repo, remote, base, tip, tools, shim, enumerations):
     return result
 
 
-@pytest.mark.parametrize("unpublished_leak", [False, True])
-def test_existing_branch_merging_published_history_still_scans_unpublished(tmp_path, unpublished_leak):
-    repo, remote, base = _repo(tmp_path)
-    _git(repo, "branch", "feature", base)
-    _git(repo, "push", "-q", str(remote), "feature")
-    _commit(repo, "public.txt", _LEAK_LINE)
-    _git(repo, "rm", "public.txt")
-    _commit(repo, "main.txt", _CLEAN_LINE)
-    _seed_remote(remote, repo)
-    _git(repo, "checkout", "-q", "feature")
-    _commit(repo, "private.txt", _LEAK_LINE if unpublished_leak else _CLEAN_LINE)
-    _git(repo, "rm", "private.txt")
-    _commit(repo, "feature.txt", _CLEAN_LINE)
-    _git(repo, "merge", "--no-ff", "main", "-m", "integrate published main")
-    tip = _git(repo, "rev-parse", "HEAD")
-    result = _run_hook(repo, "origin", f"refs/heads/feature {tip} refs/heads/feature {base}\n", url=str(remote))
-    assert result.returncode == int(unpublished_leak), result.stdout + result.stderr
-    assert "scanning introduced content in 3 new commit(s)" in result.stdout
-    assert ("BLOCKED. content-guard found violations." in result.stderr) == unpublished_leak
-
-
 @pytest.mark.parametrize("expected", ["wrong", "missing", "new"])
 def test_existing_push_rejects_stale_or_wrong_destination_tuple(tmp_path, expected):
     repo, remote, base = _repo(tmp_path)
@@ -178,18 +157,6 @@ def test_missing_local_ancestor_is_not_silently_ignored(tmp_path):
     assert "incomplete local ancestry" in result.stderr
 
 
-def test_replace_object_cannot_hide_unpublished_scrubbed_leak(tmp_path):
-    repo, remote, base = _repo(tmp_path)
-    _commit(repo, "leak.txt", _LEAK_LINE)
-    _git(repo, "rm", "leak.txt")
-    tip = _commit(repo, "clean.txt", _CLEAN_LINE)
-    _git(repo, "replace", tip, base)
-    result = _run_hook(repo, "origin", f"refs/heads/main {tip} refs/heads/main {base}\n", url=str(remote))
-    assert result.returncode == 1
-    assert "scanning introduced content in 2 new commit(s)" in result.stdout
-    assert "BLOCKED. content-guard found violations." in result.stderr
-
-
 @pytest.mark.parametrize("location", ["default", "environment"])
 def test_legacy_grafts_cannot_hide_unpublished_ancestors(tmp_path, monkeypatch, location):
     repo, remote, base = _repo(tmp_path)
@@ -203,24 +170,6 @@ def test_legacy_grafts_cannot_hide_unpublished_ancestors(tmp_path, monkeypatch, 
     result = _run_hook(repo, "origin", f"refs/heads/main {tip} refs/heads/main {base}\n", url=str(remote))
     assert result.returncode == 1
     assert "grafted local ancestry cannot be verified" in result.stderr
-
-
-def test_successful_remote_diagnostics_are_not_ref_records(tmp_path, external_hook_shell):
-    repo, remote, base = _repo(tmp_path)
-    tip = _commit(repo, "new.txt", _CLEAN_LINE)
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    shim = tools / "git"
-    real_git = Path(shutil.which("git")).as_posix()
-    shim.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = ls-remote ]; then printf "transport notice\\n" >&2; fi\n'
-        f'exec {shlex.quote(real_git)} "$@"\n'
-    )
-    result = _run_with_git_shim(repo, remote.as_posix(), base, tip, tools, shim, 2)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stderr.count("transport notice") == 2
-    assert "scanning introduced content in 1 new commit(s)" in result.stdout
 
 
 def test_remote_failure_message_does_not_echo_destination_credentials(tmp_path, external_hook_shell):

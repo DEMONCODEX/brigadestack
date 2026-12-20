@@ -73,6 +73,10 @@ class BoardError(ValueError):
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    from . import fleet_hub_schema_handoff as handoff
+
+    if handoff.rust_ensured(conn, "fleet_project_boards", tables=("fleet_project_boards",)):
+        return
     conn.execute(
         "CREATE TABLE IF NOT EXISTS fleet_project_boards (owner TEXT NOT NULL, number INTEGER NOT NULL, "
         "observed_at TEXT NOT NULL, snapshot TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (owner, number))"

@@ -253,22 +253,6 @@ def _dispatch_reconcile(args) -> int:
     )
 
 
-def _print_skill_drift(report: dict) -> None:
-    from .. import outcome_ratchet_report
-
-    drift = outcome_ratchet_report.drift_payload(report.get("skill_drift"))
-    if drift is not None:
-        counts = drift["counts"]
-        print(
-            f"skill_drift: generated_at={drift['generated_at']} current={counts['current']} "
-            f"refreshable={counts['refreshable']} flagged={counts['flagged']}"
-        )
-        for row in drift["flagged"]:
-            print(f"  flagged: {row['skill_id']} [{row['harness']}] {row['path']}: {row['reason']}")
-        for row in drift["refreshable"]:
-            print(f"  refreshable: {row['skill_id']} [{row['harness']}] {row['path']}: run `{row['command']}`")
-
-
 def _dispatch_instruction_staleness(args) -> int:
     from .. import instruction_staleness
 
@@ -278,7 +262,6 @@ def _dispatch_instruction_staleness(args) -> int:
 def _print_ratchet_checks(report: dict) -> None:
     from .. import instruction_staleness
 
-    _print_skill_drift(report)
     stale = instruction_staleness.report_payload(report.get("instruction_staleness"))
     if stale is not None:
         print("instruction_staleness: " + instruction_staleness.summary(stale))

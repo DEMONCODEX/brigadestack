@@ -38,6 +38,7 @@ _HARNESS_ORDER = [
     "crush",
     "openclaw",
     "hermes",
+    "devin",
 ]
 _DEPTH_ORDER = ["repo", "workspace"]
 _INCLUDE_ORDER = ["publisher"]
@@ -62,6 +63,7 @@ _HARNESS_LABELS = {
     "crush": "Crush",
     "openclaw": "OpenClaw",
     "hermes": "Hermes",
+    "devin": "Devin CLI",
 }
 
 _DEPTH_LABELS = {

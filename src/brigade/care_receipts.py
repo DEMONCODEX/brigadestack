@@ -84,7 +84,6 @@ def _entry_status(
     payload["last_receipt"] = _receipt_summary(receipts[0] if receipts else None)
     payload["consecutive_failures"] = consecutive
     payload["repeated_failure"] = consecutive >= care.REPEATED_FAILURE_THRESHOLD
-    payload.update(care.care_patrol.receipt_fields(target, entry, payload["last_receipt"]))
     return payload
 
 
@@ -150,7 +149,6 @@ def repeated_failure_summary(target: Path) -> dict[str, Any]:
 
 SCHEDULE_WARNING_TIMER_DISABLED = "timer-disabled"
 SCHEDULE_WARNING_NEVER_RAN = "never-ran"
-SCHEDULE_WARNING_EXTRAS_OFF = "extras-off"
 
 # Registrations in these states exist on disk as Brigade's record of an
 # installed entry. Mirrors care_cmd._INSTALLED_CARE_STATUSES.
@@ -278,7 +276,7 @@ def _file_only_status(target: Path, home: Path | None) -> dict[str, Any]:
     ids = [entry.entry_id for entry in installed_systemd]
     ids += [str(reg["entry"]) for reg in launchd["registrations"]]
     if crontab["status"] == "current" and crontab["target_match"]:
-        ids += [entry.entry_id for entry in care.care_patrol.select(care.CARE_ENTRIES, None, "crontab", care.CareEntry)]
+        ids += [entry.entry_id for entry in care.CARE_ENTRIES]
     entries = [by_id[entry_id] for entry_id in dict.fromkeys(ids) if entry_id in by_id] or list(care.CARE_ENTRIES)
     receipts_by_runbook: dict[str, list[dict[str, Any]]] = {}
     runbook_ids = {entry.runbook_id for entry in entries if entry.runbook_id}
@@ -317,7 +315,6 @@ def schedule_health(
     *,
     status: dict[str, Any] | None = None,
     home: Path | None = None,
-    extras_on: bool | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Warn about installed care entries that cannot produce a receipt (#2589).
@@ -330,7 +327,6 @@ def schedule_health(
     read could not look at), so callers never report a silent pass as healthy.
     """
     from . import care_cmd as care
-    from .extras import enabled as extras_enabled
 
     target = target.expanduser().resolve()
     view = status if status is not None else _file_only_status(target, home)
@@ -345,7 +341,6 @@ def schedule_health(
     identity = care._target_identity(target)
     timers = _installed_by_name(view, "systemd", "units", ".timer")
     plists = _installed_by_name(view, "launchd", "registrations", ".plist")
-    extras_available = extras_enabled() if extras_on is None else extras_on
     stamp = time.time() if now is None else now
     warnings: list[dict[str, str]] = []
     installed = 0
@@ -371,18 +366,9 @@ def schedule_health(
                 )
             )
         is_runbook = entry.get("kind") == "runbook"
-        if is_runbook and not extras_available and (timer_enabled or plist is not None or crontab_installed):
-            warnings.append(
-                _warning(
-                    SCHEDULE_WARNING_EXTRAS_OFF,
-                    entry_id,
-                    "runbook entry is enabled but `brigade extras` is off, so it exits 2 without writing a receipt",
-                    "brigade extras on",
-                )
-            )
-        # Only an enabled schedule with extras on can reasonably have run by now;
-        # a disabled timer or extras-off entry is already covered above.
-        if not (is_runbook and extras_available and entry.get("last_receipt") is None):
+        # Only an enabled schedule can reasonably have run by now;
+        # a disabled timer is already covered above.
+        if not (is_runbook and entry.get("last_receipt") is None):
             continue
         if timer_enabled:
             path = Path(str(timer.get("path") or "")) if timer else Path()

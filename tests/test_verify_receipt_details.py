@@ -8,22 +8,6 @@ from brigade import code_graph_delta, control_crosswalk_cosign, evidence_derivat
 from brigade.work_cmd import helpers, verification, verify_argv_files, verify_receipt_details, verify_runtime
 
 
-def test_pytest_outcomes_parse_quiet_summary_and_no_tests():
-    assert verify_receipt_details.pytest_outcomes(". [100%]\n1 passed, 2 skipped, 3 deselected in 0.02s\n") == {
-        "passed": 1,
-        "failed": 0,
-        "errors": 0,
-        "skipped": 2,
-        "xfailed": 0,
-        "xpassed": 0,
-        "deselected": 3,
-        "no_tests_ran": False,
-    }
-    empty = verify_receipt_details.pytest_outcomes("no tests ran in 0.01s\n")
-    assert empty is not None and empty["no_tests_ran"] is True
-    assert verify_receipt_details.pytest_outcomes("ordinary command output\n") is None
-
-
 def test_terminal_status_requires_every_planned_command_to_pass():
     receipt = {"planned_commands": ["one", "two"], "commands": [{"status": "completed", "exit_code": 0}]}
     assert verify_receipt_details.terminal_status(receipt, 0) == ("rejected", 1)
@@ -85,7 +69,7 @@ def test_busy_command_and_receipt_return_75(tmp_path, monkeypatch):
     monkeypatch.setattr(
         verify_runtime,
         "_run_verify_child_process",
-        lambda *args, **kwargs: ("failed", 75, "", f"slot taken\n{verify_receipt_details.BUSY_MARKER}\n"),
+        lambda *args, **kwargs: ("busy", 75, "", "slot taken\n"),
     )
     receipt, rc = verification._run_verify_commands(tmp_path, [["python", "-V"]], 30, code_graph_timeout=1)
     assert (receipt["status"], receipt["commands"][0]["status"], rc) == ("busy", "busy", 75)
@@ -101,91 +85,7 @@ def _children(monkeypatch, *results):
     monkeypatch.setattr(verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: pending.pop(0))
 
 
-BUSY = ("failed", 75, "", f"{verify_receipt_details.BUSY_MARKER}\n")
-
-
-@pytest.mark.parametrize(
-    "stdout",
-    [
-        "Found 3 errors in 2 files (checked 412 source files)\n",
-        "Found 2 errors.\n",
-        "collected 10 items / 3 deselected / 7 selected\nINTERNALERROR> boom\n",
-        "test result: ok. 12 passed; 0 failed\n",
-        "7 xfailed\n",
-    ],
-)
-def test_pytest_outcomes_ignore_lines_that_are_not_a_pytest_summary(stdout):
-    assert verify_receipt_details.pytest_outcomes(stdout) is None
-
-
-def test_pytest_outcomes_read_the_summary_line_not_stray_text():
-    printed_by_a_test = "assert 'no tests ran in 0.01s' in output\n=== 1 failed, 40 passed in 2.10s ===\n"
-    result = verify_receipt_details.pytest_outcomes(printed_by_a_test)
-    assert (result["failed"], result["passed"], result["no_tests_ran"]) == (1, 40, False)
-    with_warnings = verify_receipt_details.pytest_outcomes("12 passed, 2 warnings in 0.50s (0:00:01)\n")
-    assert (with_warnings["passed"], with_warnings["no_tests_ran"]) == (12, False)
-    error_only = verify_receipt_details.pytest_outcomes("1 error in 0.10s\n")
-    assert (error_only["errors"], error_only["no_tests_ran"]) == (1, False)
-
-
-@pytest.mark.parametrize(
-    ("stdout", "passed", "failed"),
-    [
-        # Captured from pytest 9.2.0 with -o verbosity_subtests=1.
-        ("===================== 1 passed, 3 subtests passed in 0.03s =====================", 1, 0),
-        ("2 failed, 1 passed, 3 subtests passed in 0.01s", 1, 2),
-        ("1 failed, 1 passed, 3 subtests passed in 0.01s", 1, 1),
-        ("12 passed, 3 subtests passed, 2 skipped, 1 xfailed, 2 warnings, 1 deselected, 1 rerun in 1.23s", 12, 0),
-        ("2 subtests failed, 1 failed, 4 passed, 3 subtests passed, 1 error in 1.23s", 4, 3),
-        ("1 passed, 2 subtests failed in 0.03s", 1, 2),
-        ("2 subtests failed in 0.03s", 0, 2),
-        ("1 passed, 2 subtests failed, 0 subtests failed in 0.1s", 1, 2),
-    ],
-)
-def test_pytest_outcomes_read_summaries_with_subtests(stdout, passed, failed):
-    result = verify_receipt_details.pytest_outcomes(stdout)
-    assert result is not None
-    assert (result["passed"], result["failed"], result["no_tests_ran"]) == (passed, failed, False)
-
-
-def test_pytest_outcomes_accumulate_repeated_counts():
-    result = verify_receipt_details.pytest_outcomes(
-        "1 passed, 2 passed, 1 failed, 0 failed, 1 error, 2 errors, "
-        "1 skipped, 2 skipped, 1 xfailed, 2 xfailed, 1 xpassed, 2 xpassed, "
-        "1 deselected, 2 deselected in 0.1s"
-    )
-    assert result == {
-        "passed": 3,
-        "failed": 1,
-        "errors": 3,
-        "skipped": 3,
-        "xfailed": 3,
-        "xpassed": 3,
-        "deselected": 3,
-        "no_tests_ran": False,
-    }
-
-
-def test_pytest_outcomes_count_a_run_that_only_deselected_as_no_tests():
-    result = verify_receipt_details.pytest_outcomes("==== 10 deselected in 0.05s ====\n")
-    assert (result["deselected"], result["no_tests_ran"]) == (10, True)
-
-
-def test_pytest_outcomes_read_the_full_gate_aggregate_line():
-    stdout = "5 passed in 1.00s\nAggregate: 4000 passed, 0 failed, 12 skipped, 0 errors\n7 xfailed\nSelection: ok\n"
-    result = verify_receipt_details.pytest_outcomes(stdout)
-    assert (result["passed"], result["skipped"], result["xfailed"]) == (4000, 12, 0)
-
-
-def test_exit_75_without_the_marker_is_an_ordinary_failure(tmp_path, monkeypatch):
-    _quiet_graph(monkeypatch)
-    _children(monkeypatch, ("failed", 75, "", "some tool exited 75\n"))
-    receipt, rc = verification._run_verify_commands(tmp_path, [["python", "-V"]], 30, code_graph_timeout=1)
-    # The command record keeps the real exit code. The process does not return
-    # 75, because callers read that code as a busy slot.
-    assert (receipt["status"], receipt["commands"][0]["status"], rc) == ("failed", "failed", 1)
-    assert receipt["commands"][0]["exit_code"] == 75
-    assert outcome.SIGNAL_RULES[("verify", receipt["status"])] < 0
+BUSY = ("busy", 75, "", "")
 
 
 def test_a_real_failure_after_a_busy_command_does_not_exit_75(tmp_path, monkeypatch):
@@ -323,25 +223,6 @@ def test_a_busy_retry_does_not_clear_an_older_uncaptured_failure(tmp_path, monke
     monkeypatch.setattr(verification, "_verify_receipt_has_outcome_capture", lambda target, receipt: False)
     identity = verification._receipt_planned_commands_identity(failed)
     assert verification._find_uncaptured_failed_verify_receipt(tmp_path, identity) is failed
-
-
-def test_busy_marker_is_found_on_either_stream():
-    marker = verify_receipt_details.BUSY_MARKER
-    assert verify_receipt_details.is_busy_exit(75, "", f"merged output\n{marker}\n")
-    assert verify_receipt_details.is_busy_exit(75, f"{marker}\r\n", "")
-    assert not verify_receipt_details.is_busy_exit(75, "busy", "busy")
-    assert not verify_receipt_details.is_busy_exit(1, marker, marker)
-
-
-def test_pytest_outcomes_read_a_colored_summary():
-    colored = "\x1b[32m\x1b[32m\x1b[1m3 passed\x1b[0m\x1b[32m in 0.01s\x1b[0m\n"
-    result = verify_receipt_details.pytest_outcomes(colored)
-    assert (result["passed"], result["no_tests_ran"]) == (3, False)
-
-
-def test_passing_records_with_a_nonzero_code_are_not_busy():
-    receipt = {"planned_commands": ["one"], "commands": [{"status": "completed", "exit_code": 0}]}
-    assert verify_receipt_details.terminal_status(receipt, 75) == ("rejected", 1)
 
 
 def test_a_failed_receipt_write_gets_the_incomplete_failure_kind(tmp_path, monkeypatch):

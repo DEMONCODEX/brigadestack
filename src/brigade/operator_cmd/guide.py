@@ -6,12 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from .. import (
-    chat_cmd,
-    daily_cmd,
     dogfood_cmd,
     handoff_cmd,
     memory_cmd,
-    repos_cmd,
+    repo_fleet_config,
     security_cmd,
     tools_cmd,
     work_cmd,
@@ -27,10 +25,8 @@ def guide_payload(*, profile: str = "internal-dogfood") -> dict[str, Any]:
         "purpose": "Use Brigade as an explicit repo-local operator loop before substantial work.",
         "startup_commands": [
             f"brigade operator status --profile {profile} --target .",
-            "brigade daily status --target .",
-            "brigade daily plan --target .",
+            "brigade work brief --target .",
         ],
-        "safe_run_command": "brigade daily run --target .",
         "onboarding_command": "brigade operator quickstart --target .",
         "tool_sync_command": "brigade operator sync-tools --target .",
         "handoff_expectations": [
@@ -63,7 +59,6 @@ def guide(*, profile: str = "internal-dogfood", json_output: bool = False) -> in
     print("startup:")
     for command in payload["startup_commands"]:
         print(f"- {command}")
-    print(f"safe_run: {payload['safe_run_command']}")
     print(f"onboard: {payload['onboarding_command']}")
     print(f"sync_tools: {payload['tool_sync_command']}")
     print("handoffs:")
@@ -83,7 +78,6 @@ def _steps(
     default_tools: bool = True,
 ) -> list[dict[str, Any]]:
     steps = [
-        {"id": "daily", "path": daily_cmd._config_path(target), "command": daily_cmd.init, "kwargs": {}},
         {
             "id": "handoff-sources",
             "path": handoff_cmd.default_sources_path(target),
@@ -109,12 +103,6 @@ def _steps(
             "kwargs": {"update_gitignore": False},
         },
         {
-            "id": "chat-surfaces",
-            "path": chat_cmd._config_path(target),
-            "command": chat_cmd.surfaces_init,
-            "kwargs": {"update_gitignore": False},
-        },
-        {
             "id": "memory-care",
             "path": memory_cmd.config_path(target),
             "command": memory_cmd.init,
@@ -122,8 +110,8 @@ def _steps(
         },
         {
             "id": "repo-fleet",
-            "path": repos_cmd.config_path(target),
-            "command": repos_cmd.init,
+            "path": repo_fleet_config.config_path(target),
+            "command": repo_fleet_config.init,
             "kwargs": {"update_gitignore": False},
         },
         {"id": "security", "path": security_cmd.config_path(target), "command": security_cmd.init, "kwargs": {}},

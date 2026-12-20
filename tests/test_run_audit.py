@@ -6,9 +6,8 @@ import json
 import shutil
 from pathlib import Path
 
-import pytest
 
-from brigade import cli, run_audit, run_events, run_journal, run_projector
+from brigade import run_audit, run_events, run_journal, run_projector
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "run-lifecycle"
 GOLDEN_LIFECYCLE = FIXTURES / "golden-lifecycle.jsonl"
@@ -397,13 +396,3 @@ def test_audit_does_not_write_run_directory(tmp_path: Path):
     run_audit.audit_run(run_dir)
     after = {path.relative_to(run_dir): path.read_bytes() for path in run_dir.rglob("*") if path.is_file()}
     assert before == after
-
-
-def test_cli_runs_audit_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    run_dir = _golden_run_dir(tmp_path)
-    rc = cli.main(["runs", "audit", str(run_dir), "--json"])
-    captured = capsys.readouterr()
-    assert rc == 0
-    payload = json.loads(captured.out)
-    assert payload["result"] == "match"
-    assert payload["source_run"] == "20260727-153045-a1b2c3d4"

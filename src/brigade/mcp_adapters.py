@@ -35,6 +35,7 @@ from .tools_cmd import HIGH_RISK_COMMAND_PATTERNS, UNSAFE_FIELD_PATTERN
 
 TRANSPORTS = ("stdio", "http", "sse")
 _REF_RE = re.compile(r"^\$\{(?:input:)?([A-Za-z_][A-Za-z0-9_]*)\}$")
+_DEVIN_REF_RE = re.compile(r"^\$\{(?:(?:input|env):)?([A-Za-z_][A-Za-z0-9_]*)\}$")
 
 
 # --------------------------------------------------------------------------- #
@@ -250,13 +251,20 @@ def _emit_env(mapping: dict[str, dict[str, str]], env_style: str) -> dict[str, s
     for key, value in mapping.items():
         if "ref" in value:
             var = value["ref"]
-            out[key] = f"${{input:{var}}}" if env_style == "vscode-inputs" else f"${{{var}}}"
+            if env_style == "vscode-inputs":
+                out[key] = f"${{input:{var}}}"
+            elif env_style == "expand-env":
+                out[key] = f"${{env:{var}}}"
+            else:
+                out[key] = f"${{{var}}}"
         else:
             out[key] = value.get("literal", "")
     return out
 
 
-def _parse_env(raw: object, *, keep_secrets: bool = False) -> tuple[dict[str, dict[str, str]], list[str]]:
+def _parse_env(
+    raw: object, *, keep_secrets: bool = False, ref_re: re.Pattern[str] = _REF_RE
+) -> tuple[dict[str, dict[str, str]], list[str]]:
     """Reverse of _emit_env for import. By default demotes literal-looking secrets to refs.
 
     With keep_secrets=True, secret-looking literals are kept verbatim instead (used when
@@ -271,7 +279,7 @@ def _parse_env(raw: object, *, keep_secrets: bool = False) -> tuple[dict[str, di
         key = str(key)
         if not isinstance(value, str):
             continue
-        match = _REF_RE.match(value)
+        match = ref_re.match(value)
         if match:
             out[key] = {"ref": match.group(1)}
         elif UNSAFE_FIELD_PATTERN.search(key) and not keep_secrets:
@@ -303,7 +311,7 @@ class McpAdapter:
     top_key: str  # provider's server-map key: mcpServers | servers | mcp | mcp_servers
     user_scope: bool
     supports_remote: bool
-    env_style: str  # "passthrough" | "expand" | "vscode-inputs"
+    env_style: str  # "passthrough" | "expand" | "expand-env" | "vscode-inputs"
     to_provider: Callable[[CanonicalServer], dict[str, Any]]
     from_provider: FromProvider
     read_file: Callable[[str | None], dict[str, dict[str, Any]]]
@@ -1320,6 +1328,109 @@ def _hermes_write_file(text: str | None, owned: dict[str, dict[str, Any]], remov
     return result
 
 
+_DEVIN_MODELED_KEYS = frozenset({"command", "args", "env", "url", "transport", "headers"})
+DEVIN_ENDPOINT_BOUND_KEYS = (
+    "oauthClientId",
+    "oauthClientSecret",
+    "oauthResource",
+    "oauthScopes",
+)
+DEVIN_PRESERVED_KEYS = ("disabled", "disabledTools", *DEVIN_ENDPOINT_BOUND_KEYS)
+
+
+def _devin_to_provider(server: CanonicalServer) -> dict[str, Any]:
+    """Devin CLI mcp_config.json entry: stdio {command,args,env}; remote {url,transport,headers}."""
+    if server.is_remote:
+        out: dict[str, Any] = {"url": server.url, "transport": server.transport}
+        headers = _emit_headers(server, "expand-env")
+        if headers:
+            out["headers"] = headers
+        return out
+    out = {"command": server.command}
+    if server.args:
+        out["args"] = list(server.args)
+    if server.env:
+        out["env"] = _emit_env(server.env, "expand-env")
+    return out
+
+
+def _devin_from_provider(
+    name: str, raw: dict[str, Any], *, keep_secrets: bool = False
+) -> tuple[CanonicalServer, list[str]]:
+    url = raw.get("url")
+    command = raw.get("command")
+    if not url and _looks_like_url(command) and not raw.get("args"):
+        url = command
+        command = None
+    if url:
+        headers, demoted = _parse_env(raw.get("headers"), keep_secrets=keep_secrets, ref_re=_DEVIN_REF_RE)
+        transport = _remote_transport(raw, type_key="transport")
+        return CanonicalServer(name=name, transport=transport, url=str(url), headers=headers), demoted
+    env, demoted = _parse_env(raw.get("env"), keep_secrets=keep_secrets, ref_re=_DEVIN_REF_RE)
+    return (
+        CanonicalServer(
+            name=name,
+            transport="stdio",
+            command=str(command) if command else None,
+            args=tuple(str(a) for a in (raw.get("args") or [])),
+            env=env,
+        ),
+        demoted,
+    )
+
+
+def _devin_read_file(text: str | None) -> dict[str, dict[str, Any]]:
+    """Return modeled and preserved native fields; ownership fingerprints ignore the latter."""
+    servers = _json_read_file(text, "mcpServers")
+    return {
+        name: {
+            key: copy.deepcopy(value)
+            for key, value in entry.items()
+            if key in _DEVIN_MODELED_KEYS or key in DEVIN_PRESERVED_KEYS
+        }
+        for name, entry in servers.items()
+    }
+
+
+def _devin_write_file(text: str | None, owned: dict[str, dict[str, Any]], remove: set[str]) -> str:
+    entries: dict[str, dict[str, Any]] = {}
+    if text is not None:
+        try:
+            loaded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError("existing JSON configuration is invalid; refusing to overwrite") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError("existing JSON configuration must be an object; refusing to overwrite")
+        if "mcpServers" in loaded and not isinstance(loaded["mcpServers"], dict):
+            raise ValueError("existing mcpServers section must be an object; refusing to overwrite")
+        section = loaded.get("mcpServers")
+        if isinstance(section, dict):
+            for name, entry in section.items():
+                if not isinstance(entry, dict):
+                    raise ValueError("existing mcpServers entry must be an object; refusing to overwrite")
+                entries[str(name)] = entry
+    merged: dict[str, dict[str, Any]] = {}
+    for name, projected in owned.items():
+        old = entries.get(name, {})
+        preserved = {
+            key: copy.deepcopy(value)
+            for key, value in old.items()
+            if key not in _DEVIN_MODELED_KEYS and key not in DEVIN_ENDPOINT_BOUND_KEYS
+        }
+        endpoint_bound = {key: copy.deepcopy(old[key]) for key in DEVIN_ENDPOINT_BOUND_KEYS if old.get(key)}
+        if endpoint_bound:
+            from . import mcp_native_auth
+
+            if "url" not in projected:
+                raise mcp_native_auth.NativeAuthEndpointChanged("native_auth_transport_changed")
+            if not mcp_native_auth.same_origin(old.get("url"), projected.get("url")):
+                raise mcp_native_auth.NativeAuthEndpointChanged("native_auth_origin_changed")
+            if projected.get("headers"):
+                raise mcp_native_auth.NativeAuthSourceCollision()
+        merged[name] = {**projected, **preserved, **endpoint_bound}
+    return _json_write_file(text, merged, remove, "mcpServers", reject_invalid_existing=True)
+
+
 def _openclaw_to_provider(server: CanonicalServer) -> dict[str, Any]:
     """OpenClaw mcp.servers shape: stdio {command,args,env} (no type); remote {url,transport}."""
     if server.is_remote:
@@ -1518,6 +1629,34 @@ ADAPTERS: dict[str, McpAdapter] = {
         read_file=_codex_read_file,
         write_file=_codex_write_file,
     ),
+    # Devin CLI: dedicated mcp_config.json files with mcpServers. Remote servers
+    # use transport (http|sse) instead of type; refs expand as ${env:VAR}.
+    "devin": McpAdapter(
+        harness="devin",
+        path=".devin/mcp_config.json",
+        fmt="json",
+        top_key="mcpServers",
+        user_scope=False,
+        supports_remote=True,
+        env_style="expand-env",
+        to_provider=_devin_to_provider,
+        from_provider=_devin_from_provider,
+        read_file=_devin_read_file,
+        write_file=_devin_write_file,
+    ),
+    "devin-user": McpAdapter(
+        harness="devin-user",
+        path="~/.config/devin/mcp_config.json",
+        fmt="json",
+        top_key="mcpServers",
+        user_scope=True,
+        supports_remote=True,
+        env_style="expand-env",
+        to_provider=_devin_to_provider,
+        from_provider=_devin_from_provider,
+        read_file=_devin_read_file,
+        write_file=_devin_write_file,
+    ),
     "openclaw": McpAdapter(
         harness="openclaw",
         path="~/.openclaw/openclaw.json",
@@ -1557,6 +1696,10 @@ def adapter_for(harness: str) -> McpAdapter | None:
 
 def resolve_path(adapter: McpAdapter, target: Path) -> Path:
     """Resolve an adapter's config path against a repo target (or $HOME for user-scope)."""
+    if adapter.harness == "devin-user":
+        from .harness_profiles import devin_config_root
+
+        return devin_config_root(Path.home()) / "mcp_config.json"
     if adapter.user_scope:
         return Path(adapter.path).expanduser()
     return target / adapter.path

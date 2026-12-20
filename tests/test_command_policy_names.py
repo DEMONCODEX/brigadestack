@@ -6,7 +6,7 @@ from timeit import Timer
 
 import pytest
 
-from brigade.repos_cmd import fleet
+from brigade import repo_fleet_config as fleet
 from brigade.work_cmd import config, constants, verification
 
 

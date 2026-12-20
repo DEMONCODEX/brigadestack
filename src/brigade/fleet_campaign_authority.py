@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from . import dirfd, fleet_campaign as campaign
-from .repos_cmd import actions_dispatch
-from .repos_cmd.constants import ACTION_STATUSES, RepoEntry
+from . import repo_fleet_config as actions_dispatch
+from .repo_fleet_config import ACTION_STATUSES, RepoEntry
 from .work_cmd import edges, helpers
 from .work_cmd.ledger import import_model
 

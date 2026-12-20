@@ -2124,6 +2124,89 @@ Machine-readable audit observations produced by the commit-linkage verifier.
 
 ---
 
+## `brigade.proof_receipt.v1`: `schema_version: 1`
+
+**Path:** `.brigade/proof/runs/<run-id>/receipt.json`
+
+Proof receipts record one external-checker run (Rust + Kani in v1) as part of
+the Proof Engineering pack. They reuse the shared receipt integrity model:
+canonical JSON (UTF-8, indent 2, `sort_keys=True`, trailing newline), a
+`digests` block (`algorithm`, `logs`, `receipt_sha256`, optional `signature` /
+`key_id` from `brigade receipts keygen`), the `git` identity binding, and the
+optional `producer_run_id` (`BRIGADE_RUN_ID`, #499). `brigade receipts verify`
+checks `.brigade/proof/runs/*/receipt.json` and its referenced log files
+alongside work-verify and runbook receipts. Runtime proof runs stay gitignored
+under `.brigade/proof/`; the policy file `.brigade/proof-policy.json` is the
+tracked authority (see the Proof Engineering epic).
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `schema` | string | yes | Always `brigade.proof_receipt.v1` |
+| `schema_version` | integer | yes (new writes) | Always `1` for this contract |
+| `run_id` | string | yes | `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`; the run directory name |
+| `producer_run_id` | string | no | Orchestrator run id from `BRIGADE_RUN_ID` when the producer ran under a Brigade run (#499). Omitted when unset |
+| `started_at`, `completed_at` | string (ISO-8601 UTC `Z`) | yes | Checker run window |
+| `duration_seconds` | number | no | Wall time |
+| `target_id` | string | yes | Obligation / harness id from `required_targets` |
+| `harness`, `package` | string | no | Checker-native harness path and Cargo package |
+| `status` | string | yes | Closed: `PROVED`, `UNPROVED`, `TIMEOUT`, `POLICY_VIOLATION`, `SPEC_CHALLENGE`, `SANITY_PASS`, `SANITY_FAIL` |
+| `receipt_kind` | string | no | Closed: `check`, `challenge`, `sanity`. Defaults to `check` when omitted for legacy receipts; `SANITY_PASS`/`SANITY_FAIL` are treated as `sanity` even if omitted. `brigade proof gate`, `proof doctor`, and `work closeout` exclude `sanity` receipts so they never shadow `PROVED` check receipts |
+| `harness_result` | string | no | Closed: `successful`, `failed`, `undetermined` (checker-native outcome; `undetermined` never maps to `PROVED`) |
+| `trust_boundary` | string | yes | Closed: `bounded_code`, `abstract_model`, `deductive_code`, `verified_binary`. `build_receipt` defaults it to `bounded_code` |
+| `trust_boundary_note` | string | no | Plain-language scope of what `PROVED` means here |
+| `checker` | object | no | Checker pin/observed versions, solver, effective flags, unwinding-assertion and reachability status |
+| `digests_input` | object | yes | Exactly the recorded binding: `policy_digest`, `spec_digest`, `build_config_digest`, `impl_digest` (each a non-empty string, `sha256:...` form) |
+| `git` | object | yes | Must carry non-empty `head` and `tree_fingerprint`; may also carry `branch`, `baseline_commit`, `changes_patch_sha256`, `dirty_paths` |
+| `cache_mode` | string | no | `incremental` or `clean` |
+| `checks_summary` | object | no | `{total, succeeded, failed, unreachable, undetermined}` |
+| `observed_bounds`, `observed_stubs`, `observed_assumptions`, `observed_axioms` | array | no | Loud trust-boundary evidence |
+| `failed_checks`, `counterexamples` | array | no | Checker-native failures; must be empty when `status` is `PROVED` |
+| `disallowed_bounds`, `disallowed_stubs`, `disallowed_assumptions`, `disallowed_flags` | array | no | Policy enforcement findings; must be empty when `status` is `PROVED` |
+| `impl_backdoor_findings`, `missing_targets`, `spec_lock_violations`, `build_config_violations`, `policy_violations` | array | no | Any non-empty entry forces `POLICY_VIOLATION`; must be empty when `status` is `PROVED` |
+| `sanity_failures` | array | no | Sanity check failure reasons (strings); must be empty when `status` is `SANITY_PASS` |
+| `sanity` | object | yes for `SANITY_PASS` | `{isolated_workspace, isolation_mode, real_repo_tree_unchanged, reachability, false_control, body_break}`. `SANITY_PASS` requires `isolated_workspace: true`, `real_repo_tree_unchanged: true`, `reachability.status: "pass"`, and `false_control`/`body_break` statuses in `("pass", "skipped")` |
+| `repro_cmd`, `commands` | array | no | Repro argv and executed command records (argv, exit code, log names) |
+| `digests` | object | yes on new writes | `{algorithm, logs, receipt_sha256, signature?, key_id?}` |
+
+**`digests` block**
+
+- `logs` maps each `*.log` file under the run directory (relative POSIX path,
+  no `..` or absolute paths) to the SHA-256 of its bytes. Editing or deleting
+  a referenced log makes `brigade receipts verify` report `MISMATCH` /
+  `MISSING` on `proof-log`.
+- `receipt_sha256` is `localio.canonical_json_digest(payload,
+  exclude_keys={"digests"})`: any edit to any other field (for example
+  flipping `status` to `PROVED` or dropping a `disallowed_bounds` entry)
+  invalidates it and `brigade receipts verify` exits `1` with `MISMATCH`.
+- `signature` / `key_id` are present only when a local key exists (from
+  `brigade receipts keygen`). Verify reports `SIGNED-OK` on a match and
+  `SIGNATURE-MISMATCH` when a tampered payload is re-sealed with a rewritten
+  `receipt_sha256`.
+- Loading a receipt (`brigade.proof.receipt.load_receipt`) verifies the
+  `receipt_sha256`, every referenced log hash on disk, and the HMAC signature
+  when a local key is configured: a tampered log, a symlinked log, a missing
+  log, a broken signature, or an unsigned receipt while a local key exists
+  fails closed. `evaluate_freshness` verifies the same on-disk integrity
+  when given the target.
+
+**Freshness / invalidation rule.** A stored receipt is fresh for
+`brigade proof gate` only when all six recorded values match the live
+repository — `git.head`, `git.tree_fingerprint`, `digests_input.policy_digest`,
+`digests_input.spec_digest`, `digests_input.build_config_digest`, and
+`digests_input.impl_digest` — plus a still-valid `digests.receipt_sha256`
+(and HMAC signature when a local key is configured). Any edit to a locked
+harness, an implementation file, a Cargo/toolchain config, or the policy file
+immediately invalidates prior receipts. `brigade.proof.receipt`
+(`evaluate_freshness`) performs this comparison fail-closed; the current
+digests and git values are computed by the proof policy loader and passed in.
+
+**Evolution.** Additive only within `schema_version: 1`, per the evolution
+rules above: Phase 5's Lean 4 adapter reuses this envelope with new optional
+checker-specific fields instead of bumping the version. Readers must ignore
+unknown keys.
+
+---
+
 ## Related commands
 
 - `brigade receipts verify`: digest chain checks for verify receipts and outcome rows

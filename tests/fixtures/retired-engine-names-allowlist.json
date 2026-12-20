@@ -1716,6 +1716,22 @@
     }
   },
   {
+    "path": "engines/verify/src/work_plan.rs",
+    "kind": "frozen",
+    "reason": "Keep legacy evidence export cursor and glob names for runtime compatibility with existing worktrees.",
+    "literals": {
+      "miseledger": 3
+    }
+  },
+  {
+    "path": "engines/verify/tests/work_gate.rs",
+    "kind": "fixture",
+    "reason": "Compatibility fixture for the legacy export glob exclusion and worktree fingerprint regression coverage.",
+    "literals": {
+      "miseledger": 2
+    }
+  },
+  {
     "path": "evals/memory-retrieval/README.md",
     "kind": "fixture",
     "reason": "Compatibility or persisted-identity fixture and regression coverage.",

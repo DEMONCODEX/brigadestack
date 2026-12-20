@@ -654,7 +654,7 @@ same Rust-first order.
 
 ### Earlier upgrade steps
 
-Before changing the Brigade ref, run a backup and save the current ref. The schema 32 upgrade added `events.context` and `model_policy.t3_model`. Startup repairs either missing additive column on a database already marked schema 32. Upgrade the hub before enabling T3 lifecycle reporting or native T3 launch models. See [T3 lifecycle reporting](../fleet-t3-events.md) for rollback constraints. The section 8 backup precedes the rollout:
+Before changing the Brigade ref, run a backup and save the current ref. The schema 32 upgrade added `events.context` and `model_policy.t3_model`. Startup repairs either missing additive column on a database already marked schema 32: Rust does this for a Rust-front run, and Python's `init_db` remains the legacy/rollback path. Upgrade the hub before enabling T3 lifecycle reporting or native T3 launch models. See [T3 lifecycle reporting](../fleet-t3-events.md) for rollback constraints. The section 8 backup precedes the rollout:
 
 ```bash
 systemctl start brigade-fleet-backup.service

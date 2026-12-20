@@ -52,41 +52,6 @@ def test_work_brief_degrades_a_stalled_section_within_its_deadline(tmp_path, mon
     assert "work_brief_section:memory-care-health timed out after 1s" in out
 
 
-@pytest.mark.parametrize("threaded", [False, True])
-def test_work_brief_times_out_a_provider_that_swallows_exceptions(tmp_path, monkeypatch, capsys, threaded):
-    """A provider's own ``except Exception`` must not eat the section deadline."""
-    from brigade.daily_cmd import config
-
-    if threaded:
-        monkeypatch.delattr(config.signal, "SIGALRM", raising=False)
-
-    event = threading.Event()
-
-    def stalled_github(target, **_kwargs):
-        try:
-            event.wait(15)
-        except Exception:  # mirrors providers that degrade their own transport errors
-            pass
-        return {"branches": [], "prs": []}
-
-    monkeypatch.setattr(cloud_tracker, "observe_github", stalled_github)
-    _brief_env(monkeypatch)
-
-    started = time.monotonic()
-    try:
-        assert work_cmd.brief(target=tmp_path, json_output=True) == 0
-    finally:
-        event.set()
-    elapsed = time.monotonic() - started
-
-    payload = json.loads(capsys.readouterr().out)
-    check = next(c for c in payload["status_section_checks"] if c["name"] == "work_brief_section:cloud-tracker")
-    assert check["status"] == "warn"
-    assert "timed out after 1s" in check["detail"]
-    assert "cloud_tracker" not in payload
-    assert elapsed < 10
-
-
 def test_work_brief_stops_calling_sections_after_its_total_budget(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
 
@@ -108,14 +73,12 @@ def test_work_brief_stops_calling_sections_after_its_total_budget(tmp_path, monk
 
     calls: list[str] = []
 
-    def notifications_health(target):
-        calls.append("notifications")
+    def security_health(*_args, **_kwargs):
+        calls.append("security")
         second.wait(15)
         raise AssertionError("budget-exhausted section should not run")
 
-    from brigade import notifications_cmd
-
-    monkeypatch.setattr(notifications_cmd, "health", notifications_health)
+    monkeypatch.setattr(briefing, "_security_health_for_brief", security_health)
 
     try:
         assert work_cmd.brief(target=tmp_path, json_output=True) == 0
@@ -128,9 +91,9 @@ def test_work_brief_stops_calling_sections_after_its_total_budget(tmp_path, monk
     memory_check = next(check for check in checks if check["name"] == "work_brief_section:memory-care-health")
     assert memory_check["status"] == "warn"
     assert "timed out" in memory_check["detail"]
-    notifications_check = next(check for check in checks if check["name"] == "work_brief_section:notifications")
-    assert notifications_check["status"] == "warn"
-    assert "skipped after the 1s brief budget" in notifications_check["detail"]
+    security_check = next(check for check in checks if check["name"] == "work_brief_section:security-health")
+    assert security_check["status"] == "warn"
+    assert "skipped after the 1s brief budget" in security_check["detail"]
     assert payload["status_section_issue_count"] >= 2
     assert calls == []
 
@@ -173,36 +136,37 @@ def test_work_brief_bounds_patrol_and_work_mode_pin(tmp_path, monkeypatch, capsy
 
 
 def test_work_brief_json_omits_a_timed_out_section(tmp_path, monkeypatch, capsys):
-    from brigade import handoff_cmd, pantry_cmd
+    from brigade import handoff_cmd
+    from brigade.work_cmd import config as work_config
 
     handoff_event = threading.Event()
-    pantry_event = threading.Event()
+    backup_event = threading.Event()
 
     def stalled_handoffs(*_args, **_kwargs):
         handoff_event.wait(15)
         return []
 
-    def stalled_pantry(*_args, **_kwargs):
-        pantry_event.wait(15)
+    def stalled_backup(*_args, **_kwargs):
+        backup_event.wait(15)
         return {}
 
     monkeypatch.setattr(handoff_cmd, "collect_issues", stalled_handoffs)
-    monkeypatch.setattr(pantry_cmd, "status_payload", stalled_pantry)
+    monkeypatch.setattr(work_config, "_backup_health", stalled_backup)
     _brief_env(monkeypatch)
 
     try:
         assert work_cmd.brief(target=tmp_path, json_output=True) == 0
     finally:
         handoff_event.set()
-        pantry_event.set()
+        backup_event.set()
 
     payload = json.loads(capsys.readouterr().out)
     checks = {check["name"]: check for check in payload["status_section_checks"]}
     assert checks["work_brief_section:handoff-issues"]["status"] == "warn"
-    assert checks["work_brief_section:pantry"]["status"] == "warn"
+    assert checks["work_brief_section:backup-health"]["status"] == "warn"
     # A timed-out handoff check must not serialize as a healthy zero count.
     assert "handoff_issues" not in payload
-    assert "pantry" not in payload
+    assert "backup_health" not in payload
 
 
 def test_work_brief_json_omits_all_failed_session_fields(tmp_path, monkeypatch, capsys):
@@ -238,9 +202,9 @@ def test_work_brief_json_omits_failed_next_task_source(tmp_path, monkeypatch, ca
 @pytest.mark.parametrize("threaded", [False, True])
 def test_work_brief_fails_closed_on_corrupt_task_ledger(tmp_path, capsys, monkeypatch, threaded):
     if threaded:
-        from brigade.daily_cmd import config
+        import signal
 
-        monkeypatch.delattr(config.signal, "SIGALRM", raising=False)
+        monkeypatch.delattr(signal, "SIGALRM", raising=False)
 
     tasks_path = tmp_path / ".brigade" / "work" / "tasks.json"
     tasks_path.parent.mkdir(parents=True)

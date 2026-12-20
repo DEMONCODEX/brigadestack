@@ -387,7 +387,7 @@ def test_cli_fails_before_binding_on_bad_config(
     assert "require --http" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("group", ["memory", "skills"])
+@pytest.mark.parametrize("group", ["memory"])
 def test_stdio_and_http_flags_are_mutually_exclusive(group: str, capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as excinfo:
         cli.main([group, "serve-mcp", "--stdio", "--http"])

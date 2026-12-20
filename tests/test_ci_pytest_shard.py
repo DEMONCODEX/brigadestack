@@ -247,7 +247,11 @@ def _run_retry(tmp_path, *pytest_args, workers=None, env=None, launcher=(), bare
         command,
         cwd=tmp_path,
         env=dict(
-            {key: value for key, value in os.environ.items() if key != "GITHUB_EVENT_NAME"},
+            {
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"GITHUB_EVENT_NAME", ci_pytest_shard.SHARD_PLAN_ENV}
+            },
             RETRY_PROBE_DIR=str(tmp_path / "runs"),
             GITHUB_STEP_SUMMARY=str(summary),
             **({} if event is None else {"GITHUB_EVENT_NAME": event}),
@@ -1590,3 +1594,233 @@ def test_cov_context_test_combines_and_reports_with_per_test_contexts(tmp_path):
     }
     assert any(context.startswith("test_a.py::test_f|") for context in contexts)
     assert any(context.startswith("test_b.py::test_g|") for context in contexts)
+
+
+# --- duration-weighted shard plan consumption ----------------------------------------
+
+
+def _write_plan(path: Path, assignments: dict[str, int], *, shard_count: int) -> Path:
+    schema = ci_pytest_shard.SHARD_PLAN_SCHEMA
+    payload = {
+        "schema": schema,
+        "shard_count": shard_count,
+        "digest": ci_pytest_shard.compute_plan_digest(
+            schema=schema,
+            shard_count=shard_count,
+            assignments=assignments,
+        ),
+        "assignments": assignments,
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def test_main_forwards_shard_plan_from_cli_and_env_and_omits_when_unset(monkeypatch, tmp_path):
+    recorded = {}
+
+    def fake_main(args):
+        recorded["args"] = args
+        return 0
+
+    monkeypatch.setattr(ci_pytest_shard.pytest, "main", fake_main)
+    monkeypatch.delenv(ci_pytest_shard.SHARD_PLAN_ENV, raising=False)
+
+    # Absent plan: byte-for-byte identical shard args to the hash-only path.
+    assert ci_pytest_shard.main(["--shard-index", "0", "--shard-count", "4", "--", "-q"]) == 0
+    assert recorded["args"] == ["-p", "ci_pytest_shard", "--ci-shard-index=0", "--ci-shard-count=4", "-q"]
+
+    plan_env = _write_plan(tmp_path / "env_plan.json", {"tests/a.py::test_1": 1}, shard_count=4)
+    plan_cli = _write_plan(tmp_path / "cli_plan.json", {"tests/a.py::test_1": 2}, shard_count=4)
+
+    monkeypatch.setenv(ci_pytest_shard.SHARD_PLAN_ENV, str(plan_env))
+    assert ci_pytest_shard.main(["--shard-index", "1", "--shard-count", "4", "--", "-q"]) == 0
+    assert f"--ci-shard-plan={plan_env.resolve()}" in recorded["args"]
+
+    # Explicit --shard-plan overrides BRIGADE_CI_SHARD_PLAN.
+    assert (
+        ci_pytest_shard.main(["--shard-index", "2", "--shard-count", "4", "--shard-plan", str(plan_cli), "--", "-q"])
+        == 0
+    )
+    assert f"--ci-shard-plan={plan_cli.resolve()}" in recorded["args"]
+
+
+@pytest.mark.parametrize(
+    ("mutator", "match"),
+    [
+        (lambda _p, _d: None, "cannot read shard plan"),
+        (lambda p, _d: p.write_text("{bad json", encoding="utf-8"), "invalid JSON"),
+        (lambda p, d: p.write_text(json.dumps({**d, "schema": "other.v0"}), encoding="utf-8"), "unsupported"),
+        (lambda p, d: p.write_text(json.dumps({**d, "shard_count": 3}), encoding="utf-8"), "expected 4"),
+        (
+            lambda p, d: p.write_text(json.dumps({**d, "assignments": {"tests/a.py::test_1": 9}}), encoding="utf-8"),
+            "out-of-range",
+        ),
+        (
+            lambda p, d: p.write_text(json.dumps({**d, "digest": "0" * 64}), encoding="utf-8"),
+            "digest mismatch",
+        ),
+    ],
+)
+def test_load_shard_plan_refuses_malformed_plans(tmp_path, mutator, match):
+    plan_path = tmp_path / "plan.json"
+    base = {
+        "schema": ci_pytest_shard.SHARD_PLAN_SCHEMA,
+        "shard_count": 4,
+        "assignments": {"tests/a.py::test_1": 1},
+    }
+    base["digest"] = ci_pytest_shard.compute_plan_digest(
+        schema=base["schema"], shard_count=4, assignments=base["assignments"]
+    )
+    mutator(plan_path, base)
+    with pytest.raises(ValueError, match=match):
+        ci_pytest_shard.load_shard_plan(plan_path, expected_shard_count=4)
+
+
+def test_main_exits_nonzero_on_invalid_shard_plan(tmp_path):
+    bad_plan = tmp_path / "bad.json"
+    bad_plan.write_text(json.dumps({"schema": "wrong"}), encoding="utf-8")
+    with pytest.raises(SystemExit) as excinfo:
+        ci_pytest_shard.main(["--shard-index", "0", "--shard-count", "4", "--shard-plan", str(bad_plan), "--", "-q"])
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("workers", [None, "2"])
+def test_shard_plan_selects_pinned_and_falls_back_for_unknown_serially_and_under_xdist(tmp_path, workers):
+    if workers is not None:
+        pytest.importorskip("xdist")
+    suite = tmp_path / "test_planned.py"
+    suite.write_text(
+        "import os, pathlib, pytest\n"
+        "@pytest.mark.parametrize('case', range(20))\n"
+        "def test_case(case, request):\n"
+        "    ran = pathlib.Path(os.environ['SHARD_PROBE_DIR'])\n"
+        "    (ran / str(case)).write_text(request.node.nodeid)\n"
+    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    nodeids = [f"test_planned.py::test_case[{case}]" for case in range(20)]
+    # Pin the first 10 nodeids deterministically to opposite shards from their hash,
+    # leaving the remaining 10 unknown so they fall back to shard_for_nodeid.
+    pinned = {nodeid: (ci_pytest_shard.shard_for_nodeid(nodeid, 4) + 1) % 4 for nodeid in nodeids[:10]}
+    plan_path = _write_plan(tmp_path / "plan.json", pinned, shard_count=4)
+
+    ran = tmp_path / "ran"
+    ran.mkdir()
+    result_json = tmp_path / "shard.json"
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/ci_pytest_shard.py"),
+        "--shard-index",
+        "1",
+        "--shard-count",
+        "4",
+        "--shard-plan",
+        str(plan_path),
+        "--result-json",
+        str(result_json),
+        "--",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--rootdir",
+        str(tmp_path),
+        "-c",
+        str(tmp_path / "pytest.ini"),
+        str(suite),
+    ]
+    if workers is not None:
+        command[command.index("--") + 1 : command.index("--") + 1] = ["-n", workers]
+    result = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=dict(os.environ, SHARD_PROBE_DIR=str(ran)),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = {
+        nodeid
+        for nodeid in nodeids
+        if (pinned[nodeid] if nodeid in pinned else ci_pytest_shard.shard_for_nodeid(nodeid, 4)) == 1
+    }
+    executed = {path.read_text() for path in ran.iterdir()}
+    assert executed == expected
+    recorded = json.loads(result_json.read_text())
+    assert recorded["collected"] == 20
+    assert recorded["selected"] == len(expected)
+    assert recorded["plan_digest"] == ci_pytest_shard.load_shard_plan(plan_path, expected_shard_count=4).digest
+
+
+def test_retry_child_receives_forwarded_shard_plan_env(tmp_path):
+    plan_path = _write_plan(tmp_path / "plan.json", {"test_probe.py::test_flaky": 0}, shard_count=1)
+    seen_env = tmp_path / "retry_plan_env.txt"
+    _probe(
+        tmp_path,
+        "def test_flaky():\n"
+        "    n = attempt('flaky')\n"
+        "    if n > 1:\n"
+        f"        pathlib.Path({str(seen_env)!r}).write_text(os.environ.get('BRIGADE_CI_SHARD_PLAN', ''))\n"
+        "    assert n > 1, 'first attempt fails'\n",
+    )
+    result, report, _ = _run_retry(tmp_path, launcher=["--shard-plan", str(plan_path)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert report["status"] == "recovered"
+    assert seen_env.read_text() == str(plan_path.resolve())
+
+
+def test_retry_env_clears_stale_shard_plan_when_no_plan_is_active(monkeypatch, tmp_path):
+    monkeypatch.setenv(ci_pytest_shard.SHARD_PLAN_ENV, str(tmp_path / "stale.json"))
+    env_without_plan = ci_pytest_shard._retry_env(tmp_path)
+    assert ci_pytest_shard.SHARD_PLAN_ENV not in env_without_plan
+    env_with_plan = ci_pytest_shard._retry_env(tmp_path, shard_plan=tmp_path / "active.json")
+    assert env_with_plan[ci_pytest_shard.SHARD_PLAN_ENV] == str(tmp_path / "active.json")
+
+
+def test_outer_shard_plan_env_does_not_leak_to_nested_launcher(tmp_path):
+    outer_dir = tmp_path / "outer"
+    inner_dir = tmp_path / "inner"
+    outer_dir.mkdir()
+    inner_dir.mkdir()
+    (outer_dir / "pytest.ini").write_text("[pytest]\naddopts =\n")
+    (inner_dir / "pytest.ini").write_text("[pytest]\naddopts =\n")
+    (inner_dir / "test_inner.py").write_text("def test_ok():\n    assert True\n")
+    _write_plan(outer_dir / "plan.json", {"test_outer.py::test_nested": 0}, shard_count=2)
+    (outer_dir / "test_outer.py").write_text(
+        "import os, subprocess, sys\n"
+        f"LAUNCHER = {str(ROOT / 'scripts/ci_pytest_shard.py')!r}\n"
+        f"INNER = {str(inner_dir)!r}\n"
+        "def test_nested():\n"
+        "    assert 'BRIGADE_CI_SHARD_PLAN' not in os.environ\n"
+        "    res = subprocess.run(\n"
+        "        [sys.executable, LAUNCHER, '--shard-index', '0', '--shard-count', '1', '--',\n"
+        "         '-q', '-p', 'no:cacheprovider', '--rootdir', INNER, '-c', f'{INNER}/pytest.ini', f'{INNER}/test_inner.py'],\n"
+        "        cwd=INNER, capture_output=True, text=True, timeout=60,\n"
+        "    )\n"
+        "    assert res.returncode == 0, res.stdout + res.stderr\n"
+    )
+    env = dict(os.environ, BRIGADE_CI_SHARD_PLAN="plan.json")
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/ci_pytest_shard.py"),
+            "--shard-index",
+            "0",
+            "--shard-count",
+            "2",
+            "--",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--rootdir",
+            str(outer_dir),
+            "-c",
+            str(outer_dir / "pytest.ini"),
+            str(outer_dir / "test_outer.py"),
+        ],
+        cwd=outer_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr

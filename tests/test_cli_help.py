@@ -17,10 +17,7 @@ def test_command_groups_cover_every_command_exactly_once():
     sub = _subparsers_action(parser)
     grouped = [name for _, names in cli.COMMAND_GROUPS for name in names]
     assert len(grouped) == len(set(grouped)), "duplicate command in COMMAND_GROUPS"
-    assert set(grouped) | {"stations"} == set(sub.choices)
-    assert "components" in grouped
-    assert "stations" not in grouped
-    assert sub.choices["stations"] is sub.choices["components"]
+    assert set(grouped) == set(sub.choices)
 
 
 def test_top_level_help_lists_all_commands_and_group_titles():
@@ -29,20 +26,16 @@ def test_top_level_help_lists_all_commands_and_group_titles():
     help_text = parser.format_help()
     for title, _ in cli.COMMAND_GROUPS:
         assert title in help_text
-    for name in set(sub.choices) - {"stations"}:
+    for name in set(sub.choices):
         assert name in help_text
-    assert "stations" not in help_text
-    assert "Components and tools" in help_text
 
 
-@pytest.mark.parametrize("extras", ["0", "1"])
-def test_top_level_help_places_start_first_and_advanced_last(monkeypatch, extras):
-    monkeypatch.setenv("BRIGADE_EXTRAS", extras)
+def test_top_level_help_places_start_first_and_shell_last():
     help_text = cli._build_parser().format_help()
     group_titles = {f"{title}:" for title, _ in cli.COMMAND_GROUPS}
     headings = [line for line in help_text.splitlines() if line in group_titles]
     assert headings[0] == "Start:"
-    assert headings[-1] == "Advanced:"
+    assert headings[-1] == "Shell:"
 
 
 def test_bare_invocation_prints_start_here_then_usage_error(capsys):
@@ -70,8 +63,8 @@ def test_top_level_help_does_not_dump_flat_subcommand_list():
     # The grouped epilog owns the command listing; argparse's default
     # indented dump would repeat every command a second time.
     assert "hermes-fragments" not in help_text
-    assert help_text.count("\n  harness ") == 1
-    assert help_text.count("reconfigure") == 1
+    assert help_text.count("\n  receipts ") == 1
+    assert help_text.count("completions") == 1
 
 
 def test_subcommand_help_still_lists_subcommands(capsys):
@@ -165,23 +158,6 @@ def test_guard_routes_publish_check(monkeypatch):
 
     assert cli.main(["guard", "publish-check", "--target", "."]) == 0
     assert calls == [["--target", "."]]
-
-
-def test_roster_help_uses_agent_terminology():
-    parser = cli._build_parser()
-    roster_help = next(action.help for action in _subparsers_action(parser)._choices_actions if action.dest == "roster")
-    assert roster_help == "Create and check agent rosters."
-
-
-@pytest.mark.parametrize("command", ["components", "stations"])
-@pytest.mark.parametrize("suffix", [[], ["list"], ["discover"], ["verify"]])
-def test_catalog_help_keeps_both_spellings_callable(command, suffix, capsys):
-    with pytest.raises(SystemExit) as exc:
-        cli.main([command, *suffix, "--help"])
-    assert exc.value.code == 0
-    out = capsys.readouterr().out
-    assert "components" in out
-    assert "stations" not in out
 
 
 @pytest.mark.parametrize("command", ["components", "stations"])

@@ -51,7 +51,7 @@ brigade operator quickstart --target ~/agent-workspace --depth workspace --harne
 Use a comma-separated harness list if you use more than one agent surface:
 
 ```bash
-brigade operator quickstart --target ./my-repo --harnesses codex,claude,opencode,antigravity,pi,cursor,aider,goose,continue,copilot,qwen,kimi,adal,openhands,grok,amp,crush --dry-run
+brigade operator quickstart --target ./my-repo --harnesses codex,claude,opencode,antigravity,pi,cursor,aider,goose,continue,copilot,qwen,kimi,adal,openhands,grok,amp,crush,devin --dry-run
 ```
 
 On Windows PowerShell with a development install (`python -m venv .venv`, `.\.venv\Scripts\Activate.ps1`, `pip install -e ".[dev]"`), you can preview against a disposable Git repo whose path contains a space by quoting the target:
@@ -178,6 +178,7 @@ Usually local-only:
 - `.pi/`
 - `.cursor/`
 - `.hermes/`
+- `.devin/`
 - `.openclaw/`
 - `.mcp/`
 - generated `scripts/` projections

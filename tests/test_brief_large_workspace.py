@@ -107,27 +107,6 @@ def test_care_summary_matches_unshared_receipts(tmp_path):
     assert actual["entries"] == care_cmd._repeated_failure_records(entries)
 
 
-def test_repo_summary_shares_health_only_within_call(tmp_path, monkeypatch):
-    from brigade import handoff_cmd
-    from brigade.repos_cmd import fleet
-
-    from brigade.handoff_cmd import inspect_ops
-
-    original = inspect_ops.inspect
-    calls = []
-
-    def counted(target):
-        calls.append(target)
-        return original(target)
-
-    monkeypatch.setattr(handoff_cmd, "inspect", counted)
-    cache = {}
-    assert fleet._handoff_backlog(tmp_path, health_cache=cache) == fleet._handoff_backlog(tmp_path, health_cache=cache)
-    assert len(calls) == 1
-    fleet._handoff_backlog(tmp_path, health_cache={})
-    assert len(calls) == 2
-
-
 def test_security_brief_content_matches_full_discovery(tmp_path, monkeypatch):
     from brigade import security_cmd
     from brigade.work_cmd.session import briefing

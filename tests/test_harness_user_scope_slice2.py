@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 
 from brigade import harness_profiles, mcp_cmd, skills_cmd
 from tests._home import set_home
@@ -52,11 +51,19 @@ SURFACES = {
         "mcp_config": ".config/opencode/opencode.json",
         "mcp_target": "opencode",
     },
+    "devin": {
+        "instruction": ".config/devin/AGENTS.md",
+        "skills": ".config/devin/skills",
+        "state": ".config/devin/brigade/install-state.json",
+        "receipt": ".config/devin/brigade/profile-receipt.json",
+        "mcp_config": ".config/devin/mcp_config.json",
+        "mcp_target": "devin",
+    },
 }
 
 SLICE2_HARNESSES = tuple(SURFACES)
 # Harnesses whose instruction surface is a marked block inside a user-owned AGENTS.md.
-MARKED_BLOCK_HARNESSES = ("openclaw", "kimi", "grok", "opencode")
+MARKED_BLOCK_HARNESSES = ("openclaw", "kimi", "grok", "opencode", "devin")
 
 
 def _use_home(monkeypatch, tmp_path: Path) -> Path:
@@ -64,6 +71,9 @@ def _use_home(monkeypatch, tmp_path: Path) -> Path:
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     set_home(monkeypatch, str(home))
+    # Keep Devin's Windows %APPDATA%/devin surface under the temporary home and aligned
+    # with the .config-based fixture paths used across platforms.
+    monkeypatch.setenv("APPDATA", str(home / ".config"))
     # Harness CLI calls must not spawn the detached update-notify cache writer.
     monkeypatch.setenv("BRIGADE_NO_UPDATE_CHECK", "1")
     return home
@@ -129,7 +139,7 @@ def _workspace_with_stdio_server(tmp_path: Path, capsys, targets: list[str]) -> 
     return workspace
 
 
-def test_target_all_resolves_all_seven_user_scope_harnesses(tmp_path):
+def test_target_all_resolves_all_eight_user_scope_harnesses(tmp_path):
     home, workspace = tmp_path / "home", tmp_path / "workspace"
     workspace.mkdir()
     profiles = harness_profiles.resolve_user_profiles(harness="all", home=home, workspace=workspace)
@@ -141,6 +151,7 @@ def test_target_all_resolves_all_seven_user_scope_harnesses(tmp_path):
         "grok",
         "cursor",
         "opencode",
+        "devin",
     )
 
 
@@ -165,340 +176,3 @@ def test_kimi_capability_probe_selects_surface_by_install(tmp_path):
     (both_home / ".kimi-code").mkdir()
     profile = harness_profiles.resolve_user_profiles(harness="kimi", home=both_home, workspace=workspace)[0]
     assert profile.user_root == both_home / ".kimi"
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_sync_dry_run_writes_nothing(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    assert cli.main(_sync_base(workspace, harness) + ["--json"]) == 0
-    capsys.readouterr()
-    assert _file_snapshot(home) == {}
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_sync_dry_run_reports_pending_until_applied(tmp_path, monkeypatch, capsys, harness):
-    """Issue #1170: a conflict-free dry run with planned writes is not "current"."""
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    base = _sync_base(workspace, harness)
-
-    assert cli.main(base + ["--json"]) == 0
-    planned = json.loads(capsys.readouterr().out)["results"][0]
-    assert planned["status"] == "pending"
-    assert planned["ready"] is True
-    assert planned["receipt_state"] == "missing"
-    assert any(item["action"] in {"create", "update", "remove"} for item in planned["items"])
-    assert _file_snapshot(home) == {}
-
-    assert cli.main(base + ["--write", "--json"]) == 0
-    capsys.readouterr()
-
-    assert cli.main(base + ["--json"]) == 0
-    applied = json.loads(capsys.readouterr().out)["results"][0]
-    assert applied["status"] == "current"
-    assert applied["receipt_state"] == "present"
-    assert all(item["action"] not in {"create", "update", "remove"} for item in applied["items"])
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_sync_write_then_resync_is_idempotent(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    base = _sync_base(workspace, harness)
-
-    assert cli.main(base + ["--write", "--json"]) == 0
-    first = json.loads(capsys.readouterr().out)
-    assert first["results"][0]["status"] == "updated"
-    instruction = home / SURFACES[harness]["instruction"]
-    assert instruction.is_file()
-    first_text = instruction.read_text()
-    snapshot = _file_snapshot(home)
-
-    assert cli.main(base + ["--write", "--json"]) == 0
-    second = json.loads(capsys.readouterr().out)
-    assert second["results"][0]["status"] == "current"
-    assert second["results"][0]["files_written"] == []
-    assert instruction.read_text() == first_text
-    assert _file_snapshot(home) == snapshot
-
-
-@pytest.mark.parametrize("harness", MARKED_BLOCK_HARNESSES)
-def test_hand_authored_instruction_section_survives_sync(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    instruction = home / SURFACES[harness]["instruction"]
-    instruction.parent.mkdir(parents=True)
-    instruction.write_text("# My notes\nKeep this paragraph.\n")
-
-    assert cli.main(_sync_base(workspace, harness) + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    text = instruction.read_text()
-    assert "# My notes" in text
-    assert "Keep this paragraph." in text
-    assert "BEGIN BRIGADE INTEGRATION" in text
-    assert harness_profiles.managed_instruction_text().strip() in text
-
-
-def test_cursor_managed_plugin_rule_hook_surface(tmp_path, monkeypatch, capsys):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    hooks_json = home / ".cursor" / "hooks.json"
-    hooks_json.parent.mkdir(parents=True)
-    foreign_entry = {"command": "/usr/local/bin/foreign-hook"}
-    hooks_json.write_text(json.dumps({"hooks": {"sessionStart": [foreign_entry]}}))
-
-    assert cli.main(_sync_base(workspace, "cursor") + ["--write", "--json"]) == 0
-    capsys.readouterr()
-
-    rule = home / SURFACES["cursor"]["instruction"]
-    assert rule.read_text().startswith("---\nalwaysApply: true\n---\n")
-    assert (home / ".cursor" / "plugins" / "local" / "brigade-loop" / ".cursor-plugin" / "plugin.json").is_file()
-    hook_script = home / ".cursor" / "hooks" / "brigade-session-start"
-    assert hook_script.is_file()
-    assert hook_script.stat().st_mode & 0o111
-    hooks = json.loads(hooks_json.read_text())["hooks"]
-    assert foreign_entry in hooks["sessionStart"]
-    managed_entry = {"command": "exec brigade work presence-hook --harness cursor --stdin --context cursor-work-loop"}
-    for event in ("sessionStart", "postToolUse", "sessionEnd"):
-        assert managed_entry in hooks[event]
-
-    assert cli.main(_doctor_base(workspace, "cursor") + ["--json"]) == 0
-    doctor = json.loads(capsys.readouterr().out)
-    assert all(
-        next(item for item in doctor["results"][0]["items"] if item.get("name") == event)["status"] == "current"
-        for event in ("sessionStart", "postToolUse", "sessionEnd")
-    )
-
-
-def test_cursor_edited_managed_rule_reports_conflict_and_preserves_edit(tmp_path, monkeypatch, capsys):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    assert cli.main(_sync_base(workspace, "cursor") + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    rule = home / SURFACES["cursor"]["instruction"]
-    rule.write_text(rule.read_text() + "user edit\n")
-    before = rule.read_bytes()
-
-    assert cli.main(_sync_base(workspace, "cursor") + ["--write", "--json"]) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["results"][0]["status"] == "conflict"
-    assert any(item["surface"] == "instruction" for item in payload["results"][0]["conflicts"])
-    assert rule.read_bytes() == before
-
-    assert cli.main(_doctor_base(workspace, "cursor") + ["--json"]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report["results"][0]["instruction_ready"] is False
-    assert rule.read_bytes() == before
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_uninstall_removes_only_brigade_owned_artifacts(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    instruction = home / SURFACES[harness]["instruction"]
-    if harness in MARKED_BLOCK_HARNESSES:
-        instruction.parent.mkdir(parents=True)
-        instruction.write_text("# keep\n")
-    else:
-        hooks_json = home / ".cursor" / "hooks.json"
-        hooks_json.parent.mkdir(parents=True)
-        foreign_entry = {"command": "/usr/local/bin/foreign-hook"}
-        hooks_json.write_text(json.dumps({"hooks": {"sessionStart": [foreign_entry]}}))
-
-    assert cli.main(_sync_base(workspace, harness) + ["--write", "--json"]) == 0
-    capsys.readouterr()
-
-    # Dry-run uninstall removes nothing.
-    assert cli.main(_uninstall_base(workspace, harness) + ["--json"]) == 0
-    capsys.readouterr()
-    assert (home / SURFACES[harness]["state"]).is_file()
-
-    assert cli.main(_uninstall_base(workspace, harness) + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    assert not (home / SURFACES[harness]["state"]).exists()
-    assert not (home / SURFACES[harness]["receipt"]).exists()
-    if harness in MARKED_BLOCK_HARNESSES:
-        assert instruction.read_text() == "# keep\n"
-    else:
-        assert not instruction.exists()
-        assert not (home / ".cursor" / "plugins").exists()
-        assert not (home / ".cursor" / "hooks" / "brigade-session-start").exists()
-        hooks = json.loads((home / ".cursor" / "hooks.json").read_text())["hooks"]
-        assert hooks["sessionStart"] == [foreign_entry]
-        assert "postToolUse" not in hooks
-        assert "sessionEnd" not in hooks
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_doctor_reports_drift_without_mutating(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    assert cli.main(_sync_base(workspace, harness) + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    state = home / SURFACES[harness]["state"]
-    receipt = home / SURFACES[harness]["receipt"]
-    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (state, receipt)}
-
-    instruction = home / SURFACES[harness]["instruction"]
-    instruction.write_text(instruction.read_text().replace("brigade", "drifted", 1))
-
-    assert cli.main(_doctor_base(workspace, harness) + ["--json"]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report["results"][0]["ready"] is False
-    assert report["results"][0]["instruction_ready"] is False
-    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (state, receipt)} == before
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_skill_install_round_trip(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    _add_reviewed_skill(workspace)
-    capsys.readouterr()
-
-    assert cli.main(_sync_base(workspace, harness) + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    installed = home / SURFACES[harness]["skills"] / "reviewed" / "SKILL.md"
-    assert installed.is_file()
-
-    assert cli.main(_uninstall_base(workspace, harness) + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    assert not installed.exists()
-    assert not (home / SURFACES[harness]["skills"] / "reviewed").exists()
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_mcp_stdio_requires_allow_global_stdio_gate(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace_with_stdio_server(tmp_path, capsys, [SURFACES[harness]["mcp_target"]])
-    config = home / SURFACES[harness]["mcp_config"]
-
-    assert cli.main(_sync_base(workspace, harness) + ["--write", "--json"]) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["results"][0]["status"] == "conflict"
-    assert not config.exists()
-
-    assert cli.main(_sync_base(workspace, harness) + ["--allow-global-stdio", "--write", "--json"]) == 0
-    capsys.readouterr()
-    assert config.is_file()
-    assert "brigade" in config.read_text()
-
-
-@pytest.mark.parametrize("harness", SLICE2_HARNESSES)
-def test_mcp_uninstall_removes_only_owned_server(tmp_path, monkeypatch, capsys, harness):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace_with_stdio_server(tmp_path, capsys, [SURFACES[harness]["mcp_target"]])
-    config = home / SURFACES[harness]["mcp_config"]
-
-    assert cli.main(_sync_base(workspace, harness) + ["--allow-global-stdio", "--write", "--json"]) == 0
-    capsys.readouterr()
-    assert "brigade" in config.read_text()
-
-    assert cli.main(_uninstall_base(workspace, harness) + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    assert "brigade" not in config.read_text()
-
-
-def test_kimi_mcp_config_round_trip_preserves_foreign_keys(tmp_path, monkeypatch, capsys):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace_with_stdio_server(tmp_path, capsys, ["kimi"])
-    config = home / ".kimi-code" / "mcp.json"
-    config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"theme": "dark", "mcpServers": {"foreign": {"command": "keep-me"}}}))
-
-    assert cli.main(_sync_base(workspace, "kimi") + ["--allow-global-stdio", "--write", "--json"]) == 0
-    capsys.readouterr()
-    doc = json.loads(config.read_text())
-    assert doc["theme"] == "dark"
-    assert doc["mcpServers"]["foreign"] == {"command": "keep-me"}
-    assert "brigade" in doc["mcpServers"]
-
-    assert cli.main(_uninstall_base(workspace, "kimi") + ["--write", "--json"]) == 0
-    capsys.readouterr()
-    doc = json.loads(config.read_text())
-    assert doc["theme"] == "dark"
-    assert doc["mcpServers"] == {"foreign": {"command": "keep-me"}}
-
-
-def test_kimi_probe_routes_sync_into_newer_surface(tmp_path, monkeypatch, capsys):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace_with_stdio_server(tmp_path, capsys, ["kimi"])
-    (home / ".kimi").mkdir()
-
-    assert cli.main(_sync_base(workspace, "kimi") + ["--allow-global-stdio", "--write", "--json"]) == 0
-    capsys.readouterr()
-    assert (home / ".kimi" / "AGENTS.md").is_file()
-    assert (home / ".kimi" / "mcp.json").is_file()
-    assert not (home / ".kimi-code").exists()
-
-
-def test_opencode_doctor_verify_mcp_reports_projection_drift(tmp_path, monkeypatch, capsys):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace_with_stdio_server(tmp_path, capsys, ["opencode"])
-    assert cli.main(_sync_base(workspace, "opencode") + ["--allow-global-stdio", "--write", "--json"]) == 0
-    capsys.readouterr()
-
-    assert cli.main(_doctor_base(workspace, "opencode") + ["--verify-mcp", "--json"]) == 0
-    capsys.readouterr()
-
-    config = home / ".config" / "opencode" / "opencode.json"
-    config.write_text(config.read_text().replace("memory", "edited", 1))
-    assert cli.main(_doctor_base(workspace, "opencode") + ["--verify-mcp", "--json"]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report["results"][0]["mcp"]["status"] == "conflict"
-
-
-def test_cursor_sync_preserves_foreign_mcp_server(tmp_path, monkeypatch, capsys):
-    from brigade import cli
-
-    home = _use_home(monkeypatch, tmp_path)
-    workspace = _workspace_with_stdio_server(tmp_path, capsys, ["cursor"])
-    config = home / ".cursor" / "mcp.json"
-    config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"mcpServers": {"foreign": {"command": "keep-me"}}}))
-
-    assert cli.main(_sync_base(workspace, "cursor") + ["--allow-global-stdio", "--write", "--json"]) == 0
-    capsys.readouterr()
-    doc = json.loads(config.read_text())
-    assert doc["mcpServers"]["foreign"] == {"command": "keep-me"}
-    assert "brigade" in doc["mcpServers"]
-
-
-def test_target_all_dry_run_reports_seven_results(tmp_path, monkeypatch, capsys):
-    from brigade import cli
-
-    _use_home(monkeypatch, tmp_path)
-    workspace = _workspace(tmp_path)
-    assert cli.main(_sync_base(workspace, "all") + ["--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert [result["harness"] for result in payload["results"]] == list(harness_profiles.USER_SCOPE_HARNESS_IDS)
-    assert len(payload["results"]) == 7

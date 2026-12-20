@@ -397,14 +397,3 @@ def test_fleet_preference_set_help_lists_neutral_aliases(capsys):
     assert "--orchestrator SEAT" in help_text
     assert "--chef" not in help_text
     assert "Default orchestrator seat name." in help_text
-
-
-def test_run_help_describes_orchestrator(capsys):
-    from brigade import cli
-
-    with pytest.raises(SystemExit) as result:
-        cli.main(["run", "--help"])
-    assert result.value.code == 0
-    help_text = capsys.readouterr().out
-    assert "orchestrator" in help_text
-    assert "aboyeur" not in help_text

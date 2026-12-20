@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import budgets_cmd, doctor, dogfood_cmd, instruction_inventory, memory_care_instructions, work_cmd
+from brigade import doctor, dogfood_cmd, instruction_inventory, memory_care_instructions, work_cmd
 from brigade.doctor import FAIL, OK, SCOPE_OPERATOR, WARN
 from brigade.doctor_instruction_budget import check_instruction_budgets
 from brigade.memory_care_instructions import brief_payload
@@ -121,73 +121,6 @@ def test_doctor_never_prints_a_full_home_path(tmp_path, monkeypatch):
     sized(tmp_path / "outside.md", 10)
     text = json.dumps(check_instruction_budgets(ws))
     assert str(tmp_path) not in text and tmp_path.as_posix() not in text
-
-
-def test_budgets_check_reports_limits_from_the_inventory(tmp_path, monkeypatch, capsys):
-    ws, home, env = field_workspace(tmp_path)
-    set_home(monkeypatch, home)
-    assert budgets_cmd.check(target=ws, json_output=True) == 1
-    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["checks"]}
-    user = rows["USER.md"]
-    assert (user["budget_bytes"], user["limit_source"], user["act_at_bytes"], user["status"], user["state"]) == (
-        4000,
-        "loader:openclaw:user-md-fixed-cap",
-        3400,
-        "fail",
-        "could-not-trim",
-    )
-    assert rows["SOUL.md"]["status"] == "missing"
-
-
-def test_budgets_check_warns_between_act_at_and_limit(tmp_path, monkeypatch, capsys):
-    ws, home, env = field_workspace(tmp_path)
-    set_home(monkeypatch, home)
-    sized(ws / "USER.md", 3500)
-    sized(ws / "AGENTS.md", 100)
-    assert budgets_cmd.check(target=ws, json_output=True) == 0
-    rows = {r["name"]: r for r in json.loads(capsys.readouterr().out)["checks"]}
-    assert (rows["USER.md"]["status"], rows["USER.md"]["state"]) == ("warn", "over-act-at")
-
-
-def test_budgets_check_text_line(tmp_path, monkeypatch, capsys):
-    ws, home, env = field_workspace(tmp_path)
-    set_home(monkeypatch, home)
-    sized(ws / "USER.md", 3500)
-    sized(ws / "AGENTS.md", 100)
-    assert budgets_cmd.check(target=ws) == 0
-    assert (
-        '[warn] path="USER.md": 3500/4000 bytes (act-at 3400, loader:openclaw:user-md-fixed-cap)'
-        in capsys.readouterr().out
-    )
-
-
-def test_budgets_check_with_an_invalid_table_still_reports_and_fails(tmp_path, monkeypatch, capsys):
-    ws, home, env = field_workspace(tmp_path)
-    set_home(monkeypatch, home)
-    _care(ws, '[instructions]\nact_at_percent = "high"\n')
-    assert budgets_cmd.check(target=ws, json_output=True) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["config_error"] == "invalid instructions.act_at_percent"
-    assert {r["name"]: r["status"] for r in payload["checks"]}["USER.md"] == "fail"  # measured with the defaults
-
-
-def test_budgets_check_carries_the_audit_fields_and_no_home_path(tmp_path, monkeypatch, capsys):
-    ws, home, env = field_workspace(tmp_path, '{ // comment\n "agents": {},\n}')
-    set_home(monkeypatch, home)
-    outside = sized(tmp_path / "outside" / "notes.md", 300)
-    _care(
-        ws, f'[instructions]\nexclude = ["AGENTS.md"]\n[instructions.files."{outside.as_posix()}"]\nclass = "append"\n'
-    )
-    budgets_cmd.check(target=ws, json_output=True)
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["loader_reason"] == "config-not-strict-json"
-    assert payload["config_notes"] == []
-    assert [n["reason"] for n in payload["override_notes"]] == ["absolute-path-not-discovered"]
-    rows = {r["name"]: r for r in payload["checks"]}
-    assert rows["AGENTS.md"]["excluded"] is True
-    assert rows["<external>/notes.md"]["path"] == "<external>/notes.md"  # display, not the real path
-    text = json.dumps(payload["checks"]) + json.dumps(payload["override_notes"])
-    assert "outside" not in text.replace("<external>", "")  # the real directory of the rejected file never shows
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")

@@ -1,0 +1,1488 @@
+{
+ "evals/memory-retrieval": [
+  {
+   "id": "q-exact-restic",
+   "match_count": 1,
+   "matches": [
+    [
+     "2a458f59ea7a4818",
+     17.451
+    ]
+   ],
+   "query": "restic snapshot prune"
+  },
+  {
+   "id": "q-exact-mcp-sync",
+   "match_count": 3,
+   "matches": [
+    [
+     "85e389308148c217",
+     21.1943
+    ],
+    [
+     "e9a6ee85cc0729b3",
+     5.1673
+    ],
+    [
+     "0950f72553c75cb3",
+     4.8168
+    ]
+   ],
+   "query": "mcp sync ownership managed"
+  },
+  {
+   "id": "q-exact-work-ready",
+   "match_count": 3,
+   "matches": [
+    [
+     "7e54497e7735ff5b",
+     21.3565
+    ],
+    [
+     "91cce8017f318c59",
+     3.94
+    ],
+    [
+     "79e8f44b82e6ae0e",
+     2.5652
+    ]
+   ],
+   "query": "work ready blockers edges"
+  },
+  {
+   "id": "q-exact-version-sync",
+   "match_count": 7,
+   "matches": [
+    [
+     "0950f72553c75cb3",
+     18.1815
+    ],
+    [
+     "85e389308148c217",
+     5.3781
+    ],
+    [
+     "79e8f44b82e6ae0e",
+     3.9512
+    ],
+    [
+     "1b517ea520312d6e",
+     2.5796
+    ],
+    [
+     "494785521e184c43",
+     2.3424
+    ]
+   ],
+   "query": "version sync pyproject template"
+  },
+  {
+   "id": "q-exact-coverage",
+   "match_count": 7,
+   "matches": [
+    [
+     "46bb119a9ebb8194",
+     19.4308
+    ],
+    [
+     "b720c042f4e488a9",
+     4.5044
+    ],
+    [
+     "4278798a5af9039c",
+     2.4585
+    ],
+    [
+     "0950f72553c75cb3",
+     1.9199
+    ],
+    [
+     "2a458f59ea7a4818",
+     1.9093
+    ]
+   ],
+   "query": "coverage floor pytest verify"
+  },
+  {
+   "id": "q-para-auth-expires",
+   "match_count": 8,
+   "matches": [
+    [
+     "62a01bf90bf32472",
+     14.488
+    ],
+    [
+     "1eaaeb4d48561d16",
+     2.5231
+    ],
+    [
+     "4787394d3ffc2f36",
+     2.5197
+    ],
+    [
+     "5449af97c4f80f01",
+     2.4429
+    ],
+    [
+     "5210300121dfa539",
+     1.9199
+    ]
+   ],
+   "query": "login session credential went stale"
+  },
+  {
+   "id": "q-para-secret-rotate",
+   "match_count": 33,
+   "matches": [
+    [
+     "e019b4f04d8dd479",
+     9.1955
+    ],
+    [
+     "62a01bf90bf32472",
+     9.1321
+    ],
+    [
+     "545649a338599eb4",
+     5.5953
+    ],
+    [
+     "7186a950b5fda153",
+     4.7877
+    ],
+    [
+     "346ab2e6c326bda6",
+     3.7851
+    ]
+   ],
+   "query": "replace live production credentials on a schedule"
+  },
+  {
+   "id": "q-para-disk-safety",
+   "match_count": 11,
+   "matches": [
+    [
+     "bbdd7ee27ed8950a",
+     4.2955
+    ],
+    [
+     "1d20ac8029392584",
+     1.8119
+    ],
+    [
+     "1b517ea520312d6e",
+     1.8051
+    ],
+    [
+     "e9a6ee85cc0729b3",
+     1.7781
+    ],
+    [
+     "deb5322b34a7e259",
+     1.752
+    ]
+   ],
+   "query": "overnight filesystem mirror for disaster recovery"
+  },
+  {
+   "id": "q-para-server-merge",
+   "match_count": 18,
+   "matches": [
+    [
+     "f64b2a53e791be00",
+     6.6859
+    ],
+    [
+     "1b4fa6b58d1cf448",
+     3.4294
+    ],
+    [
+     "deb5322b34a7e259",
+     3.3192
+    ],
+    [
+     "545649a338599eb4",
+     3.2158
+    ],
+    [
+     "85e389308148c217",
+     3.1665
+    ]
+   ],
+   "query": "who wins when two agents edit tool servers"
+  },
+  {
+   "id": "q-para-card-too-long",
+   "match_count": 2,
+   "matches": [
+    [
+     "ca6b52d005c21da3",
+     7.9847
+    ],
+    [
+     "5449af97c4f80f01",
+     2.7769
+    ]
+   ],
+   "query": "knowledge snippet ballooned past useful size"
+  },
+  {
+   "id": "q-para-stuck-notes",
+   "match_count": 11,
+   "matches": [
+    [
+     "5449af97c4f80f01",
+     5.5661
+    ],
+    [
+     "1b517ea520312d6e",
+     4.7374
+    ],
+    [
+     "1d20ac8029392584",
+     1.8119
+    ],
+    [
+     "e9a6ee85cc0729b3",
+     1.7781
+    ],
+    [
+     "deb5322b34a7e259",
+     1.752
+    ]
+   ],
+   "query": "ambiguous transfer writeups parked for judgment"
+  },
+  {
+   "id": "q-para-next-task",
+   "match_count": 30,
+   "matches": [
+    [
+     "bbdd7ee27ed8950a",
+     6.9384
+    ],
+    [
+     "777ad79bb47ebbc0",
+     5.2427
+    ],
+    [
+     "941aa5d227c0c06f",
+     3.9639
+    ],
+    [
+     "62a01bf90bf32472",
+     2.7483
+    ],
+    [
+     "4ba6e11b5ad3da24",
+     2.6697
+    ]
+   ],
+   "query": "which ticket can a worker claim without waiting"
+  },
+  {
+   "id": "q-para-leak-block",
+   "match_count": 10,
+   "matches": [
+    [
+     "e019b4f04d8dd479",
+     10.893
+    ],
+    [
+     "0dc9dc17b8a97e40",
+     3.1992
+    ],
+    [
+     "5210300121dfa539",
+     2.0685
+    ],
+    [
+     "4515966bbd4cf685",
+     2.0607
+    ],
+    [
+     "bbdd7ee27ed8950a",
+     1.9233
+    ]
+   ],
+   "query": "stop mailing addresses from leaving via git"
+  },
+  {
+   "id": "q-para-brief-miss",
+   "match_count": 37,
+   "matches": [
+    [
+     "4515966bbd4cf685",
+     4.662
+    ],
+    [
+     "2e2ad42330dd939c",
+     3.3787
+    ],
+    [
+     "4278798a5af9039c",
+     0.2201
+    ],
+    [
+     "85e389308148c217",
+     0.2158
+    ],
+    [
+     "ad34c0dd85c4a6c0",
+     0.2077
+    ]
+   ],
+   "query": "did the structural map overlook touched paths"
+  },
+  {
+   "id": "q-para-proof-import",
+   "match_count": 37,
+   "matches": [
+    [
+     "91cce8017f318c59",
+     9.0198
+    ],
+    [
+     "0dc9dc17b8a97e40",
+     3.9033
+    ],
+    [
+     "967a9fbfe0509feb",
+     3.9006
+    ],
+    [
+     "494785521e184c43",
+     3.6303
+    ],
+    [
+     "941aa5d227c0c06f",
+     3.3453
+    ]
+   ],
+   "query": "fold cited proof artifacts into the assignment context"
+  },
+  {
+   "id": "q-para-quiet-doctor",
+   "match_count": 16,
+   "matches": [
+    [
+     "1b4fa6b58d1cf448",
+     9.5143
+    ],
+    [
+     "46bb119a9ebb8194",
+     4.5332
+    ],
+    [
+     "4278798a5af9039c",
+     3.2581
+    ],
+    [
+     "941aa5d227c0c06f",
+     2.5383
+    ],
+    [
+     "ca6b52d005c21da3",
+     2.529
+    ]
+   ],
+   "query": "omit green findings so operators see only failures"
+  },
+  {
+   "id": "q-para-hook-spam",
+   "match_count": 11,
+   "matches": [
+    [
+     "0dc9dc17b8a97e40",
+     9.6283
+    ],
+    [
+     "b720c042f4e488a9",
+     4.5044
+    ],
+    [
+     "967a9fbfe0509feb",
+     3.7438
+    ],
+    [
+     "941aa5d227c0c06f",
+     3.1623
+    ],
+    [
+     "91cce8017f318c59",
+     2.831
+    ]
+   ],
+   "query": "trim startup context spam after host compaction"
+  },
+  {
+   "id": "q-para-stale-guidance",
+   "match_count": 2,
+   "matches": [
+    [
+     "4515966bbd4cf685",
+     4.662
+    ],
+    [
+     "85e389308148c217",
+     3.1665
+    ]
+   ],
+   "query": "spot obsolete pasted rules inside other projects"
+  },
+  {
+   "id": "q-para-seat-inherit",
+   "match_count": 10,
+   "matches": [
+    [
+     "ad34c0dd85c4a6c0",
+     18.008
+    ],
+    [
+     "2e2ad42330dd939c",
+     3.7993
+    ],
+    [
+     "62a01bf90bf32472",
+     3.1504
+    ],
+    [
+     "bbdd7ee27ed8950a",
+     2.9061
+    ],
+    [
+     "7e54497e7735ff5b",
+     2.7917
+    ]
+   ],
+   "query": "fresh linked tree should reuse parent model seats"
+  },
+  {
+   "id": "q-para-fair-wait",
+   "match_count": 17,
+   "matches": [
+    [
+     "e9a6ee85cc0729b3",
+     1.3554
+    ],
+    [
+     "b720c042f4e488a9",
+     1.2089
+    ],
+    [
+     "f64b2a53e791be00",
+     1.182
+    ],
+    [
+     "46bb119a9ebb8194",
+     1.1521
+    ],
+    [
+     "967a9fbfe0509feb",
+     1.148
+    ]
+   ],
+   "query": "avoid arbitrary deadline while another execution is busy"
+  },
+  {
+   "id": "q-abbr-ci",
+   "match_count": 6,
+   "matches": [
+    [
+     "46bb119a9ebb8194",
+     10.0619
+    ],
+    [
+     "4278798a5af9039c",
+     6.2449
+    ],
+    [
+     "777ad79bb47ebbc0",
+     3.8738
+    ],
+    [
+     "7e54497e7735ff5b",
+     2.4559
+    ],
+    [
+     "0950f72553c75cb3",
+     2.3033
+    ]
+   ],
+   "query": "CI coverage gate"
+  },
+  {
+   "id": "q-abbr-ui",
+   "match_count": 1,
+   "matches": [
+    [
+     "b720c042f4e488a9",
+     16.5583
+    ]
+   ],
+   "query": "UI CSP loopback"
+  },
+  {
+   "id": "q-abbr-ttl",
+   "match_count": 1,
+   "matches": [
+    [
+     "4787394d3ffc2f36",
+     16.0218
+    ]
+   ],
+   "query": "TTL archive candidates"
+  },
+  {
+   "id": "q-abbr-deps",
+   "match_count": 2,
+   "matches": [
+    [
+     "7186a950b5fda153",
+     18.9124
+    ],
+    [
+     "777ad79bb47ebbc0",
+     2.8066
+    ]
+   ],
+   "query": "zero deps PyPI pact"
+  },
+  {
+   "id": "q-abbr-bd",
+   "match_count": 5,
+   "matches": [
+    [
+     "7ec70380ea510d0e",
+     13.2728
+    ],
+    [
+     "0950f72553c75cb3",
+     4.1018
+    ],
+    [
+     "1d20ac8029392584",
+     3.9871
+    ],
+    [
+     "494785521e184c43",
+     2.3424
+    ],
+    [
+     "e9a6ee85cc0729b3",
+     2.2654
+    ]
+   ],
+   "query": "bd version pin"
+  },
+  {
+   "id": "q-xtag-embeddings",
+   "match_count": 20,
+   "matches": [
+    [
+     "deb5322b34a7e259",
+     7.7684
+    ],
+    [
+     "ca6b52d005c21da3",
+     5.9061
+    ],
+    [
+     "1b517ea520312d6e",
+     4.2171
+    ],
+    [
+     "f8f957ca0f056a16",
+     4.1147
+    ],
+    [
+     "7285956e0a8c1584",
+     3.3572
+    ]
+   ],
+   "query": "local vector search for cards"
+  },
+  {
+   "id": "q-xtag-schedule",
+   "match_count": 16,
+   "matches": [
+    [
+     "deb5322b34a7e259",
+     4.4355
+    ],
+    [
+     "1b517ea520312d6e",
+     3.8814
+    ],
+    [
+     "f8f957ca0f056a16",
+     3.4255
+    ],
+    [
+     "5449af97c4f80f01",
+     3.1908
+    ],
+    [
+     "ca6b52d005c21da3",
+     2.6792
+    ]
+   ],
+   "query": "cron recipes for memory maintenance"
+  },
+  {
+   "id": "q-xtag-promote",
+   "match_count": 40,
+   "matches": [
+    [
+     "777ad79bb47ebbc0",
+     6.0337
+    ],
+    [
+     "85e389308148c217",
+     3.3918
+    ],
+    [
+     "967a9fbfe0509feb",
+     3.2789
+    ],
+    [
+     "91cce8017f318c59",
+     3.2719
+    ],
+    [
+     "deb5322b34a7e259",
+     3.1002
+    ]
+   ],
+   "query": "graduate a local workaround into the fleet skillpack"
+  },
+  {
+   "id": "q-xtag-engines",
+   "match_count": 37,
+   "matches": [
+    [
+     "1d20ac8029392584",
+     8.9487
+    ],
+    [
+     "967a9fbfe0509feb",
+     7.5967
+    ],
+    [
+     "7ec70380ea510d0e",
+     5.5092
+    ],
+    [
+     "e9a6ee85cc0729b3",
+     5.2666
+    ],
+    [
+     "777ad79bb47ebbc0",
+     3.6612
+    ]
+   ],
+   "query": "hash-pin the code graph binary"
+  },
+  {
+   "id": "q-xtag-deixis",
+   "match_count": 14,
+   "matches": [
+    [
+     "5449af97c4f80f01",
+     6.6263
+    ],
+    [
+     "1eaaeb4d48561d16",
+     6.5326
+    ],
+    [
+     "ca6b52d005c21da3",
+     5.4898
+    ],
+    [
+     "2e2ad42330dd939c",
+     2.9686
+    ],
+    [
+     "545649a338599eb4",
+     1.9681
+    ]
+   ],
+   "query": "ban vague pronouns in durable facts"
+  },
+  {
+   "id": "q-xtag-dupes",
+   "match_count": 13,
+   "matches": [
+    [
+     "2e2ad42330dd939c",
+     12.1147
+    ],
+    [
+     "b8d9ddac53fe130f",
+     6.4805
+    ],
+    [
+     "4ba6e11b5ad3da24",
+     5.1831
+    ],
+    [
+     "79e8f44b82e6ae0e",
+     4.6593
+    ],
+    [
+     "ca6b52d005c21da3",
+     3.5615
+    ]
+   ],
+   "query": "strengthen existing card instead of cloning it"
+  },
+  {
+   "id": "q-xtag-browser",
+   "match_count": 5,
+   "matches": [
+    [
+     "7285956e0a8c1584",
+     12.17
+    ],
+    [
+     "0950f72553c75cb3",
+     4.6796
+    ],
+    [
+     "deb5322b34a7e259",
+     3.045
+    ],
+    [
+     "7186a950b5fda153",
+     2.2531
+    ],
+    [
+     "7ec70380ea510d0e",
+     2.1479
+    ]
+   ],
+   "query": "optional browser automation package"
+  }
+ ],
+ "evals/memory-retrieval/identifiers": [
+  {
+   "id": "q-snake-ribbon-reader-split",
+   "match_count": 10,
+   "matches": [
+    [
+     "6ea314b5972bfe5f",
+     12.1076
+    ],
+    [
+     "a3208f693bd572b9",
+     6.9647
+    ],
+    [
+     "db5adc6825432ce3",
+     6.9101
+    ],
+    [
+     "a162097a9ed37e5b",
+     4.8773
+    ],
+    [
+     "3600ab2d5e72498a",
+     3.1963
+    ]
+   ],
+   "query": "intake parse ribbon extras"
+  },
+  {
+   "id": "q-snake-ribbon-reader-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "a162097a9ed37e5b",
+     4.2306
+    ]
+   ],
+   "query": "_parse_ribbon_extras"
+  },
+  {
+   "id": "q-snake-glaze-tint-split",
+   "match_count": 3,
+   "matches": [
+    [
+     "aae1c19cc7d588cf",
+     14.5846
+    ],
+    [
+     "e0b2cce954ee7a71",
+     6.9256
+    ],
+    [
+     "dc51282b1c1c1eea",
+     3.2984
+    ]
+   ],
+   "query": "resolve glaze tint"
+  },
+  {
+   "id": "q-snake-glaze-tint-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "97fdc130bf09013a",
+     4.1741
+    ]
+   ],
+   "query": "_resolve_glaze_tint"
+  },
+  {
+   "id": "q-camel-echo-allowance-split",
+   "match_count": 2,
+   "matches": [
+    [
+     "996f23d94001d4d1",
+     12.0455
+    ],
+    [
+     "845926e9bc3cad22",
+     9.3133
+    ]
+   ],
+   "query": "lantern retry budget"
+  },
+  {
+   "id": "q-camel-echo-allowance-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "8c41639bdbadd490",
+     4.2021
+    ]
+   ],
+   "query": "lanternRetryBudget"
+  },
+  {
+   "id": "q-camel-spool-warming-split",
+   "match_count": 23,
+   "matches": [
+    [
+     "e6b72b17e2255d4b",
+     15.462
+    ],
+    [
+     "43cc1f0540f0c02a",
+     4.6215
+    ],
+    [
+     "9a687d63c8782e0c",
+     1.53
+    ],
+    [
+     "9e4cc4ac4cfecbcf",
+     1.5108
+    ],
+    [
+     "e0b2cce954ee7a71",
+     1.4179
+    ]
+   ],
+   "query": "tray warm spool batch"
+  },
+  {
+   "id": "q-camel-spool-warming-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "2737b4c6aaa761e9",
+     4.1464
+    ]
+   ],
+   "query": "warmSpoolBatch"
+  },
+  {
+   "id": "q-flag-flake-preview-literal",
+   "match_count": 2,
+   "matches": [
+    [
+     "ca7ec330a8c2f215",
+     14.8932
+    ],
+    [
+     "c9e23a596b218178",
+     14.3892
+    ]
+   ],
+   "query": "--preview-flake-sweep"
+  },
+  {
+   "id": "q-flag-flake-preview-plain",
+   "match_count": 2,
+   "matches": [
+    [
+     "ca7ec330a8c2f215",
+     14.8932
+    ],
+    [
+     "c9e23a596b218178",
+     14.3892
+    ]
+   ],
+   "query": "preview flake sweep"
+  },
+  {
+   "id": "q-flag-tuft-stamp-literal",
+   "match_count": 2,
+   "matches": [
+    [
+     "12fa8c312acce1d3",
+     14.2341
+    ],
+    [
+     "28a605c6136638e6",
+     12.6247
+    ]
+   ],
+   "query": "--skip-tuft-stamp"
+  },
+  {
+   "id": "q-flag-tuft-stamp-plain",
+   "match_count": 2,
+   "matches": [
+    [
+     "12fa8c312acce1d3",
+     14.2341
+    ],
+    [
+     "28a605c6136638e6",
+     12.6247
+    ]
+   ],
+   "query": "skip tuft stamp"
+  },
+  {
+   "id": "q-envvar-mote-store-split",
+   "match_count": 46,
+   "matches": [
+    [
+     "43cc1f0540f0c02a",
+     10.3003
+    ],
+    [
+     "0535b9e44109bad5",
+     0.1595
+    ],
+    [
+     "d2be73d7e918fe33",
+     0.155
+    ],
+    [
+     "e0b2cce954ee7a71",
+     0.1447
+    ],
+    [
+     "aae1c19cc7d588cf",
+     0.1441
+    ]
+   ],
+   "query": "quillmote mote cache dir"
+  },
+  {
+   "id": "q-envvar-mote-store-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "447d02e08ac137f2",
+     4.4728
+    ]
+   ],
+   "query": "QUILLMOTE_MOTE_CACHE_DIR"
+  },
+  {
+   "id": "q-envvar-mist-window-split",
+   "match_count": 47,
+   "matches": [
+    [
+     "ce1d7fd20e481502",
+     18.8805
+    ],
+    [
+     "6858adc2afaaeb78",
+     5.8037
+    ],
+    [
+     "43e786a80326d514",
+     2.8928
+    ],
+    [
+     "0535b9e44109bad5",
+     0.1595
+    ],
+    [
+     "d2be73d7e918fe33",
+     0.155
+    ]
+   ],
+   "query": "sprayer quillmote mist pause ticks"
+  },
+  {
+   "id": "q-envvar-mist-window-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "6858adc2afaaeb78",
+     4.1741
+    ]
+   ],
+   "query": "QUILLMOTE_MIST_PAUSE_TICKS"
+  },
+  {
+   "id": "q-errcode-clasp-fault-code",
+   "match_count": 1,
+   "matches": [
+    [
+     "25d273e2b50d7cb9",
+     4.0654
+    ]
+   ],
+   "query": "QMCLASP4172"
+  },
+  {
+   "id": "q-errcode-clasp-fault-context",
+   "match_count": 2,
+   "matches": [
+    [
+     "25d273e2b50d7cb9",
+     15.5893
+    ],
+    [
+     "3600ab2d5e72498a",
+     10.6511
+    ]
+   ],
+   "query": "archive clasp QMCLASP4172"
+  },
+  {
+   "id": "q-errcode-glimmer-fault-code",
+   "match_count": 1,
+   "matches": [
+    [
+     "9a687d63c8782e0c",
+     4.119
+    ]
+   ],
+   "query": "-68472"
+  },
+  {
+   "id": "q-errcode-glimmer-fault-context",
+   "match_count": 22,
+   "matches": [
+    [
+     "9a687d63c8782e0c",
+     11.083
+    ],
+    [
+     "9e4cc4ac4cfecbcf",
+     7.0783
+    ],
+    [
+     "e6b72b17e2255d4b",
+     1.543
+    ],
+    [
+     "e0b2cce954ee7a71",
+     1.4179
+    ],
+    [
+     "43e786a80326d514",
+     1.3354
+    ]
+   ],
+   "query": "glimmer tray -68472"
+  },
+  {
+   "id": "q-dotted-shuttle-backoff-literal",
+   "match_count": 46,
+   "matches": [
+    [
+     "d2be73d7e918fe33",
+     15.2946
+    ],
+    [
+     "648c3043571e499c",
+     12.965
+    ],
+    [
+     "0535b9e44109bad5",
+     0.1595
+    ],
+    [
+     "e0b2cce954ee7a71",
+     0.1447
+    ],
+    [
+     "aae1c19cc7d588cf",
+     0.1441
+    ]
+   ],
+   "query": "quillmote.shuttle.replay.backoff"
+  },
+  {
+   "id": "q-dotted-shuttle-backoff-plain",
+   "match_count": 2,
+   "matches": [
+    [
+     "d2be73d7e918fe33",
+     15.1396
+    ],
+    [
+     "648c3043571e499c",
+     12.8253
+    ]
+   ],
+   "query": "shuttle replay backoff"
+  },
+  {
+   "id": "q-dotted-petal-drain-literal",
+   "match_count": 46,
+   "matches": [
+    [
+     "0535b9e44109bad5",
+     13.1424
+    ],
+    [
+     "14e113b9f30e0561",
+     12.8829
+    ],
+    [
+     "d2be73d7e918fe33",
+     0.155
+    ],
+    [
+     "e0b2cce954ee7a71",
+     0.1447
+    ],
+    [
+     "aae1c19cc7d588cf",
+     0.1441
+    ]
+   ],
+   "query": "quillmote.petal.drain.step"
+  },
+  {
+   "id": "q-dotted-petal-drain-plain",
+   "match_count": 2,
+   "matches": [
+    [
+     "0535b9e44109bad5",
+     12.9829
+    ],
+    [
+     "14e113b9f30e0561",
+     12.7414
+    ]
+   ],
+   "query": "petal drain step"
+  },
+  {
+   "id": "q-title-velvet-detent-phrase",
+   "match_count": 3,
+   "matches": [
+    [
+     "ad85b30eba0d7761",
+     7.9938
+    ],
+    [
+     "e05db150bd608e93",
+     6.9496
+    ],
+    [
+     "7a2b23872db441df",
+     4.4019
+    ]
+   ],
+   "query": "velvet detent"
+  },
+  {
+   "id": "q-title-pearl-index-phrase",
+   "match_count": 2,
+   "matches": [
+    [
+     "dc51282b1c1c1eea",
+     9.013
+    ],
+    [
+     "49c861a7005d1119",
+     7.627
+    ]
+   ],
+   "query": "pearl gauge"
+  },
+  {
+   "id": "q-snake-crease-alignment-split",
+   "match_count": 4,
+   "matches": [
+    [
+     "7a2b23872db441df",
+     6.6139
+    ],
+    [
+     "e05db150bd608e93",
+     5.9384
+    ],
+    [
+     "ad85b30eba0d7761",
+     2.6955
+    ],
+    [
+     "2de835f3b22cd334",
+     2.3892
+    ]
+   ],
+   "query": "square perch crease"
+  },
+  {
+   "id": "q-snake-crease-alignment-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "80d2022297477e41",
+     3.8643
+    ]
+   ],
+   "query": "_square_perch_crease"
+  },
+  {
+   "id": "q-snake-coating-settle-split",
+   "match_count": 1,
+   "matches": [
+    [
+     "97fdc130bf09013a",
+     5.4278
+    ]
+   ],
+   "query": "settle lichen coat"
+  },
+  {
+   "id": "q-snake-coating-settle-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "d3123cc14cf51e17",
+     3.8884
+    ]
+   ],
+   "query": "_settle_lichen_coat"
+  },
+  {
+   "id": "q-camel-sleeve-tally-split",
+   "match_count": 10,
+   "matches": [
+    [
+     "e277a8f7293e66c9",
+     13.8217
+    ],
+    [
+     "528e21c94544a5b6",
+     3.5392
+    ],
+    [
+     "6858adc2afaaeb78",
+     2.9505
+    ],
+    [
+     "c9e23a596b218178",
+     2.8737
+    ],
+    [
+     "78fe5683162faabb",
+     2.8079
+    ]
+   ],
+   "query": "rehearsal freeze pouch count"
+  },
+  {
+   "id": "q-camel-sleeve-tally-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "528e21c94544a5b6",
+     3.9623
+    ]
+   ],
+   "query": "freezePouchCount"
+  },
+  {
+   "id": "q-camel-rail-check-split",
+   "match_count": 0,
+   "matches": [],
+   "query": "seat loom pointer"
+  },
+  {
+   "id": "q-camel-rail-check-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "da9929fa2e53d538",
+     4.0921
+    ]
+   ],
+   "query": "seatLoomPointer"
+  },
+  {
+   "id": "q-camel-stamp-recovery-split",
+   "match_count": 0,
+   "matches": [],
+   "query": "restore tassel imprint"
+  },
+  {
+   "id": "q-camel-stamp-recovery-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "3d90201a2cb9e617",
+     4.0921
+    ]
+   ],
+   "query": "restoreTasselImprint"
+  },
+  {
+   "id": "q-envvar-cord-spacing-split",
+   "match_count": 47,
+   "matches": [
+    [
+     "694131709c8e504b",
+     17.3546
+    ],
+    [
+     "2e1bcf1542456de6",
+     5.0285
+    ],
+    [
+     "0535b9e44109bad5",
+     0.1595
+    ],
+    [
+     "d2be73d7e918fe33",
+     0.155
+    ],
+    [
+     "e0b2cce954ee7a71",
+     0.1447
+    ]
+   ],
+   "query": "calibration quillmote cord trim gap"
+  },
+  {
+   "id": "q-envvar-cord-spacing-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "2e1bcf1542456de6",
+     3.9623
+    ]
+   ],
+   "query": "QUILLMOTE_CORD_TRIM_GAP"
+  },
+  {
+   "id": "q-envvar-tray-marking-split",
+   "match_count": 46,
+   "matches": [
+    [
+     "97fdc130bf09013a",
+     4.2947
+    ],
+    [
+     "aae1c19cc7d588cf",
+     3.9302
+    ],
+    [
+     "d3123cc14cf51e17",
+     3.7021
+    ],
+    [
+     "e0b2cce954ee7a71",
+     3.0972
+    ],
+    [
+     "0535b9e44109bad5",
+     0.1595
+    ]
+   ],
+   "query": "quillmote swatch tab offset"
+  },
+  {
+   "id": "q-envvar-tray-marking-joined",
+   "match_count": 1,
+   "matches": [
+    [
+     "e104b7e6b1843b29",
+     3.8643
+    ]
+   ],
+   "query": "QUILLMOTE_SWATCH_TAB_OFFSET"
+  },
+  {
+   "id": "q-title-saffron-setting-phrase",
+   "match_count": 2,
+   "matches": [
+    [
+     "0c6acfaeff644315",
+     8.893
+    ],
+    [
+     "3a7d53ccfb3d9f61",
+     7.7655
+    ]
+   ],
+   "query": "saffron latch"
+  },
+  {
+   "id": "q-title-comb-spacing-phrase",
+   "match_count": 2,
+   "matches": [
+    [
+     "c5b2ed5a7fa17b65",
+     8.9676
+    ],
+    [
+     "2de835f3b22cd334",
+     7.6543
+    ]
+   ],
+   "query": "cinder comb"
+  },
+  {
+   "id": "q-title-pawl-position-phrase",
+   "match_count": 2,
+   "matches": [
+    [
+     "6f8d1e27ef2d28bd",
+     8.9827
+    ],
+    [
+     "43e786a80326d514",
+     7.8224
+    ]
+   ],
+   "query": "satin pawl"
+  },
+  {
+   "id": "q-title-rail-position-phrase",
+   "match_count": 3,
+   "matches": [
+    [
+     "78fe5683162faabb",
+     8.3413
+    ],
+    [
+     "28f53c3ef706978a",
+     7.0753
+    ],
+    [
+     "ad85b30eba0d7761",
+     1.7473
+    ]
+   ],
+   "query": "thimble rail"
+  }
+ ]
+}
