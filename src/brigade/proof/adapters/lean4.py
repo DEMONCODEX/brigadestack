@@ -179,7 +179,7 @@ def read_lean_toolchain(path: Path) -> str | None:
 
 def probe_lean_version(target_root: Path, *, runner: Any | None = None) -> LeanVersionInfo:
     try:
-        result = _runner_call(["lean", "--version"], 30.0, target_root, runner)
+        result = _runner_call(["lake", "env", "lean", "--version"], 30.0, target_root, runner)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LeanUnavailableError(f"lean unavailable: {exc}") from exc
     if result.returncode != 0:

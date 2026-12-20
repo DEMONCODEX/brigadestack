@@ -93,7 +93,7 @@ def _make_fake_runner(
         calls.append(list(argv))
         if missing_binary and argv[0] == missing_binary:
             raise FileNotFoundError(missing_binary)
-        if argv == ["lean", "--version"]:
+        if argv == ["lake", "env", "lean", "--version"]:
             return subprocess.CompletedProcess(argv, 0, lean_version, "")
         if argv == ["lake", "--version"]:
             return subprocess.CompletedProcess(argv, 0, lake_version, "")
@@ -273,7 +273,7 @@ def test_lean4_check_target_missing_binary_raises_unavailable(tmp_path):
     repo = _copy_fixture_repo(tmp_path)
     loaded = policy.load_policy(repo)
     spec = loaded.required_targets[0]
-    runner, _ = _make_fake_runner(missing_binary="lean")
+    runner, _ = _make_fake_runner(missing_binary="lake")
 
     with pytest.raises(adapters.CheckerUnavailableError):
         lean4.check_target(repo, loaded, spec, runner=runner, log_dir=tmp_path / "run")
