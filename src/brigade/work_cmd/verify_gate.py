@@ -21,6 +21,21 @@ REQUIRED_TEST_FILES_PLACEHOLDER = "<test files from brigade work verify required
 _CLOSEOUT_POLICY_BUDGET_MS = 60_000
 
 
+def _command_span(command: str) -> str:
+    longest = 0
+    current = 0
+    for ch in command:
+        if ch == "`":
+            current += 1
+            longest = max(longest, current)
+        else:
+            current = 0
+    fence = "`" * (longest + 1)
+    if command.startswith("`") or command.endswith("`") or (command.startswith(" ") and command.endswith(" ")):
+        return f"{fence} {command} {fence}"
+    return f"{fence}{command}{fence}"
+
+
 def _remaining_ms(deadline: float | None) -> int | None:
     if deadline is None:
         return None
@@ -181,4 +196,18 @@ class StopGate:
     def block_guidance(self, replacement: str, since: object) -> str:
         report = self._run_stop_eval(replacement=replacement, since=since)
         guidance = report.get("block_guidance")
-        return guidance if isinstance(guidance, str) else ""
+        if isinstance(guidance, str):
+            return guidance
+        cached = self.__dict__.get("_policy_report")
+        policy = cached.get("policy") if isinstance(cached, dict) else None
+        mode = policy.get("mode") if isinstance(policy, dict) else None
+        if mode == "unresolved":
+            error = policy.get("error") if isinstance(policy, dict) else None
+            detail = (
+                error if isinstance(error, str) and error else "The required check declaration could not be verified."
+            )
+            return f"{self.target}: {detail}"
+        message = f"{self.target}: run {_command_span(replacement)} in a POSIX shell."
+        if mode == "audit_only":
+            message += "\n  This repository declares no required check."
+        return message

@@ -517,3 +517,26 @@ def test_stop_guidance_without_declaration_shows_command_placeholder(repo, monke
     assert "--command '<your test command>'" in reason
     assert "tests/test_example.py" not in reason
     assert verify_gate.StopGate(repo).command() == verify_gate.NO_DECLARATION_COMMAND
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ({"mode": "required_check", "error": None}, "run `brigade work verify run` in a POSIX shell."),
+        (
+            {"mode": "audit_only", "error": None},
+            "run `brigade work verify run` in a POSIX shell.\n  This repository declares no required check.",
+        ),
+        ({"mode": "unresolved", "error": "declaration unreadable"}, "declaration unreadable"),
+    ],
+)
+def test_stop_block_guidance_preserves_recovery_command_after_deadline(repo, monkeypatch, policy, expected):
+    gate = verify_gate.StopGate(repo, deadline=0.0)
+    gate.__dict__["_policy_report"] = {"policy": policy, "default_command": ["true"]}
+
+    def fail_if_spawned(*args, **kwargs):
+        raise AssertionError("evaluate_stop must not spawn after deadline")
+
+    monkeypatch.setattr(verify_gate.verify_engine, "evaluate_stop", fail_if_spawned)
+    guidance = gate.block_guidance("brigade work verify run", localio.utc_now())
+    assert guidance == f"{repo}: {expected}"
