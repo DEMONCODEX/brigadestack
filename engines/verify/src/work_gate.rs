@@ -15,13 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::hermetic::{BaseSourceKind, REQUIRED_CHECK_PATH, resolve_base};
+use crate::hermetic::REQUIRED_CHECK_PATH;
 use crate::planner::Plan;
 use crate::work_plan::{Git, is_repo_path, plan_snapshot, planner_env, worktree_tree};
 
@@ -29,13 +29,19 @@ pub const DECLARATION_SCHEMA: &str = "brigade.verify_required_check.v1";
 pub const PLAN_SCHEMA_VERSION: u64 = 1;
 /// Largest declaration read from Git or the working tree (1 MiB).
 pub const MAX_DECLARATION_BYTES: usize = 1024 * 1024;
+pub const NO_DECLARATION_COMMAND: &str = "<your test command>";
+pub const REQUIRED_TEST_FILES_PLACEHOLDER: &str =
+    "<test files from brigade work verify required --worktree --json>";
+pub const PYTEST_OPTION_GUIDANCE: &str = "Put extra pytest options such as -p xdist -n 4 after the command prefix and before any separator or test path.";
+const HEAD_FALLBACK_BUDGET_MS: u64 = 1000;
+const CLOSEOUT_POLICY_BUDGET_MS: u64 = 60_000;
 const MAX_LOCAL_TEST_FILES: usize = 20;
 const TEST_ENV_OVERRIDES: [&str; 3] = ["PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"];
 const SINGLE_OPTIONS: [&str; 2] = ["-v", "-vv"];
 const NUMBER_OPTIONS: [&str; 3] = ["-n", "--timeout", "--durations"];
 const TRACEBACK_STYLES: [&str; 6] = ["auto", "long", "short", "line", "native", "no"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyMode {
     RequiredCheck,
@@ -54,18 +60,27 @@ impl PolicyMode {
 }
 
 /// One loaded required-check policy, mirroring the Python `_GatePolicy`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GatePolicy {
     pub mode: PolicyMode,
     pub reason: String,
+    #[serde(default)]
     pub argv_prefix: Vec<String>,
+    #[serde(default)]
     pub needs_arguments: bool,
+    #[serde(default)]
     pub needs_passed_tests: bool,
+    #[serde(default)]
     pub needs_plan_coverage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -133,6 +148,55 @@ impl GatePolicy {
             stamp.insert("fallback_source".into(), Value::String(fallback.clone()));
         }
         stamp
+    }
+
+    /// Suggested argv for rerunning the required check.
+    pub fn suggested_argv(&self) -> Vec<String> {
+        let mut argv = self.argv_prefix.clone();
+        if self.needs_arguments {
+            argv.push(REQUIRED_TEST_FILES_PLACEHOLDER.to_string());
+        }
+        argv
+    }
+
+    /// User-facing error text when the policy declaration could not be loaded.
+    pub fn policy_error(&self) -> String {
+        let detail = self
+            .error
+            .as_deref()
+            .unwrap_or("Git timed out reading the required check");
+        format!("Could not load {REQUIRED_CHECK_PATH}: {detail}.")
+    }
+
+    /// Stop-hook notice describing fallback or timeout state, if any.
+    pub fn notice(&self, target: &Path) -> Option<String> {
+        if self.reason == "policy_timeout" && self.base_message.is_none() {
+            return Some(format!(
+                "{}: Git timed out reading the required check. Stop skipped this check.",
+                target.display()
+            ));
+        }
+        if self.fallback_source.is_none() && self.base_message.is_none() {
+            return None;
+        }
+        let source = match self.fallback_source.as_deref() {
+            Some("default_branch_tip") => {
+                "Using the declaration from the fetched default branch tip."
+            }
+            Some("head") => "Using the declaration from local HEAD.",
+            Some("worktree") => "Using the declaration from the working tree.",
+            Some("none") => "There is no declaration in either local HEAD or the working tree.",
+            _ => "Git timed out before the local fallback could be read. Stop skipped this check.",
+        };
+        let remedy = self.base_message.as_deref().unwrap_or("");
+        Some(
+            format!(
+                "{}: Git base was unresolved. {source} {remedy}",
+                target.display()
+            )
+            .trim()
+            .to_string(),
+        )
     }
 }
 
@@ -233,8 +297,8 @@ fn unreadable(detail: impl Into<String>) -> GatePolicy {
     policy
 }
 
-fn committed_policy(git: &Git<'_>, commit: &str) -> Result<Option<GatePolicy>> {
-    let raw = git.run(&[
+pub(crate) fn committed_policy(git: &Git<'_>, commit: &str) -> Result<Option<GatePolicy>> {
+    let (status, raw, _stderr) = git.run_output(&[
         "ls-tree",
         "--full-tree",
         "-l",
@@ -243,6 +307,11 @@ fn committed_policy(git: &Git<'_>, commit: &str) -> Result<Option<GatePolicy>> {
         "--",
         REQUIRED_CHECK_PATH,
     ])?;
+    if !status.success() {
+        return Ok(Some(unreadable(
+            "Git could not read the declaration's tree entry",
+        )));
+    }
     if raw.is_empty() {
         return Ok(None);
     }
@@ -279,7 +348,12 @@ fn committed_policy(git: &Git<'_>, commit: &str) -> Result<Option<GatePolicy>> {
         )));
     }
     let oid = String::from_utf8_lossy(metadata[2]).into_owned();
-    let blob = git.run(&["cat-file", "blob", &oid])?;
+    let (blob_status, blob, _blob_stderr) = git.run_output(&["cat-file", "blob", &oid])?;
+    if !blob_status.success() {
+        return Ok(Some(unreadable(
+            "Git could not read the declaration's contents",
+        )));
+    }
     Ok(Some(parse_declaration(&blob, Some(commit))))
 }
 
@@ -315,13 +389,202 @@ fn worktree_policy(root: &Path) -> GatePolicy {
     policy.with_fallback("worktree")
 }
 
+pub(crate) fn is_timeout_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("timed out") || text.contains("time budget")
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkBaseResolution {
+    pub status: String,
+    pub source: Option<String>,
+    pub reference: Option<String>,
+    pub commit: Option<String>,
+    pub message: Option<String>,
+    pub timed_out: bool,
+    pub default_branch_tip: Option<String>,
+}
+
+/// Deadline-aware Git base resolver mirroring `verify_manifest_git._BaseResolver`.
+pub(crate) struct WorkBaseResolver<'a> {
+    git: Git<'a>,
+    cached_default: Option<WorkBaseResolution>,
+}
+
+impl<'a> WorkBaseResolver<'a> {
+    pub(crate) fn new(
+        root: &'a Path,
+        env: BTreeMap<String, String>,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            git: Git::new(root, env, deadline),
+            cached_default: None,
+        }
+    }
+
+    fn default_branch(&mut self) -> Result<WorkBaseResolution> {
+        if let Some(cached) = &self.cached_default {
+            return Ok(cached.clone());
+        }
+        let (status, stdout, _) = self.git.run_output(&["remote"])?;
+        let resolved = if !status.success() {
+            WorkBaseResolution {
+                status: "unresolved_default_branch".into(),
+                source: None,
+                reference: None,
+                commit: None,
+                message: Some("Git could not list remotes for this target".into()),
+                timed_out: false,
+                default_branch_tip: None,
+            }
+        } else if String::from_utf8_lossy(&stdout).trim().is_empty() {
+            WorkBaseResolution {
+                status: "resolved".into(),
+                source: Some("no_remote".into()),
+                reference: None,
+                commit: None,
+                message: None,
+                timed_out: false,
+                default_branch_tip: None,
+            }
+        } else {
+            let mut candidates: Vec<String> = Vec::new();
+            let (sym_status, sym_out, _) =
+                self.git
+                    .run_output(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])?;
+            if sym_status.success() {
+                let full = String::from_utf8_lossy(&sym_out).trim().to_string();
+                if full.starts_with("refs/remotes/origin/") {
+                    candidates.push(full);
+                }
+            }
+            for fallback_ref in ["refs/remotes/origin/main", "refs/remotes/origin/master"] {
+                if !candidates.iter().any(|item| item == fallback_ref) {
+                    candidates.push(fallback_ref.to_string());
+                }
+            }
+            let mut found = None;
+            for reference in candidates {
+                let spec = format!("{reference}^{{commit}}");
+                let (tip_status, tip_out, _) =
+                    self.git.run_output(&["rev-parse", "--verify", &spec])?;
+                if tip_status.success() {
+                    let tip = String::from_utf8_lossy(&tip_out).trim().to_string();
+                    if !tip.is_empty() {
+                        found = Some(WorkBaseResolution {
+                            status: "resolved".into(),
+                            source: Some("default_branch".into()),
+                            reference: Some(reference),
+                            commit: None,
+                            message: None,
+                            timed_out: false,
+                            default_branch_tip: Some(tip),
+                        });
+                        break;
+                    }
+                }
+            }
+            found.unwrap_or_else(|| WorkBaseResolution {
+                status: "unresolved_default_branch".into(),
+                source: None,
+                reference: None,
+                commit: None,
+                message: Some(
+                    "verify manifest default branch is unresolved; run git fetch origin <branch> or git remote set-head origin -a"
+                        .into(),
+                ),
+                timed_out: false,
+                default_branch_tip: None,
+            })
+        };
+        self.cached_default = Some(resolved.clone());
+        Ok(resolved)
+    }
+
+    pub(crate) fn resolve(&mut self, commit: &str) -> Result<WorkBaseResolution> {
+        let default = self.default_branch()?;
+        if default.source.as_deref() == Some("no_remote") {
+            let spec = format!("{commit}^{{commit}}");
+            let (status, stdout, _) = self.git.run_output(&["rev-parse", "--verify", &spec])?;
+            if !status.success() {
+                return Ok(WorkBaseResolution {
+                    status: "no_merge_base".into(),
+                    source: None,
+                    reference: None,
+                    commit: None,
+                    message: Some(format!("verify manifest base has no commit at {commit}")),
+                    timed_out: false,
+                    default_branch_tip: None,
+                });
+            }
+            let resolved = String::from_utf8_lossy(&stdout).trim().to_string();
+            return Ok(WorkBaseResolution {
+                status: "resolved".into(),
+                source: Some("no_remote".into()),
+                reference: Some(commit.to_string()),
+                commit: Some(resolved),
+                message: None,
+                timed_out: false,
+                default_branch_tip: None,
+            });
+        }
+        let (Some(reference), Some(tip_commit)) = (
+            default.reference.clone(),
+            default.default_branch_tip.clone(),
+        ) else {
+            return Ok(default);
+        };
+        match self.git.run_output(&["merge-base", commit, &tip_commit]) {
+            Err(err) if is_timeout_error(&err) => Ok(WorkBaseResolution {
+                status: "no_merge_base".into(),
+                source: None,
+                reference: Some(reference.clone()),
+                commit: None,
+                message: Some(format!(
+                    "Git timed out while finding the merge base for {reference}."
+                )),
+                timed_out: true,
+                default_branch_tip: Some(tip_commit),
+            }),
+            Err(err) => Err(err),
+            Ok((status, stdout, _)) => {
+                let merged = String::from_utf8_lossy(&stdout).trim().to_string();
+                if !status.success() || merged.is_empty() {
+                    return Ok(WorkBaseResolution {
+                        status: "no_merge_base".into(),
+                        source: None,
+                        reference: Some(reference.clone()),
+                        commit: None,
+                        message: Some(format!(
+                            "verify manifest default branch has no merge base with {commit}: {reference}"
+                        )),
+                        timed_out: false,
+                        default_branch_tip: Some(tip_commit),
+                    });
+                }
+                Ok(WorkBaseResolution {
+                    status: "resolved".into(),
+                    source: Some("default_branch".into()),
+                    reference: Some(reference),
+                    commit: Some(merged),
+                    message: None,
+                    timed_out: false,
+                    default_branch_tip: Some(tip_commit),
+                })
+            }
+        }
+    }
+}
+
 fn fallback_policy(
     root: &Path,
+    deadline: Option<Instant>,
     base_message: Option<String>,
     default_branch_tip: Option<&str>,
 ) -> GatePolicy {
     let env = planner_env();
-    let git = Git::new(root, env, None);
+    let git = Git::new(root, env, deadline);
     if let Some(tip) = default_branch_tip {
         match committed_policy(&git, tip) {
             Ok(Some(mut policy)) => {
@@ -333,8 +596,8 @@ fn fallback_policy(
             Err(err) => return fallback_error(err, base_message),
         }
     }
-    match git.run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
-        Ok(head) => {
+    match git.run_output(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+        Ok((status, head, _)) if status.success() => {
             let head = String::from_utf8_lossy(&head).trim().to_string();
             if !head.is_empty() {
                 match committed_policy(&git, &head) {
@@ -348,9 +611,8 @@ fn fallback_policy(
                 }
             }
         }
-        // Python's `_git` returns a failed process for ordinary errors and
-        // falls through; only a timeout aborts the policy lookup.
-        Err(err) if err.to_string().contains("timed out") => {
+        Ok(_) => {}
+        Err(err) if is_timeout_error(&err) => {
             let mut policy = GatePolicy::new(PolicyMode::Unresolved, "policy_timeout");
             policy.base_message = base_message;
             return policy;
@@ -364,7 +626,7 @@ fn fallback_policy(
 
 /// A failed base-pinned declaration read is never an audit-only pass.
 fn fallback_error(err: anyhow::Error, base_message: Option<String>) -> GatePolicy {
-    let mut policy = if err.to_string().contains("timed out") {
+    let mut policy = if is_timeout_error(&err) {
         GatePolicy::new(PolicyMode::Unresolved, "policy_timeout")
     } else {
         unreadable(err.to_string())
@@ -377,36 +639,50 @@ fn fallback_error(err: anyhow::Error, base_message: Option<String>) -> GatePolic
 /// chain. `deadline` mirrors the Stop/closeout budget; `None` keeps the lazy
 /// verify-facts path without a Stop deadline.
 pub fn load_policy(root: &Path, deadline: Option<Instant>) -> GatePolicy {
-    let caller_env = crate::hermetic::process_env();
-    let resolution = resolve_base(root, None, None, &caller_env);
-    let base_message = resolution.message.clone();
-    match resolution.source {
-        BaseSourceKind::MergeBase | BaseSourceKind::NoRemote => {
-            let Some(commit) = resolution.commit else {
-                return GatePolicy::new(PolicyMode::AuditOnly, "audit_only");
-            };
-            let env = planner_env();
-            let git = Git::new(root, env, deadline);
-            match committed_policy(&git, &commit) {
-                Ok(Some(policy)) => policy,
-                Ok(None) => GatePolicy::new(PolicyMode::AuditOnly, "audit_only"),
-                Err(err) if err.to_string().contains("timed out") => {
-                    GatePolicy::new(PolicyMode::Unresolved, "policy_timeout")
-                }
-                Err(err) => unreadable(err.to_string()),
-            }
+    if let Some(d) = deadline {
+        if Instant::now() >= d {
+            return GatePolicy::new(PolicyMode::Unresolved, "policy_timeout");
         }
-        BaseSourceKind::DefaultBranchTip => {
-            let tip = resolution.commit.clone();
-            fallback_policy(root, base_message, tip.as_deref())
+    }
+    let base_deadline = deadline.map(|d| {
+        let now = Instant::now();
+        let rem = d.saturating_duration_since(now);
+        let reserve = Duration::from_millis(HEAD_FALLBACK_BUDGET_MS).min(rem / 2);
+        d.checked_sub(reserve).unwrap_or(now)
+    });
+    let env = planner_env();
+    let mut resolver = WorkBaseResolver::new(root, env.clone(), base_deadline);
+    let base = match resolver.resolve("HEAD") {
+        Ok(base) => base,
+        Err(err) if is_timeout_error(&err) => {
+            return fallback_policy(
+                root,
+                deadline,
+                Some("Git timed out while resolving the base.".into()),
+                None,
+            );
         }
-        BaseSourceKind::Head => fallback_policy(root, base_message, None),
-        BaseSourceKind::Worktree => {
-            let mut policy = worktree_policy(root);
-            policy.base_message = base_message;
-            policy
+        Err(err) => {
+            return fallback_policy(root, deadline, Some(err.to_string()), None);
         }
-        BaseSourceKind::None => fallback_policy(root, base_message, None),
+    };
+    if base.status != "resolved" || base.commit.is_none() {
+        return fallback_policy(
+            root,
+            deadline,
+            base.message,
+            base.default_branch_tip.as_deref(),
+        );
+    }
+    let commit = base.commit.unwrap();
+    let git = Git::new(root, env, deadline);
+    match committed_policy(&git, &commit) {
+        Ok(Some(policy)) => policy,
+        Ok(None) => GatePolicy::new(PolicyMode::AuditOnly, "audit_only"),
+        Err(err) if is_timeout_error(&err) => {
+            GatePolicy::new(PolicyMode::Unresolved, "policy_timeout")
+        }
+        Err(err) => unreadable(err.to_string()),
     }
 }
 
@@ -454,6 +730,12 @@ pub struct ReceiptView {
     pub planned_commands: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv_file_hashes: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gating: Option<Map<String, Value>>,
     #[serde(default)]
@@ -527,7 +809,7 @@ pub fn tests_passed(command: &ReceiptCommand) -> bool {
     }
 }
 
-fn required_check_verdict(receipt: &ReceiptView, policy: &GatePolicy) -> (bool, String) {
+pub(crate) fn required_check_verdict(receipt: &ReceiptView, policy: &GatePolicy) -> (bool, String) {
     let prefix = &policy.argv_prefix;
     let matches: Vec<&ReceiptCommand> = receipt
         .commands
@@ -1075,7 +1357,7 @@ fn shell_join(parts: &[String]) -> String {
         .join(" ")
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     const SAFE: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-";
     if !value.is_empty() && value.chars().all(|ch| SAFE.contains(ch)) {
         return value.to_string();
@@ -1083,7 +1365,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn shlex_split(command: &str) -> Option<Vec<String>> {
+pub(crate) fn shlex_split(command: &str) -> Option<Vec<String>> {
     // POSIX-ish split good enough for command identity: whitespace separates
     // tokens, single and double quotes group, backslash escapes outside quotes.
     let mut out = Vec::new();
@@ -1604,6 +1886,9 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         inherited_test_env: request.inherited_test_env.clone(),
         planned_commands: Some(planned_display),
         argv_file_hashes: None,
+        started_at: None,
+        completed_at: None,
+        harness_session: None,
         gating: None,
         commands: parsed_commands,
     };
@@ -1624,6 +1909,704 @@ pub fn work_run(request: &WorkRunRequest) -> Result<WorkRunReport> {
         head_sha: None,
         env_fingerprint: None,
     })
+}
+
+/// UTC timestamp with nanosecond precision, parsed without external crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct UtcTimestamp {
+    pub secs: i64,
+    pub nanos: u32,
+}
+
+impl UtcTimestamp {
+    pub(crate) fn now() -> Self {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => Self {
+                secs: duration.as_secs() as i64,
+                nanos: duration.subsec_nanos(),
+            },
+            Err(_) => Self { secs: 0, nanos: 0 },
+        }
+    }
+
+    pub(crate) fn trunc_to_second(self) -> i64 {
+        self.secs
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_u32_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
+}
+
+/// Parse an ISO-8601 timestamp (naive treated as UTC; `Z` or `±HH[:MM]` offsets
+/// normalized to UTC), matching `localio.parse_iso_datetime`.
+pub(crate) fn parse_iso_datetime(raw: &str) -> Option<UtcTimestamp> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_u32_digits(&bytes[0..4])? as i64;
+    let month = parse_u32_digits(&bytes[5..7])?;
+    let day = parse_u32_digits(&bytes[8..10])?;
+    let hour = parse_u32_digits(&bytes[11..13])?;
+    let minute = parse_u32_digits(&bytes[14..16])?;
+    let second = parse_u32_digits(&bytes[17..19])?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let mut pos = 19usize;
+    let mut nanos = 0u32;
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+        let frac = &bytes[frac_start..pos];
+        let mut scale = 100_000_000u32;
+        for &digit in frac.iter().take(9) {
+            nanos += ((digit - b'0') as u32) * scale;
+            scale /= 10;
+        }
+    }
+    let mut offset_secs = 0i64;
+    if pos < bytes.len() {
+        match bytes[pos] {
+            b'Z' | b'z' => {
+                if pos + 1 != bytes.len() {
+                    return None;
+                }
+            }
+            b'+' | b'-' => {
+                let sign: i64 = if bytes[pos] == b'+' { 1 } else { -1 };
+                let rest = &bytes[pos + 1..];
+                let (off_h, off_m, off_s) = match rest.len() {
+                    2 => (parse_u32_digits(rest)?, 0u32, 0u32),
+                    4 => (
+                        parse_u32_digits(&rest[0..2])?,
+                        parse_u32_digits(&rest[2..4])?,
+                        0u32,
+                    ),
+                    5 if rest[2] == b':' => (
+                        parse_u32_digits(&rest[0..2])?,
+                        parse_u32_digits(&rest[3..5])?,
+                        0u32,
+                    ),
+                    8 if rest[2] == b':' && rest[5] == b':' => (
+                        parse_u32_digits(&rest[0..2])?,
+                        parse_u32_digits(&rest[3..5])?,
+                        parse_u32_digits(&rest[6..8])?,
+                    ),
+                    _ => return None,
+                };
+                if off_h > 23 || off_m > 59 || off_s > 59 {
+                    return None;
+                }
+                offset_secs = sign * ((off_h as i64) * 3600 + (off_m as i64) * 60 + (off_s as i64));
+            }
+            _ => return None,
+        }
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?
+        .checked_sub(offset_secs)?;
+    Some(UtcTimestamp { secs, nanos })
+}
+
+/// Parse `YYYYMMDD-HHMMSS-work-verify-[0-9a-f]{6}` into its UTC epoch second.
+pub(crate) fn parse_run_name_second(name: &str) -> Option<i64> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 34 {
+        return None;
+    }
+    if bytes[8] != b'-' || &bytes[15..28] != b"-work-verify-" {
+        return None;
+    }
+    if !bytes[28..34]
+        .iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let year = parse_u32_digits(&bytes[0..4])? as i64;
+    let month = parse_u32_digits(&bytes[4..6])?;
+    let day = parse_u32_digits(&bytes[6..8])?;
+    let hour = parse_u32_digits(&bytes[9..11])?;
+    let minute = parse_u32_digits(&bytes[11..13])?;
+    let second = parse_u32_digits(&bytes[13..15])?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))
+}
+
+pub(crate) fn ineligible_notice(reason: &str) -> Option<&'static str> {
+    match reason {
+        "not_completed" => Some("The last run did not complete successfully."),
+        "tree_changed_during_run" => Some("The tree changed during the last run."),
+        "not_the_required_check" => Some("The last run did not run the required check."),
+        "no_selector" => Some("The last run had no test selector."),
+        "no_tests_passed" => {
+            Some("The last run passed no tests or reported test failures or errors.")
+        }
+        "missing_gating" => Some("The last run has no required-check verdict."),
+        "invalid_gating" => Some("The last run has an invalid required-check verdict."),
+        "policy_changed" => Some("The required check rule changed since the run."),
+        "plan_base_unresolved" => Some("The required-test plan needs a resolved Git base."),
+        "plan_tree_unavailable" => Some("The required-test plan needs a stable verified tree."),
+        _ => None,
+    }
+}
+
+pub(crate) fn plan_guidance(
+    stamp: Option<&Map<String, Value>>,
+    reason: &str,
+) -> (Option<String>, Option<Vec<String>>) {
+    if let Some(plan) = stamp.and_then(|s| s.get("plan")).and_then(Value::as_object) {
+        if reason == "plan_error" {
+            let detail = plan
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown planner error");
+            return (
+                Some(format!(
+                    "Required-test planning failed ({detail}). Running verify again plans again."
+                )),
+                None,
+            );
+        }
+        if reason == "plan_files_missing" {
+            let missing = plan
+                .get("missing_files")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                });
+            let argv = plan
+                .get("run_argv")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                });
+            if let (Some(missing), Some(argv)) = (missing, argv) {
+                let shown = missing
+                    .iter()
+                    .take(10)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let rest = if missing.len() > 10 {
+                    format!(" and {} more", missing.len() - 10)
+                } else {
+                    String::new()
+                };
+                return (
+                    Some(format!(
+                        "The last run missed required test files {shown}{rest}. {PYTEST_OPTION_GUIDANCE}"
+                    )),
+                    Some(argv),
+                );
+            }
+        }
+    }
+    (ineligible_notice(reason).map(str::to_string), None)
+}
+
+fn command_span(command: &str) -> String {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in command.chars() {
+        if ch == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    let delimiter = "`".repeat(longest + 1);
+    if longest > 0 {
+        format!("{delimiter} {command} {delimiter}")
+    } else {
+        format!("{delimiter}{command}{delimiter}")
+    }
+}
+
+fn json_string_ascii(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) >= 0x7f => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn json_array_with_spaces(items: &[String]) -> String {
+    let inner = items
+        .iter()
+        .map(|item| json_string_ascii(item))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{inner}]")
+}
+
+fn render_verify_command(target: &Path, argv: &[String]) -> String {
+    let target_str = target.to_string_lossy();
+    let argv_json = json_array_with_spaces(argv);
+    format!(
+        "brigade work verify run --target {} --argv-json {}",
+        shell_quote(&target_str),
+        shell_quote(&argv_json)
+    )
+}
+
+/// Summary of the resolved required-check policy for Stop/closeout callers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyReport {
+    pub policy: GatePolicy,
+    pub timed_out: bool,
+    pub requires_plan: bool,
+    pub notice: Option<String>,
+    pub default_command: Value,
+}
+
+/// Resolve the effective required-check policy within an optional budget.
+pub fn inspect_policy(root: &Path, timeout_ms: Option<u64>) -> PolicyReport {
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let policy = load_policy(root, deadline);
+    let timed_out = policy.reason == "policy_timeout";
+    let requires_plan = policy.needs_plan_coverage;
+    let notice = policy.notice(root);
+    let default_command = if policy.mode != PolicyMode::RequiredCheck {
+        Value::String(NO_DECLARATION_COMMAND.into())
+    } else {
+        Value::Array(
+            policy
+                .suggested_argv()
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        )
+    };
+    PolicyReport {
+        policy,
+        timed_out,
+        requires_plan,
+        notice,
+        default_command,
+    }
+}
+
+/// Result of checking a saved receipt against current closeout policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloseoutDecision {
+    pub eligible: bool,
+    pub reason: String,
+    pub explanation: Option<String>,
+}
+
+/// Evaluate a saved receipt against the current policy for `brigade work closeout`.
+pub fn evaluate_closeout(
+    root: &Path,
+    receipt: &ReceiptView,
+    current_tree: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> CloseoutDecision {
+    let budget_ms = timeout_ms.unwrap_or(CLOSEOUT_POLICY_BUDGET_MS);
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    let policy = load_policy(root, Some(deadline));
+    let tree = if policy.needs_plan_coverage && current_tree.is_none() {
+        worktree_fingerprint(root)
+    } else {
+        current_tree.map(str::to_string)
+    };
+    let (eligible, reason) = if Instant::now() >= deadline {
+        (false, "policy_timeout".to_string())
+    } else {
+        evaluate_receipt(&policy, receipt, tree.as_deref())
+    };
+    if eligible {
+        return CloseoutDecision {
+            eligible: true,
+            reason,
+            explanation: None,
+        };
+    }
+    if reason == "policy_timeout" && policy.mode == PolicyMode::Unresolved {
+        return CloseoutDecision {
+            eligible: false,
+            reason,
+            explanation: Some(
+                "Git timed out while reading the required check, so run closeout again.".into(),
+            ),
+        };
+    }
+    if policy.mode == PolicyMode::Unresolved {
+        return CloseoutDecision {
+            eligible: false,
+            reason,
+            explanation: Some(format!(
+                "The repository's required check could not be read. {}",
+                policy.policy_error()
+            )),
+        };
+    }
+    let (explanation, argv) = plan_guidance(receipt.gating.as_ref(), &reason);
+    let mut explanation = explanation
+        .unwrap_or_else(|| "The last run has an ineligible required-check verdict.".into());
+    if reason == "plan_base_unresolved" {
+        if let Some(base_msg) = &policy.base_message {
+            explanation.push(' ');
+            explanation.push_str(base_msg);
+        }
+    }
+    if policy.mode == PolicyMode::AuditOnly
+        || matches!(reason.as_str(), "plan_error" | "plan_base_unresolved")
+    {
+        return CloseoutDecision {
+            eligible: false,
+            reason,
+            explanation: Some(explanation),
+        };
+    }
+    let cmd_argv = argv.unwrap_or_else(|| policy.suggested_argv());
+    let command = render_verify_command(root, &cmd_argv);
+    CloseoutDecision {
+        eligible: false,
+        reason,
+        explanation: Some(format!(
+            "The latest verification run for this session is not the repository's required check. \
+             {explanation} Run {} in a POSIX shell.",
+            command_span(&command)
+        )),
+    }
+}
+
+/// Carried across Stop-gate evaluations to surface the most recent ineligible receipt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopIneligible {
+    pub completed_at: String,
+    pub started_at: String,
+    pub reason: String,
+    pub receipt: ReceiptView,
+}
+
+/// Input to the Rust Stop-gate evaluator (`gate work stop-eval`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StopEvalRequest {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub policy: Option<GatePolicy>,
+    #[serde(default)]
+    pub current_tree: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub session_fingerprint: Option<String>,
+    #[serde(default)]
+    pub receipts: Vec<ReceiptView>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub prior_last_ineligible: Option<StopIneligible>,
+    #[serde(default)]
+    pub replacement: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+}
+
+/// Output of the Rust Stop-gate evaluator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopEvalReport {
+    pub policy: GatePolicy,
+    pub timed_out: bool,
+    pub requires_plan: bool,
+    pub notice: Option<String>,
+    pub matched_index: Option<usize>,
+    pub completed_at: Option<String>,
+    pub last_ineligible: Option<StopIneligible>,
+    pub command: Value,
+    pub block_guidance: Option<String>,
+}
+
+fn stop_times_in_window(
+    receipt: &ReceiptView,
+    started: UtcTimestamp,
+    fingerprint: Option<&str>,
+) -> Option<(UtcTimestamp, UtcTimestamp, String, String)> {
+    if let Some(fp) = fingerprint {
+        let session = receipt.harness_session.as_ref()?.as_object()?;
+        if session.get("harness").and_then(Value::as_str) != Some("claude")
+            || session.get("fingerprint").and_then(Value::as_str) != Some(fp)
+        {
+            return None;
+        }
+    }
+    let started_raw = receipt.started_at.as_deref()?;
+    let completed_raw = receipt.completed_at.as_deref()?;
+    let receipt_started = parse_iso_datetime(started_raw)?;
+    let completed = parse_iso_datetime(completed_raw)?;
+    if receipt_started < started || completed < receipt_started {
+        return None;
+    }
+    Some((
+        receipt_started,
+        completed,
+        started_raw.to_string(),
+        completed_raw.to_string(),
+    ))
+}
+
+/// Evaluate Stop-gate receipt qualification and guidance in Rust.
+pub fn evaluate_stop(request: &StopEvalRequest) -> StopEvalReport {
+    let deadline = request
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let policy = request
+        .policy
+        .clone()
+        .unwrap_or_else(|| load_policy(&request.root, deadline));
+    let timed_out = policy.reason == "policy_timeout";
+    let requires_plan = policy.needs_plan_coverage;
+    let notice = policy.notice(&request.root);
+
+    let mut last_ineligible = request.prior_last_ineligible.clone();
+    let mut matched_index: Option<usize> = None;
+    let mut completed_at: Option<String> = None;
+
+    let mut check_one = |receipt: &ReceiptView,
+                         started: UtcTimestamp,
+                         current_tree: Option<&str>|
+     -> Option<String> {
+        let (_r_start, r_end, started_raw, completed_raw) =
+            stop_times_in_window(receipt, started, request.session_fingerprint.as_deref())?;
+        let (eligible, reason) = if deadline.is_some_and(|d| Instant::now() >= d) {
+            (false, "policy_timeout".to_string())
+        } else {
+            evaluate_receipt(&policy, receipt, current_tree)
+        };
+        if eligible {
+            return Some(completed_raw);
+        }
+        let stamped_ineligible = receipt
+            .gating
+            .as_ref()
+            .and_then(|stamp| stamp.get("eligible"))
+            == Some(&Value::Bool(false));
+        if requires_plan || stamped_ineligible {
+            let replace = match &last_ineligible {
+                None => true,
+                Some(prev) => parse_iso_datetime(&prev.completed_at)
+                    .map(|prev_ts| r_end > prev_ts)
+                    .unwrap_or(true),
+            };
+            if replace {
+                last_ineligible = Some(StopIneligible {
+                    completed_at: completed_raw,
+                    started_at: started_raw,
+                    reason,
+                    receipt: receipt.clone(),
+                });
+            }
+        }
+        None
+    };
+
+    if let Some(started) = request.started_at.as_deref().and_then(parse_iso_datetime) {
+        if requires_plan {
+            let tree = request
+                .current_tree
+                .clone()
+                .or_else(|| worktree_fingerprint(&request.root));
+            if let Some(tree) = tree {
+                let mut latest: Option<(UtcTimestamp, usize)> = None;
+                for (index, receipt) in request.receipts.iter().enumerate() {
+                    if matches!(receipt.status.as_deref(), Some("busy" | "canceled"))
+                        || receipt.tree_fingerprint.as_deref() != Some(tree.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some((r_start, _, _, _)) = stop_times_in_window(
+                        receipt,
+                        started,
+                        request.session_fingerprint.as_deref(),
+                    ) {
+                        if latest.is_none_or(|(prev_start, _)| r_start > prev_start) {
+                            latest = Some((r_start, index));
+                        }
+                    }
+                }
+                if let Some((_, index)) = latest {
+                    if let Some(completed) =
+                        check_one(&request.receipts[index], started, Some(tree.as_str()))
+                    {
+                        matched_index = Some(index);
+                        completed_at = Some(completed);
+                    }
+                }
+            }
+        } else {
+            for (index, receipt) in request.receipts.iter().enumerate() {
+                if let Some(completed) = check_one(receipt, started, None) {
+                    matched_index = Some(index);
+                    completed_at = Some(completed);
+                    break;
+                }
+            }
+        }
+    }
+
+    let command = {
+        let mut plan_argv = None;
+        if let Some(inel) = &last_ineligible {
+            let (_, argv) = plan_guidance(inel.receipt.gating.as_ref(), &inel.reason);
+            if let Some(argv) = argv {
+                if !argv.is_empty() {
+                    plan_argv = Some(argv);
+                }
+            }
+        }
+        if let Some(argv) = plan_argv {
+            Value::Array(argv.into_iter().map(Value::String).collect())
+        } else if policy.mode != PolicyMode::RequiredCheck {
+            Value::String(NO_DECLARATION_COMMAND.into())
+        } else {
+            Value::Array(
+                policy
+                    .suggested_argv()
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
+            )
+        }
+    };
+
+    let block_guidance = request.replacement.as_deref().map(|replacement| {
+        let target_display = request.root.display();
+        let mut message = if policy.mode == PolicyMode::Unresolved {
+            format!("{target_display}: {}", policy.policy_error())
+        } else {
+            let mut msg = format!(
+                "{target_display}: run {} in a POSIX shell.",
+                command_span(replacement)
+            );
+            if policy.mode == PolicyMode::AuditOnly {
+                msg.push_str("\n  This repository declares no required check.");
+            }
+            msg
+        };
+        if let (Some(inel), Some(threshold)) = (
+            &last_ineligible,
+            request.since.as_deref().and_then(parse_iso_datetime),
+        ) {
+            if parse_iso_datetime(&inel.started_at).is_some_and(|ts| ts >= threshold) {
+                let (explanation, _) = plan_guidance(inel.receipt.gating.as_ref(), &inel.reason);
+                if matches!(inel.reason.as_str(), "plan_error" | "plan_base_unresolved") {
+                    if let Some(expl) = explanation {
+                        return format!("{target_display}: {expl}");
+                    }
+                } else if let Some(expl) = explanation {
+                    message.push_str("\n  ");
+                    message.push_str(&expl);
+                }
+            }
+        }
+        message
+    });
+
+    StopEvalReport {
+        policy,
+        timed_out,
+        requires_plan,
+        notice,
+        matched_index,
+        completed_at,
+        last_ineligible,
+        command,
+        block_guidance,
+    }
 }
 
 #[cfg(test)]

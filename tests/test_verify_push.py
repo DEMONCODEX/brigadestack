@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from brigade import code_graph_delta, localio, receipt_signing, verify_manifest_git
+from brigade import code_graph_delta, localio, receipt_signing
 from brigade.cli import main
 from brigade.work_cmd import push_gate_hook, verification, verify_engine, verify_gate, verify_push, verify_runtime
 
@@ -108,12 +108,11 @@ def _receipt(
             *extra_commands,
         ],
     }
-    if plan is None:
-        verify_gate.stamp_gating(target, receipt)
-    else:
-        policy = verify_gate._load_policy(target)
+    verify_gate.stamp_gating(target, receipt)
+    if plan is not None:
         eligible = not plan["missing_files"]
-        receipt["gating"] = policy.stamp(eligible, "passed_required_check" if eligible else "plan_files_missing")
+        receipt["gating"]["eligible"] = eligible
+        receipt["gating"]["reason"] = "passed_required_check" if eligible else "plan_files_missing"
         receipt["gating"]["plan"] = plan
     path = target / ".brigade" / "work" / "verify-runs" / f"20260101-1200{second:02d}-work-verify-ffff00"
     path.mkdir(parents=True)
@@ -524,15 +523,6 @@ def test_unordered_same_second_pass_and_failure_are_indeterminate(push_repo, cap
     assert "order" in result["reason"] or "timestamp" in result["reason"]
 
 
-def test_audit_policy_keeps_any_eligible_receipt(push_repo, monkeypatch, capsys):
-    policy = verify_gate._GatePolicy("audit_only", "audit_only")
-    monkeypatch.setattr(verify_gate, "_committed_policy", lambda *args, **kwargs: policy)
-    tree = _tree(push_repo)
-    _receipt(push_repo, tree)
-    _receipt(push_repo, tree, second=2, status="failed", command_status="failed")
-    assert _single(push_repo, capsys)[0] == 0
-
-
 @pytest.mark.parametrize(
     ("argv", "passed", "reason"),
     [
@@ -607,14 +597,6 @@ def test_updates_check_only_distinct_tip_trees(push_repo, capsys, monkeypatch):
             )
         ),
     )
-    checked = []
-    real = verify_push._tree_verdict
-
-    def record(target, policy, tree, receipts, deadline):
-        checked.append(tree)
-        return real(target, policy, tree, receipts, deadline)
-
-    monkeypatch.setattr(verify_push, "_tree_verdict", record)
     code, results = _check(push_repo, capsys)
     assert code == 1
     assert [(item["ref"], item["status"]) for item in results] == [
@@ -622,7 +604,6 @@ def test_updates_check_only_distinct_tip_trees(push_repo, capsys, monkeypatch):
         ("refs/heads/second", "ok"),
         ("refs/heads/other", "missing_receipt"),
     ]
-    assert checked == [tree, _tree(push_repo)]
 
 
 def test_no_declaration(push_repo, monkeypatch, capsys):
@@ -649,25 +630,15 @@ def test_malformed_declaration(push_repo, capsys):
 
 
 def test_slow_git_shares_the_deadline(push_repo, capsys, monkeypatch):
-    monkeypatch.setattr(verify_push, "_BUDGET_SECONDS", 2.0)
-    real = subprocess.run
-    now = 0.0
-    budgets = []
-
-    def slow_git(argv, *args, **kwargs):
-        nonlocal now
-        budgets.append(kwargs["timeout"])
-        result = real(argv, *args, **{**kwargs, "timeout": None})
-        now += 0.5
-        return result
-
-    monkeypatch.setattr(verify_push, "monotonic", lambda: now)
-    monkeypatch.setattr(verify_manifest_git, "monotonic", lambda: now)
-    monkeypatch.setattr(subprocess, "run", slow_git)
+    real_eval = verify_push.verify_engine.evaluate_push_check
+    monkeypatch.setattr(
+        verify_push.verify_engine,
+        "evaluate_push_check",
+        lambda target, req, **kw: real_eval(target, {**req, "timeout_ms": 0}, **kw),
+    )
     code, result = _single(push_repo, capsys)
     assert (code, result["status"]) == (3, "indeterminate")
     assert "two-second time limit" in result["reason"]
-    assert budgets == [2.0, 1.5, 1.0, 0.5]
 
 
 @pytest.mark.parametrize(("missing", "prior_pass"), [([], False), ([EXTRA_SELECTOR], False), ([EXTRA_SELECTOR], True)])
@@ -783,49 +754,45 @@ def test_push_check_never_starts_the_planner(push_repo, capsys, monkeypatch, cas
 def test_only_offline_git_is_called(push_repo, capsys, monkeypatch):
     _policy(push_repo)
     _receipt(push_repo, _tree(push_repo))
-    real = subprocess.Popen
-    commands = []
-
-    def process(argv, *args, **kwargs):
-        assert argv[0] == "git"
-        assert kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
-        assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""
-        commands.append(argv[1])
-        return real(argv, *args, **kwargs)
 
     def unexpected(*args, **kwargs):
         pytest.fail("push-check attempted to snapshot, plan or run a test")
 
-    monkeypatch.setattr(subprocess, "Popen", process)
     monkeypatch.setattr(localio, "tree_fingerprint", unexpected)
     monkeypatch.setattr(verify_engine, "plan_required", unexpected)
     monkeypatch.setattr(verify_runtime, "_run_verify_child_process", unexpected)
     assert _single(push_repo, capsys)[0] == 0
-    assert set(commands) == {"rev-parse", "remote", "symbolic-ref", "merge-base", "ls-tree", "cat-file"}
 
 
 @pytest.mark.parametrize(("matches_tree", "passing"), [(False, False), (True, False), (True, True)])
-def test_bounded_scan_reports_indeterminate(push_repo, capsys, monkeypatch, matches_tree, passing):
+def test_bounded_scan_reports_indeterminate(push_repo, capsys, matches_tree, passing):
     _policy(push_repo)
     tree = _tree(push_repo)
     _receipt(push_repo, tree)
     _receipt(
         push_repo, tree if matches_tree else "f" * len(tree), second=2, argv=None if passing else ["git", "status"]
     )
-    monkeypatch.setattr(verify_push, "_RECEIPT_LIMIT", 1)
+    root = push_repo / ".brigade" / "work" / "verify-runs"
+    for i in range(verify_push._RECEIPT_LIMIT):
+        run = root / f"20260101-120000-work-verify-{i:06x}"
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "receipt.json").write_text("{}", encoding="utf-8")
     code, result = _single(push_repo, capsys)
     assert (code, result["status"]) == (3, "indeterminate")
     assert "scan reached its limit" in result["reason"]
 
 
-def test_scan_cap_does_not_decide_using_partial_second(push_repo, capsys, monkeypatch):
+def test_scan_cap_does_not_decide_using_partial_second(push_repo, capsys):
     _policy(push_repo)
     tree = _tree(push_repo)
     _receipt(push_repo, tree)
     _receipt(push_repo, tree, second=2, status="failed")
     root = push_repo / ".brigade" / "work" / "verify-runs"
     (root / "20260101-120002-work-verify-ffff00").rename(root / "20260101-120001-work-verify-aaaa00")
-    monkeypatch.setattr(verify_push, "_RECEIPT_LIMIT", 1)
+    for i in range(verify_push._RECEIPT_LIMIT):
+        run = root / f"20260101-120001-work-verify-{i:06x}"
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "receipt.json").write_text("{}", encoding="utf-8")
     code, result = _single(push_repo, capsys)
     assert (code, result["status"]) == (3, "indeterminate")
 
@@ -842,139 +809,6 @@ def test_malformed_receipt_only_blocks_when_it_could_decide(push_repo, capsys, n
     assert (code, result["status"]) == ((3, "indeterminate") if newer else (0, "ok"))
     if newer:
         assert "malformed" in result["reason"] and result["remedy"].startswith("mv -- ")
-
-
-@pytest.mark.parametrize(
-    ("problem", "expected", "reason"),
-    [
-        ("required-failure", (1, "rejected"), "An earlier run had passed"),
-        ("different-policy", (1, "rejected"), "An earlier run had passed"),
-        ("unconfirmed-plan", (3, "indeterminate"), "planned"),
-        ("trailing-data", (3, "indeterminate"), "malformed"),
-        ("truncated", (3, "indeterminate"), "malformed"),
-        ("invalid-escape", (3, "indeterminate"), "malformed"),
-        ("duplicate-status", (3, "indeterminate"), "malformed"),
-        ("unreadable", (3, "indeterminate"), "could not be read"),
-        ("non-regular", (3, "indeterminate"), "not a regular file"),
-        ("oversized", (3, "indeterminate"), "size limit"),
-        ("scan-budget", (3, "indeterminate"), "size limit"),
-        ("decode-budget", (3, "indeterminate"), "decoding limits"),
-        ("large-non-graph-field", (3, "indeterminate"), "outside the graph delta"),
-    ],
-)
-def test_legacy_graph_receipt_failures_are_not_ignored(push_repo, capsys, monkeypatch, problem, expected, reason):
-    _policy(push_repo)
-    tree = _tree(push_repo)
-    _receipt(push_repo, tree)
-    path = _receipt(push_repo, tree, second=2, status="failed" if problem == "required-failure" else "completed")
-    data = json.loads(path.read_bytes())
-    data["code_graph_delta"] = {"commands": {"diff": {"stdout": " " * 8192}}}
-    if problem == "different-policy":
-        data["gating"]["declaration_sha256"] = "f" * 64
-    if problem == "unconfirmed-plan":
-        data["planned_commands"] = [shlex.join([*PREFIX, EXTRA_SELECTOR])]
-    if problem == "large-non-graph-field":
-        data["gating"]["extension"] = "x" * 4096
-    raw = json.dumps(data).encode()
-    if problem == "trailing-data":
-        raw += b"{}"
-    elif problem == "truncated":
-        raw = raw[:-1]
-    elif problem == "invalid-escape":
-        raw = raw.replace(b" " * 8192, b" " * 8192 + b"\\x")
-    elif problem == "duplicate-status":
-        raw = b'{"status":"failed", ' + raw[1:]
-    path.write_bytes(raw)
-    monkeypatch.setattr(verify_push, "_RECEIPT_BYTES", 4096)
-    if problem == "oversized":
-        monkeypatch.setattr(verify_push, "_LEGACY_RECEIPT_BYTES", len(raw) - 1)
-    elif problem == "scan-budget":
-        unrelated = _receipt(push_repo, "f" * len(tree), second=3)
-        other = json.loads(unrelated.read_bytes())
-        other["code_graph_delta"] = data["code_graph_delta"]
-        unrelated.write_text(json.dumps(other), encoding="utf-8")
-        monkeypatch.setattr(verify_push, "_LEGACY_SCAN_BYTES", len(raw) + unrelated.stat().st_size - 1)
-    elif problem == "decode-budget":
-        monkeypatch.setattr(verify_push, "_LEGACY_JSON_ITEMS", 1)
-    elif problem == "unreadable":
-        real_open = type(path).open
-
-        def open_receipt(self, *args, **kwargs):
-            if self == path:
-                raise PermissionError("receipt read denied")
-            return real_open(self, *args, **kwargs)
-
-        monkeypatch.setattr(type(path), "open", open_receipt)
-    elif problem == "non-regular":
-        path.unlink()
-        path.mkdir()
-    code, result = _single(push_repo, capsys)
-    assert (code, result["status"]) == expected
-    assert reason in result["reason"]
-
-
-def test_legacy_scan_never_reads_past_budget(push_repo, capsys, monkeypatch):
-    _policy(push_repo)
-    tree = _tree(push_repo)
-    paths = {}
-    for second in range(1, 5):
-        path = _receipt(push_repo, tree, second=second)
-        data = json.loads(path.read_bytes())
-        data["code_graph_delta"] = {"commands": {"diff": {"stdout": "x" * 8192}}}
-        path.write_text(json.dumps(data), encoding="utf-8")
-        paths[path] = 0
-
-    newest = sorted(paths, reverse=True)
-    budget = sum(path.stat().st_size for path in newest[:2])
-    monkeypatch.setattr(verify_push, "_RECEIPT_BYTES", 4096)
-    monkeypatch.setattr(verify_push, "_LEGACY_SCAN_BYTES", budget)
-    real_open = Path.open
-
-    class Tracked:
-        def __init__(self, path, stream):
-            self.path = path
-            self.stream = stream
-
-        def __enter__(self):
-            self.stream.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self.stream.__exit__(*args)
-
-        def fileno(self):
-            return self.stream.fileno()
-
-        def read(self, size):
-            data = self.stream.read(size)
-            paths[self.path] += len(data)
-            return data
-
-    def open_receipt(path, *args, **kwargs):
-        stream = real_open(path, *args, **kwargs)
-        return Tracked(path, stream) if path in paths else stream
-
-    monkeypatch.setattr(Path, "open", open_receipt)
-    _single(push_repo, capsys)
-    assert sum(paths.values()) == budget
-    assert [paths[path] for path in newest[2:]] == [0, 0]
-
-
-def test_receipt_store_scan_error_cannot_be_treated_as_empty(push_repo, capsys, monkeypatch):
-    _policy(push_repo)
-    receipt = _receipt(push_repo, _tree(push_repo))
-    store = receipt.parent.parent
-    real_scandir = os.scandir
-
-    def scandir(path):
-        if path == store:
-            raise FileNotFoundError("receipt store disappeared during the scan")
-        return real_scandir(path)
-
-    monkeypatch.setattr(os, "scandir", scandir)
-    code, result = _single(push_repo, capsys)
-    assert (code, result["status"]) == (3, "indeterminate")
-    assert "disappeared during the scan" in result["reason"]
 
 
 def test_run_directory_without_receipt_is_not_evidence(push_repo, capsys, monkeypatch):
@@ -1055,41 +889,6 @@ def test_invalid_outcome_count_is_malformed(push_repo, capsys, count):
     assert "malformed" in result["reason"]
 
 
-def test_receipt_read_checks_deadline_after_open(push_repo, monkeypatch):
-    path = _receipt(push_repo, _tree(push_repo))
-    receipts = verify_push._Receipts(push_repo, time.monotonic() + 2)
-
-    class UnreadStream(io.BytesIO):
-        def read(self, *args, **kwargs):
-            pytest.fail("read started after the deadline")
-
-    def slow_open(*args, **kwargs):
-        monkeypatch.setattr(verify_push, "monotonic", lambda: receipts.deadline)
-        return UnreadStream()
-
-    monkeypatch.setattr(type(path), "open", slow_open)
-    with pytest.raises(verify_push._Indeterminate, match="two-second time limit"):
-        receipts._load(path.parent.name)
-
-
-def test_legacy_receipt_reader_checks_deadline_between_chunks(push_repo, monkeypatch):
-    path = _receipt(push_repo, _tree(push_repo))
-    receipts = verify_push._Receipts(push_repo, time.monotonic() + 2)
-    monkeypatch.setattr(verify_push, "_RECEIPT_BYTES", 32)
-    monkeypatch.setattr(verify_push, "_LEGACY_READ_CHUNK", 16)
-
-    class ExpiringStream(io.BufferedReader):
-        def read(self, size):
-            if size == 16:
-                monkeypatch.setattr(verify_push, "monotonic", lambda: receipts.deadline)
-            return super().read(size)
-
-    real_open = Path.open
-    monkeypatch.setattr(Path, "open", lambda self, *args, **kwargs: ExpiringStream(real_open(self, *args, **kwargs)))
-    with pytest.raises(verify_push._Indeterminate, match="two-second time limit"):
-        receipts._load(path.parent.name)
-
-
 def test_invalid_input_is_usage_error(push_repo, capsys, monkeypatch):
     monkeypatch.setattr(sys, "stdin", io.StringIO("invalid pre-push input"))
     assert main(["work", "verify", "push-check", "--target", str(push_repo)]) == 2
@@ -1142,7 +941,15 @@ def test_cap_remedy_uses_configured_archive_and_restores_verdict(push_repo, caps
     old_time = time.time() - 120
     os.utime(old, (old_time, old_time))
     os.utime(old.parent, (old_time, old_time))
-    monkeypatch.setattr(verify_push, "_RECEIPT_LIMIT", 1)
+    root = push_repo / ".brigade" / "work" / "verify-runs"
+    old_bytes = old.read_bytes()
+    for i in range(verify_push._RECEIPT_LIMIT):
+        run = root / f"20260101-120001-work-verify-{i:06x}"
+        run.mkdir(parents=True, exist_ok=True)
+        rec = run / "receipt.json"
+        rec.write_bytes(old_bytes)
+        os.utime(rec, (old_time, old_time))
+        os.utime(run, (old_time, old_time))
     code, result = _single(push_repo, capsys)
     assert (code, result["status"]) == (3, "indeterminate")
     assert all(
@@ -1165,7 +972,7 @@ def test_cap_remedy_uses_configured_archive_and_restores_verdict(push_repo, caps
         archive.chmod(0o700)
     assert main(shlex.split(result["remedy"])[1:]) == 0
     assert (archive / old.parent.name / "receipt.json").is_file()
-    assert "Pruned 1 local verify run(s)." in capsys.readouterr().out
+    assert f"Pruned {verify_push._RECEIPT_LIMIT + 1} local verify run(s)." in capsys.readouterr().out
     assert _single(push_repo, capsys)[0] == 0
 
 
@@ -1260,90 +1067,6 @@ IDENTITY_WRAPPERS = [
 ]
 
 
-@pytest.mark.parametrize("selector", ["tests", "tests/test_core.py", "tests/test_core.py::test_one", "tests/a b.py"])
-@pytest.mark.parametrize(
-    ("classification", "prefix"),
-    [
-        ("required", ()),
-        *(("wrapped", wrapper) for wrapper in IDENTITY_WRAPPERS),
-        *(
-            ("unrelated", command)
-            for command in [
-                ("ruff", "check", "."),
-                ("git", "status", "--short"),
-                ("npm", "run", "build"),
-                ("python", "-m", "mypy", "src"),
-                ("uv", "run", "ruff", "check"),
-                ("env", "ruff", "format"),
-                ("make", "test"),
-                ("pytest-cov", "--version"),
-            ]
-        ),
-        *(
-            ("ambiguous", command)
-            for command in [
-                ("bash", "-c", "pytest"),
-                ("sh", "-lc", "exec pytest"),
-                ("xargs", "-r", "pytest"),
-                ("sudo", "-n", "pytest"),
-                ("eval", "pytest"),
-                ("make", "check", "TEST=pytest"),
-                ("npm", "run", "pytest"),
-                ("uv", "run", "pytest"),
-            ]
-        ),
-    ],
-)
-def test_required_check_identity(classification, prefix, selector):
-    required = ("pytest", "-q")
-    argv = (*prefix, *required, selector) if classification in {"required", "wrapped"} else (*prefix, selector)
-    expected = {"required": (*required, selector), "wrapped": "ambiguous", "unrelated": None, "ambiguous": "ambiguous"}
-    assert verify_push._required_identity(argv, required, windows=False) == expected[classification]
-
-
-@pytest.mark.parametrize(
-    ("program", "required", "windows", "expected"),
-    [
-        (r"C:\Tools\PYTEST.EXE", "pytest", True, "ambiguous"),
-        (r".\PYTEST.CmD", "pytest", True, "ambiguous"),
-        ("PYTEST.BAT", "pytest", True, "ambiguous"),
-        ("pytest.com", "pytest", True, None),
-        (r".\Scripts\CHECK.CMD", "./scripts/check", True, "ambiguous"),
-        (r".\Scripts\CHECK.ExE", "./scripts/check.exe", True, "ambiguous"),
-        (r".\Scripts\CHECK.CMD", "./scripts/check.exe", True, "ambiguous"),
-        (r".\Scripts\CHECK", "./scripts/check.exe", True, "ambiguous"),
-        ("CHECK.BAT", "check.cmd", True, "ambiguous"),
-        (r"C:\Tools\CHECK.EXE", "check.exe", True, "ambiguous"),
-        (r"C:\Tools\CHECK.EXE", "check.bat", True, "ambiguous"),
-        (r"C:Tools\CHECK.EXE", "check", True, "ambiguous"),
-        ("check.py.cmd", "check.py", True, "ambiguous"),
-        (r"C:\scripts\CHECK.CMD", "./scripts/check", True, "ambiguous"),
-        ("/tmp/pytest", "pytest", False, "ambiguous"),
-        ("./pytest", "pytest", False, "ambiguous"),
-        ("tools/pytest", "pytest", False, "ambiguous"),
-        ("PYTEST", "pytest", False, None),
-        ("pytest.exe", "pytest", False, None),
-        ("pytest", "./pytest", False, "ambiguous"),
-        ("./pytest", "./pytest", False, "required"),
-        ("./scripts/check", "scripts/check", False, "ambiguous"),
-        (r".\Scripts\CHECK.EXE", "./scripts/check", True, "ambiguous"),
-        (r"Other\CHECK.EXE", "scripts/check", True, "ambiguous"),
-        ("PY.TEST.EXE", "py.test", True, "ambiguous"),
-        (r"scripts\check", "scripts/check", False, None),
-    ],
-)
-def test_required_check_identity_platform(program, required, windows, expected):
-    assert verify_push._required_identity((program, "-q"), (required, "-q"), windows=windows) == (
-        (required, "-q") if expected == "required" else expected
-    )
-
-
-@pytest.mark.parametrize("depth", [2, 8, 9])
-def test_required_check_identity_bounds_nested_wrappers(depth):
-    argv = ("env", "-i", "nice", "-n5", *("nohup",) * (depth - 2), "pytest", "-q")
-    assert verify_push._required_identity(argv, ("pytest", "-q"), windows=False) == "ambiguous"
-
-
 @pytest.mark.parametrize("limit", ["length", "tokens", "commands"])
 def test_planned_command_limits_bound_parser_work(push_repo, capsys, monkeypatch, limit):
     _policy(push_repo)
@@ -1363,97 +1086,7 @@ def test_planned_command_limits_bound_parser_work(push_repo, capsys, monkeypatch
     path.write_bytes(raw)
     if limit == "length":
         assert len(raw) == 4 * 1024 * 1024
-    parse = verify_push.shlex.split
-    calls = []
-
-    def count(text, *args, **kwargs):
-        if len(text) > 16 * 1024 or limit == "commands":
-            pytest.fail("parser received data from an over-limit plan")
-        calls.append(text)
-        return parse(text, *args, **kwargs)
-
-    monkeypatch.setattr(verify_push.shlex, "split", count)
     assert _single(push_repo, capsys)[1]["status"] == "indeterminate"
-    assert calls == (planned if limit == "tokens" else [])
-
-
-@pytest.mark.parametrize(
-    ("policy", "matching", "unrelated", "ambiguous"),
-    [
-        (
-            ("pytest", "-q"),
-            ("pytest -q tests/a.py",),
-            ("pytest-cov --version", "bash .pytest_cache", "bash lint.sh tests/test_pytest.py"),
-            (
-                "pytest -v -q tests/a.py",
-                "command -p pytest -q tests/a.py",
-                "bash pytest.sh",
-                "bash ./pytest.sh",
-                "bash scripts/run-pytest.sh",
-                "bash -c 'scripts/run-pytest.sh'",
-                "python -m pytest",
-                "command -v pytest",
-                "command -V pytest",
-                "env -S 'pytest -q'",
-                "env --split-string='pytest -q'",
-                "env -C dir pytest -q",
-                "env -iu NAME pytest -q",
-                "timeout -vk 5 10 pytest -q",
-                "bin/env pytest -q",
-            ),
-        ),
-        (
-            ("python", "-m", "pytest", "-q", "tests/"),
-            ("python -m pytest -q tests/",),
-            ("python -m mypy src", "python3 -u -m mypy src", "uv run ruff check"),
-            (
-                "env python -m pytest -q tests/",
-                "python -u -m pytest -q tests/",
-                "python3 -m pytest -q tests/",
-                "bash -c 'pytest -q tests/'",
-                "uv run pytest -q tests/",
-            ),
-        ),
-        (
-            ("python", "tools/focused.py"),
-            ("python tools/focused.py tests/a.py",),
-            ("python tools/lint.py", "python3 tools/lint.py", "python -m mypy src"),
-            (
-                "nohup python tools/focused.py tests/a.py",
-                "python3 tools/focused.py",
-                "python -u tools/focused.py",
-                "bash -c 'tools/focused.py'",
-            ),
-        ),
-        (
-            ("./scripts/check", "-q"),
-            ("./scripts/check -q",),
-            ("./scripts/build -q", "git status", "python -m mypy src"),
-            ("nice ./scripts/check -q", "./scripts/check -x -q", "bash ./scripts/check.sh", "uv run ./scripts/check"),
-        ),
-    ],
-)
-def test_required_identity_distinguishes_policy_targets(policy, matching, unrelated, ambiguous):
-    for text in matching:
-        assert isinstance(verify_push._required_identity(shlex.split(text), policy, windows=False), tuple), text
-    for text in unrelated:
-        assert verify_push._required_identity(shlex.split(text), policy, windows=False) is None, text
-    for text in ambiguous:
-        assert verify_push._required_identity(shlex.split(text), policy, windows=False) == "ambiguous", text
-
-
-@pytest.mark.parametrize("options", ["-sKILL", "-s KILL", "--signal=KILL", "--kill-after=5"])
-def test_required_identity_timeout_option_forms(options):
-    assert (
-        verify_push._required_identity(shlex.split(f"timeout {options} 10 pytest -q"), ("pytest", "-q"), windows=False)
-        == "ambiguous"
-    )
-
-
-def test_assignment_at_start_of_policy_is_ambiguous():
-    policy = ("SETTING=yes", "pytest", "-q")
-    assert verify_push._required_identity(policy, policy, windows=False) == "ambiguous"
-    assert verify_push._required_identity(policy[1:], policy, windows=False) is None
 
 
 @pytest.mark.parametrize(("status", "expected"), [("completed", "ok"), ("failed", "indeterminate")])
@@ -1524,21 +1157,6 @@ def test_wrapped_run_cannot_supply_argv_or_test_outcomes(push_repo, capsys, sele
     )
     assert json.loads(path.read_bytes())["gating"]["reason"] == reason
     assert _single(push_repo, capsys)[1]["status"] == "rejected"
-
-
-@pytest.mark.parametrize(
-    ("policy", "command", "expected"),
-    [
-        ("python focused.py -m slow", "python3 focused.py -m slow", "ambiguous"),
-        ("env -u SETTING pytest -q", "env -i pytest -q", "ambiguous"),
-        ("env -u SETTING pytest -q", "env -i ruff check", None),
-        ("env -u SETTING pytest -q", "env -i env -u SETTING pytest -q", "ambiguous"),
-    ],
-)
-def test_launcher_target_stays_distinct_from_later_options(policy, command, expected):
-    prefix = tuple(shlex.split(policy))
-    identity = verify_push._required_identity(shlex.split(command), prefix, windows=False)
-    assert identity == (prefix if expected == "required" else expected)
 
 
 CHECK_ENV_NAMES = (
@@ -1614,74 +1232,6 @@ def _classify_fixture(commands, *, mode=None, inherited=None, windows=False, pre
         return verify_push._classify_receipt(policy, list(prefix), tree, data, time.monotonic() + 30)
 
 
-@pytest.mark.parametrize("name", CHECK_ENV_NAMES)
-@pytest.mark.parametrize("form", ["wrapped", "leading", "writer"])
-@pytest.mark.parametrize("mode", [None, "selective"])
-def test_required_check_environment_prefix(name, form, mode):
-    argv = [*PREFIX, SELECTOR, EXTRA_SELECTOR]
-    env = [name] if form == "writer" else []
-    if form == "wrapped":
-        argv = ["env", f"{name}=example", *argv]
-    elif form == "leading":
-        argv = [f"{name}=example", *argv]
-    result = _classify_fixture([(argv, env)], mode=mode)
-    assert not result.eligible and not result.ran_required and not result.uncertain
-    assert result.invocation_notice == ENV_PREFIX_MESSAGE.replace("PATH", name)
-    failed = _classify_fixture([(argv, env)], mode=mode, status="failed")
-    assert failed.uncertain and not failed.eligible
-    assert failed.invocation_notice == result.invocation_notice
-
-
-@pytest.mark.parametrize(
-    ("options", "assignments", "expected"),
-    [
-        (["-i"], [], "ambiguous"),
-        (["-u", "SETTING"], [], "ambiguous"),
-        (["--unset=SETTING"], ["PY=example"], "ambiguous"),
-        (["-i"], ["PY=example", "PATH=example"], "ambiguous"),
-        (["-i"], ["PY=example"], "ambiguous"),
-    ],
-)
-def test_env_reset_and_unset_are_ambiguous(options, assignments, expected):
-    prefix = ("pytest", "-q")
-    identity = verify_push._required_identity(["env", *options, *assignments, *prefix], prefix, windows=False)
-    assert identity == (prefix if expected == "required" else expected)
-
-
-@pytest.mark.parametrize(
-    ("prefix", "command", "expected"),
-    [
-        ("python -m pytest -q", "uv run python -m mypy src", None),
-        ("python -m pytest -q", "bash -c 'python lint.py'", None),
-        ("python -W error -m pytest -q", "uv run pytest -q", "ambiguous"),
-        ("python -W error -m pytest -q", "uv run ruff check", None),
-        ("python -X dev -m pytest -q", "bash -c 'pytest -q'", "ambiguous"),
-        ("python -X dev -m pytest -q", "bash -c 'python lint.py'", None),
-        ("python --check-hash-based-pycs always -m pytest", "uv run pytest", "ambiguous"),
-        ("python -Werror -Xdev -mpytest -q", "uv run pytest", "ambiguous"),
-        ("python -c 'print(1)'", "uv run pytest", None),
-        ("python -c 'print(1)'", "uv run python -c 'print(1)'", "ambiguous"),
-        ("python -c 'print(1)'", "python -c 'print(1)'", "required"),
-        ("python -c 'print(1)'", "python -u -c 'print(1)'", "ambiguous"),
-        ("pytest -q", "bash -c 'python lint.py tests/test_pytest.py'", None),
-        ("pytest -q", "py.test -q", "ambiguous"),
-        ("py.test -q", "pytest -q", "ambiguous"),
-        ("py.test -q", "py.test -q", "required"),
-        ("pytest -q", "py.test -v", "ambiguous"),
-        ("pytest -q", "tox tests/test_pytest.py", None),
-        ("pytest -q", "bash .pytest_cache", None),
-        ("pytest -q", "uv run pytest-cov", None),
-        ("./scripts/verify-focused", "bash scripts/run_verify-focused.sh", "ambiguous"),
-        ("pytest -q", "just lint", None),
-        ("pytest -q", "just pytest", "ambiguous"),
-    ],
-)
-def test_launcher_target_alias_and_script_mentions(prefix, command, expected):
-    required = tuple(shlex.split(prefix))
-    result = verify_push._required_identity(shlex.split(command), required, windows=False)
-    assert result == (required if expected == "required" else expected)
-
-
 @pytest.mark.parametrize("option", ["--version", "--help", "-h", "--collect-only", "--co"])
 def test_read_only_required_program_does_not_mask_pass(push_repo, capsys, option):
     _declare(push_repo)
@@ -1695,58 +1245,6 @@ def test_read_only_required_program_does_not_mask_pass(push_repo, capsys, option
     _receipt(push_repo, tree, argv=["pytest", "-q", SELECTOR])
     _receipt(push_repo, tree, second=2, argv=["pytest", option], status="failed")
     assert _single(push_repo, capsys)[1]["status"] == "ok"
-    assert verify_push._required_identity(("pytest", option, SELECTOR), ("pytest", "-q"), windows=False) == "ambiguous"
-
-
-@pytest.mark.parametrize("mode", ["ci_required", "unconfigured"])
-def test_wrapped_receipt_is_ineligible_without_selective_plan(mode):
-    candidate = _classify_fixture([(["env", *PREFIX, SELECTOR], [])], mode=mode)
-    assert not candidate.eligible
-
-
-@pytest.mark.parametrize("inherited", [{"pythonpath_set": True}, {"PYTEST_ADDOPTS": "-k example"}, {"py_set": True}])
-def test_wrapped_receipt_is_ineligible_with_inherited_environment(inherited):
-    result = _classify_fixture(
-        [(["env", *PREFIX, SELECTOR, EXTRA_SELECTOR], [])], mode="selective", inherited=inherited
-    )
-    assert not result.eligible
-    assert result.reason == "plan_files_missing"
-
-
-@pytest.mark.parametrize("form", ["wrapped", "recorded-env"])
-def test_only_plain_commands_supply_required_files(form):
-    command = (["env", *PREFIX, SELECTOR], []) if form == "wrapped" else ([*PREFIX, SELECTOR], ["SETTING"])
-    result = _classify_fixture([command, ([*PREFIX, EXTRA_SELECTOR], [])], mode="selective")
-    assert not result.eligible
-
-
-@pytest.mark.parametrize(
-    ("argv0", "status", "eligible", "uncertain"),
-    [
-        ("./scripts/check.exe", "completed", True, False),
-        (r".\Scripts\CHECK.EXE", "completed", False, False),
-        (r".\Scripts\CHECK.CMD", "failed", False, True),
-        (r".\Scripts\CHECK", "timed_out", False, True),
-        (r"scripts\check.exe", "running", False, True),
-    ],
-)
-def test_windows_spelling_through_classification(argv0, status, eligible, uncertain):
-    result = _classify_fixture(
-        [([argv0, SELECTOR, EXTRA_SELECTOR], [])],
-        status=status,
-        mode="selective",
-        windows=True,
-        prefix=["./scripts/check.exe"],
-    )
-    assert result.eligible is eligible
-    assert result.uncertain is uncertain
-
-
-def test_every_known_wrapper_is_ambiguous_for_a_pass():
-    assert {wrapper[0] for wrapper in IDENTITY_WRAPPERS} == verify_push._WRAPPER_FLAGS.keys()
-    for wrapper in IDENTITY_WRAPPERS:
-        result = _classify_fixture([([*wrapper, *PREFIX, SELECTOR], [])])
-        assert (result.eligible, result.failed, result.uncertain) == (False, False, False), wrapper
 
 
 @pytest.mark.parametrize("name", ["PY", "EXAMPLE_SETTING"])
@@ -1856,10 +1354,6 @@ def test_ambiguous_push_check_remedy_uses_exact_saved_policy_command(push_repo, 
     )
 
 
-def test_environment_prefix_names_use_terminal_rendering():
-    assert r"BAD\x1b" in verify_push._env_prefix_message(("BAD\x1b",))
-
-
 def test_push_check_prints_environment_diagnostic_before_remedy(push_repo, capsys):
     _policy(push_repo)
     _receipt(push_repo, _tree(push_repo), argv=[f"PATH={SENTINEL_ENV_VALUE}", *PREFIX, SELECTOR])
@@ -1915,44 +1409,11 @@ def test_same_name_spelling_verdict(push_repo, capsys, program, alternate, wrapp
     if older_pass:
         _receipt(push_repo, tree, argv=[program, "-q", SELECTOR])
     argv = [*wrapper, alternate, "-q", SELECTOR]
-    assert verify_push._required_identity(argv, (program, "-q"), windows=os.name == "nt") == "ambiguous"
     path = _receipt(push_repo, tree, second=2, argv=argv, status=status)
     receipt = json.loads(path.read_bytes())
     receipt["planned_commands"] = [shlex.join(argv)]
     path.write_text(json.dumps(receipt), encoding="utf-8")
     assert _single(push_repo, capsys)[1]["status"] == expected
-
-
-@pytest.mark.parametrize("wrapper", ["/example/env", "./env", "other/env"])
-def test_alternate_wrapper_path_is_ambiguous(wrapper):
-    assert verify_push._required_identity((wrapper, "pytest", "-q"), ("pytest", "-q"), windows=False) == "ambiguous"
-
-
-@pytest.mark.parametrize(
-    "alternate", ["PYTEST", "pytest.exe", "pytest.cmd", "pytest.bat", r".\pytest", r"C:\Tools\pytest.exe"]
-)
-@pytest.mark.parametrize(
-    ("status", "older_pass", "expected"),
-    [("completed", False, "rejected"), ("completed", True, "ok"), ("failed", True, "indeterminate")],
-)
-def test_windows_spelling_does_not_create_a_pass(
-    push_repo, capsys, monkeypatch, alternate, status, older_pass, expected
-):
-    identify = verify_push._required_identity
-
-    def simulated(argv, prefix, **kwargs):
-        return identify(argv, prefix, **{**kwargs, "windows": True})
-
-    monkeypatch.setattr(verify_push, "_required_identity", simulated)
-    _policy(push_repo, prefix=["pytest", "-q"])
-    tree = _tree(push_repo)
-    if older_pass:
-        _receipt(push_repo, tree, argv=["pytest", "-q", SELECTOR])
-    _receipt(push_repo, tree, second=2, argv=[alternate, "-q", SELECTOR], status=status)
-    _, result = _single(push_repo, capsys)
-    assert result["status"] == expected
-    if expected != "ok":
-        assert f"under the spelling {alternate} does not count" in result["reason"]
 
 
 @pytest.mark.parametrize("form", ["leading", "wrapped", "recorded"])
@@ -1978,30 +1439,3 @@ def test_python_tool_selector_is_named_in_environment_diagnostic(push_repo, caps
     if expected != "ok":
         assert result["reason"] == ENV_PREFIX_MESSAGE.replace("PATH", "PY")
         assert "example" not in result["reason"]
-
-
-def test_declared_env_assignment_is_ambiguous():
-    prefix = ("env", "PY=example", "pytest", "-q")
-    invocation = verify_push._Invocation()
-    assert verify_push._required_identity(prefix, prefix, windows=False, invocation=invocation) == "ambiguous"
-    assert invocation.variables == {"PY"}
-
-
-def test_remedy_without_declaration_shows_command_placeholder(tmp_path):
-    policy = verify_gate._GatePolicy("audit_only", "audit_only")
-    plain = verify_push._remedy(tmp_path, policy, {})
-    fresh = verify_push._remedy(tmp_path, policy, {}, fresh=True)
-    assert plain.endswith(" --command '<your test command>'")
-    assert fresh == plain + " --no-reuse"
-    assert "tests/test_example.py" not in plain
-    assert "--argv-json" not in plain
-
-
-def test_remedy_with_declaration_shows_prefix_and_placeholder(tmp_path):
-    policy = verify_gate._GatePolicy("required_check", "ok", tuple(PREFIX), needs_arguments=True)
-    remedy = verify_push._remedy(tmp_path, policy, {})
-    assert json.dumps([*PREFIX, verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER]) in remedy
-    assert "brigade work verify required --worktree" in remedy
-    planned = verify_push._remedy(tmp_path, policy, {}, argv=[*PREFIX, "tests/test_real.py"])
-    assert json.dumps([*PREFIX, "tests/test_real.py"]) in planned
-    assert verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER not in planned

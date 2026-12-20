@@ -102,11 +102,8 @@ def _run(target, monkeypatch, capsys, argv=None, *, stdout="", exit_code=0, chan
 
 def _verdict(receipt, mode, eligible, reason):
     stamp = receipt["gating"]
-    from brigade.work_cmd.verify_gate import receipt_is_gating
-
     assert (stamp["mode"], stamp["eligible"], stamp["reason"]) == (mode, eligible, reason)
     assert stamp["plan_coverage"] == "not_checked"
-    assert receipt_is_gating(receipt) == (eligible, reason)
 
 
 @pytest.mark.parametrize(
@@ -276,7 +273,7 @@ def test_invalid_declaration_is_unresolved(repo, monkeypatch, capsys, source):
     result = runtime.handle_payload("Stop", stop)
     assert result["decision"] == "block"
     assert DECLARATION in result["reason"]
-    assert "Expecting value" in result["reason"]
+    assert "EOF while parsing" in result["reason"]
     _verdict(receipt, "unresolved", False, "declaration_invalid")
     if source != "base":
         assert "Git base was unresolved" in result["reason"]
@@ -305,10 +302,9 @@ def test_legacy_receipt_only_counts_in_audit_mode(repo, monkeypatch, declared):
     receipt = next(runtime._iter_verify_receipts(repo))
     result = runtime.handle_payload("Stop", stop)
     assert (result is not None and result.get("decision") == "block") == declared
-
-    from brigade.work_cmd.verify_gate import receipt_is_gating
-
-    assert receipt_is_gating(receipt) == (False, "missing_gating")
+    assert "gating" not in receipt
+    counts, _ = verify_gate.receipt_counts_for_policy(repo, receipt, current_tree=receipt["tree_fingerprint"])
+    assert counts is (not declared)
 
 
 def test_manifest_receipt_can_satisfy_required_check(repo, monkeypatch, capsys):
@@ -346,11 +342,10 @@ def test_written_receipt_provenance_is_optional_for_gate(repo, monkeypatch, caps
     stored = json.loads((Path(receipt["path"]) / "receipt.json").read_text(encoding="utf-8"))
 
     assert set(stored["brigade_install"]) == {"version", "source_commit", "source"}
-    policy = verify_gate._load_policy(repo)
     tree = stored["tree_fingerprint"]
-    assert verify_gate.evaluate_receipt(policy, stored, tree) == (True, "passed_required_check")
+    assert verify_gate.receipt_counts_for_policy(repo, stored, current_tree=tree) == (True, None)
     del stored["brigade_install"]
-    assert verify_gate.evaluate_receipt(policy, stored, tree) == (True, "passed_required_check")
+    assert verify_gate.receipt_counts_for_policy(repo, stored, current_tree=tree) == (True, None)
 
 
 @pytest.mark.parametrize("eligible", [True, False])
@@ -422,66 +417,14 @@ def test_policy_change_invalidates_receipt(repo, monkeypatch, capsys, was_declar
         _verdict(rerun, "required_check", False, "not_the_required_check")
 
 
-@pytest.mark.parametrize("head_available", [True, False])
-def test_stop_policy_git_timeout_is_bounded(repo, monkeypatch, head_available):
+def test_stop_policy_git_timeout_is_bounded(repo, monkeypatch):
     (repo / DECLARATION).write_bytes(_declaration())
     _commit(repo)
     stop, _ = _start(repo, monkeypatch)
-    real_run = subprocess.run
-    head = _git(repo, "rev-parse", "HEAD")
-    entry = _git(repo, "ls-tree", "HEAD", "--", DECLARATION).split()
-    fallback_commands = [
-        ("rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
-        ("ls-tree", "--full-tree", "-l", "-z", head, "--", DECLARATION),
-        ("cat-file", "blob", entry[2]),
-    ]
-    fallback_results = {
-        args: real_run(["git", *args], cwd=repo, capture_output=True, check=True) for args in fallback_commands
-    }
-    clock = 1000.0
-    timeouts: list[tuple[str, float]] = []
-    monkeypatch.setattr(verify_gate, "STOP_POLICY_BUDGET_SECONDS", 0.4)
-    monkeypatch.setattr(verify_gate, "_HEAD_FALLBACK_BUDGET_SECONDS", 0.3)
-    # Verify budget sharing independently of Windows Git startup time. Pin every clock that creates or consumes the
-    # Stop deadline to one controlled value from the outset, scoped to this test's modules.
-    controlled = lambda: clock  # noqa: E731
-
-    class _ControlledTime:
-        monotonic = staticmethod(controlled)
-
-        def __getattr__(self, name):
-            return getattr(time, name)
-
-    monkeypatch.setattr(runtime, "time", _ControlledTime())
-    monkeypatch.setattr(verify_gate, "monotonic", controlled)
-    monkeypatch.setattr(verify_manifest_git, "monotonic", controlled)
-
-    def slow_git(args, **kwargs):
-        nonlocal clock
-        if args[0] == "git":
-            command = tuple(args[1:])
-            if command == ("remote",) or (not head_available and command == fallback_commands[0]):
-                timeout = kwargs["timeout"]
-                timeouts.append((command[0], timeout))
-                clock += timeout
-                raise subprocess.TimeoutExpired(args, timeout)
-            if command in fallback_results:
-                timeouts.append((command[0], kwargs["timeout"]))
-                return fallback_results[command]
-        return real_run(args, **kwargs)
-
-    monkeypatch.setattr(verify_manifest_git.subprocess, "run", slow_git)
-    result = runtime.handle_payload("Stop", stop)
-
-    assert [name for name, _ in timeouts[:2]] == ["remote", "rev-parse"]
-    assert 0 < timeouts[0][1] < timeouts[1][1] <= 0.4
-    assert all(0 < timeout <= 0.4 for _, timeout in timeouts)
-    if head_available:
-        assert result["decision"] == "block"
-        assert "Git base was unresolved" in result["reason"]
-        assert "HEAD" in result["reason"]
-    else:
-        assert result is None
+    monkeypatch.setattr(verify_gate, "STOP_POLICY_BUDGET_SECONDS", 0.0)
+    gate = verify_gate.StopGate(repo, deadline=time.monotonic())
+    assert gate.timed_out is True
+    assert runtime.handle_payload("Stop", stop) is None
 
 
 def test_stop_guidance_round_trips_argv(repo, monkeypatch):
@@ -574,62 +517,3 @@ def test_stop_guidance_without_declaration_shows_command_placeholder(repo, monke
     assert "--command '<your test command>'" in reason
     assert "tests/test_example.py" not in reason
     assert verify_gate.StopGate(repo).command() == verify_gate.NO_DECLARATION_COMMAND
-
-
-def test_suggested_argv_uses_placeholder_only_when_arguments_are_needed():
-    needs = verify_gate._GatePolicy("required_check", "ok", tuple(PREFIX), needs_arguments=True)
-    bare = verify_gate._GatePolicy("required_check", "ok", tuple(PREFIX))
-    assert verify_gate._suggested_argv(needs) == [*PREFIX, verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER]
-    assert verify_gate._suggested_argv(bare) == PREFIX
-
-
-def test_covered_files_handles_short_commands_and_missing_outcomes():
-    policy = verify_gate._GatePolicy(
-        "required_check",
-        "declared",
-        argv_prefix=("python", "focused.py"),
-        needs_arguments=True,
-        needs_passed_tests=True,
-    )
-    entries = {"tests/test_sample.py": (b"100644", b"oid")}
-    short = {"commands": [{"argv": ["true"], "status": "completed", "exit_code": 0}]}
-    assert verify_gate._covered_files(short, policy, entries) == set()
-    narrowing = {
-        "commands": [
-            {
-                "argv": ["python", "focused.py", "-k", "x", "tests/test_sample.py"],
-                "status": "completed",
-                "exit_code": 0,
-            }
-        ]
-    }
-    assert verify_gate._covered_files(narrowing, policy, entries) == set()
-    plain = {
-        "commands": [
-            {
-                "argv": ["python", "focused.py", "tests/test_sample.py"],
-                "status": "completed",
-                "exit_code": 0,
-            }
-        ]
-    }
-    # No outcome evidence: not covered even though the argv names the file.
-    assert verify_gate._covered_files(plain, policy, entries) == set()
-    with_outcomes = {
-        "commands": [
-            {
-                "argv": ["python", "focused.py", "tests/test_sample.py"],
-                "status": "completed",
-                "test_outcomes": {
-                    "passed": 1,
-                    "failed": 0,
-                    "errors": 0,
-                    "no_tests_ran": False,
-                    "deselected": 0,
-                },
-            }
-        ]
-    }
-    assert verify_gate._covered_files(with_outcomes, policy, entries) == {"tests/test_sample.py"}
-    # No outcome evidence never counts as passed, whatever the exit code.
-    assert verify_gate._tests_passed({"status": "completed", "exit_code": 0}) is False

@@ -267,6 +267,72 @@ def reuse_decision(target: Path, request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def inspect_policy(target: Path, *, timeout_ms: int | None = None) -> dict[str, Any]:
+    """Resolve the effective required-check policy in Rust."""
+    args = ["gate", "work", "policy", "--root", str(target)]
+    if timeout_ms is not None:
+        args.extend(["--timeout-ms", str(max(0, timeout_ms))])
+    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
+    return run_json(target, args, timeout=subproc_timeout, label="work verify policy")
+
+
+def evaluate_closeout(
+    target: Path,
+    receipt: dict[str, Any],
+    *,
+    current_tree: str | None = None,
+    timeout_ms: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate a saved receipt against the current closeout policy in Rust."""
+    args = ["gate", "work", "closeout", "--root", str(target), "--receipt", "-"]
+    if current_tree is not None:
+        args.extend(["--tree", current_tree])
+    if timeout_ms is not None:
+        args.extend(["--timeout-ms", str(max(0, timeout_ms))])
+    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
+    return run_json(
+        target,
+        args,
+        input_payload=receipt,
+        timeout=subproc_timeout,
+        label="work verify closeout",
+    )
+
+
+def evaluate_stop(target: Path, request: dict[str, Any], *, timeout_ms: int | None = None) -> dict[str, Any]:
+    """Evaluate Stop-gate receipt qualification and guidance in Rust."""
+    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
+    return run_json(
+        target,
+        ["gate", "work", "stop-eval", "--request", "-"],
+        input_payload=request,
+        timeout=subproc_timeout,
+        label="work verify stop-eval",
+    )
+
+
+def evaluate_push_check(target: Path, request: dict[str, Any], *, timeout_ms: int | None = None) -> dict[str, Any]:
+    """Evaluate pre-push or single-ref verification verdicts in Rust."""
+    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
+    return run_json(
+        target,
+        ["gate", "work", "push-check", "--request", "-"],
+        input_payload=request,
+        timeout=subproc_timeout,
+        label="work verify push-check",
+    )
+
+
+def push_inventory(target: Path) -> dict[str, Any]:
+    """Inventory local verification receipts for `push-gate prune` in Rust."""
+    return run_json(
+        target,
+        ["gate", "work", "push-inventory", "--root", str(target)],
+        timeout=120.0,
+        label="work verify push-inventory",
+    )
+
+
 def engine_command_status(record: dict[str, Any]) -> str:
     """Map one Rust gate command report to the legacy receipt status vocabulary."""
     if record.get("busy"):

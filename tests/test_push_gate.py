@@ -280,8 +280,11 @@ def test_hook_matches_push_check_for_failure_or_scan_cap(push_repo, capsys, monk
     tree = _tree(push_repo)
     _receipt(push_repo, tree)
     if at_cap:
-        _receipt(push_repo, tree, second=2, argv=["git", "status"])
-        monkeypatch.setattr(verify_push, "_RECEIPT_LIMIT", 1)
+        root = push_repo / ".brigade" / "work" / "verify-runs"
+        for i in range(verify_push._RECEIPT_LIMIT):
+            run = root / f"20260101-120002-work-verify-{i:06x}"
+            run.mkdir(parents=True, exist_ok=True)
+            (run / "receipt.json").write_text("{}", encoding="utf-8")
     else:
         _receipt(push_repo, tree, second=2, status="failed", command_status="failed")
     code, result = _single(push_repo, capsys)
@@ -497,16 +500,19 @@ def test_evaluator_failure_is_a_gate_error(push_repo, monkeypatch, failure):
     _git(push_repo, "config", "brigade.pushGate", "warn")
     monkeypatch.chdir(push_repo)
     monkeypatch.setattr(sys, "stdin", io.StringIO(f"HEAD {tip} refs/heads/topic {'0' * len(tip)}\n"))
-    git = verify_push.verify_manifest_git._git
+    if failure == "timeout":
+        real_eval = verify_push.verify_engine.evaluate_push_check
+        monkeypatch.setattr(
+            verify_push.verify_engine,
+            "evaluate_push_check",
+            lambda target, req, **kw: real_eval(target, {**req, "timeout_ms": 0}, **kw),
+        )
+    else:
 
-    def child(*argv, **kwargs):
-        if "merge-base" in argv:
-            if failure == "timeout":
-                raise subprocess.TimeoutExpired(argv, 1)
+        def crash(*args, **kwargs):
             raise RuntimeError("fixture crash")
-        return git(*argv, **kwargs)
 
-    monkeypatch.setattr(verify_push.verify_manifest_git, "_git", child)
+        monkeypatch.setattr(verify_push.verify_engine, "evaluate_push_check", crash)
     assert push_gate_hook.run() == 0
     (row,) = _log_rows(push_repo)
     assert row["result"] == "gate_error" and row["would_block"] is False
@@ -541,13 +547,12 @@ def test_hook_mode_verdicts(push_repo, monkeypatch, capsys, mode, case, result, 
             run.mkdir(parents=True)
             (run / "receipt.json").write_text("{}", encoding="utf-8")
     if case == "deadline":
-
-        def timed_out(self, *args, **kwargs):
-            verify_push._remaining(self.deadline)
-            monkeypatch.setattr(verify_push, "monotonic", lambda: self.deadline)
-            verify_push._remaining(self.deadline)
-
-        monkeypatch.setattr(verify_push._Receipts, "matching", timed_out)
+        real_eval = verify_push.verify_engine.evaluate_push_check
+        monkeypatch.setattr(
+            verify_push.verify_engine,
+            "evaluate_push_check",
+            lambda target, req, **kw: real_eval(target, {**req, "timeout_ms": 0}, **kw),
+        )
     if case == "crash":
 
         def crash(*args, **kwargs):
@@ -572,7 +577,7 @@ def test_hook_mode_verdicts(push_repo, monkeypatch, capsys, mode, case, result, 
     if blocked:
         err = capsys.readouterr().err
         assert ref in err and reason in err
-        if case == "crash":
+        if case in {"crash", "deadline"}:
             assert "brigade work verify push-check" in err
         elif case == "scan-cap":
             assert "brigade work verify push-gate prune" in err
@@ -1048,30 +1053,19 @@ def test_manual_hook_v2_argument_is_registered(push_repo, monkeypatch, capsys):
 
 
 def test_git_deadline_warns_and_allows(push_repo, monkeypatch, capsys):
-    from brigade import verify_manifest_git
-
-    monkeypatch.setattr(verify_push, "_BUDGET_SECONDS", 2.0)
+    real_eval = verify_push.verify_engine.evaluate_push_check
+    monkeypatch.setattr(
+        verify_push.verify_engine,
+        "evaluate_push_check",
+        lambda target, req, **kw: real_eval(target, {**req, "timeout_ms": 0}, **kw),
+    )
 
     tip = _policy(push_repo)
-    real_run = subprocess.run
-    budgets = []
-    monkeypatch.setattr(push_gate_hook, "monotonic", lambda: 12.0)
-    monkeypatch.setattr(verify_push, "monotonic", lambda: 12.0)
-    monkeypatch.setattr(verify_manifest_git, "monotonic", lambda: 12.25)
-
-    def timed_out_merge_base(args, **kwargs):
-        if args[:2] == ["git", "merge-base"]:
-            budgets.append(kwargs["timeout"])
-            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-        return real_run(args, **kwargs)
-
     _git(push_repo, "config", "--local", "brigade.pushGate", "warn")
     monkeypatch.chdir(push_repo)
-    monkeypatch.setattr(subprocess, "run", timed_out_merge_base)
     monkeypatch.setattr(sys, "stdin", io.StringIO(_line(tip, "refs/heads/topic") + "\n"))
     assert push_gate_hook.run() == 0
-    assert budgets == [1.75]
-    assert "timed out" in capsys.readouterr().err.lower()
+    assert "two-second time limit" in capsys.readouterr().err.lower()
     (row,) = _log_rows(push_repo)
     assert row["reason"] == "check_timeout"
 
@@ -1217,14 +1211,17 @@ def test_prune_reports_invalid_writer_receipt_before_removing_valid_runs(push_re
 def test_cap_warns_once_for_stray_receipts_across_refs(push_repo, monkeypatch, capsys):
     base = _policy(push_repo)
     good = _receipt(push_repo, _tree(push_repo))
-    _receipt(push_repo, _tree(push_repo), second=2)
+    root = push_repo / ".brigade" / "work" / "verify-runs"
+    for i in range(verify_push._RECEIPT_LIMIT):
+        run = root / f"20260101-120002-work-verify-{i:06x}"
+        run.mkdir(parents=True, exist_ok=True)
+        (run / "receipt.json").write_text("{}", encoding="utf-8")
     stranger = good.parent.with_name("backup-old")
     stranger.mkdir()
     (stranger / "receipt.json").write_text("{", encoding="utf-8")
     tip = _commit(push_repo, "second tip")
     _git(push_repo, "config", "--local", "brigade.pushGate", "enforce")
     monkeypatch.chdir(push_repo)
-    monkeypatch.setattr(verify_push, "_RECEIPT_LIMIT", 1)
     monkeypatch.setattr(
         sys, "stdin", io.StringIO(_line(base, "refs/heads/base") + "\n" + _line(tip, "refs/heads/topic"))
     )

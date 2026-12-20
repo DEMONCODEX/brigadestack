@@ -765,6 +765,56 @@ enum WorkGateAction {
     /// Re-check one already-selected receipt against the current policy and
     /// tree, printing its reusable gating stamp or null.
     PolicyMatch(WorkPolicyMatchArgs),
+    /// Resolve the effective required-check policy for Stop/closeout callers.
+    Policy(WorkPolicyArgs),
+    /// Evaluate a saved receipt against the current closeout policy.
+    Closeout(WorkCloseoutArgs),
+    /// Evaluate Stop-gate receipt qualification and guidance (`StopEvalRequest` JSON in).
+    StopEval(WorkJsonRequestArgs),
+    /// Evaluate push-gate / `push-check` verdicts from saved receipts (`PushCheckRequest` JSON in).
+    PushCheck(WorkJsonRequestArgs),
+    /// Inventory local verification receipts for `push-gate prune`.
+    PushInventory(WorkPushInventoryArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorkPolicyArgs {
+    /// Repository root.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Optional deadline budget in milliseconds.
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct WorkCloseoutArgs {
+    /// Repository root.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Optional pre-computed current tree fingerprint.
+    #[arg(long)]
+    tree: Option<String>,
+    /// Optional deadline budget in milliseconds.
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Receipt JSON file; `-` reads stdin.
+    #[arg(long, default_value = "-")]
+    receipt: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct WorkJsonRequestArgs {
+    /// JSON request file; `-` reads stdin.
+    #[arg(long, default_value = "-")]
+    request: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct WorkPushInventoryArgs {
+    /// Repository root.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -1225,6 +1275,40 @@ fn gate_action(action: &GateAction) -> Result<()> {
                 let stamp =
                     brigade_verify_engine::reuse_gating(&args.root, &receipt, args.tree.as_deref());
                 println!("{}", serde_json::to_string_pretty(&stamp)?);
+            }
+            WorkGateAction::Policy(args) => {
+                let report = brigade_verify_engine::inspect_policy(&args.root, args.timeout_ms);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            WorkGateAction::Closeout(args) => {
+                let text = read_stdin_or_file(&args.receipt)?;
+                let receipt: brigade_verify_engine::ReceiptView =
+                    serde_json::from_str(&text).context("parsing receipt JSON")?;
+                let decision = brigade_verify_engine::evaluate_closeout(
+                    &args.root,
+                    &receipt,
+                    args.tree.as_deref(),
+                    args.timeout_ms,
+                );
+                println!("{}", serde_json::to_string_pretty(&decision)?);
+            }
+            WorkGateAction::StopEval(args) => {
+                let text = read_stdin_or_file(&args.request)?;
+                let request: brigade_verify_engine::StopEvalRequest =
+                    serde_json::from_str(&text).context("parsing stop-eval request JSON")?;
+                let report = brigade_verify_engine::evaluate_stop(&request);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            WorkGateAction::PushCheck(args) => {
+                let text = read_stdin_or_file(&args.request)?;
+                let request: brigade_verify_engine::PushCheckRequest =
+                    serde_json::from_str(&text).context("parsing push-check request JSON")?;
+                let report = brigade_verify_engine::evaluate_push_check(&request);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            WorkGateAction::PushInventory(args) => {
+                let report = brigade_verify_engine::push_inventory(&args.root);
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },
     }

@@ -1,389 +1,29 @@
-"""Verdicts for the repository's required local verification check."""
+"""Thin Python adapter for Rust-authoritative required-check, Stop, and closeout policy."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import re
-import shlex
-import stat
-import subprocess
-import unicodedata
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import cached_property, partial
+from functools import cached_property
 from pathlib import Path
 from time import monotonic
-from typing import Any, Literal
+from typing import Any
 
 from .. import localio, verify_manifest_git
-from . import verify_engine, verify_required
+from . import verify_engine
 
-_DECLARATION_PATH = verify_manifest_git.REQUIRED_CHECK_PATH
 _DECLARATION_SCHEMA = "brigade.verify_required_check.v1"
+_PLAN_SCHEMA_VERSION = 1
 STOP_POLICY_BUDGET_SECONDS = 2.0
 NO_DECLARATION_COMMAND = "<your test command>"
 REQUIRED_TEST_FILES_PLACEHOLDER = "<test files from brigade work verify required --worktree --json>"
-_CLOSEOUT_POLICY_BUDGET_SECONDS = 60.0
-_HEAD_FALLBACK_BUDGET_SECONDS = 1.0
-_PLAN_SCHEMA_VERSION = 1
-# Still used by the push gate, whose evaluator cutover is follow-up work.
-_TEST_ENV_OVERRIDES = {"PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"}
-_SINGLE_OPTIONS = {"-v", "-vv"}
-_NUMBER_OPTIONS = {"-n", "--timeout", "--durations"}
-_TRACEBACK_STYLES = {"auto", "long", "short", "line", "native", "no"}
+_CLOSEOUT_POLICY_BUDGET_MS = 60_000
 
 
-@dataclass(frozen=True)
-class _GatePolicy:
-    mode: Literal["required_check", "audit_only", "unresolved"]
-    reason: str
-    argv_prefix: tuple[str, ...] = ()
-    needs_arguments: bool = False
-    needs_passed_tests: bool = False
-    needs_plan_coverage: bool = False
-    base_commit: str | None = None
-    declaration_sha256: str | None = None
-    fallback_source: Literal["default_branch_tip", "head", "worktree", "none"] | None = None
-    base_message: str | None = None
-    error: str | None = None
-
-    def matches(self, stamp: Mapping[str, Any], current_tree: str | None) -> bool:
-        plan = stamp.get("plan")
-        return (
-            stamp.get("mode") == self.mode
-            and stamp.get("declaration_sha256") == self.declaration_sha256
-            and stamp.get("fallback_source") == self.fallback_source
-            and (
-                not self.needs_plan_coverage
-                or (
-                    isinstance(plan, dict)
-                    and plan.get("schema_version") == _PLAN_SCHEMA_VERSION
-                    and self.base_commit is not None
-                    and self.fallback_source is None
-                    and plan.get("base_commit") == self.base_commit
-                    and current_tree is not None
-                    and plan.get("snapshot_tree") == current_tree
-                )
-            )
-        )
-
-    def stamp(self, eligible: bool, reason: str) -> dict[str, Any]:
-        stamp = {"mode": self.mode, "eligible": eligible, "reason": reason, "plan_coverage": "not_checked"}
-        if self.declaration_sha256 is not None:
-            stamp["declaration_sha256"] = self.declaration_sha256
-        if self.base_commit is not None:
-            stamp["base_commit"] = self.base_commit
-        if self.fallback_source is not None:
-            stamp["fallback_source"] = self.fallback_source
-        return stamp
-
-
-def _parse_declaration(raw: bytes, commit: str | None = None) -> _GatePolicy:
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        return _GatePolicy("unresolved", "declaration_invalid", error=str(exc))
-    if not isinstance(payload, dict) or payload.get("schema") != _DECLARATION_SCHEMA:
-        return _GatePolicy("unresolved", "declaration_invalid", error=f"expected schema {_DECLARATION_SCHEMA}")
-    prefix = payload.get("argv_prefix")
-    needs_arguments = payload.get("needs_arguments")
-    needs_passed_tests = payload.get("needs_passed_tests")
-    needs_plan_coverage = payload.get("needs_plan_coverage", False)
-    if (
-        not isinstance(prefix, list)
-        or not prefix
-        or not all(isinstance(arg, str) for arg in prefix)
-        or not prefix[0].strip()
-    ):
-        return _GatePolicy("unresolved", "declaration_invalid", error="argv_prefix must be a nonempty command array")
-    if any(char == "`" or unicodedata.category(char) in {"Cc", "Zl", "Zp"} for arg in prefix for char in arg):
-        return _GatePolicy(
-            "unresolved",
-            "declaration_invalid",
-            error="argv_prefix cannot contain backticks, line breaks, or control characters",
-        )
-    if not isinstance(needs_arguments, bool) or not isinstance(needs_passed_tests, bool):
-        return _GatePolicy(
-            "unresolved", "declaration_invalid", error="needs_arguments and needs_passed_tests must be booleans"
-        )
-    if not isinstance(needs_plan_coverage, bool):
-        return _GatePolicy("unresolved", "declaration_invalid", error="needs_plan_coverage must be a boolean")
-    if needs_plan_coverage and not (needs_arguments and needs_passed_tests):
-        return _GatePolicy(
-            "unresolved",
-            "declaration_invalid",
-            error="needs_plan_coverage requires needs_arguments and needs_passed_tests",
-        )
-    return _GatePolicy(
-        "required_check",
-        "passed_required_check",
-        tuple(prefix),
-        needs_arguments,
-        needs_passed_tests,
-        needs_plan_coverage,
-        base_commit=commit,
-        declaration_sha256=hashlib.sha256(raw).hexdigest(),
-    )
-
-
-def _unreadable(detail: str) -> _GatePolicy:
-    return _GatePolicy("unresolved", "declaration_unreadable", error=detail)
-
-
-def _committed_policy(
-    target: Path, commit: str, deadline: float | None, *, git_env: dict[str, str] | None = None
-) -> _GatePolicy | None:
-    git = verify_manifest_git._git if git_env is None else partial(verify_manifest_git._git, git_env=git_env)
-    entry = git(target, "ls-tree", "--full-tree", "-l", "-z", commit, "--", _DECLARATION_PATH, deadline=deadline)
-    if entry.returncode:
-        return _unreadable("Git could not read the declaration's tree entry")
-    if not entry.stdout:
+def _remaining_ms(deadline: float | None) -> int | None:
+    if deadline is None:
         return None
-    metadata = entry.stdout.split(b"\t", 1)[0].split()
-    if len(metadata) != 4 or metadata[0] not in {b"100644", b"100755"} or metadata[1] != b"blob":
-        return _unreadable("the declaration must be a regular file")
-    oid, size = metadata[2:]
-    if not size.isdigit() or int(size) > verify_manifest_git.MAX_MANIFEST_BYTES:
-        return _unreadable("the declaration exceeds the size limit or Git could not determine its size")
-    blob = git(target, "cat-file", "blob", oid.decode("ascii"), deadline=deadline)
-    if blob.returncode:
-        return _unreadable("Git could not read the declaration's contents")
-    return _parse_declaration(blob.stdout, commit)
-
-
-def _worktree_policy(target: Path) -> _GatePolicy:
-    path = target / _DECLARATION_PATH
-    try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return replace(_unreadable("the declaration must be a regular file"), fallback_source="worktree")
-        with path.open("rb") as stream:
-            raw = stream.read(verify_manifest_git.MAX_MANIFEST_BYTES + 1)
-    except FileNotFoundError:
-        return _GatePolicy("audit_only", "audit_only", fallback_source="none")
-    except OSError as exc:
-        return replace(_unreadable(exc.strerror or "the declaration could not be read"), fallback_source="worktree")
-    policy = (
-        _unreadable("the declaration exceeds the size limit")
-        if len(raw) > verify_manifest_git.MAX_MANIFEST_BYTES
-        else _parse_declaration(raw)
-    )
-    return replace(policy, fallback_source="worktree")
-
-
-def _fallback_policy(
-    target: Path, deadline: float | None, base_message: str | None, *, default_branch_tip: str | None = None
-) -> _GatePolicy:
-    try:
-        if default_branch_tip is not None:
-            policy = _committed_policy(target, default_branch_tip, deadline)
-            if policy is not None:
-                return replace(policy, fallback_source="default_branch_tip", base_message=base_message)
-        head = verify_manifest_git._git(target, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", deadline=deadline)
-        if head.returncode == 0 and head.stdout.strip():
-            policy = _committed_policy(target, head.stdout.decode("ascii").strip(), deadline)
-            if policy is not None:
-                return replace(policy, fallback_source="head", base_message=base_message)
-        return replace(_worktree_policy(target), base_message=base_message)
-    except subprocess.TimeoutExpired:
-        return _GatePolicy("unresolved", "policy_timeout", base_message=base_message)
-
-
-def _load_policy(
-    target: Path, *, deadline: float | None = None, facts: verify_manifest_git.VerifyGitFacts | None = None
-) -> _GatePolicy:
-    if facts is not None and facts.target != target:
-        raise ValueError("verify Git facts target does not match policy target")
-    # Stop and closeout keep their original budgeted per-item path. Lazy
-    # verify facts are collected without a Stop deadline.
-    if deadline is not None:
-        facts = None
-    base_deadline = None if deadline is None else deadline - _HEAD_FALLBACK_BUDGET_SECONDS
-    try:
-        base = facts.base if facts is not None else verify_manifest_git.resolve_base(target, deadline=base_deadline)
-    except subprocess.TimeoutExpired:
-        return _fallback_policy(target, deadline, "Git timed out while resolving the base.")
-    if base.status != "resolved" or not base.commit:
-        return _fallback_policy(target, deadline, base.message, default_branch_tip=base.default_branch_tip)
-    try:
-        if facts is not None and (files := facts.base_files) is not None:
-            return (
-                _parse_declaration(files.policy, base.commit)
-                if files.policy is not None
-                else _GatePolicy("audit_only", "audit_only")
-            )
-        return _committed_policy(target, base.commit, deadline) or _GatePolicy("audit_only", "audit_only")
-    except subprocess.TimeoutExpired:
-        return _GatePolicy("unresolved", "policy_timeout")
-
-
-def _tests_passed(command: Mapping[str, Any]) -> bool:
-    outcomes = command.get("test_outcomes")
-    if not isinstance(outcomes, dict):
-        # No outcome evidence (collect-only, an unknown runner, or a bare
-        # exit) never satisfies needs_passed_tests, matching Rust.
-        return False
-    passed = outcomes.get("passed")
-    failed = outcomes.get("failed")
-    errors = outcomes.get("errors")
-    return (
-        type(passed) is int
-        and passed > 0
-        and type(failed) is int
-        and failed == 0
-        and type(errors) is int
-        and errors == 0
-        and outcomes.get("no_tests_ran") is False
-    )
-
-
-def _required_check_verdict(receipt: Mapping[str, Any], policy: _GatePolicy) -> tuple[bool, str]:
-    commands = receipt.get("commands")
-    records = commands if isinstance(commands, list) else []
-    prefix = list(policy.argv_prefix)
-    matches = [
-        record
-        for record in records
-        if isinstance(record, dict) and isinstance(record.get("argv"), list) and record["argv"][: len(prefix)] == prefix
-    ]
-    if not matches:
-        return False, "not_the_required_check"
-    selected = [record for record in matches if not policy.needs_arguments or len(record["argv"]) > len(prefix)]
-    if not selected:
-        return False, "no_selector"
-    if policy.needs_passed_tests and not any(_tests_passed(record) for record in selected):
-        return False, "no_tests_passed"
-    return True, "passed_required_check"
-
-
-def _repo_path(path: str) -> bool:
-    """Repository-relative path shape (mirrors work_plan::is_repo_path)."""
-    return (
-        not path.startswith("-")
-        and not any(char in path for char in "\\:\0\r\n")
-        and all(part not in {"", ".", ".."} for part in path.split("/"))
-    )
-
-
-def _regular(mode: bytes) -> bool:
-    return mode in {b"100644", b"100755"}
-
-
-def _coverage_path(arg: str) -> str | None:
-    path = arg.removeprefix("./")
-    if _repo_path(path) and not path.startswith("@") and not any(c in path for c in "*?[]"):
-        return path
-    return None
-
-
-def _command_files(args: list[str], entries: Mapping[str, tuple[bytes, bytes]]) -> set[str]:
-    files: set[str] = set()
-    values = iter(args)
-    parse_options = True
-    for arg in values:
-        if parse_options and arg.startswith("-"):
-            if arg == "--":
-                parse_options = False
-                continue
-            if arg in _SINGLE_OPTIONS or (arg == "-p" and next(values, None) == "xdist"):
-                continue
-            option, separator, value = arg.partition("=")
-            if option not in _NUMBER_OPTIONS and option != "--tb":
-                return set()
-            value = value if separator else next(values, "")
-            if option == "--tb":
-                if value not in _TRACEBACK_STYLES:
-                    return set()
-            elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?" if option == "--timeout" else r"[0-9]+", value):
-                return set()
-            continue
-        path = _coverage_path(arg)
-        if path is None or path not in entries or not _regular(entries[path][0]):
-            return set()
-        files.add(path)
-    return files
-
-
-def _narrows_selection(arg: str) -> bool:
-    """pytest options that can shrink collection (mirrors work_gate.rs)."""
-    option = arg.split("=", 1)[0]
-    if option in {
-        "-k",
-        "-m",
-        "--deselect",
-        "--ignore",
-        "--ignore-glob",
-        "--lf",
-        "--last-failed",
-        "--ff",
-        "--failed-first",
-        "--nf",
-        "--new-first",
-        "--sw",
-        "--stepwise",
-        "--sw-skip",
-        "--stepwise-skip",
-    }:
-        return True
-    return (arg.startswith("-k") or arg.startswith("-m")) and len(arg) > 2
-
-
-def _covered_files(
-    receipt: Mapping[str, Any], policy: _GatePolicy, entries: Mapping[str, tuple[bytes, bytes]]
-) -> set[str]:
-    inherited = receipt.get("inherited_test_env") or {}
-    if inherited.get("pythonpath_set") or _TEST_ENV_OVERRIDES.intersection(inherited):
-        return set()
-    covered: set[str] = set()
-    prefix = list(policy.argv_prefix)
-    for record in receipt.get("commands", []):
-        if not isinstance(record, dict):
-            continue
-        argv = record.get("argv")
-        if (
-            not isinstance(argv, list)
-            or len(argv) < len(prefix)
-            or argv[: len(prefix)] != prefix
-            or not all(isinstance(arg, str) for arg in argv)
-        ):
-            continue
-        outcomes = record.get("test_outcomes")
-        if isinstance(outcomes, dict) and "deselected" in outcomes:
-            selection_complete = outcomes.get("deselected") == 0
-        else:
-            selection_complete = not any(_narrows_selection(arg) for arg in argv[len(prefix) :])
-        if (
-            not _TEST_ENV_OVERRIDES.intersection(name.upper() for name in record.get("env", []))
-            and _tests_passed(record)
-            and selection_complete
-        ):
-            covered.update(_command_files(argv[len(prefix) :], entries))
-    return covered
-
-
-def _blocked_reason(receipt: Mapping[str, Any]) -> str | None:
-    if receipt.get("status") != "completed":
-        return "not_completed"
-    if receipt.get("tree_stable") is False:
-        return "tree_changed_during_run"
-    return None
-
-
-def receipt_is_gating(receipt: Mapping[str, Any]) -> tuple[bool, str]:
-    """Read a stored verdict. A missing verdict requires a repository policy decision."""
-    if problem := _blocked_reason(receipt):
-        return False, problem
-    if "gating" not in receipt:
-        return False, "missing_gating"
-    stamp = receipt["gating"]
-    if (
-        not isinstance(stamp, dict)
-        or type(stamp.get("eligible")) is not bool
-        or not isinstance(stamp.get("reason"), str)
-    ):
-        return False, "invalid_gating"
-    return stamp["eligible"], stamp["reason"]
+    return max(0, int((deadline - monotonic()) * 1000))
 
 
 def reuse_gating(
@@ -394,21 +34,21 @@ def reuse_gating(
     facts: verify_manifest_git.VerifyGitFacts | None = None,
 ) -> dict[str, Any] | None:
     """Return the Rust engine's reusable stamp for an already-selected receipt."""
-    del facts  # Observed Git facts stay in Python; the engine resolves policy itself.
+    del facts  # The engine resolves policy and tree itself.
     return verify_engine.policy_match(target, dict(receipt), current_tree)
 
 
 def stamp_gating(
     target: Path, receipt: dict[str, Any], *, facts: verify_manifest_git.VerifyGitFacts | None = None
 ) -> None:
-    """Record the Rust engine's verdict before the verify receipt is digested.
-
-    Python no longer matches argv prefixes, reads test outcomes, or plans
-    coverage here: the engine returns the complete stamp, and this function
-    only preserves the legacy receipt shape around it.
-    """
+    """Record the Rust engine's verdict before the verify receipt is digested."""
     del facts  # The engine resolves the policy and tree itself.
-    problem = _blocked_reason(receipt)
+    status = receipt.get("status")
+    problem = (
+        "not_completed"
+        if status != "completed"
+        else ("tree_changed_during_run" if receipt.get("tree_stable") is False else None)
+    )
     previous = receipt.get("gating")
     if isinstance(previous, dict):
         # A canceled finalization can invalidate a verdict it already stamped.
@@ -423,231 +63,107 @@ def stamp_gating(
     receipt["gating"] = stamp
 
 
-_INELIGIBLE_NOTICE = {
-    "not_completed": "The last run did not complete successfully.",
-    "tree_changed_during_run": "The tree changed during the last run.",
-    "not_the_required_check": "The last run did not run the required check.",
-    "no_selector": "The last run had no test selector.",
-    "no_tests_passed": "The last run passed no tests or reported test failures or errors.",
-    "missing_gating": "The last run has no required-check verdict.",
-    "invalid_gating": "The last run has an invalid required-check verdict.",
-    "policy_changed": "The required check rule changed since the run.",
-    "plan_base_unresolved": "The required-test plan needs a resolved Git base.",
-    "plan_tree_unavailable": "The required-test plan needs a stable verified tree.",
-}
-
-
-def evaluate_receipt(
-    policy: _GatePolicy, receipt: Mapping[str, Any], tree: str | None, *, deadline: float | None = None
-) -> tuple[bool, str]:
-    """Evaluate a saved receipt against a loaded policy and supplied tree without I/O."""
-    if deadline is not None and monotonic() >= deadline:
-        return False, "policy_timeout"
-    if policy.mode == "unresolved":
-        return False, policy.reason
-    if policy.mode == "audit_only":
-        problem = _blocked_reason(receipt)
-        return problem is None, problem or "audit_only"
-    if problem := _blocked_reason(receipt):
-        return False, problem
-    if policy.needs_plan_coverage and policy.fallback_source is not None:
-        return False, "plan_base_unresolved"
-    eligible, reason = receipt_is_gating(receipt)
-    stamp = receipt.get("gating")
-    if isinstance(stamp, dict) and reason != "invalid_gating":
-        if not policy.matches(stamp, tree):
-            return False, "policy_changed"
-    return eligible, reason
-
-
-def _suggested_argv(policy: _GatePolicy) -> list[str]:
-    return [*policy.argv_prefix, *([REQUIRED_TEST_FILES_PLACEHOLDER] if policy.needs_arguments else [])]
-
-
-def _policy_error(policy: _GatePolicy) -> str:
-    detail = policy.error or "Git timed out reading the required check"
-    return f"Could not load {_DECLARATION_PATH}: {detail}."
-
-
-def _command_span(command: str) -> str:
-    longest = max((len(run) for run in re.findall(r"`+", command)), default=0)
-    delimiter = "`" * (longest + 1)
-    contents = f" {command} " if longest else command
-    return f"{delimiter}{contents}{delimiter}"
-
-
-def _plan_guidance(receipt: Mapping[str, Any], reason: str) -> tuple[str | None, list[str] | None]:
-    stamp = receipt.get("gating")
-    plan = stamp.get("plan") if isinstance(stamp, dict) else None
-    if isinstance(plan, dict):
-        if reason == "plan_error":
-            detail = plan.get("reason") or "unknown planner error"
-            return f"Required-test planning failed ({detail}). Running verify again plans again.", None
-        if reason == "plan_files_missing":
-            missing, argv = plan.get("missing_files"), plan.get("run_argv")
-            if (
-                isinstance(missing, list)
-                and isinstance(argv, list)
-                and all(isinstance(item, str) for item in (*missing, *argv))
-            ):
-                shown = ", ".join(missing[:10])
-                rest = f" and {len(missing) - 10} more" if len(missing) > 10 else ""
-                return (
-                    f"The last run missed required test files {shown}{rest}. {verify_required.PYTEST_OPTION_GUIDANCE}",
-                    argv,
-                )
-    return _INELIGIBLE_NOTICE.get(reason), None
-
-
-def _render_verify_command(target: Path, argv: list[str]) -> str:
-    return f"brigade work verify run --target {shlex.quote(str(target))} --argv-json {shlex.quote(json.dumps(argv))}"
-
-
 def receipt_counts_for_policy(
     target: Path, receipt: Mapping[str, Any], *, current_tree: str | None = None
 ) -> tuple[bool, str | None]:
-    """Check a receipt against the current policy and explain a rejection with rerun guidance."""
-    policy = _load_policy(target, deadline=monotonic() + _CLOSEOUT_POLICY_BUDGET_SECONDS)
-    if policy.needs_plan_coverage and current_tree is None:
-        current_tree = localio.tree_fingerprint(target)
-    eligible, reason = evaluate_receipt(policy, receipt, current_tree)
-    if eligible:
-        return True, None
-    if reason == "policy_timeout" and policy.mode == "unresolved":
-        return False, "Git timed out while reading the required check, so run closeout again."
-    if policy.mode == "unresolved":
-        return False, f"The repository's required check could not be read. {_policy_error(policy)}"
-    explanation, argv = _plan_guidance(receipt, reason)
-    explanation = explanation or "The last run has an ineligible required-check verdict."
-    if reason == "plan_base_unresolved" and policy.base_message:
-        explanation += f" {policy.base_message}"
-    if policy.mode == "audit_only" or reason in {"plan_error", "plan_base_unresolved"}:
-        return False, explanation
-    command = _render_verify_command(target, argv or _suggested_argv(policy))
-    return (
-        False,
-        "The latest verification run for this session is not the repository's required check. "
-        f"{explanation} Run {_command_span(command)} in a POSIX shell.",
+    """Check a receipt against the current policy in Rust and explain a rejection."""
+    decision = verify_engine.evaluate_closeout(
+        target,
+        dict(receipt),
+        current_tree=current_tree,
+        timeout_ms=_CLOSEOUT_POLICY_BUDGET_MS,
     )
+    return bool(decision.get("eligible")), decision.get("explanation")
 
 
 class StopGate:
-    """Share one lazy policy lookup across receipt checks and Stop guidance."""
+    """Thin Stop-hook adapter sharing one Rust policy lookup across receipt checks."""
 
     def __init__(self, target: Path, *, deadline: float | None = None) -> None:
         self.target = target
         self.deadline = deadline
-        self._last_ineligible: tuple[datetime, datetime, str, Mapping[str, Any]] | None = None
+        self._last_ineligible: dict[str, Any] | None = None
+        self._command: list[str] | str | None = None
 
     @cached_property
-    def _policy(self) -> _GatePolicy:
-        return _load_policy(self.target, deadline=self.deadline)
+    def _policy_report(self) -> dict[str, Any]:
+        return verify_engine.inspect_policy(self.target, timeout_ms=_remaining_ms(self.deadline))
 
     @property
     def timed_out(self) -> bool:
-        return self._policy.reason == "policy_timeout"
+        return bool(self._policy_report.get("timed_out"))
 
     @property
     def requires_plan(self) -> bool:
-        return self._policy.needs_plan_coverage
+        return bool(self._policy_report.get("requires_plan"))
 
     @cached_property
     def current_tree(self) -> str | None:
         return localio.tree_fingerprint(self.target)
 
-    def _times_in_window(
-        self, receipt: Mapping[str, Any], started: datetime, fingerprint: str | None
-    ) -> tuple[datetime, datetime] | None:
+    def _run_stop_eval(
+        self,
+        *,
+        receipts: list[dict[str, Any]] | None = None,
+        started: datetime | None = None,
+        fingerprint: str | None = None,
+        replacement: str | None = None,
+        since: object = None,
+    ) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "root": str(self.target),
+            "policy": self._policy_report["policy"],
+            "receipts": receipts or [],
+        }
+        if self.requires_plan:
+            request["current_tree"] = self.current_tree
+        if started is not None:
+            request["started_at"] = started.isoformat()
         if fingerprint is not None:
-            session = receipt.get("harness_session")
-            if (
-                not isinstance(session, dict)
-                or session.get("harness") != "claude"
-                or session.get("fingerprint") != fingerprint
-            ):
-                return None
-        receipt_started = localio.parse_iso_datetime(receipt.get("started_at"))
-        completed = localio.parse_iso_datetime(receipt.get("completed_at"))
-        if receipt_started is None or completed is None or receipt_started < started or completed < receipt_started:
-            return None
-        return receipt_started, completed
+            request["session_fingerprint"] = fingerprint
+        timeout_ms = _remaining_ms(self.deadline)
+        if timeout_ms is not None:
+            request["timeout_ms"] = timeout_ms
+        if self._last_ineligible is not None:
+            request["prior_last_ineligible"] = self._last_ineligible
+        if replacement is not None:
+            request["replacement"] = replacement
+        if since is not None:
+            request["since"] = since.isoformat() if isinstance(since, datetime) else str(since)
+        report = verify_engine.evaluate_stop(self.target, request, timeout_ms=timeout_ms)
+        self._last_ineligible = report.get("last_ineligible")
+        self._command = report.get("command")
+        return report
 
     def completion_in_window(
         self, receipt: Mapping[str, Any], started: datetime, fingerprint: str | None
     ) -> datetime | None:
-        times = self._times_in_window(receipt, started, fingerprint)
-        if times is None:
-            return None
-        receipt_started, completed = times
-        current_tree = self.current_tree if self.requires_plan else None
-        eligible, reason = evaluate_receipt(self._policy, receipt, current_tree)
-        if eligible:
-            return completed
-        stamp = receipt.get("gating")
-        if self.requires_plan or (isinstance(stamp, dict) and stamp.get("eligible") is False):
-            if self._last_ineligible is None or completed > self._last_ineligible[0]:
-                self._last_ineligible = completed, receipt_started, reason, receipt
-        return None
+        report = self._run_stop_eval(receipts=[dict(receipt)], started=started, fingerprint=fingerprint)
+        return localio.parse_iso_datetime(report.get("completed_at"))
 
     def latest_completion(
         self, receipts: Iterable[dict[str, Any]], started: datetime, fingerprint: str | None
     ) -> Iterator[tuple[dict[str, Any], datetime]]:
         """Use the newest applicable receipt for an opted-in policy, as closeout does."""
-        tree = self.current_tree
-        if tree is None:
+        items = list(receipts)
+        if not items:
             return
-        latest: tuple[datetime, dict[str, Any]] | None = None
-        for receipt in receipts:
-            if receipt.get("status") in {"busy", "canceled"} or receipt.get("tree_fingerprint") != tree:
-                continue
-            times = self._times_in_window(receipt, started, fingerprint)
-            if times is not None and (latest is None or times[0] > latest[0]):
-                latest = times[0], receipt
-        if latest is not None:
-            receipt = latest[1]
-            if (completed := self.completion_in_window(receipt, started, fingerprint)) is not None:
-                yield receipt, completed
+        report = self._run_stop_eval(receipts=items, started=started, fingerprint=fingerprint)
+        index = report.get("matched_index")
+        completed = localio.parse_iso_datetime(report.get("completed_at"))
+        if type(index) is int and 0 <= index < len(items) and completed is not None:
+            yield items[index], completed
 
     def command(self) -> list[str] | str:
-        if self._last_ineligible:
-            _, _, reason, receipt = self._last_ineligible
-            _, argv = _plan_guidance(receipt, reason)
-            if argv:
-                return argv
-        if self._policy.mode != "required_check":
-            return NO_DECLARATION_COMMAND
-        return _suggested_argv(self._policy)
+        if self._command is not None:
+            return self._command
+        return self._policy_report["default_command"]
 
     def notice(self) -> str | None:
-        policy = self._policy
-        if self.timed_out and policy.base_message is None:
-            return f"{self.target}: Git timed out reading the required check. Stop skipped this check."
-        if policy.fallback_source is None and policy.base_message is None:
-            return None
-        source = {
-            "default_branch_tip": "Using the declaration from the fetched default branch tip.",
-            "head": "Using the declaration from local HEAD.",
-            "worktree": "Using the declaration from the working tree.",
-            "none": "There is no declaration in either local HEAD or the working tree.",
-            None: "Git timed out before the local fallback could be read. Stop skipped this check.",
-        }[policy.fallback_source]
-        remedy = policy.base_message or ""
-        return f"{self.target}: Git base was unresolved. {source} {remedy}".strip()
+        notice = self._policy_report.get("notice")
+        return notice if isinstance(notice, str) else None
 
     def block_guidance(self, replacement: str, since: object) -> str:
-        policy = self._policy
-        if policy.mode == "unresolved":
-            message = f"{self.target}: {_policy_error(policy)}"
-        else:
-            message = f"{self.target}: run {_command_span(replacement)} in a POSIX shell."
-            if policy.mode == "audit_only":
-                message += "\n  This repository declares no required check."
-        threshold = localio.parse_iso_datetime(since)
-        if self._last_ineligible and threshold is not None and self._last_ineligible[1] >= threshold:
-            _, _, reason, receipt = self._last_ineligible
-            explanation, _ = _plan_guidance(receipt, reason)
-            if reason in {"plan_error", "plan_base_unresolved"}:
-                return f"{self.target}: {explanation}"
-            if explanation:
-                message += f"\n  {explanation}"
-        return message
+        report = self._run_stop_eval(replacement=replacement, since=since)
+        guidance = report.get("block_guidance")
+        return guidance if isinstance(guidance, str) else ""
