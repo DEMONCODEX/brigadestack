@@ -207,6 +207,8 @@ class StopGate:
                 error if isinstance(error, str) and error else "The required check declaration could not be verified."
             )
             return f"{self.target}: {detail}"
+        if isinstance(policy, dict) and policy.get("needs_plan_coverage") and policy.get("fallback_source") is not None:
+            return f"{self.target}: The required-test plan needs a resolved Git base."
         message = f"{self.target}: run {_command_span(replacement)} in a POSIX shell."
         if mode == "audit_only":
             message += "\n  This repository declares no required check."

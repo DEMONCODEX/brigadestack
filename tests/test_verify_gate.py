@@ -528,6 +528,10 @@ def test_stop_guidance_without_declaration_shows_command_placeholder(repo, monke
             "run `brigade work verify run` in a POSIX shell.\n  This repository declares no required check.",
         ),
         ({"mode": "unresolved", "error": "declaration unreadable"}, "declaration unreadable"),
+        (
+            {"mode": "required_check", "needs_plan_coverage": True, "fallback_source": "head", "error": None},
+            "The required-test plan needs a resolved Git base.",
+        ),
     ],
 )
 def test_stop_block_guidance_preserves_recovery_command_after_deadline(repo, monkeypatch, policy, expected):
