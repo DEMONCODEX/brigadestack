@@ -46,10 +46,7 @@ def _print_human(payload: dict[str, Any]) -> None:
     if mode == "selective":
         _print_hint(payload)
     elif mode == "full":
-        print(
-            f"Required CI on head commit {payload.get('head_sha')} is the check. "
-            "Do not run the full suite locally."
-        )
+        print(f"Required CI on head commit {payload.get('head_sha')} is the check. Do not run the full suite locally.")
     elif mode == "unconfigured":
         print(f"Required-test planning is not configured: {payload.get('reason')}")
     else:

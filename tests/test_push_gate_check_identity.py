@@ -181,7 +181,7 @@ def test_required_check_identity_controls_hook(push_repo, monkeypatch, capsys, m
 def test_only_plain_check_can_cover_required_files_in_hook(
     push_repo, monkeypatch, capsys, wrapper, selectors, status, older_pass, expected
 ):
-    from tests.test_verify_plan_coverage import A, B, _setup
+    from tests.verify_gate_support import A, B, _setup
 
     _git(push_repo, "remote", "remove", "origin")
     tip = _setup(push_repo)
@@ -214,7 +214,7 @@ def test_only_plain_check_can_cover_required_files_in_hook(
 @pytest.mark.parametrize("name", CHECK_ENV_NAMES)
 @pytest.mark.parametrize("coverage", [False, True])
 def test_wrapped_environment_prefix_in_hook(push_repo, monkeypatch, capsys, name, coverage):
-    from tests.test_verify_plan_coverage import A, B, _setup
+    from tests.verify_gate_support import A, B, _setup
 
     if coverage:
         _git(push_repo, "remote", "remove", "origin")

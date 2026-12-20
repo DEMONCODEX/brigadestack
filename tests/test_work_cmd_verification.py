@@ -6238,9 +6238,7 @@ def test_engine_timeout_maps_to_timed_out(tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired("brigade-verify", 1)
 
     monkeypatch.setattr(verify_engine, "run_gate", timeout)
-    status, exit_code, _, stderr = verify_runtime._run_verify_child_process(
-        ["true"], cwd=tmp_path, env={}, timeout=1
-    )
+    status, exit_code, _, stderr = verify_runtime._run_verify_child_process(["true"], cwd=tmp_path, env={}, timeout=1)
     assert (status, exit_code) == ("timed_out", None)
     assert stderr
 
@@ -6252,9 +6250,7 @@ def test_engine_keyboard_interrupt_maps_to_interrupted(tmp_path, monkeypatch):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(verify_engine, "run_gate", interrupted)
-    status, exit_code, _, _ = verify_runtime._run_verify_child_process(
-        ["true"], cwd=tmp_path, env={}, timeout=1
-    )
+    status, exit_code, _, _ = verify_runtime._run_verify_child_process(["true"], cwd=tmp_path, env={}, timeout=1)
     assert (status, exit_code) == ("interrupted", None)
 
 
@@ -6273,9 +6269,7 @@ def test_terminate_asks_the_engine_for_sigterm_before_sigkill(monkeypatch):
             raise subprocess.TimeoutExpired("brigade-verify", timeout)
 
     monkeypatch.setattr(verify_engine.os, "name", "posix")
-    monkeypatch.setattr(
-        verify_engine.os, "killpg", lambda pid, signum: calls.append(("kill", pid, signum))
-    )
+    monkeypatch.setattr(verify_engine.os, "killpg", lambda pid, signum: calls.append(("kill", pid, signum)))
     verify_engine._terminate(FakeProcess())
     assert calls[0] == ("kill", 4242, signal.SIGTERM)
     assert calls[1] == ("wait", 2)
@@ -6287,11 +6281,37 @@ def test_run_engine_timeout_terminates_the_engine(tmp_path, monkeypatch):
 
     from brigade.work_cmd import verify_engine
 
-    engine = tmp_path / "brigade-verify"
-    engine.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n", encoding="utf-8")
-    engine.chmod(0o755)
+    from tests.engine_shim import write_engine
+
+    engine = write_engine(tmp_path, "import time\ntime.sleep(30)\n")
     monkeypatch.setenv(verify_engine.ENGINE_ENV, str(engine))
     started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         verify_engine.run_engine(tmp_path, ["gate", "run"], timeout=0.5)
     assert time.monotonic() - started < 10
+
+
+def test_terminate_uses_the_windows_process_tree(monkeypatch):
+    from brigade import proc
+    from brigade.work_cmd import verify_engine
+
+    calls = []
+
+    class FakeProcess:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            calls.append("kill")
+
+    monkeypatch.setattr(verify_engine.os, "name", "nt")
+    monkeypatch.setattr(
+        proc,
+        "terminate_process_tree",
+        lambda process, **kwargs: calls.append(("tree", process.pid, kwargs)),
+    )
+    verify_engine._terminate(FakeProcess())
+    assert calls[0] == ("tree", 4242, {"terminate_grace": 2.0, "kill_grace": 0.5})
+    assert calls[-1] == "kill"

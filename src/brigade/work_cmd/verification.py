@@ -1242,9 +1242,7 @@ def _rust_reuse_decision(
     command_argv: list[list[str]] = []
     for command in planned:
         argv, _, _ = (
-            _verify_parse_argv(command, target)
-            if isinstance(command, list)
-            else _verify_parse_command(command, target)
+            _verify_parse_argv(command, target) if isinstance(command, list) else _verify_parse_command(command, target)
         )
         if argv is None:
             return None, None, None
@@ -1816,9 +1814,7 @@ def verify_run(
         try:
             if before is not None:
                 fingerprint = before.tree[0]
-                latest, gating, reuse_skipped = _rust_reuse_decision(
-                    target, planned, planned_display, fingerprint
-                )
+                latest, gating, reuse_skipped = _rust_reuse_decision(target, planned, planned_display, fingerprint)
                 if latest is not None and gating is not None:
                     receipt, rc = _write_reused_receipt(
                         target,

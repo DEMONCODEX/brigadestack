@@ -16,7 +16,7 @@ import pytest
 
 from brigade import code_graph_delta, localio, receipt_signing, verify_manifest_git
 from brigade.cli import main
-from brigade.work_cmd import push_gate_hook, verification, verify_engine, verify_gate, verify_push, verify_required, verify_runtime
+from brigade.work_cmd import push_gate_hook, verification, verify_engine, verify_gate, verify_push, verify_runtime
 
 from tests.test_pre_push_hook import HELPER_TIMEOUT_SECONDS, _hook_shell
 from tests.test_verify_gate import DECLARATION, PREFIX, SELECTOR, _declaration, _git

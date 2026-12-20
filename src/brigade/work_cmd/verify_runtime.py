@@ -214,15 +214,17 @@ def _run_verify_child_process(
         return "timed_out", None, "", "verification engine did not finish in time"
     except verify_engine.VerifyEngineError as exc:
         return "failed", 127, "", str(exc)
-    record = next(
+    record: dict[str, Any] = next(
         (item for item in report.get("commands") or [] if isinstance(item, dict)),
         {},
     )
     status = verify_engine.engine_command_status(record)
     raw_exit = record.get("exit_code")
     exit_code = raw_exit if type(raw_exit) is int else None
-    stdout = record.get("stdout") if isinstance(record.get("stdout"), str) else ""
-    stderr = record.get("stderr") if isinstance(record.get("stderr"), str) else ""
+    raw_stdout = record.get("stdout")
+    stdout = raw_stdout if isinstance(raw_stdout, str) else ""
+    raw_stderr = record.get("stderr")
+    stderr = raw_stderr if isinstance(raw_stderr, str) else ""
     if record.get("status") == "spawn_error":
         # Legacy receipt contract: a process that never started records 127
         # and the spawn error as its stderr evidence.

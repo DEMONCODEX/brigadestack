@@ -635,7 +635,6 @@ def test_paths_outside_the_target_stay_absolute() -> None:
 
 
 def _failed(run_id: str = "run-observed", **command_over: Any) -> dict[str, Any]:
-    from pathlib import Path
 
     command = _command(
         status="failed", exit_code=1, test_outcomes={**PASSED, "passed": 11, "failed": 1}, **command_over

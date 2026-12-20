@@ -26,7 +26,7 @@ import shutil
 import signal
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ENGINE_NAME = "brigade-verify"
 ENGINE_ENV = "BRIGADE_VERIFY_BIN"
@@ -72,8 +72,7 @@ def require_engine(target: Path) -> Path:
     engine = resolve_engine(target)
     if engine is None:
         raise VerifyEngineError(
-            "brigade-verify engine not found; build it with `cargo build -p brigade-verify-engine` "
-            f"or set {ENGINE_ENV}"
+            f"brigade-verify engine not found; build it with `cargo build -p brigade-verify-engine` or set {ENGINE_ENV}"
         )
     return engine
 
@@ -100,14 +99,21 @@ def _terminate(process: subprocess.Popen[str]) -> None:
         except (OSError, ProcessLookupError):
             pass
         return
+    # Windows has no process group to signal: terminate the whole tree so a
+    # .cmd shim (or the engine's own command) cannot leave a child holding
+    # the stdout/stderr pipes open. The shared proc path uses taskkill /T /F
+    # and falls back to the child handle.
+    from .. import proc
+
     try:
-        process.terminate()
-        process.wait(timeout=2)
-    except (OSError, subprocess.TimeoutExpired):
-        try:
+        proc.terminate_process_tree(cast("subprocess.Popen[bytes]", process), terminate_grace=2.0, kill_grace=0.5)
+    except KeyboardInterrupt:
+        pass
+    try:
+        if process.poll() is None:
             process.kill()
-        except OSError:
-            pass
+    except (OSError, KeyboardInterrupt):
+        pass
 
 
 def run_engine(
@@ -237,8 +243,7 @@ def policy_match(target: Path, receipt: dict[str, Any], current_tree: str | None
     if result.returncode != 0:
         detail = (result.stderr or "").strip()
         raise VerifyEngineError(
-            f"work verify policy match: brigade-verify exited {result.returncode}"
-            + (f": {detail}" if detail else "")
+            f"work verify policy match: brigade-verify exited {result.returncode}" + (f": {detail}" if detail else "")
         )
     try:
         payload = json.loads(result.stdout)

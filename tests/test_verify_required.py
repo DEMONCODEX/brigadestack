@@ -37,11 +37,11 @@ PLAN = {
 
 
 def _engine(tmp_path: Path, monkeypatch, body: str) -> Path:
-    script = tmp_path / "brigade-verify"
-    script.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
-    script.chmod(0o755)
-    monkeypatch.setenv(verify_engine.ENGINE_ENV, str(script))
-    return script
+    from tests.engine_shim import write_engine
+
+    engine = write_engine(tmp_path, body)
+    monkeypatch.setenv(verify_engine.ENGINE_ENV, str(engine))
+    return engine
 
 
 def _run(capsys, *args: str, status: int = 0) -> tuple[int, str, str]:
@@ -56,9 +56,7 @@ def test_required_delegates_worktree_flag_and_prints_json(tmp_path, monkeypatch,
     _engine(
         tmp_path,
         monkeypatch,
-        "import json, os, sys\n"
-        f"open({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-        f"print(json.dumps({PLAN!r}))\n",
+        f"import json, os, sys\nopen({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\nprint(json.dumps({PLAN!r}))\n",
     )
     target = tmp_path / "repo"
     target.mkdir()
