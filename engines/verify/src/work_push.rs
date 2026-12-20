@@ -1808,7 +1808,10 @@ impl ReceiptStore {
         }
         check_remaining(self.deadline)?;
         let mut deserializer = serde_json::Deserializer::from_slice(&raw);
-        let mut data = match UniqueSeed.deserialize(&mut deserializer) {
+        let mut data = match UniqueSeed
+            .deserialize(&mut deserializer)
+            .and_then(|val| deserializer.end().map(|()| val))
+        {
             Ok(UniqueJsonValue(val)) => val,
             Err(_) => {
                 check_remaining(self.deadline)?;
@@ -3075,7 +3078,17 @@ mod tests {
 
         let ok = br#"{"a": 1, "b": {"c": 2}}"#;
         let mut de = serde_json::Deserializer::from_slice(ok);
-        assert!(UniqueSeed.deserialize(&mut de).is_ok());
+        assert!(UniqueSeed
+            .deserialize(&mut de)
+            .and_then(|_| de.end())
+            .is_ok());
+
+        let trailing = br#"{"a": 1} trailing"#;
+        let mut de = serde_json::Deserializer::from_slice(trailing);
+        assert!(UniqueSeed
+            .deserialize(&mut de)
+            .and_then(|_| de.end())
+            .is_err());
     }
 
     #[test]
