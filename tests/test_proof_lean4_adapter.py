@@ -357,6 +357,20 @@ def test_lean4_source_backdoor_scan_catches_implemented_by_and_extern(tmp_path):
     assert any("extern" in f for f in result.impl_backdoor_findings)
 
 
+def test_probe_lean_version_falls_back_when_lakefile_invalid(tmp_path):
+    def fake_runner(argv: list[str], *, timeout: float, cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv == ["lake", "env", "lean", "--version"]:
+            return subprocess.CompletedProcess(argv, 1, "", "error: lakefile.lean:1:0: syntax error\n")
+        if argv == ["lean", "--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, "Lean (version 4.14.0, x86_64-unknown-linux-gnu, commit deadbeef, Release)\n", ""
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    info = lean4.probe_lean_version(tmp_path, runner=fake_runner)
+    assert info.version == "4.14.0"
+
+
 def test_probe_lean4checker_treats_lean414_help_error_as_available(tmp_path):
     def fake_runner(argv: list[str], *, timeout: float, cwd: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(argv, 1, "", "error: could not find default module '--help'\n")

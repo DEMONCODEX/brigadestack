@@ -183,8 +183,17 @@ def probe_lean_version(target_root: Path, *, runner: Any | None = None) -> LeanV
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LeanUnavailableError(f"lean unavailable: {exc}") from exc
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
-        raise LeanUnavailableError(f"lean unavailable: {detail or 'non-zero exit'}")
+        # A broken lakefile.lean causes `lake env` to fail even when Lean is installed;
+        # fall back to `lean --version` so `lake build` still runs and records a receipt.
+        try:
+            fallback = _runner_call(["lean", "--version"], 30.0, target_root, runner)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise LeanUnavailableError(f"lean unavailable: {detail or exc}") from exc
+        if fallback.returncode != 0:
+            detail = (fallback.stderr or fallback.stdout or result.stderr or result.stdout or "").strip()
+            raise LeanUnavailableError(f"lean unavailable: {detail or 'non-zero exit'}")
+        result = fallback
     raw = (result.stdout or result.stderr or "").strip()
     lines = raw.splitlines()
     observed = lines[0].strip() if lines else ""
