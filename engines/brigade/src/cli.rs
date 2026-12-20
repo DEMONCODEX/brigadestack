@@ -3,18 +3,24 @@
 //! One variant per kept verb. A verb that is not ported takes its remaining
 //! arguments verbatim, so `brigade <verb> ...` always reaches the "not ported
 //! yet" error instead of a parse error about a subcommand tree that does not
-//! exist. When a subsystem is ported, replace its [`Unported`] payload with
-//! the real arguments.
+//! exist. Partially ported verbs (`work`, `outcome`, `memory`, `handoff`,
+//! `fleet`) expose their ported subcommands and route unknown subcommands to
+//! the same `NotPorted` error via `#[command(external_subcommand)]`.
 
 use std::ffi::OsString;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::commands::{
+    fleet::FleetArgs, handoff::HandoffArgs, memory::MemoryArgs, node::NodeArgs,
+    outcome::OutcomeArgs, work::WorkArgs,
+};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "brigade",
     version,
-    about = "BrigadeStack control plane (Rust CLI skeleton; verbs other than `version` are not ported yet)"
+    about = "BrigadeStack control plane (Rust CLI; work, outcome, memory, handoff, node, fleet wired)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -47,26 +53,26 @@ pub enum Command {
     Operator(Unported),
     /// Receipt commands (not ported yet).
     Receipts(Unported),
-    /// Memory handoff commands (not ported yet).
-    Handoff(Unported),
-    /// Memory commands (not ported yet).
-    Memory(Unported),
+    /// Draft, lint and inspect memory handoffs.
+    Handoff(HandoffArgs),
+    /// Search and recall local memory cards.
+    Memory(MemoryArgs),
     /// Ingest handoffs into memory (not ported yet).
     Ingest(Unported),
-    /// Work session and verification commands (not ported yet).
-    Work(Unported),
-    /// Outcome ledger commands (not ported yet).
-    Outcome(Unported),
+    /// Inspect and manage daily Brigade work tasks, claims and briefs.
+    Work(WorkArgs),
+    /// Inspect the verified outcome ledger.
+    Outcome(OutcomeArgs),
     /// Code graph commands (not ported yet).
     Code(Unported),
     /// Evidence ledger commands (not ported yet).
     Evidence(Unported),
-    /// Fleet commands (not ported yet).
-    Fleet(Unported),
+    /// Inspect Fleet Hub runs, claims, sessions and enrolled nodes.
+    Fleet(FleetArgs),
     /// Fleet Hub commands (not ported yet).
     Hub(Unported),
-    /// Node commands (not ported yet).
-    Node(Unported),
+    /// Show or initialize this machine's Brigade node identity.
+    Node(NodeArgs),
     /// Content guard commands (not ported yet).
     Guard(Unported),
     /// Security scan commands (not ported yet).
@@ -94,6 +100,22 @@ impl Command {
         "fleet",
         "hub",
         "node",
+        "guard",
+        "security",
+        "completions",
+    ];
+
+    /// Verbs that remain completely unported (every invocation exits with `EXIT_NOT_PORTED`).
+    pub const UNPORTED_NAMES: [&'static str; 12] = [
+        "init",
+        "doctor",
+        "status",
+        "operator",
+        "receipts",
+        "ingest",
+        "code",
+        "evidence",
+        "hub",
         "guard",
         "security",
         "completions",
@@ -130,6 +152,7 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+    use crate::commands::work::WorkCommand;
 
     #[test]
     fn command_tree_is_valid() {
@@ -147,8 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn every_verb_parses_to_its_own_name() {
-        for verb in Command::NAMES {
+    fn unported_and_standalone_verbs_parse_to_their_own_name() {
+        for verb in Command::UNPORTED_NAMES
+            .into_iter()
+            .chain(["version", "node"])
+        {
             let cli = Cli::try_parse_from(["brigade", verb]).unwrap();
             assert_eq!(cli.command.name(), verb);
         }
@@ -156,11 +182,23 @@ mod tests {
 
     #[test]
     fn unported_verbs_accept_any_trailing_arguments() {
+        let cli = Cli::try_parse_from(["brigade", "doctor", "--target", ".", "--json"]).unwrap();
+        let Command::Doctor(rest) = cli.command else {
+            panic!("expected doctor");
+        };
+        assert_eq!(rest.args, ["--target", ".", "--json"]);
+    }
+
+    #[test]
+    fn partially_ported_verbs_route_unknown_subcommands_to_unported() {
         let cli =
             Cli::try_parse_from(["brigade", "work", "verify", "run", "--target", "."]).unwrap();
-        let Command::Work(rest) = cli.command else {
+        let Command::Work(work_args) = cli.command else {
             panic!("expected work");
         };
-        assert_eq!(rest.args, ["verify", "run", "--target", "."]);
+        let WorkCommand::Unported(rest) = work_args.command else {
+            panic!("expected unported work subcommand");
+        };
+        assert_eq!(rest, ["verify", "run", "--target", "."]);
     }
 }

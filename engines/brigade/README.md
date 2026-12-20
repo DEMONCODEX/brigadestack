@@ -1,14 +1,28 @@
 # brigade
 
 The single `brigade` binary for the BrigadeStack Rust workspace (package
-`brigade-cli`). This crate is CLI wiring only. It is a skeleton: `--help`,
-`--version` and `brigade version` work, and every other verb exits with code 3
-and `` `brigade <verb>` is not ported yet `` on stderr. The Python `brigade`
-remains the working CLI until verbs are ported.
+`brigade-cli`). This crate is CLI wiring only over the ported Rust library
+crates (`brigade-work`, `brigade-memory`, `brigade-fleet-client`). Unported
+verbs, unported subcommands, and unported flags exit with code 3 and
+`` `brigade <verb>` is not ported yet `` on stderr. The Python `brigade`
+remains the working CLI until parity is proven and entry points switch.
 
 Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 `handoff`, `memory`, `ingest`, `work`, `outcome`, `code`, `evidence`, `fleet`,
 `hub`, `node`, `guard`, `security`, `completions`.
+
+## Implemented vs NotPorted commands
+
+| Verb | Implemented in Rust | Still NotPorted (exit 3) |
+|---|---|---|
+| `version` | `version`, `--version`, `-V` | — |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief` | All other `work` subcommands (e.g. `verify`, `done`, `add`, `edge`, ...) and unported flags |
+| `outcome` | `list`, `status`, `doctor` (read-only ledger & hash-chain inspection) | All other `outcome` subcommands (e.g. `score`, `capture`, ...) |
+| `memory` | `search` (local BM25 + search-log, without `--include-archived`/`--repair-citations`), `recall` | All other `memory` subcommands and unported flags |
+| `handoff` | `lint` (without `--content-guard`), `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | All other `handoff` subcommands and unported flags |
+| `node` | `node` (`--target`, `--machine`, `--json`) | — |
+| `fleet` | Read-only `status`, `claims` (list only), `sessions`, `nodes list` | `fleet claims --acquire/--heartbeat/--release`, other `fleet nodes` subcommands, and all other `fleet` subcommands |
+| All other verbs | — | `init`, `doctor`, `status`, `operator`, `receipts`, `ingest`, `code`, `evidence`, `hub`, `guard`, `security`, `completions` |
 
 ## Convention for porting a subsystem
 
@@ -31,8 +45,9 @@ existing on-disk formats; a single integrator owns
 |---|---|
 | `src/main.rs` | Entry point. Calls `brigade_cli::main_from_env`. |
 | `src/cli.rs` | The clap command tree, one variant per verb. |
-| `src/lib.rs` | Dispatch, the `NotPorted` error, version helpers. |
-| `tests/cli.rs` | Runs the built binary. |
+| `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers. |
+| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
+| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
 
 ## Workspace
 

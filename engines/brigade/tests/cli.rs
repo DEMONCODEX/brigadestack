@@ -45,7 +45,7 @@ fn version_flag_and_verb_agree() {
 
 #[test]
 fn unported_verbs_fail_and_say_so() {
-    for verb in Verb::NAMES.into_iter().filter(|verb| *verb != "version") {
+    for verb in Verb::UNPORTED_NAMES {
         for args in [
             vec![verb],
             vec![verb, "sub", "--flag", "value"],
@@ -67,6 +67,36 @@ fn unported_verbs_fail_and_say_so() {
                 "{args:?}"
             );
         }
+    }
+}
+
+#[test]
+fn unported_subcommands_under_partially_ported_verbs_exit_3() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["work", "verify", "run", "--target", "."], "work verify"),
+        (&["work", "done", "t1"], "work done"),
+        (&["outcome", "score"], "outcome score"),
+        (&["memory", "doctor"], "memory doctor"),
+        (&["handoff", "ingest"], "handoff ingest"),
+        (&["fleet", "up"], "fleet up"),
+        (&["fleet", "nodes", "revoke", "n1"], "fleet nodes revoke"),
+    ];
+    for (args, expected_label) in cases {
+        let output = brigade(args);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(EXIT_NOT_PORTED)),
+            "{args:?} stderr={}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            format!(
+                "brigade: `brigade {expected_label}` is not ported yet: the Rust CLI has no implementation for this verb\n"
+            ),
+            "{args:?}"
+        );
     }
 }
 
