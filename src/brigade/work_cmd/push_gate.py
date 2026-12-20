@@ -488,8 +488,9 @@ def _prune(repo: Repository) -> int:
         push_gate_display.diagnostic(f"push gate: {report.get('error')}", remedy=report.get("remedy"))
         return 1
     now = datetime.now(UTC)
-    runs: list[tuple[float, str, bool]] = [
-        (float(item["started_epoch"]), str(item["name"]), bool(item["running"])) for item in report.get("runs") or ()
+    runs: list[tuple[tuple[int, int], str, bool]] = [
+        ((int(item["started_secs"]), int(item["started_nanos"])), str(item["name"]), bool(item["running"]))
+        for item in report.get("runs") or ()
     ]
     receipts_root = repo.root / ".brigade" / "work" / "verify-runs"
 
@@ -497,7 +498,8 @@ def _prune(repo: Repository) -> int:
     # recent writes even when they fall outside the configured retention.
     cutoff = now.timestamp() - _PRUNE_GRACE_SECONDS
     stale = []
-    for started_epoch, name, running in sorted(runs, reverse=True)[keep:]:
+    for (started_secs, started_nanos), name, running in sorted(runs, reverse=True)[keep:]:
+        started_epoch = started_secs + (started_nanos / 1_000_000_000)
         if running or started_epoch > cutoff:
             continue
         path = receipts_root / name

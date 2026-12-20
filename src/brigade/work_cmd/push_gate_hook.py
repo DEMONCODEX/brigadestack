@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,6 +70,19 @@ def run(*, hook_v2: bool = False) -> int:
         # Give the shared evaluator its full budget, as the advisory command
         # does. Git config and telemetry-path probes have a separate deadline.
         results = verify_push._check(target, updates, None, monotonic() + verify_push._BUDGET_SECONDS, details=True)
+    except subprocess.TimeoutExpired:
+        results = [
+            {
+                "ref": ref,
+                "tip": tip,
+                "tree": None,
+                "status": "indeterminate",
+                "reason_code": "check_timeout",
+                "reason": verify_push._TIMEOUT,
+                "remedy": None,
+            }
+            for ref, tip in updates
+        ]
     except Exception:
         results = [
             {

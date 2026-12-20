@@ -269,13 +269,21 @@ def reuse_decision(target: Path, request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def inspect_policy(target: Path, *, timeout_ms: int | None = None) -> dict[str, Any]:
+def _subproc_timeout(timeout_ms: int | None) -> float:
+    """Hard subprocess bound: the engine's budget plus a small startup grace."""
+    if timeout_ms is None:
+        return 120.0
+    return max(1.0, (timeout_ms / 1000.0) + 0.5)
+
+
+def inspect_policy(target: Path, *, timeout_ms: int | None = None, display_target: str | None = None) -> dict[str, Any]:
     """Resolve the effective required-check policy in Rust."""
     args = ["gate", "work", "policy", "--root", os.path.abspath(target)]
     if timeout_ms is not None:
         args.extend(["--timeout-ms", str(max(0, timeout_ms))])
-    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
-    return run_json(target, args, timeout=subproc_timeout, label="work verify policy")
+    if display_target is not None:
+        args.extend(["--display-target", display_target])
+    return run_json(target, args, timeout=_subproc_timeout(timeout_ms), label="work verify policy")
 
 
 def evaluate_closeout(
@@ -291,36 +299,33 @@ def evaluate_closeout(
         args.extend(["--tree", current_tree])
     if timeout_ms is not None:
         args.extend(["--timeout-ms", str(max(0, timeout_ms))])
-    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
     return run_json(
         target,
         args,
         input_payload=receipt,
-        timeout=subproc_timeout,
+        timeout=_subproc_timeout(timeout_ms),
         label="work verify closeout",
     )
 
 
 def evaluate_stop(target: Path, request: dict[str, Any], *, timeout_ms: int | None = None) -> dict[str, Any]:
     """Evaluate Stop-gate receipt qualification and guidance in Rust."""
-    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
     return run_json(
         target,
         ["gate", "work", "stop-eval", "--request", "-"],
         input_payload=request,
-        timeout=subproc_timeout,
+        timeout=_subproc_timeout(timeout_ms),
         label="work verify stop-eval",
     )
 
 
 def evaluate_push_check(target: Path, request: dict[str, Any], *, timeout_ms: int | None = None) -> dict[str, Any]:
     """Evaluate pre-push or single-ref verification verdicts in Rust."""
-    subproc_timeout = 120.0 if timeout_ms is None else max(5.0, (timeout_ms / 1000.0) + 5.0)
     return run_json(
         target,
         ["gate", "work", "push-check", "--request", "-"],
         input_payload=request,
-        timeout=subproc_timeout,
+        timeout=_subproc_timeout(timeout_ms),
         label="work verify push-check",
     )
 

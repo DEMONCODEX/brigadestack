@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from queue import Empty, Queue
@@ -114,6 +115,8 @@ def push_check(*, target: Path, ref: str | None, json_output: bool) -> int:
     except ValueError as exc:
         push_gate_display.diagnostic(f"push-check: {exc}")
         return 2
+    except subprocess.TimeoutExpired:
+        results = [{"ref": ref, "status": "indeterminate", "reason": _TIMEOUT, "remedy": None}]
     except (OSError, _Timeout, verify_engine.VerifyEngineError) as exc:
         results = [{"ref": ref, "status": "indeterminate", "reason": str(exc), "remedy": None}]
 

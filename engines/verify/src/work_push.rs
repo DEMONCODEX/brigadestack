@@ -202,7 +202,10 @@ pub struct PushCheckReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InventoryRun {
     pub name: String,
-    pub started_epoch: f64,
+    /// Exact UTC start time split into integer seconds and nanoseconds so
+    /// pruning sorts without f64 precision loss.
+    pub started_secs: i64,
+    pub started_nanos: u32,
     pub running: bool,
 }
 
@@ -337,8 +340,36 @@ fn is_python_printable(ch: char) -> bool {
     if ch.is_control() {
         return false;
     }
-    // Unicode space separators other than ASCII space are non-printable in Python.
-    !ch.is_whitespace()
+    // Python's str.isprintable() escapes UnicodeOther (Cc, Cf, Cs, Co, Cn) and
+    // non-space separators (Zl, Zp, Zs). Rust's is_control covers Cc and
+    // is_whitespace covers the separators; also reject Cf and private-use Co.
+    let code = ch as u32;
+    let format_char = matches!(
+        code,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    );
+    let private_use = matches!(code, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD);
+    !(ch.is_whitespace() || format_char || private_use)
 }
 
 /// Render a copyable Bash argument, matching `push_gate_display.shell_arg`.
@@ -1446,6 +1477,9 @@ impl<'de> DeserializeSeed<'de> for UniqueSeed {
 #[derive(Debug, Clone)]
 struct PushCommand {
     argv: Option<Vec<String>>,
+    /// Whether the receipt object contained an `argv` key at all (even `null`).
+    /// Intake refusals are ignored only when the writer emitted no `argv` key.
+    argv_present: bool,
     status: Option<String>,
     exit_code: Option<i64>,
     test_outcomes: Option<Map<String, Value>>,
@@ -1544,6 +1578,7 @@ fn valid_outcomes_map(value: Option<&Value>) -> bool {
 
 fn parse_valid_command(value: &Value) -> Option<PushCommand> {
     let obj = value.as_object()?;
+    let argv_present = obj.contains_key("argv");
     let status = match obj.get("status") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -1576,6 +1611,9 @@ fn parse_valid_command(value: &Value) -> Option<PushCommand> {
     if !valid_outcomes_map(obj.get("test_outcomes")) {
         return None;
     }
+    if !valid_outcomes_map(obj.get("event_outcomes")) {
+        return None;
+    }
     let test_outcomes = obj.get("test_outcomes").and_then(Value::as_object).cloned();
     let event_outcomes = obj
         .get("event_outcomes")
@@ -1584,6 +1622,7 @@ fn parse_valid_command(value: &Value) -> Option<PushCommand> {
     let exit_code = obj.get("exit_code").and_then(Value::as_i64);
     Some(PushCommand {
         argv,
+        argv_present,
         status,
         exit_code,
         test_outcomes,
@@ -1734,15 +1773,11 @@ impl ReceiptStore {
         let meta = match fs::symlink_metadata(&self.root) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => {
-                return Err(Indeterminate::with_remedy(
-                    format!(
-                        "Verification receipt store {} must be a directory. \
-                         Move the symbolic link or other file and restore a real receipt directory.",
-                        py_repr(&self.root.to_string_lossy())
-                    ),
-                    move_out_command(&self.root),
-                ));
+            Err(err) => {
+                return Err(Indeterminate::new(format!(
+                    "Could not inspect verification receipt store {}: {err}",
+                    py_repr(&self.root.to_string_lossy())
+                )));
             }
         };
         if !meta.file_type().is_dir() {
@@ -1755,26 +1790,27 @@ impl ReceiptStore {
                 move_out_command(&self.root),
             ));
         }
-        let read_dir = fs::read_dir(&self.root).map_err(|_| {
-            Indeterminate::with_remedy(
-                format!(
-                    "Verification receipt store {} must be a directory. \
-                     Move the symbolic link or other file and restore a real receipt directory.",
-                    py_repr(&self.root.to_string_lossy())
-                ),
-                move_out_command(&self.root),
-            )
+        let read_dir = fs::read_dir(&self.root).map_err(|err| {
+            Indeterminate::new(format!(
+                "Could not read verification receipt store {}: {err}",
+                py_repr(&self.root.to_string_lossy())
+            ))
         })?;
         let mut names = Vec::new();
         for entry in read_dir {
             check_remaining(self.deadline)?;
-            let Ok(entry) = entry else {
-                continue;
-            };
+            let entry = entry.map_err(|err| {
+                Indeterminate::new(format!(
+                    "Could not read an entry in verification receipt store {}: {err}",
+                    py_repr(&self.root.to_string_lossy())
+                ))
+            })?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
+            let ft = entry.file_type().map_err(|err| {
+                Indeterminate::new(format!(
+                    "Could not inspect verification receipt entry {name}: {err}"
+                ))
+            })?;
             if ft.is_symlink() {
                 return Err(self.entry_problem(&name, "is a symbolic link", false));
             }
@@ -1934,9 +1970,7 @@ impl ReceiptStore {
                 .as_ref()
                 .is_none_or(|p| p.len() == receipt.commands.len());
             let all_intake_refused = receipt.commands.iter().all(|c| {
-                c.status.as_deref() == Some("rejected")
-                    && c.exit_code == Some(2)
-                    && c.argv.is_none()
+                c.status.as_deref() == Some("rejected") && c.exit_code == Some(2) && !c.argv_present
             });
             if receipt.status == "rejected"
                 && planned_ok
@@ -3158,7 +3192,8 @@ pub fn push_inventory(target: &Path) -> PushInventoryReport {
                 }
                 runs.push(InventoryRun {
                     name,
-                    started_epoch: (ts.secs as f64) + (ts.nanos as f64) / 1e9,
+                    started_secs: ts.secs,
+                    started_nanos: ts.nanos,
                     running: receipt.status == "running",
                 });
             }
@@ -3310,5 +3345,71 @@ mod tests {
         let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
         assert_eq!(unwrap_wrapper(&s(&["env", "-u"]), "env"), None);
         assert_eq!(unwrap_wrapper(&s(&["timeout", "-k"]), "timeout"), None);
+    }
+
+    #[test]
+    fn python_printable_rejects_format_and_private_use_characters() {
+        assert_eq!(terminal_text("plain"), "plain");
+        assert_eq!(terminal_text("\u{202e}"), "\\u202e");
+        assert_eq!(terminal_text("\u{2066}"), "\\u2066");
+        assert_eq!(terminal_text("\u{200b}"), "\\u200b");
+        assert_eq!(terminal_text("\u{e000}"), "\\ue000");
+        assert_eq!(terminal_text("a\u{00ad}b"), "a\\xadb");
+    }
+
+    #[test]
+    fn command_validation_rejects_malformed_event_outcomes_and_tracks_null_argv() {
+        for outcomes in [
+            serde_json::json!("corrupt"),
+            serde_json::json!({"failed": "1"}),
+            serde_json::json!({"passed": -1}),
+        ] {
+            assert!(
+                parse_valid_command(&serde_json::json!({
+                    "argv": ["pytest", "tests/test_a.py"],
+                    "status": "completed",
+                    "exit_code": 0,
+                    "event_outcomes": outcomes,
+                }))
+                .is_none()
+            );
+        }
+        let refusal = parse_valid_command(&serde_json::json!({
+            "argv": null,
+            "status": "rejected",
+            "exit_code": 2,
+        }))
+        .expect("rejected command with explicit null argv is structurally valid");
+        assert!(refusal.argv_present);
+        assert!(refusal.argv.is_none());
+
+        let omitted = parse_valid_command(&serde_json::json!({
+            "status": "rejected",
+            "exit_code": 2,
+        }))
+        .expect("rejected command with omitted argv is structurally valid");
+        assert!(!omitted.argv_present);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_store_scan_error_is_not_treated_as_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = root.path().join(".brigade/work/verify-runs");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = ReceiptStore::new(root.path().to_path_buf(), None, None);
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = store.scan_names();
+        // Restore permissions before assertions so TempDir cleanup can succeed.
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.expect_err("unreadable receipt store must be indeterminate, not empty");
+        assert!(
+            err.message
+                .contains("Could not read verification receipt store"),
+            "{}",
+            err.message
+        );
+        assert!(err.remedy.is_none());
     }
 }

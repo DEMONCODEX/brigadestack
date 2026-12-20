@@ -785,6 +785,9 @@ struct WorkPolicyArgs {
     /// Optional deadline budget in milliseconds.
     #[arg(long)]
     timeout_ms: Option<u64>,
+    /// Caller-supplied target spelling for notice text.
+    #[arg(long)]
+    display_target: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1277,7 +1280,11 @@ fn gate_action(action: &GateAction) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&stamp)?);
             }
             WorkGateAction::Policy(args) => {
-                let report = brigade_verify_engine::inspect_policy(&args.root, args.timeout_ms);
+                let report = brigade_verify_engine::inspect_policy_with_display(
+                    &args.root,
+                    args.timeout_ms,
+                    args.display_target.as_deref(),
+                );
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
             WorkGateAction::Closeout(args) => {

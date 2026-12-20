@@ -340,6 +340,8 @@ fn push_inventory_lists_named_runs_and_reports_stray() {
     assert!(inv.ok);
     assert_eq!(inv.runs.len(), 1);
     assert_eq!(inv.runs[0].name, "20260101-120001-work-verify-aaaaaa");
+    assert_eq!(inv.runs[0].started_secs, 1_767_268_801);
+    assert_eq!(inv.runs[0].started_nanos, 0);
     assert!(!inv.runs[0].running);
     assert_eq!(inv.stray.len(), 1);
     assert_eq!(inv.stray[0].name, "stray-backup");

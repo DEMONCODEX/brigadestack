@@ -88,7 +88,11 @@ class StopGate:
 
     @cached_property
     def _policy_report(self) -> dict[str, Any]:
-        return verify_engine.inspect_policy(self.target, timeout_ms=_remaining_ms(self.deadline))
+        return verify_engine.inspect_policy(
+            self.target,
+            timeout_ms=_remaining_ms(self.deadline),
+            display_target=str(self.target),
+        )
 
     @property
     def timed_out(self) -> bool:
@@ -111,8 +115,18 @@ class StopGate:
         replacement: str | None = None,
         since: object = None,
     ) -> dict[str, Any]:
+        if self.deadline is not None and monotonic() >= self.deadline:
+            # Never spawn a fresh engine after the Stop budget is already gone.
+            return {
+                "completed_at": None,
+                "matched_index": None,
+                "last_ineligible": self._last_ineligible,
+                "command": self._command,
+                "block_guidance": None,
+            }
         request: dict[str, Any] = {
             "root": os.path.abspath(self.target),
+            "display_target": str(self.target),
             "policy": self._policy_report["policy"],
             "receipts": receipts or [],
         }

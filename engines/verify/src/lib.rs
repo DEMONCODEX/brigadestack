@@ -119,8 +119,8 @@ pub use work_gate::{
     PolicyReport, REQUIRED_TEST_FILES_PLACEHOLDER, ReceiptCommand, ReceiptView, ReuseDecision,
     ReuseRequest, StopEvalReport, StopEvalRequest, StopIneligible, WORK_RUN_SCHEMA, WorkCommand,
     WorkRunReport, WorkRunRequest, evaluate_closeout, evaluate_receipt, evaluate_stop,
-    inspect_policy, load_policy, receipt_is_gating, reuse_gating, select_reuse_receipt,
-    stamp_gating, tests_passed, work_run,
+    inspect_policy, inspect_policy_with_display, load_policy, receipt_is_gating, reuse_gating,
+    select_reuse_receipt, stamp_gating, tests_passed, work_run,
 };
 pub use work_plan::{
     CONFIG_PATH as REQUIRED_TESTS_CONFIG_PATH, PLAN_SCHEMA as REQUIRED_PLAN_SCHEMA, PlanFields,

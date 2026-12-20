@@ -1207,7 +1207,7 @@ pub fn reuse_gating(
     let stamp = receipt.gating.as_ref()?;
     let current_tree = current_tree
         .map(str::to_string)
-        .or_else(|| worktree_fingerprint(root));
+        .or_else(|| worktree_fingerprint(root, None));
     if reason != "invalid_gating"
         && reason != "plan_error"
         && policy.matches(stamp, current_tree.as_deref())
@@ -1247,9 +1247,12 @@ pub fn evaluate_receipt(
     (eligible, reason)
 }
 
-fn worktree_fingerprint(root: &Path) -> Option<String> {
+fn worktree_fingerprint(root: &Path, deadline: Option<Instant>) -> Option<String> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
     let env = planner_env();
-    crate::work_plan::worktree_tree(root, &env, None)
+    crate::work_plan::worktree_tree(root, &env, deadline)
         .ok()
         .map(|(tree, _)| tree)
 }
@@ -2258,11 +2261,24 @@ pub struct PolicyReport {
 
 /// Resolve the effective required-check policy within an optional budget.
 pub fn inspect_policy(root: &Path, timeout_ms: Option<u64>) -> PolicyReport {
+    inspect_policy_with_display(root, timeout_ms, None)
+}
+
+/// Same as [`inspect_policy`], with an optional caller-supplied display path
+/// for notices (keeps relative targets like `.` out of absolute-path output).
+pub fn inspect_policy_with_display(
+    root: &Path,
+    timeout_ms: Option<u64>,
+    display_target: Option<&str>,
+) -> PolicyReport {
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let policy = load_policy(root, deadline);
     let timed_out = policy.reason == "policy_timeout";
     let requires_plan = policy.needs_plan_coverage;
-    let notice = policy.notice(root);
+    let notice = match display_target {
+        Some(target) => policy.notice(Path::new(target)),
+        None => policy.notice(root),
+    };
     let default_command = if policy.mode != PolicyMode::RequiredCheck {
         Value::String(NO_DECLARATION_COMMAND.into())
     } else {
@@ -2302,7 +2318,7 @@ pub fn evaluate_closeout(
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
     let policy = load_policy(root, Some(deadline));
     let tree = if policy.needs_plan_coverage && current_tree.is_none() {
-        worktree_fingerprint(root)
+        worktree_fingerprint(root, Some(deadline))
     } else {
         current_tree.map(str::to_string)
     };
@@ -2419,6 +2435,9 @@ where
                     started_at: str_field("started_at"),
                     completed_at: str_field("completed_at"),
                     harness_session: obj.get("harness_session").cloned(),
+                    // Python read receipt["gating"] directly regardless of
+                    // unrelated malformed fields; keep the stamp on fallback.
+                    gating: obj.get("gating").and_then(Value::as_object).cloned(),
                     ..ReceiptView::default()
                 }
             })
@@ -2426,14 +2445,32 @@ where
         .collect())
 }
 
+fn deserialize_present_current_tree<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 /// Input to the Rust Stop-gate evaluator (`gate work stop-eval`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StopEvalRequest {
     pub root: PathBuf,
+    /// Caller-supplied target spelling for guidance text; `root` stays absolute.
+    #[serde(default)]
+    pub display_target: Option<String>,
     #[serde(default)]
     pub policy: Option<GatePolicy>,
-    #[serde(default)]
-    pub current_tree: Option<String>,
+    /// `None`: field omitted (compute when needed); `Some(None)`: caller sent
+    /// explicit `null` (do not recompute); `Some(Some(tree))`: use this tree.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_current_tree"
+    )]
+    pub current_tree: Option<Option<String>>,
     #[serde(default)]
     pub started_at: Option<String>,
     #[serde(default)]
@@ -2549,10 +2586,16 @@ pub fn evaluate_stop(request: &StopEvalRequest) -> StopEvalReport {
 
     if let Some(started) = request.started_at.as_deref().and_then(parse_iso_datetime) {
         if requires_plan {
-            let tree = request
-                .current_tree
-                .clone()
-                .or_else(|| worktree_fingerprint(&request.root));
+            let tree = match &request.current_tree {
+                Some(explicit) => explicit.clone(),
+                None => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        None
+                    } else {
+                        worktree_fingerprint(&request.root, deadline)
+                    }
+                }
+            };
             if let Some(tree) = tree {
                 let mut latest: Option<(UtcTimestamp, usize)> = None;
                 for (index, receipt) in request.receipts.iter().enumerate() {
@@ -2617,7 +2660,10 @@ pub fn evaluate_stop(request: &StopEvalRequest) -> StopEvalReport {
     };
 
     let block_guidance = request.replacement.as_deref().map(|replacement| {
-        let target_display = request.root.display();
+        let target_display = request
+            .display_target
+            .clone()
+            .unwrap_or_else(|| request.root.display().to_string());
         let mut message = if policy.mode == PolicyMode::Unresolved {
             format!("{target_display}: {}", policy.policy_error())
         } else {
@@ -3352,5 +3398,38 @@ mod tests {
         assert!(command_files(&unknown, &entries).is_empty());
         let missing = vec!["tests/missing.py".to_string()];
         assert!(command_files(&missing, &entries).is_empty());
+    }
+
+    #[test]
+    fn stop_request_distinguishes_omitted_and_explicit_null_current_tree() {
+        let omitted: StopEvalRequest =
+            serde_json::from_value(json!({"root": "/tmp/repo"})).unwrap();
+        assert_eq!(omitted.current_tree, None);
+        let explicit_null: StopEvalRequest =
+            serde_json::from_value(json!({"root": "/tmp/repo", "current_tree": null})).unwrap();
+        assert_eq!(explicit_null.current_tree, Some(None));
+        let tree: StopEvalRequest =
+            serde_json::from_value(json!({"root": "/tmp/repo", "current_tree": "abc"})).unwrap();
+        assert_eq!(tree.current_tree, Some(Some("abc".into())));
+    }
+
+    #[test]
+    fn stop_receipt_fallback_preserves_gating_stamp() {
+        let request: StopEvalRequest = serde_json::from_value(json!({
+            "root": "/tmp/repo",
+            "receipts": [{
+                "status": "completed",
+                "commands": [{"argv": ["pytest", "t.py"], "status": "completed", "exit_code": "bad"}],
+                "gating": {"eligible": true}
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            request.receipts[0]
+                .gating
+                .as_ref()
+                .and_then(|stamp| stamp.get("eligible")),
+            Some(&Value::Bool(true))
+        );
     }
 }
