@@ -760,7 +760,12 @@ def provider_pr_urls(entry: Mapping[str, Any], provider_info: object) -> list[st
     repo = normalize_repo(entry.get("repo")) if entry.get("repo") is not None else None
     urls: list[str] = []
     pulls = provider_info.get("pull_requests") if isinstance(provider_info, dict) else None
-    candidates = [entry.get("pr_url"), *[p.get("url") for p in pulls or [] if isinstance(p, dict)]]
+    saved = entry.get("pr_urls")
+    candidates = [
+        entry.get("pr_url"),
+        *(saved if isinstance(saved, list) else []),
+        *[p.get("url") for p in pulls or [] if isinstance(p, dict)],
+    ]
     for raw in candidates:
         url = safe_pr_url(raw, repo=repo)
         if url is not None and url not in urls:

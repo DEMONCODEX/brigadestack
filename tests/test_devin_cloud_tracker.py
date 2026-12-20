@@ -163,6 +163,23 @@ class TestStatus:
         row = payload["entries"][0]
         assert row["evidence"]["github"]["branch_exists"] is None
 
+    def test_saved_secondary_pr_merge_lands_without_provider_key(self, tmp_path: Path):
+        second = "https://github.com/owner/repo/pull/43"
+        cloud_tracker.register(tmp_path, provider="devin-cloud", task_id=_SID, label="x", repo="owner/repo")
+        registry = cloud_tracker.load_registry(tmp_path)
+        registry["entries"][0]["pr_urls"] = [_PR, second]
+        cloud_tracker.save_registry(tmp_path, registry)
+        github = {
+            "repo": "owner/repo",
+            "branches": [],
+            "prs": [
+                {"head": "devin/1-a", "state": "CLOSED", "url": _PR, "number": 42},
+                {"head": "devin/1-b", "state": "MERGED", "url": second, "number": 43},
+            ],
+        }
+        row = cloud_tracker.status_payload(tmp_path, now=NOW, github=github)["entries"][0]
+        assert row["classification"] == "landed"
+
     def test_unwired_devin_row_stays_pending(self, tmp_path: Path):
         cloud_tracker.register(tmp_path, provider="devin-cloud", task_id=_SID, label="x")
         payload = cloud_tracker.status_payload(tmp_path, now=NOW)
