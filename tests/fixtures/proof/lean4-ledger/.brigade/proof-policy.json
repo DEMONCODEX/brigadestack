@@ -1,0 +1,65 @@
+{
+  "schema": "brigade.proof_policy.v1",
+  "schema_version": 1,
+  "trust_boundary": "abstract_model",
+  "trust_boundary_note": "Proves ledger conservation on the abstract Lean 4 model in Specs/Ledger.lean; does not verify compiled Rust/C execution.",
+  "checker": {
+    "name": "lean4",
+    "pinned_version": "4.14.0",
+    "toolchain_file": "lean-toolchain",
+    "kernel_recheck": {
+      "tool": "lean4checker",
+      "required_for_gate": false
+    }
+  },
+  "spec_globs": [
+    "Specs/**/*.lean"
+  ],
+  "build_config_globs": [
+    "lean-toolchain",
+    "lakefile.lean",
+    "lake-manifest.json"
+  ],
+  "impl_globs": [
+    "Proofs/**/*.lean"
+  ],
+  "required_targets": [
+    {
+      "id": "ledger_conservation",
+      "package": "lean4_ledger",
+      "spec_file": "Specs/Ledger.lean",
+      "module": "Proofs.Conservation",
+      "declarations": [
+        "Ledger.transfer_preserves_total"
+      ],
+      "expected_type_digests": {
+        "Ledger.transfer_preserves_total": "sha256:c0bf3104114d45b9e88697c5671d938890f8fc31bf013764ed457499ea7b57a8"
+      },
+      "allowed_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    }
+  ],
+  "assumptions": {
+    "allowed_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "allow_native_decide": false
+  },
+  "budgets": {
+    "max_agent_attempts": 4,
+    "max_agent_steps": 40,
+    "per_target_timeout_seconds": 300,
+    "max_wall_clock_seconds": 1800
+  },
+  "gate": {
+    "require_tracked_policy": true,
+    "require_clean_worktree": true,
+    "require_spec_lock_against_base": true,
+    "clean_build_for_gate": true
+  }
+}
