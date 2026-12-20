@@ -135,6 +135,7 @@ def run_engine(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         start_new_session=os.name == "posix",
     )
     try:
