@@ -101,13 +101,18 @@ untracked files that Git does not ignore. Preview the plan with
 `brigade work verify required --worktree --json`, then pass its complete
 `run_argv` array to one `brigade work verify run`.
 
-Both commands are thin callers of the Rust `brigade-verify` engine
+`brigade work verify required`, `run`, `push-check`, the push-gate hook,
+Claude Stop policy evaluation, and `brigade work closeout` verification
+checks are thin callers of the Rust `brigade-verify` engine
 (`engines/verify`, `gate work`): the engine splits the base, runs the
 planner, validates its selection, executes the command, enforces the
-timeout, and computes the receipt's gating stamp. Python keeps the receipt
-directory, identity snapshot, capture/outcome recording, code-graph delta,
-and signing. `BRIGADE_VERIFY_BIN` points at the engine when it is not on
-`PATH` or in a `target/{debug,release}` build directory.
+timeout, computes receipt gating stamps, and evaluates push-gate, Stop, and
+closeout policy verdicts from `.brigade/work/verify-runs/` (keeping both
+current `event_outcomes` and legacy `test_outcomes` receipts readable).
+Python keeps the receipt directory, identity snapshot, capture/outcome
+recording, code-graph delta, hook logging/archival, and signing.
+`BRIGADE_VERIFY_BIN` points at the engine when it is not on `PATH` or in a
+`target/{debug,release}` build directory.
 
 A one-file source edit took about two and a half seconds to plan in a
 local benchmark. Previewing and then verifying computes the plan twice.

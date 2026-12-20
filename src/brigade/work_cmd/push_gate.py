@@ -475,41 +475,34 @@ _PRUNE_GRACE_SECONDS = 60
 
 def _prune(repo: Repository) -> int:
     from .verification import _archive_verify_run, _verify_archive_root
-    from .verify_push import _RECEIPT_LIMIT, _Indeterminate, _Receipts, _receipt_started_at
+    from .verify_engine import push_inventory
+    from .verify_push import _RECEIPT_LIMIT
 
     keep = config.resolve_verify_runs_keep(repo.root)
     if keep > _RECEIPT_LIMIT:
         raise ValueError(f"Set verify_runs_keep in {config.CONFIG_REL_PATH} to at most {_RECEIPT_LIMIT}.")
-    receipts = _Receipts(repo.root, float("inf"))
-    try:
-        named, stray = receipts.inventory()
-        for name in sorted(stray):
-            problem = receipts._entry_problem(name, "has a non-writer directory name")
-            push_gate_display.diagnostic(problem, remedy=problem.remedy)
-        now = datetime.now(UTC)
-        runs: list[tuple[datetime, str, bool]] = []
-        for name, second in named:
-            receipt = receipts._load(name)
-            if receipt is None:
-                continue
-            if isinstance(receipt, _Indeterminate):
-                raise receipt
-            started = _receipt_started_at(receipt)
-            if started is None or started.replace(microsecond=0) != second or started > now:
-                raise receipts._entry_problem(name, "has an invalid, mismatched, or future start timestamp")
-            runs.append((started, name, receipt["status"] == "running"))
-    except _Indeterminate as exc:
-        push_gate_display.diagnostic(f"push gate: {exc}", remedy=exc.remedy)
+    report = push_inventory(repo.root)
+    for item in report.get("stray") or ():
+        push_gate_display.diagnostic(item["message"], remedy=item.get("remedy") or None)
+    if not report.get("ok"):
+        push_gate_display.diagnostic(f"push gate: {report.get('error')}", remedy=report.get("remedy"))
         return 1
+    now = datetime.now(UTC)
+    runs: list[tuple[tuple[int, int], str, bool]] = [
+        ((int(item["started_secs"]), int(item["started_nanos"])), str(item["name"]), bool(item["running"]))
+        for item in report.get("runs") or ()
+    ]
+    receipts_root = repo.root / ".brigade" / "work" / "verify-runs"
 
     # The writer does not hold a retention lock. Preserve active runs and
     # recent writes even when they fall outside the configured retention.
     cutoff = now.timestamp() - _PRUNE_GRACE_SECONDS
     stale = []
-    for started, name, running in sorted(runs, reverse=True)[keep:]:
-        if running or started.timestamp() > cutoff:
+    for (started_secs, started_nanos), name, running in sorted(runs, reverse=True)[keep:]:
+        started_epoch = started_secs + (started_nanos / 1_000_000_000)
+        if running or started_epoch > cutoff:
             continue
-        path = receipts.root / name
+        path = receipts_root / name
         if max(path.lstat().st_mtime, (path / "receipt.json").lstat().st_mtime) <= cutoff:
             stale.append(path)
 
@@ -535,7 +528,7 @@ def _prune(repo: Repository) -> int:
     remaining = len(runs) - removed
     if remaining > _RECEIPT_LIMIT:
         raise ValueError(
-            f"{remaining} receipts remain in {str(receipts.root)!r}. "
+            f"{remaining} receipts remain in {str(receipts_root)!r}. "
             f"Wait for active runs and the {_PRUNE_GRACE_SECONDS}-second grace period, then retry."
         )
     print(f"Pruned {removed} local verify run(s). Local receipts remaining: {remaining}.")

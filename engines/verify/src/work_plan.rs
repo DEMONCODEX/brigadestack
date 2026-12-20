@@ -242,12 +242,16 @@ impl<'a> Git<'a> {
         Ok(stdout)
     }
 
-    pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+    pub(crate) fn run_output(&self, args: &[&str]) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
         let mut command = self.command();
         command.args(args);
         let timeout = remaining(self.deadline, 30)?;
-        let (status, stdout, stderr) = run_with_timeout(command, timeout, None)
-            .with_context(|| format!("running git {}", args.first().copied().unwrap_or("")))?;
+        run_with_timeout(command, timeout, None)
+            .with_context(|| format!("running git {}", args.first().copied().unwrap_or("")))
+    }
+
+    pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let (status, stdout, stderr) = self.run_output(args)?;
         if !status.success() {
             let detail = String::from_utf8_lossy(&stderr);
             bail!(

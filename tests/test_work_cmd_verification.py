@@ -19,7 +19,6 @@ from brigade import code_graph_background, code_graph_delta, component_bins
 from brigade import proc, proc_group, runguard
 from brigade import localio
 from brigade import receipts_cmd
-from brigade import verify_manifest_git
 from brigade import work_cmd
 from brigade.work_cmd import verification, verify_commands, verify_gate, verify_receipt_details, verify_runtime
 
@@ -3183,7 +3182,7 @@ def test_work_closeout_required_check(tmp_path, closeout_check, capsys, monkeypa
         (blocker,) = payload["blockers"]
         assert blocker.startswith("The repository's required check could not be read. Could not load ")
         assert "verify/required-check.json" in blocker
-        assert "Expecting property name" in blocker
+        assert "EOF while parsing" in blocker
         assert "--argv-json" not in blocker
     else:
         (blocker,) = payload["blockers"]
@@ -3283,14 +3282,7 @@ def test_work_closeout_blocks_policy_lookup_timeout(tmp_path, closeout_check, ca
     assert work_cmd.end(target=tmp_path, note="done", handoff=False) == 0
     capsys.readouterr()
 
-    real_run = verify_manifest_git.subprocess.run
-
-    def slow_git(args, **kwargs):
-        if args[:2] == ["git", git_command] and "env" in kwargs:
-            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-        return real_run(args, **kwargs)
-
-    monkeypatch.setattr(verify_manifest_git.subprocess, "run", slow_git)
+    monkeypatch.setattr(verify_gate, "_CLOSEOUT_POLICY_BUDGET_MS", 0)
     assert work_cmd.closeout(target=tmp_path, session_id="latest", json_output=True) == 1
     assert json.loads(capsys.readouterr().out)["blockers"] == [
         "Git timed out while reading the required check, so run closeout again."

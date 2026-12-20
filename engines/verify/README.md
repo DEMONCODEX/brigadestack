@@ -37,7 +37,7 @@ run commands inside a materialized hermetic snapshot, enforce base-pinned
 control files, serve CAS hits, write CAS entries, or replace any Python
 selector.
 
-The `gate work` subcommands are the first production cutover of the Python
+The `gate work` subcommands are the production cutover of the Python
 work-verify gate. `gate work required` is the base-pinned required-test
 planner (config and planner files read from the resolved base, head or
 working-tree snapshot materialized, planner output validated against the
@@ -45,13 +45,19 @@ head tree, `.brigade/work/verify-required/` record written). `gate work
 stamp` computes the required-check gating verdict for a receipt, including
 plan coverage, and `gate work reuse` decides whether an older passing
 receipt may be reused. `gate work run` combines those decisions with
-execution. The Python `brigade work verify required` and `brigade work
-verify run` commands are thin callers of this surface; they keep the
-receipt/identity/capture/code-graph plumbing, not the verification decision.
+execution. `gate work policy`, `gate work closeout`, and `gate work stop-eval`
+decide Stop-gate and closeout policy outcomes over saved receipts and
+declarations. `gate work push-check` and `gate work push-inventory` decide
+pre-push / `push-check` / push-gate hook verdicts and receipt inventory from
+`.brigade/work/verify-runs/`, preserving legacy and current receipt
+compatibility, scan caps, and fail-closed timeout/malformed handling. The
+Python `brigade work verify required`, `run`, `push-check`, push-gate hook,
+Stop-gate, and closeout verification paths are thin callers of this surface;
+they keep receipt/identity/capture/code-graph/hook-logging plumbing, not
+verification policy decisions.
 
-The push gate, Stop/closeout policy evaluation, CI selection scripts, and
-the hermetic snapshot execution path remain Python (or shadow) for now: they
-are the next cutover, not a silent fallback of these commands.
+CI selection scripts (`scripts/ci_*`) and the hermetic snapshot execution path
+remain unchanged for now.
 
 
 ## What Phase 1A delivers

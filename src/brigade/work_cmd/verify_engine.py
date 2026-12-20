@@ -135,6 +135,7 @@ def run_engine(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         start_new_session=os.name == "posix",
     )
     try:
@@ -186,13 +187,14 @@ def run_json(
 
 def run_gate(target: Path, command: dict[str, Any], *, env: dict[str, str], timeout: int) -> dict[str, Any]:
     """Execute one command through ``gate run`` and return its gate report."""
+    root = os.path.abspath(target)
     return run_json(
         target,
         [
             "gate",
             "run",
             "--root",
-            str(target),
+            root,
             "--timeout-s",
             str(timeout),
             "--command-json",
@@ -209,7 +211,7 @@ def run_gate(target: Path, command: dict[str, Any], *, env: dict[str, str], time
 
 def plan_required(target: Path, *, worktree: bool) -> dict[str, Any]:
     """Ask the engine for the required-test plan (exit 1/3 still carry JSON)."""
-    args = ["gate", "work", "required", "--root", str(target)]
+    args = ["gate", "work", "required", "--root", os.path.abspath(target)]
     if worktree:
         args.append("--worktree")
     return run_json(
@@ -227,7 +229,7 @@ def stamp_gating(target: Path, receipt: dict[str, Any]) -> dict[str, Any]:
     """Compute the required-check gating stamp for one receipt."""
     return run_json(
         target,
-        ["gate", "work", "stamp", "--root", str(target), "--receipt", "-"],
+        ["gate", "work", "stamp", "--root", os.path.abspath(target), "--receipt", "-"],
         input_payload=receipt,
         timeout=120.0,
         label="work verify gating",
@@ -236,7 +238,7 @@ def stamp_gating(target: Path, receipt: dict[str, Any]) -> dict[str, Any]:
 
 def policy_match(target: Path, receipt: dict[str, Any], current_tree: str | None) -> dict[str, Any] | None:
     """Return the reusable gating stamp for an already-selected receipt, if any."""
-    args = ["gate", "work", "policy-match", "--root", str(target), "--receipt", "-"]
+    args = ["gate", "work", "policy-match", "--root", os.path.abspath(target), "--receipt", "-"]
     if current_tree is not None:
         args.extend(["--tree", current_tree])
     result = run_engine(target, args, input_text=json.dumps(receipt), timeout=120.0)
@@ -264,6 +266,77 @@ def reuse_decision(target: Path, request: dict[str, Any]) -> dict[str, Any]:
         input_payload=request,
         timeout=120.0,
         label="work verify reuse",
+    )
+
+
+def _subproc_timeout(timeout_ms: int | None) -> float:
+    """Hard subprocess bound: the engine's budget plus a small startup grace."""
+    if timeout_ms is None:
+        return 120.0
+    return max(1.0, (timeout_ms / 1000.0) + 0.5)
+
+
+def inspect_policy(target: Path, *, timeout_ms: int | None = None, display_target: str | None = None) -> dict[str, Any]:
+    """Resolve the effective required-check policy in Rust."""
+    args = ["gate", "work", "policy", "--root", os.path.abspath(target)]
+    if timeout_ms is not None:
+        args.extend(["--timeout-ms", str(max(0, timeout_ms))])
+    if display_target is not None:
+        args.extend(["--display-target", display_target])
+    return run_json(target, args, timeout=_subproc_timeout(timeout_ms), label="work verify policy")
+
+
+def evaluate_closeout(
+    target: Path,
+    receipt: dict[str, Any],
+    *,
+    current_tree: str | None = None,
+    timeout_ms: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate a saved receipt against the current closeout policy in Rust."""
+    args = ["gate", "work", "closeout", "--root", os.path.abspath(target), "--receipt", "-"]
+    if current_tree is not None:
+        args.extend(["--tree", current_tree])
+    if timeout_ms is not None:
+        args.extend(["--timeout-ms", str(max(0, timeout_ms))])
+    return run_json(
+        target,
+        args,
+        input_payload=receipt,
+        timeout=_subproc_timeout(timeout_ms),
+        label="work verify closeout",
+    )
+
+
+def evaluate_stop(target: Path, request: dict[str, Any], *, timeout_ms: int | None = None) -> dict[str, Any]:
+    """Evaluate Stop-gate receipt qualification and guidance in Rust."""
+    return run_json(
+        target,
+        ["gate", "work", "stop-eval", "--request", "-"],
+        input_payload=request,
+        timeout=_subproc_timeout(timeout_ms),
+        label="work verify stop-eval",
+    )
+
+
+def evaluate_push_check(target: Path, request: dict[str, Any], *, timeout_ms: int | None = None) -> dict[str, Any]:
+    """Evaluate pre-push or single-ref verification verdicts in Rust."""
+    return run_json(
+        target,
+        ["gate", "work", "push-check", "--request", "-"],
+        input_payload=request,
+        timeout=_subproc_timeout(timeout_ms),
+        label="work verify push-check",
+    )
+
+
+def push_inventory(target: Path) -> dict[str, Any]:
+    """Inventory local verification receipts for `push-gate prune` in Rust."""
+    return run_json(
+        target,
+        ["gate", "work", "push-inventory", "--root", os.path.abspath(target)],
+        timeout=120.0,
+        label="work verify push-inventory",
     )
 
 
