@@ -221,10 +221,9 @@ def _load_policy(
 def _tests_passed(command: Mapping[str, Any]) -> bool:
     outcomes = command.get("test_outcomes")
     if not isinstance(outcomes, dict):
-        # New receipts have no Python stdout summary; the engine's process
-        # evidence (zero exit, completed) is the same fail-closed floor the
-        # Rust verdict uses. Nonzero exits, timeouts and rejections never pass.
-        return command.get("status") == "completed" and command.get("exit_code") == 0
+        # No outcome evidence (collect-only, an unknown runner, or a bare
+        # exit) never satisfies needs_passed_tests, matching Rust.
+        return False
     passed = outcomes.get("passed")
     failed = outcomes.get("failed")
     errors = outcomes.get("errors")
@@ -306,6 +305,30 @@ def _command_files(args: list[str], entries: Mapping[str, tuple[bytes, bytes]]) 
     return files
 
 
+def _narrows_selection(arg: str) -> bool:
+    """pytest options that can shrink collection (mirrors work_gate.rs)."""
+    option = arg.split("=", 1)[0]
+    if option in {
+        "-k",
+        "-m",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--nf",
+        "--new-first",
+        "--sw",
+        "--stepwise",
+        "--sw-skip",
+        "--stepwise-skip",
+    }:
+        return True
+    return (arg.startswith("-k") or arg.startswith("-m")) and len(arg) > 2
+
+
 def _covered_files(
     receipt: Mapping[str, Any], policy: _GatePolicy, entries: Mapping[str, tuple[bytes, bytes]]
 ) -> set[str]:
@@ -315,14 +338,25 @@ def _covered_files(
     covered: set[str] = set()
     prefix = list(policy.argv_prefix)
     for record in receipt.get("commands", []):
+        if not isinstance(record, dict):
+            continue
         argv = record.get("argv")
         if (
-            isinstance(argv, list)
-            and argv[: len(prefix)] == prefix
-            and all(isinstance(arg, str) for arg in argv)
-            and not _TEST_ENV_OVERRIDES.intersection(name.upper() for name in record.get("env", []))
+            not isinstance(argv, list)
+            or len(argv) < len(prefix)
+            or argv[: len(prefix)] != prefix
+            or not all(isinstance(arg, str) for arg in argv)
+        ):
+            continue
+        outcomes = record.get("test_outcomes")
+        if isinstance(outcomes, dict) and "deselected" in outcomes:
+            selection_complete = outcomes.get("deselected") == 0
+        else:
+            selection_complete = not any(_narrows_selection(arg) for arg in argv[len(prefix) :])
+        if (
+            not _TEST_ENV_OVERRIDES.intersection(name.upper() for name in record.get("env", []))
             and _tests_passed(record)
-            and record["test_outcomes"].get("deselected") == 0
+            and selection_complete
         ):
             covered.update(_command_files(argv[len(prefix) :], entries))
     return covered

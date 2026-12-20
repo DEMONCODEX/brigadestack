@@ -77,7 +77,15 @@ def _run(target, monkeypatch, capsys, argv=None, *, stdout="", exit_code=0, chan
     def child(*_args, **_kwargs):
         if change_tree:
             (target / "src.py").write_text("value = 3\n", encoding="utf-8")
-        return ("failed" if exit_code else "completed", exit_code, stdout, "")
+        outcomes = None
+        if " in 0.0" in stdout:
+            outcomes = {
+                "passed": 1,
+                "failed": 1 if "failed" in stdout else 0,
+                "errors": 0,
+                "no_tests_ran": False,
+            }
+        return ("failed" if exit_code else "completed", exit_code, stdout, "", outcomes)
 
     monkeypatch.setattr(verify_runtime, "_run_verify_child_process", child)
     capsys.readouterr()
@@ -382,7 +390,7 @@ def test_legacy_receipt_reuses_only_in_audit_mode(repo, monkeypatch, capsys, dec
 
     if declared:
         assert "reused_from" not in result
-        _verdict(result, "required_check", True, "passed_required_check")
+        _verdict(result, "required_check", False, "no_tests_passed")
     else:
         assert result["reused_from"] == first["run_id"]
         _verdict(result, "audit_only", True, "audit_only")
@@ -573,3 +581,55 @@ def test_suggested_argv_uses_placeholder_only_when_arguments_are_needed():
     bare = verify_gate._GatePolicy("required_check", "ok", tuple(PREFIX))
     assert verify_gate._suggested_argv(needs) == [*PREFIX, verify_gate.REQUIRED_TEST_FILES_PLACEHOLDER]
     assert verify_gate._suggested_argv(bare) == PREFIX
+
+
+def test_covered_files_handles_short_commands_and_missing_outcomes():
+    policy = verify_gate._GatePolicy(
+        "required_check",
+        "declared",
+        argv_prefix=("python", "focused.py"),
+        needs_arguments=True,
+        needs_passed_tests=True,
+    )
+    entries = {"tests/test_sample.py": (b"100644", b"oid")}
+    short = {"commands": [{"argv": ["true"], "status": "completed", "exit_code": 0}]}
+    assert verify_gate._covered_files(short, policy, entries) == set()
+    narrowing = {
+        "commands": [
+            {
+                "argv": ["python", "focused.py", "-k", "x", "tests/test_sample.py"],
+                "status": "completed",
+                "exit_code": 0,
+            }
+        ]
+    }
+    assert verify_gate._covered_files(narrowing, policy, entries) == set()
+    plain = {
+        "commands": [
+            {
+                "argv": ["python", "focused.py", "tests/test_sample.py"],
+                "status": "completed",
+                "exit_code": 0,
+            }
+        ]
+    }
+    # No outcome evidence: not covered even though the argv names the file.
+    assert verify_gate._covered_files(plain, policy, entries) == set()
+    with_outcomes = {
+        "commands": [
+            {
+                "argv": ["python", "focused.py", "tests/test_sample.py"],
+                "status": "completed",
+                "test_outcomes": {
+                    "passed": 1,
+                    "failed": 0,
+                    "errors": 0,
+                    "no_tests_ran": False,
+                    "deselected": 0,
+                },
+            }
+        ]
+    }
+    assert verify_gate._covered_files(with_outcomes, policy, entries) == {"tests/test_sample.py"}
+    # No outcome evidence never counts as passed, whatever the exit code.
+    assert verify_gate._tests_passed({"status": "completed", "exit_code": 0}) is False

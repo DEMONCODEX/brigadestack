@@ -510,19 +510,21 @@ fn command_succeeded(command: &ReceiptCommand) -> bool {
 /// the process's zero exit is the fail-closed floor: a nonzero exit, timeout,
 /// or rejected command never counts.
 pub fn tests_passed(command: &ReceiptCommand) -> bool {
-    if let Some(value) = command
+    let Some(value) = command
         .test_outcomes
         .as_ref()
         .or(command.event_outcomes.as_ref())
-    {
-        return match outcome_counts(value) {
-            Some((passed, failed, errors, no_tests)) => {
-                passed > 0 && failed == 0 && errors == 0 && !no_tests
-            }
-            None => false,
-        };
+    else {
+        // No outcome evidence (collect-only, an unknown runner, or a bare
+        // exit) never satisfies `needs_passed_tests`.
+        return false;
+    };
+    match outcome_counts(value) {
+        Some((passed, failed, errors, no_tests)) => {
+            passed > 0 && failed == 0 && errors == 0 && !no_tests
+        }
+        None => false,
     }
-    command_succeeded(command)
 }
 
 fn required_check_verdict(receipt: &ReceiptView, policy: &GatePolicy) -> (bool, String) {
@@ -1179,9 +1181,13 @@ fn argv_file_hashes(
             if index == 0 && !token_is_path(arg) {
                 continue;
             }
-            let path = Path::new(arg);
+            let Some(path) = expand_user(arg) else {
+                // Python's Path.expanduser raises when HOME is missing; the
+                // caller disables reuse rather than resolving repo-relative.
+                return (None, None);
+            };
             let path = if path.is_absolute() {
-                path.to_path_buf()
+                path
             } else {
                 root.join(path)
             };
@@ -1198,13 +1204,10 @@ fn argv_file_hashes(
             if metadata.is_dir() {
                 // The directory may be an untracked symlink: judge the
                 // resolved path, and refuse one that escapes the root.
-                let canonical_root = match fs::canonicalize(root) {
-                    Ok(path) => path,
-                    Err(_) => return (None, None),
-                };
-                let canonical_path = match fs::canonicalize(&path) {
-                    Ok(path) => path,
-                    Err(_) => return (None, None),
+                let (Some(canonical_root), Some(canonical_path)) =
+                    (canonical_display(root), canonical_display(&path))
+                else {
+                    return (None, None);
                 };
                 if !canonical_path.starts_with(&canonical_root)
                     || git_ignored(&canonical_root, &canonical_path) != Some(false)
@@ -1219,13 +1222,16 @@ fn argv_file_hashes(
             if metadata.len() > MAX_ARGV_FILE_BYTES {
                 return (None, Some("argv_file_too_large".into()));
             }
-            let canonical = match fs::canonicalize(&path) {
-                Ok(path) => path,
-                Err(_) => return (None, None),
+            let Some(raw_canonical) = fs::canonicalize(&path).ok() else {
+                return (None, None);
             };
-            let key = canonical.to_string_lossy().into_owned();
+            // Read through the raw path (verbatim paths handle >260-char
+            // Windows paths) but key the hash the way Python records it.
+            let key = strip_verbatim_path(raw_canonical.clone())
+                .to_string_lossy()
+                .into_owned();
             if let std::collections::btree_map::Entry::Vacant(entry) = hashes.entry(key) {
-                let data = match fs::read(&canonical) {
+                let data = match fs::read(&raw_canonical) {
                     Ok(data) => data,
                     Err(_) => return (None, None),
                 };
@@ -1240,6 +1246,59 @@ fn argv_file_hashes(
 }
 
 const MAX_ARGV_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Canonical path in the form Python's `Path.resolve()` returns.
+///
+/// Windows canonicalization yields verbatim paths (`\\?\C:\...`); Python
+/// strips that prefix, and reuse keys must match the hashes the Python
+/// writer recorded.
+fn canonical_display(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().map(strip_verbatim_path)
+}
+
+/// Drop the Windows verbatim prefix from an already canonical path.
+fn strip_verbatim_path(resolved: PathBuf) -> PathBuf {
+    let text = resolved.to_string_lossy();
+    match strip_windows_verbatim(&text) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => resolved,
+    }
+}
+
+/// Drop the Windows verbatim prefix the way Python's `Path.resolve()` does.
+fn strip_windows_verbatim(text: &str) -> Option<String> {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    text.strip_prefix(r"\\?\").map(str::to_string)
+}
+
+/// Expand a leading `~` the way Python's `Path.expanduser()` does.
+/// `None` when the home directory is unset or empty (Python raises).
+fn expand_user(raw: &str) -> Option<PathBuf> {
+    if raw == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return Some(home_dir()?.join(rest));
+    }
+    if cfg!(windows) {
+        if let Some(rest) = raw.strip_prefix("~\\") {
+            return Some(home_dir()?.join(rest));
+        }
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    let candidate = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }?;
+    let path = PathBuf::from(candidate);
+    (!path.as_os_str().is_empty()).then_some(path)
+}
 
 fn token_is_path(token: &str) -> bool {
     token.contains('/') || (cfg!(windows) && (token.contains('\\') || token.get(1..2) == Some(":")))
@@ -1640,9 +1699,15 @@ mod tests {
             required_check_verdict(&failed, &policy),
             (false, "no_tests_passed".into())
         );
-        let passed = receipt(
-            json!({"status":"completed","commands":[{"argv":["pytest","--","t"],"status":"completed","exit_code":0}]}),
-        );
+        let passed = receipt(json!({
+            "status":"completed",
+            "commands":[{
+                "argv":["pytest","--","t"],
+                "status":"completed",
+                "exit_code":0,
+                "test_outcomes":{"passed":1,"failed":0,"errors":0,"no_tests_ran":false},
+            }],
+        }));
         assert_eq!(
             required_check_verdict(&passed, &policy),
             (true, "passed_required_check".into())
@@ -1841,8 +1906,11 @@ mod tests {
         assert!(status.success());
         let policy = load_policy(tmp.path(), None);
         assert_eq!(policy.mode, PolicyMode::RequiredCheck, "{policy:?}");
-        let report =
-            work_run(&work_request(tmp.path(), &["python3", "-c", "print('ok')"])).unwrap();
+        let report = work_run(&work_request(
+            tmp.path(),
+            &["python3", "-c", "print('1 passed in 0.01s')"],
+        ))
+        .unwrap();
         let gating = report.gating.unwrap();
         assert_eq!(gating.get("mode").unwrap(), "required_check", "{gating:?}");
         assert_eq!(gating.get("eligible").unwrap(), true, "{gating:?}");
@@ -1971,6 +2039,9 @@ mod tests {
                     argv: Some(vec!["focused".into(), "--".into(), "tests/a.py".into()]),
                     status: Some("completed".into()),
                     exit_code: Some(0),
+                    test_outcomes: Some(
+                        serde_json::json!({"passed": 1, "failed": 0, "errors": 0, "no_tests_ran": false, "deselected": 0}),
+                    ),
                     ..Default::default()
                 },
             ],
@@ -1991,6 +2062,9 @@ mod tests {
                 argv: Some(vec!["focused".into(), "--".into(), "tests/other.py".into()]),
                 status: Some("completed".into()),
                 exit_code: Some(0),
+                test_outcomes: Some(
+                    serde_json::json!({"passed": 1, "failed": 0, "errors": 0, "no_tests_ran": false, "deselected": 0}),
+                ),
                 ..Default::default()
             }],
             ..Default::default()
@@ -2125,6 +2199,96 @@ mod tests {
         let policy = load_policy(root, None);
         assert_eq!(policy.mode, PolicyMode::Unresolved, "{policy:?}");
         assert_eq!(policy.reason, "declaration_unreadable");
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_is_stripped_for_reuse_keys() {
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\C:\repo\python.exe").as_deref(),
+            Some(r"C:\repo\python.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\server\share\x").as_deref(),
+            Some(r"\\server\share\x")
+        );
+        assert_eq!(strip_windows_verbatim(r"C:\repo"), None);
+    }
+
+    #[test]
+    fn pytest_summary_parser_matches_the_legacy_evidence() {
+        let parsed = crate::gate::pytest_outcomes(
+            "collected 13 items\n\n============ 12 passed, 1 skipped in 3.20s ============\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.passed, 12);
+        assert_eq!(parsed.skipped, 1);
+        assert_eq!(parsed.deselected, Some(0));
+        assert!(!parsed.no_tests_ran);
+        let none = crate::gate::pytest_outcomes("N tests collected in 0.01s\n");
+        assert_eq!(none, None);
+        let no_tests = crate::gate::pytest_outcomes("no tests ran in 0.01s\n").unwrap();
+        assert!(no_tests.no_tests_ran);
+        let skipped = crate::gate::pytest_outcomes("3 skipped in 0.01s\n").unwrap();
+        assert_eq!(skipped.skipped, 3);
+        assert!(!skipped.no_tests_ran);
+        let failed =
+            crate::gate::pytest_outcomes("1 failed, 2 passed, 3 deselected in 0.1s\n").unwrap();
+        assert_eq!(
+            (failed.failed, failed.passed, failed.deselected),
+            (1, 2, Some(3))
+        );
+    }
+
+    #[test]
+    fn collect_only_and_skip_only_never_satisfy_needs_passed_tests() {
+        for stdout in [
+            "N tests collected in 0.01s",
+            "collected 2 items",
+            "3 skipped in 0.01s",
+            "2 deselected in 0.01s",
+        ] {
+            let command = ReceiptCommand {
+                test_outcomes: crate::gate::pytest_outcomes(stdout)
+                    .map(|outcomes| serde_json::to_value(outcomes).unwrap()),
+                ..Default::default()
+            };
+            assert!(!tests_passed(&command), "{stdout}");
+        }
+        let passed = crate::gate::pytest_outcomes("1 passed in 0.01s").unwrap();
+        let command = ReceiptCommand {
+            test_outcomes: Some(serde_json::to_value(passed).unwrap()),
+            ..Default::default()
+        };
+        assert!(tests_passed(&command));
+    }
+
+    #[test]
+    fn argv_file_hash_keys_use_resolved_python_style_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/test_a.py"), "x").unwrap();
+        let (hashes, reason) =
+            argv_file_hashes(&root, &[vec!["pytest".into(), "tests/test_a.py".into()]]);
+        assert!(reason.is_none());
+        let expected = canonical_display(&root.join("tests/test_a.py"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            hashes.unwrap().keys().cloned().collect::<Vec<_>>(),
+            vec![expected]
+        );
+    }
+
+    #[test]
+    fn expand_user_handles_home_and_plain_paths() {
+        let home = home_dir();
+        assert_eq!(expand_user("plain/path"), Some(PathBuf::from("plain/path")));
+        match home {
+            None => assert_eq!(expand_user("~/x"), None),
+            Some(home) => assert_eq!(expand_user("~/x"), Some(home.join("x"))),
+        }
     }
 
     #[test]

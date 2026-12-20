@@ -237,6 +237,10 @@ pub struct TestOutcomes {
     pub failed: u64,
     pub errors: u64,
     pub skipped: u64,
+    /// pytest's deselected count when a stdout summary was parsed. Event
+    /// streams do not report it, so it stays absent there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deselected: Option<u64>,
     pub no_tests_ran: bool,
 }
 
@@ -250,9 +254,134 @@ impl TestOutcomes {
             failed: summary.failed_nodeids.len() as u64,
             errors: summary.error_nodeids.len() as u64,
             skipped: summary.skipped_nodeids.len() as u64,
+            deselected: None,
             no_tests_ran: summary.terminal_nodeids.is_empty(),
         }
     }
+}
+
+/// Parse pytest's terminal summary line from captured stdout.
+///
+/// This keeps the receipt evidence fields the Python gate used to write
+/// (`test_outcomes`), but it decides nothing: the Rust `tests_passed`,
+/// `covered_files`, and `evaluate` core consume the counts. Only a line shaped
+/// like pytest's summary counts, read from the end of the output, because
+/// other tools print similar phrases and a test may print one itself.
+pub fn pytest_outcomes(stdout: &str) -> Option<TestOutcomes> {
+    for raw in stdout.lines().rev() {
+        let line = strip_summary_rule(raw.trim());
+        if let Some(rest) = line.strip_prefix("no tests ran") {
+            if let Some(duration) = rest.strip_prefix(" in ") {
+                if valid_summary_duration(duration) {
+                    return Some(TestOutcomes {
+                        deselected: Some(0),
+                        no_tests_ran: true,
+                        ..TestOutcomes::default()
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(body) = line.strip_prefix("Aggregate: ") {
+            if let Some(outcomes) = counts_from_summary_body(body) {
+                return Some(outcomes);
+            }
+            continue;
+        }
+        let Some(index) = line.rfind(" in ") else {
+            continue;
+        };
+        if valid_summary_duration(&line[index + 4..]) {
+            if let Some(outcomes) = counts_from_summary_body(&line[..index]) {
+                return Some(outcomes);
+            }
+        }
+    }
+    None
+}
+
+fn strip_summary_rule(line: &str) -> &str {
+    let mut text = line.trim();
+    while let Some(rest) = text.strip_prefix('=') {
+        text = rest.trim_start();
+    }
+    while let Some(rest) = text.strip_suffix('=') {
+        text = rest.trim_end();
+    }
+    text
+}
+
+fn valid_summary_duration(value: &str) -> bool {
+    let (main, trailing) = match value.find(" (") {
+        Some(index) => (&value[..index], &value[index..]),
+        None => (value, ""),
+    };
+    let Some(seconds) = main.strip_suffix('s') else {
+        return false;
+    };
+    let mut parts = seconds.split('.');
+    let whole = parts.next().unwrap_or("");
+    let fraction = parts.next();
+    !whole.is_empty()
+        && whole.chars().all(|ch| ch.is_ascii_digit())
+        && fraction
+            .map(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+            .unwrap_or(true)
+        && parts.next().is_none()
+        && (trailing.is_empty() || (trailing.starts_with(" (") && trailing.ends_with(')')))
+}
+
+fn counts_from_summary_body(body: &str) -> Option<TestOutcomes> {
+    // Legacy receipts always carried the key; 0 when pytest summarized none.
+    let mut out = TestOutcomes {
+        deselected: Some(0),
+        ..TestOutcomes::default()
+    };
+    let mut ran: u64 = 0;
+    let mut items = 0usize;
+    for item in body.split(',') {
+        let item = item.trim();
+        let mut parts = item.splitn(2, ' ');
+        let (Some(count), Some(label)) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        let Ok(count) = count.parse::<u64>() else {
+            return None;
+        };
+        match label {
+            "passed" => {
+                out.passed += count;
+                ran += count;
+            }
+            "failed" | "subtests failed" => {
+                out.failed += count;
+                ran += count;
+            }
+            "error" | "errors" => {
+                out.errors += count;
+                ran += count;
+            }
+            "skipped" | "subtests passed" | "subtests skipped" | "subtests xfailed"
+            | "subtests xpassed" => {
+                if label == "skipped" {
+                    out.skipped += count;
+                }
+                ran += count;
+            }
+            "xfailed" | "xpassed" => ran += count,
+            "warning" | "warnings" | "rerun" => {}
+            "deselected" => {
+                out.deselected = Some(out.deselected.unwrap_or(0) + count);
+            }
+            _ => return None,
+        }
+        items += 1;
+    }
+    if items == 0 {
+        return None;
+    }
+    out.no_tests_ran = ran == 0;
+    Some(out)
 }
 
 /// One executed command as recorded in the report/receipt payload.
@@ -889,7 +1018,9 @@ fn execute_command(
             busy: is_busy_exit(exit_code, &stdout, &stderr),
             emits_events,
             event_count,
-            test_outcomes: None,
+            // Legacy-compatible evidence from the pytest summary; an event
+            // stream overrides it below with protocol-derived counts.
+            test_outcomes: pytest_outcomes(&stdout),
             duration_ms,
             stdout,
             stdout_truncated,
@@ -1052,10 +1183,8 @@ fn execute_command(
     }
     let duration_ms = elapsed_ms(started);
     let can_kill_group = !child_reaped;
-    let (stdout_bytes, stdout_truncated, stdout_error) =
-        collect_reader(stdout_reader, pid, can_kill_group);
-    let (stderr_bytes, stderr_truncated, stderr_error) =
-        collect_reader(stderr_reader, pid, can_kill_group);
+    let (stdout_capture, stdout_error) = collect_reader(stdout_reader, pid, can_kill_group);
+    let (stderr_capture, stderr_error) = collect_reader(stderr_reader, pid, can_kill_group);
     #[cfg(target_os = "linux")]
     if !child_reaped {
         match child.wait() {
@@ -1074,8 +1203,9 @@ fn execute_command(
         signals.reraise(signum);
     }
     let output_error = stdout_error.is_some() || stderr_error.is_some();
-    let stdout = redact_secrets(&sanitize_output(&stdout_bytes, stdout_truncated), &secrets);
-    let stderr = redact_secrets(&sanitize_output(&stderr_bytes, stderr_truncated), &secrets);
+    let (stdout_truncated, stderr_truncated) = (stdout_capture.truncated, stderr_capture.truncated);
+    let stdout = redact_secrets(&stdout_capture.sanitized(), &secrets);
+    let stderr = redact_secrets(&stderr_capture.sanitized(), &secrets);
     let mut error = wait_error
         .or(stdout_error)
         .or(stderr_error)
@@ -1317,31 +1447,64 @@ fn resolve_command_cwd(root: &Path, cwd: Option<&str>) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn read_bounded<R: Read>(reader: &mut R) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
+/// Bounded capture: the first and last [`MAX_CAPTURE_BYTES`] of a stream.
+///
+/// The head is what the report shows. The tail exists so the pytest terminal
+/// summary survives truncation: it is the last line of a long run, and the
+/// gating verdict must not fail closed merely because the output was large.
+#[derive(Debug, Default)]
+struct BoundedCapture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    truncated: bool,
+}
+
+impl BoundedCapture {
+    /// Sanitized text for a report: head plus, when truncated, the marker and
+    /// the retained tail so terminal summary lines stay parseable.
+    fn sanitized(&self) -> String {
+        if !self.truncated {
+            return sanitize_output(&self.head, false);
+        }
+        let mut text = sanitize_output(&self.head, true);
+        text.push_str(&sanitize_output(&self.tail, false));
+        text
+    }
+}
+
+fn read_bounded<R: Read>(reader: &mut R) -> std::io::Result<BoundedCapture> {
+    let mut capture = BoundedCapture::default();
     let mut buf = [0u8; 8192];
-    let mut truncated = false;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        if out.len() < MAX_CAPTURE_BYTES {
-            let room = MAX_CAPTURE_BYTES - out.len();
-            let take = n.min(room);
-            out.extend_from_slice(&buf[..take]);
-            if take < n {
-                truncated = true;
+        let mut chunk = &buf[..n];
+        if capture.head.len() < MAX_CAPTURE_BYTES {
+            let room = MAX_CAPTURE_BYTES - capture.head.len();
+            let take = chunk.len().min(room);
+            capture.head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+            if !chunk.is_empty() {
+                capture.truncated = true;
             }
         } else {
-            truncated = true;
+            capture.truncated = true;
+        }
+        if !chunk.is_empty() {
+            capture.tail.extend_from_slice(chunk);
+            let excess = capture.tail.len().saturating_sub(MAX_CAPTURE_BYTES);
+            if excess > 0 {
+                capture.tail.drain(..excess);
+            }
         }
     }
-    Ok((out, truncated))
+    Ok(capture)
 }
 
 type CaptureReader = (
-    mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>>,
+    mpsc::Receiver<std::io::Result<BoundedCapture>>,
     thread::JoinHandle<()>,
 );
 
@@ -1349,20 +1512,19 @@ fn collect_reader(
     reader: Option<CaptureReader>,
     pid: u32,
     can_kill_group: bool,
-) -> (Vec<u8>, bool, Option<String>) {
+) -> (BoundedCapture, Option<String>) {
     let Some((rx, handle)) = reader else {
-        return (Vec::new(), false, None);
+        return (BoundedCapture::default(), None);
     };
     match rx.recv_timeout(OUTPUT_PIPE_GRACE) {
-        Ok(Ok((bytes, truncated))) => {
+        Ok(Ok(capture)) => {
             let _ = handle.join();
-            (bytes, truncated, None)
+            (capture, None)
         }
         Ok(Err(err)) => {
             let _ = handle.join();
             (
-                Vec::new(),
-                false,
+                BoundedCapture::default(),
                 Some(format!("reading command output: {err}")),
             )
         }
@@ -1374,8 +1536,7 @@ fn collect_reader(
                 kill_process_group(pid);
             }
             (
-                Vec::new(),
-                false,
+                BoundedCapture::default(),
                 Some("command output pipe did not close".to_string()),
             )
         }
@@ -2165,6 +2326,27 @@ mod tests {
         let cleaned = sanitize_output(&big, true);
         assert!(cleaned.ends_with(TRUNCATION_MARKER));
         assert!(cleaned.len() <= MAX_SANITIZED_BYTES + TRUNCATION_MARKER.len());
+    }
+
+    #[test]
+    fn truncation_keeps_the_terminal_pytest_summary() {
+        let mut data = vec![b'a'; MAX_CAPTURE_BYTES + 1000];
+        data.extend_from_slice(b"\n1 passed in 0.01s\n");
+        let mut reader = std::io::Cursor::new(data);
+        let capture = read_bounded(&mut reader).unwrap();
+        assert!(capture.truncated);
+        let text = capture.sanitized();
+        assert!(text.contains(TRUNCATION_MARKER));
+        let outcomes = pytest_outcomes(&text).unwrap();
+        assert_eq!(outcomes.passed, 1);
+        assert_eq!(outcomes.failed, 0);
+        assert!(!outcomes.no_tests_ran);
+
+        // A short stream keeps only the head and parses normally.
+        let mut reader = std::io::Cursor::new(b"3 skipped in 0.01s\n".to_vec());
+        let capture = read_bounded(&mut reader).unwrap();
+        assert!(!capture.truncated);
+        assert_eq!(pytest_outcomes(&capture.sanitized()).unwrap().skipped, 3);
     }
 
     #[test]

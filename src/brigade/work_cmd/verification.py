@@ -1383,12 +1383,15 @@ def _run_verify_commands(
                 # Execution, timeout handling, and the per-command outcome are
                 # the Rust engine's (verify_runtime delegates); this loop only
                 # records the returned report.
-                status, exit_code, stdout, stderr = verify_runtime._run_verify_child_process(
+                result = verify_runtime._run_verify_child_process(
                     execution_argv,
                     cwd=target,
                     env=run_env,
                     timeout=timeout,
                 )
+                status, exit_code, stdout, stderr = (result[0], result[1], result[2], result[3])
+                # The engine parses outcome evidence; legacy-shaped fakes may omit it.
+                test_outcomes = result[4] if len(result) > 4 else None
                 with verify_runtime._defer_verify_signal():
                     command_completed = helpers._now()
                     command_result.update(
@@ -1402,7 +1405,7 @@ def _run_verify_commands(
                             "stderr_summary": scanners_mod._scanner_run_summary(stderr),
                             "stdout_log_path": str(stdout_path),
                             "stderr_log_path": str(stderr_path),
-                            "test_outcomes": None,
+                            "test_outcomes": test_outcomes,
                         }
                     )
                     receipt["commands"].append(command_result)

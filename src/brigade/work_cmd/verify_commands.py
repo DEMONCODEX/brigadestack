@@ -59,7 +59,7 @@ def _high_risk_command_message(executable: str) -> str:
             "or a shebang'd script path like ./scripts/check.sh"
         )
     else:
-        remedy = "a chmod +x script run by its path like ./scripts/check.sh"
+        remedy = "an executable script run by its path like ./scripts/check.sh"
     return (
         f"high-risk verification command: {executable} "
         f"(verify runs with no shell; use a resolvable executable, e.g. {remedy})"

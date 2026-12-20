@@ -164,7 +164,15 @@ def test_writer_graph_output_preserves_exact_tree_evidence(push_repo, capsys, mo
     monkeypatch.setattr(verify_push, "_BUDGET_SECONDS", 2.0)
     monkeypatch.setattr(code_graph_delta, "capture_before", lambda *args, **kwargs: {})
     monkeypatch.setattr(
-        verify_runtime, "_run_verify_child_process", lambda *args, **kwargs: ("completed", 0, "1 passed in 0.01s\n", "")
+        verify_runtime,
+        "_run_verify_child_process",
+        lambda *args, **kwargs: (
+            "completed",
+            0,
+            "1 passed in 0.01s\n",
+            "",
+            {"passed": 1, "failed": 0, "errors": 0, "no_tests_ran": False, "deselected": 0},
+        ),
     )
     # The deployed writer duplicated the escaped diff stream in its signed receipt and sidecar.
     output = '{"path":"src.py","operation":"change","name":"\\u00e9"}\n' * 315_000

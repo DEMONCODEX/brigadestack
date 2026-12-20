@@ -1510,7 +1510,7 @@ def test_high_risk_command_message_is_platform_aware(monkeypatch):
 
     monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: False)
     posix_msg = verification._high_risk_command_message("bash")
-    assert "chmod +x" in posix_msg
+    assert "an executable script" in posix_msg
     assert "./scripts/check.sh" in posix_msg
 
     monkeypatch.setattr(verify_commands, "_verification_is_windows", lambda: True)
@@ -6238,7 +6238,9 @@ def test_engine_timeout_maps_to_timed_out(tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired("brigade-verify", 1)
 
     monkeypatch.setattr(verify_engine, "run_gate", timeout)
-    status, exit_code, _, stderr = verify_runtime._run_verify_child_process(["true"], cwd=tmp_path, env={}, timeout=1)
+    status, exit_code, _, stderr, _ = verify_runtime._run_verify_child_process(
+        ["true"], cwd=tmp_path, env={}, timeout=1
+    )
     assert (status, exit_code) == ("timed_out", None)
     assert stderr
 
@@ -6250,7 +6252,7 @@ def test_engine_keyboard_interrupt_maps_to_interrupted(tmp_path, monkeypatch):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(verify_engine, "run_gate", interrupted)
-    status, exit_code, _, _ = verify_runtime._run_verify_child_process(["true"], cwd=tmp_path, env={}, timeout=1)
+    status, exit_code, _, _, _ = verify_runtime._run_verify_child_process(["true"], cwd=tmp_path, env={}, timeout=1)
     assert (status, exit_code) == ("interrupted", None)
 
 
@@ -6315,3 +6317,27 @@ def test_terminate_uses_the_windows_process_tree(monkeypatch):
     verify_engine._terminate(FakeProcess())
     assert calls[0] == ("tree", 4242, {"terminate_grace": 2.0, "kill_grace": 0.5})
     assert calls[-1] == "kill"
+
+
+def test_engine_outcomes_are_forwarded_to_the_receipt(tmp_path, monkeypatch):
+    from brigade.work_cmd import verify_engine, verify_runtime
+
+    outcomes = {"passed": 1, "failed": 0, "errors": 0, "no_tests_ran": False}
+    monkeypatch.setattr(
+        verify_engine,
+        "run_gate",
+        lambda *_args, **_kwargs: {
+            "commands": [
+                {
+                    "status": "passed",
+                    "exit_code": 0,
+                    "stdout": "1 passed in 0.01s\n",
+                    "stderr": "",
+                    "test_outcomes": outcomes,
+                }
+            ]
+        },
+    )
+    result = verify_runtime._run_verify_child_process(["true"], cwd=tmp_path, env={}, timeout=1)
+    assert result[:4] == ("completed", 0, "1 passed in 0.01s\n", "")
+    assert result[4] == outcomes

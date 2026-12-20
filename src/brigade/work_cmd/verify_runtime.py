@@ -194,13 +194,13 @@ def _run_verify_child_process(
     cwd: Path,
     env: dict[str, str],
     timeout: int,
-) -> tuple[str, int | None, str, str]:
+) -> tuple[str, int | None, str, str, dict[str, Any] | None]:
     """Execute one command through the Rust ``brigade-verify`` engine.
 
-    Keeps the legacy receipt-writer tuple ``(status, exit_code, stdout,
-    stderr)`` so the surrounding receipt/capture/cancellation lifecycle is
-    unchanged, but no Python code spawns, times out, or judges the command:
-    the engine owns execution and maps its report back here.
+    Keeps the legacy receipt-writer prefix ``(status, exit_code, stdout,
+    stderr)`` and adds the engine's parsed outcome counts, so the surrounding
+    receipt/capture/cancellation lifecycle is unchanged but no Python code
+    spawns, times out, parses, or judges the command.
     """
     from . import verify_engine
 
@@ -209,11 +209,11 @@ def _run_verify_child_process(
     except KeyboardInterrupt:
         # The engine was terminated (SIGTERM, then SIGKILL) by run_engine;
         # record the command as interrupted so the receipt stays truthful.
-        return _VERIFY_INTERRUPTED_COMMAND_STATUS, None, "", ""
+        return _VERIFY_INTERRUPTED_COMMAND_STATUS, None, "", "", None
     except subprocess.TimeoutExpired:
-        return "timed_out", None, "", "verification engine did not finish in time"
+        return "timed_out", None, "", "verification engine did not finish in time", None
     except verify_engine.VerifyEngineError as exc:
-        return "failed", 127, "", str(exc)
+        return "failed", 127, "", str(exc), None
     record: dict[str, Any] = next(
         (item for item in report.get("commands") or [] if isinstance(item, dict)),
         {},
@@ -232,4 +232,5 @@ def _run_verify_child_process(
         if not stderr:
             error = record.get("error")
             stderr = error if isinstance(error, str) else "verification command failed to start"
-    return status, exit_code, stdout, stderr
+    outcomes = record.get("test_outcomes")
+    return status, exit_code, stdout, stderr, outcomes if isinstance(outcomes, dict) else None

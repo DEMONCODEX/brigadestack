@@ -156,7 +156,7 @@ fn stamp_handles_short_commands_with_a_multi_token_prefix() {
         "tree_fingerprint": tree,
         "commands": [
             {"argv": ["true"], "status": "completed", "exit_code": 0},
-            {"argv": ["focused", "--", "tests/test_sample.py"], "status": "completed", "exit_code": 0}
+            {"argv": ["focused", "--", "tests/test_sample.py"], "status": "completed", "exit_code": 0, "test_outcomes": {"passed": 1, "failed": 0, "errors": 0, "no_tests_ran": false}}
         ]
     });
     let (code, stdout, stderr) = run(
