@@ -543,6 +543,14 @@ def check_target(
     """Build and audit one Lean 4 proof target under policy and return a normalized result."""
     started = time.perf_counter()
     timeout = timeout_seconds if timeout_seconds is not None else policy.budgets.per_target_timeout_seconds
+    deadline = started + float(timeout)
+
+    def _remaining_budget(argv: list[str]) -> float:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout, output="", stderr=f"target timeout exceeded ({timeout}s)")
+        return remaining
+
     if not LEAN_MODULE_RE.fullmatch(target_spec.module or ""):
         raise ValueError(f"invalid Lean module identifier: {target_spec.module!r}")
     if not target_spec.declarations:
@@ -610,7 +618,9 @@ def check_target(
     if clean and not policy_violations:
         clean_started = time.perf_counter()
         try:
-            clean_res = _runner_call(["lake", "clean"], timeout=timeout, cwd=target_root, runner=runner)
+            clean_res = _runner_call(
+                ["lake", "clean"], timeout=_remaining_budget(["lake", "clean"]), cwd=target_root, runner=runner
+            )
             clean_exit: int | None = int(clean_res.returncode)
             clean_out = clean_res.stdout or ""
             clean_err = clean_res.stderr or ""
@@ -650,7 +660,7 @@ def check_target(
         build_out = ""
         build_err = ""
         try:
-            build_res = _runner_call(build_argv, timeout=timeout, cwd=target_root, runner=runner)
+            build_res = _runner_call(build_argv, timeout=_remaining_budget(build_argv), cwd=target_root, runner=runner)
             build_exit = int(build_res.returncode)
             build_out = build_res.stdout or ""
             build_err = build_res.stderr or ""
@@ -714,7 +724,7 @@ def check_target(
         audit_out = ""
         audit_err = ""
         try:
-            audit_res = _runner_call(audit_argv, timeout=timeout, cwd=target_root, runner=runner)
+            audit_res = _runner_call(audit_argv, timeout=_remaining_budget(audit_argv), cwd=target_root, runner=runner)
             audit_exit = int(audit_res.returncode)
             audit_out = audit_res.stdout or ""
             audit_err = audit_res.stderr or ""
@@ -842,7 +852,9 @@ def check_target(
             rc_exit: int | None = None
             rc_unavailable = False
             try:
-                rc_res = _runner_call(recheck_argv, timeout=timeout, cwd=target_root, runner=runner)
+                rc_res = _runner_call(
+                    recheck_argv, timeout=_remaining_budget(recheck_argv), cwd=target_root, runner=runner
+                )
                 rc_exit = int(rc_res.returncode)
                 rc_out = rc_res.stdout or ""
                 rc_err = rc_res.stderr or ""
@@ -915,6 +927,8 @@ def check_target(
                 }
                 policy_violations.append(f"kernel_recheck_failed: {policy.checker.kernel_recheck.tool} exit={rc_exit}")
 
+    if not timed_out and time.perf_counter() > deadline:
+        timed_out = True
     total_decls = len(target_spec.declarations)
     if timed_out:
         status = "TIMEOUT"

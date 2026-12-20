@@ -269,6 +269,31 @@ def test_lean4_check_target_timeout_maps_to_timeout(tmp_path):
     assert result.harness_result == "undetermined"
 
 
+def test_lean4_check_target_enforces_shared_deadline_across_stages(tmp_path, monkeypatch):
+    repo = _copy_fixture_repo(tmp_path)
+    loaded = policy.load_policy(repo)
+    spec = loaded.required_targets[0]
+    base_runner, _ = _make_fake_runner()
+    clock = [100.0]
+
+    monkeypatch.setattr(lean4.time, "perf_counter", lambda: clock[0])
+
+    def slow_stages_runner(argv: list[str], *, timeout: float, cwd: Path) -> subprocess.CompletedProcess[str]:
+        res = base_runner(argv, timeout=timeout, cwd=cwd)
+        if argv[:2] == ["lake", "build"]:
+            clock[0] += 8.0
+        elif argv[:3] == ["lake", "env", "lean"] and "--version" not in argv:
+            clock[0] += 5.0
+        return res
+
+    result = lean4.check_target(
+        repo, loaded, spec, timeout_seconds=10, runner=slow_stages_runner, log_dir=tmp_path / "run"
+    )
+
+    assert result.status == "TIMEOUT"
+    assert result.harness_result == "undetermined"
+
+
 def test_lean4_check_target_missing_binary_raises_unavailable(tmp_path):
     repo = _copy_fixture_repo(tmp_path)
     loaded = policy.load_policy(repo)
