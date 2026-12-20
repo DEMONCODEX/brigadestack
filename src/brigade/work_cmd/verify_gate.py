@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime
 from functools import cached_property
@@ -111,7 +112,7 @@ class StopGate:
         since: object = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
-            "root": str(self.target),
+            "root": os.path.abspath(self.target),
             "policy": self._policy_report["policy"],
             "receipts": receipts or [],
         }

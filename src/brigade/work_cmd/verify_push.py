@@ -84,12 +84,13 @@ def _check(
     stdin_text: str | None = None,
 ) -> list[dict[str, Any]]:
     timeout_ms = max(0, int((deadline - monotonic()) * 1000))
+    abs_target = Path(os.path.abspath(target))
     request: dict[str, Any] = {
-        "target": str(target),
+        "target": str(abs_target),
         "updates": [{"ref": name, "tip": commit} for name, commit in updates],
         "details": details,
         "timeout_ms": timeout_ms,
-        "archive_path": _archive_path(target),
+        "archive_path": _archive_path(abs_target),
     }
     if ref is not None:
         request["ref_name"] = ref
