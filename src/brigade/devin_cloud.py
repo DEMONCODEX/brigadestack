@@ -468,7 +468,7 @@ def _default_opener(request: urllib.request.Request, timeout: float | None = Non
         if name.lower() not in ("host", "content-length", "accept-encoding", "connection")
     }
     visited: dict[str, int] = {}
-    transport: _DeadlineTransport | None = _DeadlineTransport(deadline)
+    transport = _DeadlineTransport(deadline)
     context: ssl.SSLContext | None = None
     response: http.client.HTTPResponse | None = None
     connection: _DeadlineConnection | None = None
@@ -541,8 +541,7 @@ def _default_opener(request: urllib.request.Request, timeout: float | None = Non
         if connection is not None:
             with contextlib.suppress(OSError):
                 connection.close()
-        if transport is not None:
-            transport.close()
+        transport.close()
         raise
 
 
