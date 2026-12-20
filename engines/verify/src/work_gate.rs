@@ -2399,7 +2399,30 @@ where
     let raw: Vec<Value> = Vec::deserialize(deserializer)?;
     Ok(raw
         .into_iter()
-        .map(|item| serde_json::from_value::<ReceiptView>(item).unwrap_or_default())
+        .map(|item| {
+            serde_json::from_value::<ReceiptView>(item.clone()).unwrap_or_else(|_| {
+                let Some(obj) = item.as_object() else {
+                    return ReceiptView::default();
+                };
+                let str_field = |key: &str| {
+                    obj.get(key)
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                };
+                ReceiptView {
+                    run_id: str_field("run_id"),
+                    status: str_field("status"),
+                    tree_stable: obj.get("tree_stable").and_then(Value::as_bool),
+                    tree_fingerprint: str_field("tree_fingerprint"),
+                    reused_from: str_field("reused_from"),
+                    verify_manifest_id: str_field("verify_manifest_id"),
+                    started_at: str_field("started_at"),
+                    completed_at: str_field("completed_at"),
+                    harness_session: obj.get("harness_session").cloned(),
+                    ..ReceiptView::default()
+                }
+            })
+        })
         .collect())
 }
 
