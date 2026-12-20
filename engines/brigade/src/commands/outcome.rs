@@ -104,6 +104,7 @@ fn run_list(args: &OutcomeListArgs) -> CommandOutcome {
         Ok(digest) => (digest, None),
         Err(err) => (None, Some(err.message)),
     };
+    let exit_code = if chain_error.is_none() { 0 } else { 1 };
 
     if args.json {
         let rows: Vec<Value> = records.iter().map(|r| Value::Object(r.to_row())).collect();
@@ -119,7 +120,11 @@ fn run_list(args: &OutcomeListArgs) -> CommandOutcome {
             ("last_digest", last_digest.into()),
             ("chain_error", chain_error.into()),
         ]);
-        return CommandOutcome::ok(payload.to_pretty());
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(payload.to_pretty()),
+            stderr: None,
+        };
     }
 
     let mut lines = vec![
@@ -148,7 +153,11 @@ fn run_list(args: &OutcomeListArgs) -> CommandOutcome {
             ));
         }
     }
-    CommandOutcome::ok(lines.join("\n"))
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
 }
 
 fn run_status(args: &OutcomeStatusArgs) -> CommandOutcome {
@@ -163,6 +172,7 @@ fn run_status(args: &OutcomeStatusArgs) -> CommandOutcome {
         Err(err) => (None, Some(err.message)),
     };
     let chain_valid = chain_error.is_none();
+    let exit_code = if chain_valid { 0 } else { 1 };
 
     if args.json {
         let payload = object([
@@ -182,7 +192,11 @@ fn run_status(args: &OutcomeStatusArgs) -> CommandOutcome {
             ("last_digest", last_digest.into()),
             ("chain_error", chain_error.into()),
         ]);
-        return CommandOutcome::ok(payload.to_pretty());
+        return CommandOutcome {
+            exit_code,
+            stdout: Some(payload.to_pretty()),
+            stderr: None,
+        };
     }
 
     let mut lines = vec![
@@ -201,7 +215,11 @@ fn run_status(args: &OutcomeStatusArgs) -> CommandOutcome {
     if let Some(err) = chain_error {
         lines.push(format!("chain_error: {err}"));
     }
-    CommandOutcome::ok(lines.join("\n"))
+    CommandOutcome {
+        exit_code,
+        stdout: Some(lines.join("\n")),
+        stderr: None,
+    }
 }
 
 fn run_doctor(args: &OutcomeDoctorArgs) -> CommandOutcome {

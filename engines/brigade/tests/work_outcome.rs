@@ -289,4 +289,16 @@ fn outcome_list_status_and_doctor() {
     let doc_bad_json: Value = serde_json::from_str(&stdout(&doc_bad)).unwrap();
     assert_eq!(doc_bad_json["ok"], false);
     assert!(doc_bad_json["chain_error"].is_string());
+
+    // `outcome list` and `outcome status` also fail closed with exit 1 on a tampered ledger
+    let list_bad = brigade(&["outcome", "list", "--target", target, "--json"]);
+    assert_eq!(list_bad.status.code(), Some(1));
+    let list_bad_json: Value = serde_json::from_str(&stdout(&list_bad)).unwrap();
+    assert!(list_bad_json["chain_error"].is_string());
+
+    let status_bad = brigade(&["outcome", "status", "--target", target, "--json"]);
+    assert_eq!(status_bad.status.code(), Some(1));
+    let status_bad_json: Value = serde_json::from_str(&stdout(&status_bad)).unwrap();
+    assert_eq!(status_bad_json["chain_valid"], false);
+    assert!(status_bad_json["chain_error"].is_string());
 }
