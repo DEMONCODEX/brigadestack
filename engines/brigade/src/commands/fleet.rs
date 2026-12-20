@@ -61,6 +61,21 @@ pub struct FleetClaimsArgs {
     /// Release a hub claim (not ported yet).
     #[arg(long, value_name = "TARGET")]
     pub release: Option<String>,
+    /// Treat --release TARGET as a workspace directory (not ported yet).
+    #[arg(long)]
+    pub path: bool,
+    /// Force release even when another node or live lock holds it (not ported yet).
+    #[arg(long)]
+    pub force: bool,
+    /// Owner node identity for --release (not ported yet).
+    #[arg(long, value_name = "NODE_ID")]
+    pub node: Option<String>,
+    /// External holder token for --acquire/--heartbeat/--release (not ported yet).
+    #[arg(long, value_name = "HOLDER")]
+    pub holder: Option<String>,
+    /// Terminal event outcome for --release --holder (not ported yet).
+    #[arg(long, value_name = "OUTCOME")]
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -71,6 +86,15 @@ pub struct FleetSessionsArgs {
     /// Emit JSON instead of a table.
     #[arg(long)]
     pub json: bool,
+    /// List read-only browser sessions (not ported yet).
+    #[arg(long)]
+    pub dashboard: bool,
+    /// Revoke one browser session (not ported yet).
+    #[arg(long, value_name = "SESSION_ID")]
+    pub revoke: Option<String>,
+    /// Dashboard page cursor (not ported yet).
+    #[arg(long, value_name = "SESSION_ID")]
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -251,6 +275,14 @@ fn run_claims(args: &FleetClaimsArgs) -> CommandOutcome {
     if args.release.is_some() {
         return CommandOutcome::not_ported("fleet claims --release");
     }
+    if args.path
+        || args.force
+        || args.node.is_some()
+        || args.holder.is_some()
+        || args.outcome.is_some()
+    {
+        return CommandOutcome::not_ported("fleet claims --release");
+    }
     let include_all = args.all;
     let claims = match with_client(|client| async move { client.fetch_claims(include_all).await }) {
         Ok(c) => c,
@@ -294,6 +326,9 @@ fn run_claims(args: &FleetClaimsArgs) -> CommandOutcome {
 }
 
 fn run_sessions(args: &FleetSessionsArgs) -> CommandOutcome {
+    if args.dashboard || args.revoke.is_some() || args.after.is_some() {
+        return CommandOutcome::not_ported("fleet sessions --dashboard");
+    }
     let include_all = args.all;
     let pages = match with_client(|client| async move { client.fetch_sessions(include_all).await })
     {

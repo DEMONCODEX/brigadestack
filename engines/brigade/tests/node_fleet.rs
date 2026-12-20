@@ -157,9 +157,13 @@ fn fleet_read_only_commands_against_mock_hub() {
 
     handle.join().unwrap();
 
-    // Unported write flags on `fleet claims` exit 3 without contacting any hub
+    // Unported write/dashboard flags on `fleet claims` and `fleet sessions` exit 3 without contacting any hub
     let acq = brigade_with_env(&["fleet", "claims", "--acquire", "repo"], &[]);
     assert_eq!(acq.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    let rel_path = brigade_with_env(&["fleet", "claims", "--release", "repo", "--path"], &[]);
+    assert_eq!(rel_path.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
+    let dash = brigade_with_env(&["fleet", "sessions", "--dashboard"], &[]);
+    assert_eq!(dash.status.code(), Some(i32::from(EXIT_NOT_PORTED)));
 
     // Missing hub URL returns clean error exit 1
     let no_hub = brigade_with_env(
