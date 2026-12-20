@@ -1,11 +1,14 @@
-//! `brigade` CLI skeleton: the command tree and dispatch for the kept verb set.
+//! `brigade` Rust CLI: command tree and dispatch for the kept verb set.
 //!
-//! No subsystem is ported yet. Every verb except `version` fails with
-//! [`NotPorted`] and a nonzero exit code. Subsystems arrive as their own
-//! library crates under `engines/<subsystem>` and are wired in [`run`].
+//! Wires `brigade-work`, `brigade-memory`, and `brigade-fleet-client` under
+//! `work`, `outcome`, `memory`, `handoff`, `node`, and `fleet`. Unported
+//! verbs and unported subcommands fail explicitly with [`NotPorted`] and exit
+//! code [`EXIT_NOT_PORTED`] (3).
 
 pub mod cli;
+pub mod commands;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::process::ExitCode;
 
@@ -16,8 +19,8 @@ pub use cli::{Cli, Command};
 /// Version of the `brigade` binary.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Exit code for a verb that has no Rust implementation yet. It differs from
-/// clap's usage-error code (2) so callers can tell the two apart.
+/// Exit code for a verb or subcommand that has no Rust implementation yet.
+/// It differs from clap's usage-error code (2) so callers can tell the two apart.
 pub const EXIT_NOT_PORTED: u8 = 3;
 
 /// The line `brigade version` prints, identical to `brigade --version`.
@@ -25,11 +28,11 @@ pub fn version_line() -> String {
     format!("brigade {VERSION}")
 }
 
-/// A verb the Rust CLI accepts but does not implement yet.
+/// A verb or subcommand the Rust CLI accepts but does not implement yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotPorted {
-    /// Verb name as typed on the command line.
-    pub verb: &'static str,
+    /// Verb or subcommand name as typed on the command line.
+    pub verb: Cow<'static, str>,
 }
 
 impl fmt::Display for NotPorted {
@@ -44,24 +47,67 @@ impl fmt::Display for NotPorted {
 
 impl std::error::Error for NotPorted {}
 
-/// Run one parsed command. Returns the text to print on success.
-pub fn run(cli: &Cli) -> Result<String, NotPorted> {
+/// The result of executing one parsed CLI command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub exit_code: u8,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+}
+
+impl CommandOutcome {
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        Self {
+            exit_code: 0,
+            stdout: Some(stdout.into()),
+            stderr: None,
+        }
+    }
+
+    pub fn ok_empty() -> Self {
+        Self {
+            exit_code: 0,
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    pub fn err(exit_code: u8, stderr: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            stdout: None,
+            stderr: Some(stderr.into()),
+        }
+    }
+
+    pub fn not_ported(verb: impl Into<Cow<'static, str>>) -> Self {
+        let err = NotPorted { verb: verb.into() };
+        Self::err(EXIT_NOT_PORTED, format!("brigade: {err}"))
+    }
+}
+
+/// Run one parsed command and return its stdout/stderr and exit code.
+pub fn run(cli: &Cli) -> CommandOutcome {
     match &cli.command {
-        Command::Version => Ok(version_line()),
-        other => Err(NotPorted { verb: other.name() }),
+        Command::Version => CommandOutcome::ok(version_line()),
+        Command::Work(args) => commands::work::dispatch(args),
+        Command::Outcome(args) => commands::outcome::dispatch(args),
+        Command::Memory(args) => commands::memory::dispatch(args),
+        Command::Handoff(args) => commands::handoff::dispatch(args),
+        Command::Node(args) => commands::node::dispatch(args),
+        Command::Fleet(args) => commands::fleet::dispatch(args),
+        other => CommandOutcome::not_ported(other.name()),
     }
 }
 
 /// Parse the process arguments, run the command and map the result to an exit code.
 pub fn main_from_env() -> ExitCode {
-    match run(&Cli::parse()) {
-        Ok(output) => {
-            println!("{output}");
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("brigade: {err}");
-            ExitCode::from(EXIT_NOT_PORTED)
-        }
+    let outcome = run(&Cli::parse());
+    if let Some(out) = outcome.stdout {
+        println!("{out}");
     }
+    if let Some(err) = outcome.stderr {
+        eprintln!("{err}");
+    }
+    ExitCode::from(outcome.exit_code)
 }
