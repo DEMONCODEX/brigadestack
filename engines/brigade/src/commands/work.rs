@@ -328,10 +328,18 @@ fn run_ready(args: &ReadyArgs) -> CommandOutcome {
         Err(err) => return emit_work_error(&err, args.json),
     };
     let target_str = workspace.root().display().to_string();
+    let target_suffix = format!(" --target {}", shlex_quote(&target_str));
     let mut readiness = resolve_readiness(&ledger);
     for orphan in &mut readiness.orphans {
         for command in &mut orphan.repair_commands {
-            command.push_str(&format!(" --target {}", shlex_quote(&target_str)));
+            command.push_str(&target_suffix);
+        }
+    }
+    for blocked in &mut readiness.blocked {
+        for dep in &mut blocked.missing_dependencies {
+            for command in &mut dep.repair_commands {
+                command.push_str(&target_suffix);
+            }
         }
     }
     let explain = args.explain || args.json;

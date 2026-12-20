@@ -318,3 +318,75 @@ fn outcome_list_and_status() {
     assert_eq!(status_bad_json["chain_valid"], false);
     assert!(status_bad_json["chain_error"].is_string());
 }
+
+#[test]
+fn work_ready_missing_dependency_repair_commands_include_target() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    let work_dir = tmp.path().join(".brigade").join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    let ledger = serde_json::json!({
+        "version": 2,
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "tasks": [
+            {
+                "id": "t-1",
+                "text": "Blocked on missing task",
+                "status": "pending",
+                "priority": "normal",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00"
+            }
+        ],
+        "edges": [
+            {
+                "source": "t-missing",
+                "target": "t-1",
+                "type": "blocks",
+                "created_at": "2026-01-01T00:00:00+00:00"
+            }
+        ]
+    });
+    fs::write(
+        work_dir.join("tasks.json"),
+        serde_json::to_string_pretty(&ledger).unwrap(),
+    )
+    .unwrap();
+
+    let expected_target = tmp.path().canonicalize().unwrap();
+    let expected_flag = format!("--target {}", expected_target.display());
+
+    let ready_json_out = brigade(&["work", "ready", "--target", target, "--json"]);
+    assert!(
+        ready_json_out.status.success(),
+        "{}",
+        stderr(&ready_json_out)
+    );
+    let ready_json: Value = serde_json::from_str(&stdout(&ready_json_out)).unwrap();
+    let missing_repair = ready_json["blocked"][0]["missing_dependencies"][0]["repair_commands"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        missing_repair.contains(&expected_flag),
+        "missing_dependencies repair command missing --target: {missing_repair}"
+    );
+    let orphan_repair = ready_json["orphans"][0]["repair_commands"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        orphan_repair.contains(&expected_flag),
+        "orphans repair command missing --target: {orphan_repair}"
+    );
+
+    let ready_text_out = brigade(&["work", "ready", "--target", target, "--explain"]);
+    assert!(
+        ready_text_out.status.success(),
+        "{}",
+        stderr(&ready_text_out)
+    );
+    let text = stdout(&ready_text_out);
+    assert!(
+        text.contains("repair:") && text.contains(&expected_flag),
+        "explain output missing targeted repair command:\n{text}"
+    );
+}
