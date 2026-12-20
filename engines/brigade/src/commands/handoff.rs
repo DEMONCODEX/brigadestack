@@ -235,11 +235,7 @@ fn run_lint(args: &HandoffLintArgs) -> CommandOutcome {
             Ok(q) => q,
             Err(err) => return emit_handoff_error(&err, args.json),
         };
-        queue
-            .drafts
-            .into_iter()
-            .map(|d| PathBuf::from(d.path))
-            .collect()
+        queue.drafts.into_iter().map(|d| d.path).collect()
     } else {
         args.paths.clone()
     };
