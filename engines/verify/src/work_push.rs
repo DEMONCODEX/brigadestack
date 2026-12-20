@@ -596,6 +596,9 @@ fn unwrap_wrapper(argv: &[String], launcher: &str) -> Option<(Vec<String>, Vec<S
         if flags.contains(&arg.as_str()) || (launcher == "nice" && is_nice_numeric_flag(arg)) {
             index += 1;
         } else if values.contains(&arg.as_str()) {
+            if index + 1 >= argv.len() {
+                return None;
+            }
             index += 2;
         } else if (arg.starts_with("--")
             && arg
@@ -3085,5 +3088,12 @@ mod tests {
             ])
         );
         assert_eq!(shlex_split_windows(r#"pytest "unterminated"#), None);
+    }
+
+    #[test]
+    fn unwrap_wrapper_handles_incomplete_value_flags_without_panicking() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(unwrap_wrapper(&s(&["env", "-u"]), "env"), None);
+        assert_eq!(unwrap_wrapper(&s(&["timeout", "-k"]), "timeout"), None);
     }
 }
