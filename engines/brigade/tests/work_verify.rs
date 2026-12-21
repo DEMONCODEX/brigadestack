@@ -2157,6 +2157,11 @@ fn work_verify_run_retention_archive_failure_symlink_and_overlap_safety() {
     fs::write(
         root.join(".brigade/config.json"),
         serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "depth": "repo",
+            "harnesses": ["claude"],
+            "owner": "claude",
+            "includes": [],
             "verify_runs_keep": 2,
             "verify_archive_enabled": true,
             "verify_archive_dir": ".brigade/work/verify-archive"
@@ -2259,6 +2264,11 @@ fn work_verify_run_retention_archive_failure_symlink_and_overlap_safety() {
     fs::write(
         root.join(".brigade/config.json"),
         serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "depth": "repo",
+            "harnesses": ["claude"],
+            "owner": "claude",
+            "includes": [],
             "verify_runs_keep": 1,
             "verify_archive_enabled": true,
             "verify_archive_dir": ".brigade/work/verify-runs/nested"
@@ -2284,5 +2294,86 @@ fn work_verify_run_retention_archive_failure_symlink_and_overlap_safety() {
         after_overlap,
         before_overlap + 1,
         "overlapping archive root should refuse to prune"
+    );
+}
+
+#[test]
+fn work_verify_run_manifest_verifier_session_env_parity() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    fs::create_dir_all(root.join("verify/manifests")).unwrap();
+    fs::write(
+        root.join("verify/manifests/demo-verify.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema": "brigade.verify_manifest.v1",
+            "schema_version": 1,
+            "manifest_id": "demo-verify",
+            "binding_mode": "patch_backed",
+            "verifier_id": "brigade.verify.test",
+            "patch_source": "worktree",
+            "subject": {
+                "artifact_kind": "skill",
+                "artifact_id": "demo",
+                "subject_path": "src.py"
+            },
+            "checks": [{
+                "check_id": "eff-1",
+                "check_role": "effectiveness",
+                "command": "echo session-ok"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "track manifest"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["update-ref", "refs/remotes/origin/main", &head]);
+    let target = root.to_str().unwrap();
+
+    let run_with_env = |extra: &[(&str, &str)]| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_brigade"));
+        for key in [
+            "BRIGADE_CLAUDE_SESSION",
+            "BRIGADE_VERIFY_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "BRIGADE_AGENT_SESSION",
+            "BRIGADE_RUN_ID",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        let out = cmd
+            .args([
+                "work",
+                "verify",
+                "run",
+                "--target",
+                target,
+                "--manifest",
+                "demo-verify",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        serde_json::from_str(&stdout(&out)).unwrap()
+    };
+
+    let explicit = run_with_env(&[("BRIGADE_CLAUDE_SESSION", "0123456789abcdef")]);
+    assert_eq!(
+        explicit["subject_binding"]["verifier_identity"]["session_id"],
+        "0123456789abcdef"
+    );
+
+    let expected_native =
+        &brigade_verify_engine::sha256_hex(br#"{"claude_session_id":"native-session-1"}"#)[..16];
+    let native = run_with_env(&[("CLAUDE_CODE_SESSION_ID", "native-session-1")]);
+    assert_eq!(
+        native["subject_binding"]["verifier_identity"]["session_id"],
+        expected_native
     );
 }

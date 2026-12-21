@@ -13,12 +13,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use brigade_memory::fsio::{MAX_STATE_BYTES, read_bounded};
 use brigade_memory::pyjson::{self, Style};
 use brigade_verify_engine::sha256_hex;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::commands::work_verify::{py_field, verify_runs_root};
-use crate::commands::work_verify_run::{format_utc_iso, read_worktree_identity, run_git_bounded};
+use crate::commands::work_verify_run::{
+    format_utc_iso, read_worktree_identity, run_git_bounded_limited,
+};
 
 pub(super) const DEFAULT_VERIFY_RUNS_KEEP: usize = 50;
 pub(super) const DEFAULT_VERIFY_ARCHIVE_DIR: &str = ".brigade/work/verify-archive";
@@ -30,6 +33,8 @@ const KEY_NAME: &str = "receipt-signing-key";
 const PATCH_TIMEOUT: Duration = Duration::from_secs(30);
 const UNTRACKED_ENUM_TIMEOUT: Duration = Duration::from_secs(120);
 const UNTRACKED_ENUM_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CHANGES_PATCH_BYTES: usize = 64 * 1024 * 1024;
+const GIT_STDERR_BUDGET_BYTES: usize = 1024 * 1024;
 const WORKSPACE_SIGN_DOMAIN: &str = "brigade.work-verify.v1\n";
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -67,7 +72,7 @@ fn hex_decode(raw: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
+        if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
             i += 1;
             continue;
         }
@@ -330,26 +335,49 @@ pub(super) fn load_key(target: &Path) -> Result<Option<(Vec<u8>, String)>, Strin
 /// single-link, current-owner, and private-mode (`0o077 == 0`) confinement on Unix.
 #[cfg(unix)]
 pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    unsafe extern "C" {
-        fn getuid() -> u32;
-    }
-
     let resolved_target = fs::canonicalize(target).ok()?;
-    let brigade_dir = resolved_target.join(".brigade");
-    let dir_meta = fs::symlink_metadata(&brigade_dir).ok()?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    let target_name = CString::new(resolved_target.as_os_str().as_bytes()).ok()?;
+    let target_fd = unsafe {
+        libc::open(
+            target_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if target_fd < 0 {
         return None;
     }
-    let path = brigade_dir.join(KEY_NAME);
-    let link_meta = fs::symlink_metadata(&path).ok()?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+    let target_dir = unsafe { File::from_raw_fd(target_fd) };
+    let brigade_name = CString::new(".brigade").ok()?;
+    let brigade_fd = unsafe {
+        libc::openat(
+            target_dir.as_raw_fd(),
+            brigade_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if brigade_fd < 0 {
         return None;
     }
-    let mut file = File::open(&path).ok()?;
+    let brigade_dir = unsafe { File::from_raw_fd(brigade_fd) };
+    let key_name = CString::new(KEY_NAME).ok()?;
+    let key_fd = unsafe {
+        libc::openat(
+            brigade_dir.as_raw_fd(),
+            key_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if key_fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { File::from_raw_fd(key_fd) };
     let before = file.metadata().ok()?;
-    let current_uid = unsafe { getuid() };
+    let current_uid = unsafe { libc::getuid() };
     if !before.is_file()
         || before.nlink() != 1
         || before.uid() != current_uid
@@ -364,7 +392,22 @@ pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
         .read_to_end(&mut data)
         .ok()?;
     let after = file.metadata().ok()?;
-    let live = fs::symlink_metadata(&path).ok()?;
+    let mut live_stat: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(
+            brigade_dir.as_raw_fd(),
+            key_name.as_ptr(),
+            &mut live_stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc != 0 {
+        return None;
+    }
+    let live_dev = live_stat.st_dev as u64;
+    let live_ino = live_stat.st_ino as u64;
+    let live_mode = live_stat.st_mode as u32;
+    let live_regular = (live_mode & libc::S_IFMT) == libc::S_IFREG;
     if before.dev() != after.dev()
         || before.ino() != after.ino()
         || before.mode() != after.mode()
@@ -374,8 +417,8 @@ pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
         || before.size() != after.size()
         || before.mtime_nsec() != after.mtime_nsec()
         || before.ctime_nsec() != after.ctime_nsec()
-        || (live.dev(), live.ino()) != (before.dev(), before.ino())
-        || !live.is_file()
+        || (live_dev, live_ino) != (before.dev(), before.ino())
+        || !live_regular
         || data.len() as u64 != before.size()
     {
         return None;
@@ -409,8 +452,14 @@ pub(super) fn collect_changes_patch(target: &Path, patch_path: &Path) -> Result<
         OsString::from("--dst-prefix=b/"),
         OsString::from("HEAD"),
     ];
-    let tracked_out = run_git_bounded(target, &tracked_args, PATCH_TIMEOUT)
-        .ok_or_else(|| "failed to collect tracked diff".to_string())?;
+    let tracked_out = run_git_bounded_limited(
+        target,
+        &tracked_args,
+        PATCH_TIMEOUT,
+        Some(MAX_CHANGES_PATCH_BYTES),
+        Some(GIT_STDERR_BUDGET_BYTES),
+    )
+    .ok_or_else(|| "failed to collect tracked diff".to_string())?;
     if !tracked_out.status.success() {
         let detail = String::from_utf8_lossy(&tracked_out.stderr);
         return Err(format!("failed to collect tracked diff: {}", detail.trim()));
@@ -422,8 +471,14 @@ pub(super) fn collect_changes_patch(target: &Path, patch_path: &Path) -> Result<
         OsString::from("--exclude-standard"),
         OsString::from("-z"),
     ];
-    let untracked_out = run_git_bounded(target, &untracked_args, UNTRACKED_ENUM_TIMEOUT)
-        .ok_or_else(|| "failed to list untracked files".to_string())?;
+    let untracked_out = run_git_bounded_limited(
+        target,
+        &untracked_args,
+        UNTRACKED_ENUM_TIMEOUT,
+        Some(UNTRACKED_ENUM_BUDGET_BYTES),
+        Some(GIT_STDERR_BUDGET_BYTES),
+    )
+    .ok_or_else(|| "failed to list untracked files".to_string())?;
     if !untracked_out.status.success() {
         let detail = String::from_utf8_lossy(&untracked_out.stderr);
         return Err(format!("failed to list untracked files: {}", detail.trim()));
@@ -434,22 +489,38 @@ pub(super) fn collect_changes_patch(target: &Path, patch_path: &Path) -> Result<
         ));
     }
 
-    let mut untracked: Vec<String> = untracked_out
+    let mut untracked: Vec<OsString> = untracked_out
         .stdout
         .split(|&b| b == 0)
         .filter(|item| !item.is_empty())
-        .map(|item| String::from_utf8_lossy(item).into_owned())
+        .map(|item| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(item.to_vec())
+            }
+            #[cfg(not(unix))]
+            {
+                OsString::from(String::from_utf8_lossy(item).into_owned())
+            }
+        })
         .collect();
     untracked.sort();
 
     let mut combined: Vec<u8> = Vec::new();
     if !tracked_out.stdout.is_empty() {
+        if tracked_out.stdout.len() > MAX_CHANGES_PATCH_BYTES {
+            return Err(format!(
+                "changes patch exceeded {MAX_CHANGES_PATCH_BYTES} byte limit"
+            ));
+        }
         combined.extend_from_slice(&tracked_out.stdout);
         if !combined.ends_with(b"\n") {
             combined.push(b'\n');
         }
     }
     for relpath in untracked {
+        let rel_display = relpath.to_string_lossy().into_owned();
         let args = vec![
             OsString::from("diff"),
             OsString::from("--no-index"),
@@ -458,19 +529,31 @@ pub(super) fn collect_changes_patch(target: &Path, patch_path: &Path) -> Result<
             OsString::from("--dst-prefix=b/"),
             OsString::from("--"),
             OsString::from("/dev/null"),
-            OsString::from(&relpath),
+            relpath,
         ];
-        let out = run_git_bounded(target, &args, PATCH_TIMEOUT)
-            .ok_or_else(|| format!("failed to collect untracked diff for {relpath}"))?;
+        let out = run_git_bounded_limited(
+            target,
+            &args,
+            PATCH_TIMEOUT,
+            Some(MAX_CHANGES_PATCH_BYTES),
+            Some(GIT_STDERR_BUDGET_BYTES),
+        )
+        .ok_or_else(|| format!("failed to collect untracked diff for {rel_display}"))?;
         let code = out.status.code().unwrap_or(-1);
         if code != 0 && code != 1 {
             let detail = String::from_utf8_lossy(&out.stderr);
             return Err(format!(
-                "failed to collect untracked diff for {relpath}: {}",
+                "failed to collect untracked diff for {rel_display}: {}",
                 detail.trim()
             ));
         }
         if !out.stdout.is_empty() {
+            let needed = out.stdout.len() + usize::from(!out.stdout.ends_with(b"\n"));
+            if combined.len().saturating_add(needed) > MAX_CHANGES_PATCH_BYTES {
+                return Err(format!(
+                    "changes patch exceeded {MAX_CHANGES_PATCH_BYTES} byte limit"
+                ));
+            }
             combined.extend_from_slice(&out.stdout);
             if !combined.ends_with(b"\n") {
                 combined.push(b'\n');
@@ -705,96 +788,285 @@ pub(super) fn write_verify_markdown(
 // Retention / Archive helpers
 // ---------------------------------------------------------------------------
 
-fn read_workspace_config(target: &Path) -> Option<JsonMap<String, JsonValue>> {
-    for dir in [".brigade", ".solo-mise"] {
-        let path = target.join(dir).join("config.json");
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        if let Ok(JsonValue::Object(map)) = serde_json::from_str::<JsonValue>(stripped) {
-            return Some(map);
-        }
+const KNOWN_DEPTHS: &[&str] = &["repo", "workspace"];
+const KNOWN_HARNESSES: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "antigravity",
+    "pi",
+    "cursor",
+    "aider",
+    "goose",
+    "continue",
+    "copilot",
+    "qwen",
+    "kimi",
+    "adal",
+    "openhands",
+    "grok",
+    "amp",
+    "crush",
+    "openclaw",
+    "hermes",
+    "devin",
+];
+const KNOWN_INCLUDES: &[&str] = &["publisher", "repo-extras"];
+const CAPTURE_BEFORE_RETRY_MODES: &[&str] = &["warn", "block", "off"];
+
+fn existing_config_path(target: &Path) -> Option<PathBuf> {
+    let canonical = target.join(".brigade").join("config.json");
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let legacy = target.join(".solo-mise").join("config.json");
+    if legacy.is_file() {
+        return Some(legacy);
     }
     None
 }
 
-pub(super) fn resolve_verify_runs_keep(target: &Path) -> usize {
-    let Some(cfg) = read_workspace_config(target) else {
-        return DEFAULT_VERIFY_RUNS_KEEP;
+fn known_string_array(
+    data: &JsonMap<String, JsonValue>,
+    key: &str,
+    allowed: &[&str],
+) -> Result<Vec<String>, String> {
+    let Some(value) = data.get(key) else {
+        return Ok(Vec::new());
     };
-    let Some(val) = cfg.get("verify_runs_keep") else {
-        return DEFAULT_VERIFY_RUNS_KEEP;
+    let Some(items) = value.as_array() else {
+        return Err(format!("{key} must be an array"));
     };
-    if val.is_boolean() {
-        return DEFAULT_VERIFY_RUNS_KEEP;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item.as_str() else {
+            return Err(format!("{key} must contain only strings"));
+        };
+        if !allowed.contains(&text) {
+            return Err(format!("{key} contains an unknown value: {text}"));
+        }
+        out.push(text.to_string());
     }
-    match val.as_u64().and_then(|n| usize::try_from(n).ok()) {
-        Some(n) if n >= 1 => n,
-        _ => DEFAULT_VERIFY_RUNS_KEEP,
+    Ok(out)
+}
+
+/// Strict port of Python `config.load_config` for the fields that gate
+/// retention and archival. Any unreadable or invalid config aborts pruning
+/// instead of silently falling back to default keep/archive settings.
+fn load_verify_config(target: &Path) -> Result<Option<JsonMap<String, JsonValue>>, String> {
+    let Some(path) = existing_config_path(target) else {
+        return Ok(None);
+    };
+    let raw =
+        fs::read_to_string(&path).map_err(|err| format!("reading {}: {err}", path.display()))?;
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let value: JsonValue =
+        serde_json::from_str(stripped).map_err(|err| format!("invalid config JSON: {err}"))?;
+    let JsonValue::Object(data) = value else {
+        return Err("config must be a JSON object".into());
+    };
+    if data.get("version").and_then(JsonValue::as_u64) != Some(1) {
+        return Err("unsupported config version".into());
     }
+    let depth = data.get("depth").and_then(JsonValue::as_str).unwrap_or("");
+    if !KNOWN_DEPTHS.contains(&depth) {
+        return Err(format!("unknown depth: {depth}"));
+    }
+    let harnesses = known_string_array(&data, "harnesses", KNOWN_HARNESSES)?;
+    let owner = match data.get("owner") {
+        None => "this-repo".to_string(),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| "owner must be a string".to_string())?
+            .to_string(),
+    };
+    if owner != "this-repo" && !harnesses.iter().any(|h| h == &owner) {
+        return Err(format!("owner {owner} not in selected harnesses"));
+    }
+    let _includes = known_string_array(&data, "includes", KNOWN_INCLUDES)?;
+    if let Some(value) = data.get("code_graph_delta_timeout_seconds") {
+        let valid = value
+            .as_f64()
+            .is_some_and(|seconds| seconds.is_finite() && seconds > 0.0);
+        if !valid {
+            return Err("code_graph_delta_timeout_seconds must be a positive number".into());
+        }
+    }
+    if let Some(value) = data.get("capture_before_retry") {
+        let valid = value.as_str().is_some_and(|mode| {
+            CAPTURE_BEFORE_RETRY_MODES.contains(&mode.trim().to_lowercase().as_str())
+        });
+        if !valid {
+            return Err("capture_before_retry must be one of: warn, block, off".into());
+        }
+    }
+    if let Some(value) = data.get("verify_runs_keep") {
+        let valid = matches!(value, JsonValue::Number(number) if number.is_u64() && number.as_u64().is_some_and(|n| n >= 1));
+        if !valid {
+            return Err("verify_runs_keep must be a positive integer".into());
+        }
+    }
+    if let Some(value) = data.get("verify_archive_enabled") {
+        if !value.is_boolean() {
+            return Err("verify_archive_enabled must be a boolean".into());
+        }
+    }
+    if let Some(value) = data.get("verify_archive_dir") {
+        let valid = value.as_str().is_some_and(|dir| !dir.trim().is_empty());
+        if !valid {
+            return Err("verify_archive_dir must be a non-empty string".into());
+        }
+    }
+    if let Some(value) = data.get("run_lock_wait_seconds") {
+        let valid = value
+            .as_f64()
+            .is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0);
+        if !valid {
+            return Err("run_lock_wait_seconds must be a non-negative number".into());
+        }
+    }
+    if let Some(value) = data.get("memory_recall_target") {
+        if !value.is_null() {
+            let valid = value.as_str().is_some_and(|path| !path.trim().is_empty());
+            if !valid {
+                return Err("memory_recall_target must be a non-empty string when set".into());
+            }
+        }
+    }
+    if let Some(run) = data.get("run") {
+        let Some(run_obj) = run.as_object() else {
+            return Err("run must be an object".into());
+        };
+        let record = run_obj
+            .get("record")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("metadata-only");
+        if !matches!(record, "auto" | "metadata-only" | "off") {
+            return Err("run.record must be auto, metadata-only, or off".into());
+        }
+    }
+    Ok(Some(data))
+}
+
+pub(super) fn resolve_verify_runs_keep(target: &Path) -> Result<usize, String> {
+    let Some(cfg) = load_verify_config(target)? else {
+        return Ok(DEFAULT_VERIFY_RUNS_KEEP);
+    };
+    let keep = cfg
+        .get("verify_runs_keep")
+        .and_then(JsonValue::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_VERIFY_RUNS_KEEP);
+    Ok(keep)
 }
 
 pub(super) fn resolve_verify_archive_config(target: &Path) -> Result<(bool, PathBuf), String> {
-    let default_dir = target.join(DEFAULT_VERIFY_ARCHIVE_DIR);
-    let Some(cfg) = read_workspace_config(target) else {
-        return Ok((true, default_dir));
+    let Some(cfg) = load_verify_config(target)? else {
+        return Ok((true, target.join(DEFAULT_VERIFY_ARCHIVE_DIR)));
     };
-    let enabled = match cfg.get("verify_archive_enabled") {
-        None => true,
-        Some(JsonValue::Bool(b)) => *b,
-        Some(_) => return Err("verify_archive_enabled must be a boolean".into()),
+    let enabled = cfg
+        .get("verify_archive_enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let raw = cfg
+        .get("verify_archive_dir")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or(DEFAULT_VERIFY_ARCHIVE_DIR);
+    let expanded = expand_tilde(raw);
+    let path = if expanded.is_absolute() {
+        expanded
+    } else {
+        target.join(expanded)
     };
-    let archive_dir = match cfg.get("verify_archive_dir") {
-        None => default_dir,
-        Some(JsonValue::String(raw)) if !raw.trim().is_empty() => {
-            let expanded = expand_tilde(raw.trim());
-            if expanded.is_absolute() {
-                expanded
-            } else {
-                target.join(expanded)
-            }
-        }
-        Some(_) => return Err("verify_archive_dir must be a non-empty string".into()),
-    };
-    Ok((enabled, archive_dir))
+    Ok((enabled, path))
 }
 
-fn normalize_path_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+#[derive(Clone)]
+enum ResolvePart {
+    Prefix(OsString),
+    Root,
+    Normal(OsString),
+    Parent,
+    Cur,
 }
 
-fn resolve_non_strict(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+fn path_parts(path: &Path) -> Vec<ResolvePart> {
+    path.components()
+        .map(|component| match component {
+            Component::Prefix(prefix) => ResolvePart::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => ResolvePart::Root,
+            Component::CurDir => ResolvePart::Cur,
+            Component::ParentDir => ResolvePart::Parent,
+            Component::Normal(name) => ResolvePart::Normal(name.to_os_string()),
+        })
+        .collect()
+}
+
+/// `Path.resolve(strict=False)`: follow every existing symlink component
+/// (including dangling links) and collapse `.` / `..` lexically for missing
+/// suffixes, so overlap checks cannot be bypassed through a symlink or a
+/// trailing `..`.
+fn resolve_non_strict(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("resolving current directory: {err}"))?
+            .join(path)
+    };
+    let mut queue = std::collections::VecDeque::new();
+    for part in path_parts(&absolute) {
+        queue.push_back(part);
     }
-    let mut tail: Vec<OsString> = Vec::new();
-    let mut cur = path.to_path_buf();
-    while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            break;
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        match part {
+            ResolvePart::Cur => {}
+            ResolvePart::Root => {
+                if cfg!(windows) {
+                    if resolved.as_os_str().is_empty()
+                        || !resolved
+                            .as_os_str()
+                            .to_string_lossy()
+                            .ends_with(std::path::MAIN_SEPARATOR)
+                    {
+                        resolved.push(std::path::MAIN_SEPARATOR_STR);
+                    }
+                } else {
+                    resolved = PathBuf::from("/");
+                }
+            }
+            ResolvePart::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix);
+            }
+            ResolvePart::Parent => {
+                resolved.pop();
+            }
+            ResolvePart::Normal(name) => {
+                let candidate = resolved.join(&name);
+                let is_symlink = fs::symlink_metadata(&candidate)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                if is_symlink {
+                    hops += 1;
+                    if hops > 64 {
+                        return Err(format!("too many symlinks resolving {}", path.display()));
+                    }
+                    let target = fs::read_link(&candidate)
+                        .map_err(|err| format!("reading symlink {}: {err}", candidate.display()))?;
+                    for nested in path_parts(&target).into_iter().rev() {
+                        queue.push_front(nested);
+                    }
+                } else {
+                    resolved = candidate;
+                }
+            }
         }
-        if !cur.pop() {
-            break;
-        }
     }
-    let mut base = fs::canonicalize(&cur).unwrap_or_else(|_| normalize_path_lexical(&cur));
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    normalize_path_lexical(&base)
+    Ok(resolved)
 }
 
 pub(super) fn verify_archive_root(
@@ -818,8 +1090,8 @@ pub(super) fn verify_archive_root(
             }
         }
     };
-    let runs_root = resolve_non_strict(&verify_runs_root(target));
-    let resolved = resolve_non_strict(&resolved);
+    let runs_root = resolve_non_strict(&verify_runs_root(target))?;
+    let resolved = resolve_non_strict(&resolved)?;
     if resolved.starts_with(&runs_root) || runs_root.starts_with(&resolved) {
         return Err(format!(
             "verify archive root overlaps verify runs root: {}",
@@ -981,7 +1253,12 @@ fn assert_archived_receipt_integrity(archived_receipt: &Path) -> Result<(), Stri
 
 fn read_receipt_json_object(dir: &Path) -> Option<JsonMap<String, JsonValue>> {
     let path = dir.join("receipt.json");
-    let raw = fs::read_to_string(path).ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let data = read_bounded(&path, MAX_STATE_BYTES).ok()?;
+    let raw = String::from_utf8(data).ok()?;
     let JsonValue::Object(map) = serde_json::from_str::<JsonValue>(&raw).ok()? else {
         return None;
     };
@@ -1045,11 +1322,77 @@ fn staging_suffix() -> String {
     sha256_bytes_hex(seed.as_bytes())[..8].to_string()
 }
 
+/// Runs containing private recovery-checkpoint or cassette bodies cannot be
+/// archived until parity export stripping is ported. Fail closed: keep the
+/// run local instead of copying private bodies across the archive boundary.
+fn contains_private_export_bodies(root: &Path) -> bool {
+    let events_cassettes = root.join("events").join("cassettes");
+    if let Ok(mut entries) = fs::read_dir(&events_cassettes) {
+        if entries.next().is_some() {
+            return true;
+        }
+    } else if events_cassettes.exists() || fs::symlink_metadata(&events_cassettes).is_ok() {
+        return true;
+    }
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return true;
+            };
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+            if meta.is_dir() {
+                if name == "recovery-checkpoints" {
+                    match fs::read_dir(&path) {
+                        Ok(mut children) => {
+                            if children.next().is_some() {
+                                return true;
+                            }
+                        }
+                        Err(_) => return true,
+                    }
+                }
+                pending.push(path);
+            }
+        }
+    }
+    false
+}
+
+fn archive_root_overlaps_runs(archive_root: &Path, run_dir: &Path) -> Option<String> {
+    let canonical_archive = fs::canonicalize(archive_root).ok()?;
+    let runs_root = fs::canonicalize(run_dir.parent()?).ok()?;
+    if canonical_archive.starts_with(&runs_root) || runs_root.starts_with(&canonical_archive) {
+        return Some(format!(
+            "verify archive root overlaps verify runs root: {}",
+            canonical_archive.display()
+        ));
+    }
+    None
+}
+
 pub(super) fn archive_verify_run(run_dir: &Path, archive_root: &Path) -> Result<JsonValue, String> {
     let run_id = run_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| format!("invalid run_dir: {}", run_dir.display()))?;
+    if contains_private_export_bodies(run_dir) {
+        return Err(format!(
+            "verify archive refused: run contains private recovery checkpoint or cassette bodies whose export stripping is not ported: {run_id}"
+        ));
+    }
+    if archive_root.exists() {
+        if let Some(message) = archive_root_overlaps_runs(archive_root, run_dir) {
+            return Err(message);
+        }
+    }
     let dest = archive_root.join(&run_id);
     let source_manifest = verify_archive_tree_manifest(run_dir)?;
     let receipt_path = run_dir.join("receipt.json");
@@ -1095,6 +1438,9 @@ pub(super) fn archive_verify_run(run_dir: &Path, archive_root: &Path) -> Result<
 
     fs::create_dir_all(archive_root)
         .map_err(|err| format!("creating {}: {err}", archive_root.display()))?;
+    if let Some(message) = archive_root_overlaps_runs(archive_root, run_dir) {
+        return Err(message);
+    }
     let staging = archive_root.join(format!(".{run_id}.staging-{}", staging_suffix()));
     let result = (|| -> Result<(), String> {
         copy_dir_regular(run_dir, &staging)?;
@@ -1149,7 +1495,8 @@ pub(super) fn prune_verify_runs(
     archive_root_override: Option<&Path>,
     preserve_run_dir: Option<&Path>,
 ) -> usize {
-    let keep = keep_override.unwrap_or_else(|| resolve_verify_runs_keep(target));
+    let keep = keep_override
+        .unwrap_or_else(|| resolve_verify_runs_keep(target).unwrap_or(DEFAULT_VERIFY_RUNS_KEEP));
     let root = verify_runs_root(target);
     let Ok(root_meta) = fs::symlink_metadata(&root) else {
         return 0;
@@ -1260,6 +1607,10 @@ mod tests {
         assert_eq!(&decoded[16..24], &[0x02; 8]);
         assert_eq!(&decoded[24..32], &[0x03; 8]);
         assert!(hex_decode("0 1").is_err());
+        assert_eq!(
+            hex_decode("01\x0b02\x0c03\x0b04").unwrap(),
+            vec![1, 2, 3, 4]
+        );
     }
 
     #[test]
@@ -1280,7 +1631,7 @@ mod tests {
         .unwrap();
         fs::write(
             root.join(".brigade/config.json"),
-            r#"{"verify_runs_keep":1,"verify_archive_enabled":false,"verify_archive_dir":"  "}"#,
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"owner":"claude","includes":[],"verify_runs_keep":1,"verify_archive_enabled":false,"verify_archive_dir":"  "}"#,
         )
         .unwrap();
         assert_eq!(prune_verify_runs(root, None, None, None), 0);
@@ -1309,7 +1660,7 @@ mod tests {
         fs::write(current.join("receipt.json"), "{}").unwrap();
         fs::write(
             root.join(".brigade/config.json"),
-            r#"{"verify_runs_keep":1,"verify_archive_enabled":false}"#,
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"owner":"claude","includes":[],"verify_runs_keep":1,"verify_archive_enabled":false}"#,
         )
         .unwrap();
         assert_eq!(prune_verify_runs(root, None, None, Some(&current)), 1);
@@ -1319,5 +1670,102 @@ mod tests {
             "active run without receipt.json must not be pruned"
         );
         assert!(!older.exists(), "older completed run should be pruned");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn resolve_non_strict_handles_parent_and_dangling_symlink_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".brigade/work/verify-runs")).unwrap();
+        // Trailing .. after a missing component still resolves back to verify-runs.
+        assert!(
+            verify_archive_root(
+                root,
+                Some(Path::new(".brigade/work/verify-runs/missing/.."))
+            )
+            .is_err()
+        );
+        // A dangling symlink pointing into verify-runs is followed for overlap detection.
+        std::os::unix::fs::symlink(
+            ".brigade/work/verify-runs/not-yet",
+            root.join("archive-link"),
+        )
+        .unwrap();
+        assert!(verify_archive_root(root, Some(Path::new("archive-link"))).is_err());
+    }
+
+    #[test]
+    fn corrupt_or_invalid_config_aborts_pruning_without_legacy_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let runs = root.join(".brigade/work/verify-runs");
+        let first = runs.join("20260101-000001-a");
+        let second = runs.join("20260101-000002-b");
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("receipt.json"), "{}").unwrap();
+        }
+        // A valid legacy config must not be used when canonical config exists but is corrupt.
+        fs::create_dir_all(root.join(".solo-mise")).unwrap();
+        fs::write(
+            root.join(".solo-mise/config.json"),
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"owner":"claude","includes":[],"verify_runs_keep":1,"verify_archive_enabled":false}"#,
+        )
+        .unwrap();
+        fs::write(root.join(".brigade/config.json"), "{not-json").unwrap();
+        assert_eq!(prune_verify_runs(root, None, None, None), 0);
+        assert!(first.is_dir() && second.is_dir());
+
+        // Invalid verify_runs_keep aborts pruning just like Python load_config.
+        fs::write(
+            root.join(".brigade/config.json"),
+            r#"{"version":1,"depth":"repo","harnesses":["claude"],"owner":"claude","includes":[],"verify_runs_keep":0,"verify_archive_enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(prune_verify_runs(root, None, None, None), 0);
+        assert!(first.is_dir() && second.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_key_rejects_broad_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".brigade")).unwrap();
+        let key_path = root.join(".brigade/receipt-signing-key");
+        fs::write(&key_path, format!("{}\n", "01".repeat(32))).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_workspace_key(root).is_none());
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_workspace_key(root).is_some());
+
+        let other = tempfile::tempdir().unwrap();
+        let other_root = other.path();
+        fs::create_dir_all(other_root.join(".brigade")).unwrap();
+        std::os::unix::fs::symlink(&key_path, other_root.join(".brigade/receipt-signing-key"))
+            .unwrap();
+        assert!(load_workspace_key(other_root).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_refuses_private_checkpoint_and_cassette_bodies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_dir = root.join("runs/20260101-000001-a");
+        let archive_root = root.join("archive");
+        fs::create_dir_all(run_dir.join("events/recovery-checkpoints")).unwrap();
+        fs::write(run_dir.join("events/recovery-checkpoints/body.json"), "{}").unwrap();
+        fs::write(run_dir.join("receipt.json"), "{}").unwrap();
+        assert!(archive_verify_run(&run_dir, &archive_root).is_err());
+        assert!(!archive_root.join("20260101-000001-a").exists());
+
+        fs::remove_dir_all(run_dir.join("events/recovery-checkpoints")).unwrap();
+        fs::create_dir_all(run_dir.join("events/cassettes")).unwrap();
+        fs::write(run_dir.join("events/cassettes/body.json"), "{}").unwrap();
+        assert!(archive_verify_run(&run_dir, &archive_root).is_err());
+        assert!(!archive_root.join("20260101-000001-a").exists());
     }
 }

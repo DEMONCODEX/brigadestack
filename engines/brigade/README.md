@@ -68,13 +68,21 @@ back silently.
     shape and consequential presence; full contract validation, `budget_use`,
     and `model_completion`/`verification` contract outcome stamping are not
     ported yet.
+  - Built-in template manifests (`src/brigade/templates/verify/manifests`) are
+    not searched; tracked workspace manifests are resolved.
   - Manifest `subject_binding` resolves `content_fingerprint` from explicit
     manifest fingerprints or `subject_path` file SHA-256 (Python's skill-bundle
     / linked-card `outcome_cmd.artifact_fingerprint` and hook-session start-git
-    ownership projection for `subject_clean_at_start` are not ported yet).
+    ownership projection for `subject_clean_at_start` are not ported yet, so
+    Rust `patch_backed` receipts keep `subject_clean_at_start: false` and
+    `generated_patch_quarantine` is omitted). `subject_path` values must be
+    relative, non-traversing paths confined to the target.
   - Retention pruning does not yet port Python's `retained_pending_runs`
-    exemption for pending owned-verification runs or recovery-checkpoint
-    privacy-stripping during archive export.
+    exemption for pending owned-verification runs or recovery-checkpoint /
+    cassette export stripping. Runs containing private recovery-checkpoint or
+    cassette bodies are not archived or pruned; they stay local until export
+    stripping is ported. Corrupt or invalid workspace config aborts pruning
+    fail-closed like Python.
   - Receipts still omit Python-side auxiliary sections that are not yet ported
     (`agent_identity`, `brigade_install`, `causal_receipt`, `code_graph_delta`,
     `evidence`, `producer_work_session_id`), and cancellation-signal deferral

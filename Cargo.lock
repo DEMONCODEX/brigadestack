@@ -167,6 +167,7 @@ dependencies = [
  "brigade-verify-engine",
  "brigade-work",
  "clap",
+ "libc",
  "serde_json",
  "tempfile",
  "tokio",

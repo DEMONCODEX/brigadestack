@@ -12,7 +12,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brigade_memory::fsio::{MAX_STATE_BYTES, ReadError, read_bounded};
@@ -400,7 +402,26 @@ pub(super) fn read_worktree_identity(target: &Path) -> (Option<String>, Option<S
     }
 }
 
+const DEFAULT_GIT_STDOUT_LIMIT: usize = 64 * 1024 * 1024;
+const DEFAULT_GIT_STDERR_LIMIT: usize = 1024 * 1024;
+
 pub(super) fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration) -> Option<Output> {
+    run_git_bounded_limited(
+        root,
+        args,
+        timeout,
+        Some(DEFAULT_GIT_STDOUT_LIMIT),
+        Some(DEFAULT_GIT_STDERR_LIMIT),
+    )
+}
+
+pub(super) fn run_git_bounded_limited(
+    root: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    max_stdout: Option<usize>,
+    max_stderr: Option<usize>,
+) -> Option<Output> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -414,23 +435,60 @@ pub(super) fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration)
     let mut child = command.spawn().ok()?;
     let mut stdout_pipe = child.stdout.take()?;
     let mut stderr_pipe = child.stderr.take()?;
-    let stdout_reader = std::thread::spawn(move || {
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_exceeded = Arc::clone(&exceeded);
+    let stderr_exceeded = Arc::clone(&exceeded);
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>();
+    let _stdout_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if max_stdout.is_some_and(|limit| buf.len().saturating_add(n) > limit) {
+                        stdout_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_reader = std::thread::spawn(move || {
+    let _stderr_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if max_stderr.is_some_and(|limit| buf.len().saturating_add(n) > limit) {
+                        stderr_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stderr_tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if exceeded.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
-                break child.wait().ok()?;
+                let _ = child.wait();
+                return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => {
@@ -440,8 +498,11 @@ pub(super) fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration)
             }
         }
     };
-    let stdout = stdout_reader.join().ok()?;
-    let stderr = stderr_reader.join().ok()?;
+    if exceeded.load(Ordering::SeqCst) {
+        return None;
+    }
+    let stdout = stdout_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    let stderr = stderr_rx.recv_timeout(Duration::from_secs(2)).ok()?;
     Some(Output {
         status,
         stdout,

@@ -10,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use brigade_memory::fsio::read_bounded;
+use brigade_memory::pyjson::{self, Style};
 use brigade_verify_engine::sha256_hex;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -543,6 +545,24 @@ fn parse_check(raw: &JsonValue, index: usize) -> Result<VerifyCheckSpec, String>
     })
 }
 
+fn is_safe_subject_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    let replaced = trimmed.replace('\\', "/");
+    if replaced.split('/').any(|part| part == "..") {
+        return false;
+    }
+    if replaced.len() >= 2
+        && replaced.as_bytes()[0].is_ascii_alphabetic()
+        && replaced.as_bytes()[1] == b':'
+    {
+        return false;
+    }
+    true
+}
+
 pub(super) fn validate_manifest_payload(payload: &JsonMap<String, JsonValue>) -> Vec<String> {
     let mut errors = Vec::new();
 
@@ -588,8 +608,18 @@ pub(super) fn validate_manifest_payload(payload: &JsonMap<String, JsonValue>) ->
     }
     if binding_mode == Some("patch_backed") {
         match subject.get("subject_path").and_then(JsonValue::as_str) {
-            Some(s) if !s.trim().is_empty() => {}
+            Some(s) if !s.trim().is_empty() => {
+                if !is_safe_subject_path(s) {
+                    errors.push(
+                        "subject.subject_path must be a relative, non-traversing path".into(),
+                    );
+                }
+            }
             _ => errors.push("subject.subject_path is required for patch_backed manifests".into()),
+        }
+    } else if let Some(s) = subject.get("subject_path").and_then(JsonValue::as_str) {
+        if !s.trim().is_empty() && !is_safe_subject_path(s) {
+            errors.push("subject.subject_path must be a relative, non-traversing path".into());
         }
     }
     if let Some(fp) = subject.get("content_fingerprint") {
@@ -888,7 +918,12 @@ fn workspace_selector_path(target: &Path, selector: &str) -> Option<PathBuf> {
 }
 
 fn read_json_object_file(path: &Path) -> Option<JsonMap<String, JsonValue>> {
-    let raw = fs::read_to_string(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let data = read_bounded(path, MAX_MANIFEST_BYTES as u64).ok()?;
+    let raw = String::from_utf8(data).ok()?;
     let JsonValue::Object(map) = serde_json::from_str::<JsonValue>(&raw).ok()? else {
         return None;
     };
@@ -953,7 +988,9 @@ pub(super) fn resolve_manifest(target: &Path, manifest_id: &str) -> Result<Verif
     }
 
     let root = target.join(WORKSPACE_MANIFESTS_REL);
-    if root.is_dir() {
+    let root_is_real_dir = fs::symlink_metadata(&root)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+    if root_is_real_dir {
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries.flatten() {
                 let candidate = entry.path();
@@ -1040,9 +1077,22 @@ pub(super) fn build_manifest_binding(
 }
 
 pub(super) fn subject_hash_for_path(target: &Path, subject_path: &str) -> Option<String> {
-    let path = target.join(subject_path);
-    let bytes = fs::read(&path).ok()?;
-    Some(format!("sha256:{}", sha256_hex(&bytes)))
+    if !is_safe_subject_path(subject_path) {
+        return None;
+    }
+    let canonical_target = fs::canonicalize(target).ok()?;
+    let path = target.join(subject_path.trim());
+    let canonical_path = fs::canonicalize(&path).ok()?;
+    if !canonical_path.starts_with(&canonical_target) {
+        return None;
+    }
+    let metadata = fs::metadata(&canonical_path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    file_sha256(&canonical_path)
+        .ok()
+        .map(|hex| format!("sha256:{hex}"))
 }
 
 pub(super) fn resolve_subject_fingerprint(
@@ -1120,13 +1170,63 @@ fn active_work_session_id(target: &Path) -> Option<String> {
     }
 }
 
+fn is_session_fingerprint(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn claude_session_fingerprint_from_env() -> Option<String> {
+    let explicit = std::env::var("BRIGADE_CLAUDE_SESSION").unwrap_or_default();
+    if !explicit.is_empty() {
+        return None;
+    }
+    if !std::env::var("BRIGADE_RUN_ID")
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return None;
+    }
+    let ambient_raw = std::env::var("BRIGADE_AGENT_SESSION").unwrap_or_default();
+    let ambient = if is_session_fingerprint(&ambient_raw) {
+        ambient_raw
+    } else {
+        String::new()
+    };
+    let native_id = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+    let native = if !native_id.is_empty() && native_id.chars().count() <= 4096 {
+        let mut payload = JsonMap::new();
+        payload.insert("claude_session_id".into(), JsonValue::String(native_id));
+        let rendered = pyjson::dumps(&JsonValue::Object(payload), Style::Compact);
+        sha256_hex(rendered.as_bytes())[..16].to_string()
+    } else {
+        String::new()
+    };
+    if !ambient.is_empty() && !native.is_empty() && ambient != native {
+        return None;
+    }
+    let fingerprint = if !ambient.is_empty() {
+        ambient
+    } else if !native.is_empty() {
+        native
+    } else {
+        return None;
+    };
+    // Mirror agent_identity.claude_session_fingerprint: a bare ambient
+    // BRIGADE_AGENT_SESSION without the native session id names nothing.
+    if !std::env::var("CLAUDE_CODE_SESSION_ID")
+        .map(|value| !value.is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(fingerprint)
+}
+
 fn verifier_session_id(run_id: &str) -> String {
-    if let Ok(explicit) = std::env::var("BRIGADE_CLAUDE_SESSION_ID") {
-        if explicit.len() == 16
-            && explicit
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+    if let Ok(explicit) = std::env::var("BRIGADE_CLAUDE_SESSION") {
+        if !explicit.is_empty() && is_session_fingerprint(&explicit) {
             return explicit;
         }
     }
@@ -1135,6 +1235,9 @@ fn verifier_session_id(run_id: &str) -> String {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
+    }
+    if let Some(fingerprint) = claude_session_fingerprint_from_env() {
+        return fingerprint;
     }
     format!("verify-{run_id}")
 }
@@ -1455,6 +1558,55 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("schema must be")));
         assert!(errors.iter().any(|e| e.contains("utility_guardrail")));
         assert!(errors.iter().any(|e| e.contains("non-traversing glob")));
+    }
+
+    #[test]
+    fn validate_fixture_eval_and_consequential_contract_requirements() {
+        let mut payload = sample_patch_manifest();
+        payload.insert("binding_mode".into(), json!("fixture_eval"));
+        payload.insert(
+            "fixture".into(),
+            json!({"manifest_id": "m", "case_id": "c", "check_id": "eff-1"}),
+        );
+        payload
+            .get_mut("subject")
+            .and_then(JsonValue::as_object_mut)
+            .unwrap()
+            .remove("subject_path");
+        payload
+            .get_mut("subject")
+            .and_then(JsonValue::as_object_mut)
+            .unwrap()
+            .insert("content_fingerprint".into(), json!("sha256:demo"));
+        assert!(validate_manifest_payload(&payload).is_empty());
+        payload.insert("consequential".into(), json!(true));
+        let errors = validate_manifest_payload(&payload);
+        assert!(
+            errors.iter().any(|e| e.contains("verification_contract")),
+            "errors={errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_absolute_and_traversing_subject_paths() {
+        for bad in [
+            "/etc/passwd",
+            "../secret",
+            "skills/../../secret",
+            "C:\\secret",
+        ] {
+            let mut payload = sample_patch_manifest();
+            payload
+                .get_mut("subject")
+                .and_then(JsonValue::as_object_mut)
+                .unwrap()
+                .insert("subject_path".into(), json!(bad));
+            let errors = validate_manifest_payload(&payload);
+            assert!(
+                errors.iter().any(|e| e.contains("non-traversing path")),
+                "path={bad} errors={errors:?}"
+            );
+        }
     }
 
     #[test]
