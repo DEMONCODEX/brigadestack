@@ -679,6 +679,28 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
             );
         }
 
+        // Negative-number / single-dash target values are accepted like Python argparse (exit 3 NotPorted)
+        for target_val in ["-1", "-"] {
+            let valid_dash_target = isolated_cmd(bin, &home)
+                .args(&prefix)
+                .args([
+                    "--event",
+                    "Stop",
+                    "--package",
+                    PACKAGE_REF,
+                    "--target",
+                    target_val,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                valid_dash_target.status.code(),
+                Some(3),
+                "{label} --target {target_val} stderr: {}",
+                String::from_utf8_lossy(&valid_dash_target.stderr)
+            );
+        }
+
         // Valid invocation -> explicit NotPorted exit 3
         let valid = isolated_cmd(bin, &home)
             .args(&prefix)

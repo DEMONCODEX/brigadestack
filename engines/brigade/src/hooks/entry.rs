@@ -42,6 +42,32 @@ fn argparse_err(message: &str) -> CommandOutcome {
     )
 }
 
+/// Match Python `argparse`'s option-vs-value heuristic for a parser with no numeric flags:
+/// `"-"` alone and negative numbers (`-1`, `-1.5`, `-.5`) are treated as values, not options.
+fn looks_like_option(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(dot) = bytes.iter().position(|&b| b == b'.') {
+        let before = &bytes[..dot];
+        let after = &bytes[dot + 1..];
+        if !after.is_empty()
+            && before.iter().all(|b| b.is_ascii_digit())
+            && after.iter().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn invalid_event_choices() -> String {
     MANAGED_EVENTS
         .iter()
@@ -82,7 +108,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOu
                 return Err(argparse_err("argument --event: expected one argument"));
             };
             let val = next.to_string_lossy().into_owned();
-            if val.starts_with('-') {
+            if looks_like_option(&val) {
                 return Err(argparse_err("argument --event: expected one argument"));
             }
             if !is_managed_event(&val) {
@@ -111,7 +137,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOu
                 return Err(argparse_err("argument --package: expected one argument"));
             };
             let val = next.to_string_lossy().into_owned();
-            if val.starts_with('-') {
+            if looks_like_option(&val) {
                 return Err(argparse_err("argument --package: expected one argument"));
             }
             package = Some(val);
@@ -127,7 +153,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOu
             let Some(next) = args.get(i + 1) else {
                 return Err(argparse_err("argument --target/-t: expected one argument"));
             };
-            if next.to_string_lossy().starts_with('-') {
+            if looks_like_option(&next.to_string_lossy()) {
                 return Err(argparse_err("argument --target/-t: expected one argument"));
             }
             target = Some(PathBuf::from(next));
