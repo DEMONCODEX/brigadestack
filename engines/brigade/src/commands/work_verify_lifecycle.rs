@@ -1171,6 +1171,9 @@ pub(super) fn prune_verify_runs(
 
     let mut removed = 0usize;
     for stale in run_dirs[keep..].iter().rev() {
+        if !stale.join("receipt.json").is_file() {
+            continue;
+        }
         if let Some(archive_root) = resolved_archive.as_deref() {
             if archive_verify_run(stale, archive_root).is_err() {
                 continue;
