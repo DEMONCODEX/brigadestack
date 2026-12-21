@@ -66,6 +66,7 @@ _CFG_KANI_RE = re.compile(
 )
 _KANI_IMPORT_RE = re.compile(r"\buse\s+(?:::)?\s*kani\b")
 _KANI_CALL_RE = re.compile(r"\bkani\s*::\s*(?:assume|any|stub|stub_verified|unwind|should_panic)\b")
+_KANI_NON_ASSUME_CALL_RE = re.compile(r"\bkani\s*::\s*(?:any|stub|stub_verified|unwind|should_panic)\b")
 _KANI_ANY_RE = re.compile(r"\bkani\s*::\s*any\s*[:(]")
 _IMPL_ASSUME_RE = re.compile(r"\bkani\s*::\s*assume\s*\(")
 _IMPL_STUB_RE = re.compile(r"#\[\s*kani\s*::\s*(?:stub|stub_verified)\b")
@@ -587,19 +588,24 @@ def audit_impl_sources_detailed(target_root: Path, policy: ProofPolicy) -> tuple
                     policy, "cfg_kani_in_impl", rel, _line_of(cleaned, match.start()), findings, applied
                 )
                 break
+        assume_allowed = (
+            policy.assumptions.allow_kani_assume_in_impl
+            or matching_audit_allowance(policy, "kani_assume_in_impl", rel) is not None
+        )
         if not policy.assumptions.allow_kani_assume_in_impl:
             for match in _IMPL_ASSUME_RE.finditer(cleaned):
                 _record_impl_finding(
                     policy, "kani_assume_in_impl", rel, _line_of(cleaned, match.start()), findings, applied
                 )
                 break
+        kani_call_re = _KANI_NON_ASSUME_CALL_RE if assume_allowed else _KANI_CALL_RE
         for regex, label in (
             (_KANI_ANY_RE, "kani_any_in_impl"),
             (_IMPL_STUB_RE, "kani_stub_in_impl"),
             (_IMPL_UNWIND_RE, "kani_unwind_in_impl"),
             (_IMPL_SHOULD_PANIC_RE, "kani_should_panic_in_impl"),
             (_KANI_IMPORT_RE, "kani_import_in_impl"),
-            (_KANI_CALL_RE, "kani_api_in_impl"),
+            (kani_call_re, "kani_api_in_impl"),
             (_KANI_PATH_INCLUDE_RE, "path_or_include_in_impl"),
         ):
             found = regex.search(cleaned)

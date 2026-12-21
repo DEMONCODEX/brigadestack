@@ -475,3 +475,22 @@ def test_audit_impl_sources_scoped_allowance_allows_only_listed_paths(tmp_path):
     legacy_policy = parse_policy_payload(_payload())
     legacy_findings = kani.audit_impl_sources(root, legacy_policy)
     assert any("unsafe_in_impl: src/fsio.rs:" in item for item in legacy_findings)
+
+
+def test_audit_impl_sources_scoped_kani_assume_does_not_trip_kani_api_in_impl(tmp_path):
+    root, _base_policy = _target(tmp_path, impl="pub fn clean(x: u32) -> u32 { x }\n")
+    (root / "src/precond.rs").write_text("pub fn f(x: u32) { kani::assume(x > 0); }\n", encoding="utf-8")
+    raw = _payload()
+    raw["assumptions"]["audit_allowances"] = [
+        {"rule": "kani_assume_in_impl", "paths": ["src/precond.rs"], "reason": "Audited invariant."}
+    ]
+    pol = parse_policy_payload(raw)
+    findings, applied = kani.audit_impl_sources_detailed(root, pol)
+    assert findings == []
+    assert len(applied) == 1
+    assert applied[0]["rule"] == "kani_assume_in_impl"
+    # Non-assume Kani calls in the same file are still blocked
+    (root / "src/precond.rs").write_text("pub fn f() -> u32 { kani::assume(true); kani::any() }\n", encoding="utf-8")
+    findings2, _ = kani.audit_impl_sources_detailed(root, pol)
+    assert any("kani_any_in_impl" in item for item in findings2)
+    assert any("kani_api_in_impl" in item for item in findings2)
