@@ -1091,8 +1091,21 @@ fn write_mixed_or_rejected_receipt(
                         &stdout_path,
                         &stderr_path,
                     )?;
-                    if rc == 0 && report.rc != 0 {
-                        rc = report.rc;
+                    let cmd_status = record
+                        .get("status")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let exit_code = record
+                        .get("exit_code")
+                        .and_then(JsonValue::as_i64)
+                        .map(|c| c as i32);
+                    match cmd_status {
+                        "timed_out" => rc = 124,
+                        "busy" if rc == 0 => rc = BUSY_EXIT_CODE,
+                        "failed" if rc == 0 => {
+                            rc = exit_code.filter(|&c| c != 0).unwrap_or(127);
+                        }
+                        _ => {}
                     }
                     command_records.push(record);
                 }
