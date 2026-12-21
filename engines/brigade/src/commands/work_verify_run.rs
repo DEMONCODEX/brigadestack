@@ -1533,15 +1533,24 @@ fn verify_execution_argv(argv: &[String], target: &Path) -> Vec<String> {
     if !token_is_path(first) {
         return execution_argv;
     }
-    let mut executable_path = expand_user(Path::new(first));
-    if !executable_path.is_absolute() {
-        executable_path = target.join(executable_path);
+    let expanded = expand_user(Path::new(first));
+    if first == "~" || first.starts_with("~/") || first.starts_with("~\\") {
+        execution_argv[0] = expanded.to_string_lossy().into_owned();
     }
-    execution_argv[0] = executable_path.to_string_lossy().into_owned();
     #[cfg(windows)]
-    if let Some(hosted) = windows_script_execution_argv(&executable_path, &execution_argv[1..]) {
-        return hosted;
+    {
+        let executable_path = if expanded.is_absolute() {
+            expanded
+        } else {
+            target.join(expanded)
+        };
+        if let Some(hosted) = windows_script_execution_argv(&executable_path, &execution_argv[1..])
+        {
+            return hosted;
+        }
     }
+    #[cfg(not(windows))]
+    let _ = target;
     execution_argv
 }
 
@@ -2061,8 +2070,35 @@ mod tests {
             shlex_split_posix(r#"echo "hello world" 'a b' c\ d"#).unwrap(),
             vec!["echo", "hello world", "a b", "c d"]
         );
+        // Python POSIX shlex preserves backslashes before `$` and backticks inside double quotes.
+        assert_eq!(
+            shlex_split_posix(r#"echo "\$foo" "\`bar\`" "\\baz""#).unwrap(),
+            vec!["echo", r"\$foo", r"\`bar\`", r"\baz"]
+        );
+        // Windows shlex preserves literal path backslashes and strips matching outer quotes.
+        assert_eq!(
+            shlex_split_windows(r#".\scripts\check.ps1 "C:\my path\file.py""#).unwrap(),
+            vec![r".\scripts\check.ps1", r"C:\my path\file.py"]
+        );
         assert!(shlex_split_posix("echo 'unterminated").is_err());
         assert!(shlex_split_posix("echo trailing\\").is_err());
+        assert!(shlex_split_windows(r#"echo "unterminated"#).is_err());
+    }
+
+    #[test]
+    fn strip_verbatim_path_handles_windows_prefixes() {
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\C:\repo\test.py")),
+            PathBuf::from(r"C:\repo\test.py")
+        );
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\UNC\server\share\test.py")),
+            PathBuf::from(r"\\server\share\test.py")
+        );
+        assert_eq!(
+            strip_verbatim_path(Path::new("/tmp/repo/test.py")),
+            PathBuf::from("/tmp/repo/test.py")
+        );
     }
 
     #[test]

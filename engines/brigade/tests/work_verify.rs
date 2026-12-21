@@ -1369,3 +1369,90 @@ fn work_verify_run_receipt_satisfies_push_check() {
     let push_json: Value = serde_json::from_str(&stdout(&push_out)).unwrap();
     assert_eq!(push_json["refs"][0]["status"], "ok");
 }
+
+#[cfg(unix)]
+#[test]
+fn work_verify_run_regression_edge_cases() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    let target = root.to_str().unwrap();
+
+    // 1. Unreadable newer run directory blocks reuse of an older passing receipt.
+    let first = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo reuse-guard",
+        "--json",
+    ]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let corrupted_dir = root.join(".brigade/work/verify-runs/20991231-235959-work-verify-deadbe");
+    fs::create_dir_all(&corrupted_dir).unwrap();
+    fs::write(corrupted_dir.join("receipt.json"), "{corrupt").unwrap();
+    let after_corrupt = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo reuse-guard",
+        "--json",
+    ]);
+    assert_eq!(
+        after_corrupt.status.code(),
+        Some(0),
+        "{}",
+        stderr(&after_corrupt)
+    );
+    let after_corrupt_json: Value = serde_json::from_str(&stdout(&after_corrupt)).unwrap();
+    assert!(
+        after_corrupt_json.get("reused_from").is_none(),
+        "must not reuse older pass behind unreadable newer run"
+    );
+
+    // 2. Non-executable script that passes preflight exists check returns exit 127 on spawn error.
+    let nonexec = root.join("not_exec.sh");
+    fs::write(&nonexec, "#!/bin/sh\necho hi\n").unwrap();
+    let spawn_err = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "./not_exec.sh",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(spawn_err.status.code(), Some(127), "{}", stderr(&spawn_err));
+    let spawn_json: Value = serde_json::from_str(&stdout(&spawn_err)).unwrap();
+    assert_eq!(spawn_json["commands"][0]["exit_code"], 127);
+
+    // 3. Earlier rejection (exit 2) followed by later timeout returns exit 124.
+    let rej_then_timeout = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "bash -c true",
+        "--command",
+        "sleep 5",
+        "--timeout",
+        "1",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(
+        rej_then_timeout.status.code(),
+        Some(124),
+        "{}",
+        stderr(&rej_then_timeout)
+    );
+}
