@@ -256,9 +256,17 @@ fn py_str(value: &JsonValue) -> String {
         JsonValue::Null => "None".to_string(),
         JsonValue::Bool(true) => "True".to_string(),
         JsonValue::Bool(false) => "False".to_string(),
-        JsonValue::Number(n) => n.to_string(),
+        JsonValue::Number(n) => {
+            if n.is_f64() {
+                brigade_memory::pytext::py_float_repr(n.as_f64().unwrap_or(0.0))
+            } else {
+                n.to_string()
+            }
+        }
         JsonValue::String(s) => s.clone(),
-        JsonValue::Array(_) | JsonValue::Object(_) => value.to_string(),
+        JsonValue::Array(_) | JsonValue::Object(_) => brigade_work::json::parse(&value.to_string())
+            .map(|parsed| parsed.py_str())
+            .unwrap_or_else(|_| value.to_string()),
     }
 }
 
@@ -329,7 +337,8 @@ fn collect_verify_receipts(target: &Path) -> Result<Vec<JsonMap<String, JsonValu
     let entries =
         fs::read_dir(&root).map_err(|err| format!("failed to read {}: {err}", root.display()))?;
     let mut valid = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read {}: {err}", root.display()))?;
         let path = entry.path();
         if !path.is_dir() {
             continue;
@@ -691,6 +700,7 @@ fn run_push_check(args: &WorkVerifyPushCheckArgs) -> CommandOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn terminal_text_escapes_control_and_format_characters() {
@@ -705,6 +715,23 @@ mod tests {
         assert_eq!(terminal_text("\u{200b}"), "\\u200b");
         assert_eq!(terminal_text("\u{2028}"), "\\u2028");
         assert_eq!(terminal_text("\u{e000}"), "\\ue000");
+    }
+
+    #[test]
+    fn py_str_matches_python_for_floats_and_containers() {
+        assert_eq!(py_str(&json!(1e-5)), "1e-05");
+        assert_eq!(py_str(&json!(1e20)), "1e+20");
+        assert_eq!(py_str(&json!([1, "a", true])), "[1, 'a', True]");
+        assert_eq!(py_str(&json!({"a": 1, "b": 2})), "{'a': 1, 'b': 2}");
+        assert_eq!(py_str(&json!(null)), "None");
+        assert_eq!(py_str(&json!(true)), "True");
+    }
+
+    #[test]
+    fn short_text_uses_python_whitespace_and_unicode_char_counts() {
+        assert_eq!(short_text("a\x1cb\tc", 20), "a b c");
+        assert_eq!(short_text("ééééé", 4), "é...");
+        assert_eq!(short_text(&format!("{} ", "x".repeat(10)), 8), "xxxxx...");
     }
 
     #[test]

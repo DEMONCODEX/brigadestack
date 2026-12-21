@@ -561,14 +561,19 @@ fn work_verify_runs_empty_sorting_limit_malformed_and_errors() {
 
     // Unreadable receipt file (on Unix when not running as root).
     #[cfg(unix)]
-    let unreadable_path = {
-        use std::os::unix::fs::PermissionsExt;
-        let unreadable_dir = runs_root.join("unreadable");
-        fs::create_dir_all(&unreadable_dir).unwrap();
-        let p = unreadable_dir.join("receipt.json");
-        fs::write(&p, r#"{"run_id": "should-be-skipped"}"#).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
-        p
+    let unreadable_path: Option<std::path::PathBuf> = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let is_root = fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0);
+        if is_root {
+            None
+        } else {
+            let unreadable_dir = runs_root.join("unreadable");
+            fs::create_dir_all(&unreadable_dir).unwrap();
+            let p = unreadable_dir.join("receipt.json");
+            fs::write(&p, r#"{"run_id": "should-be-skipped"}"#).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+            Some(p)
+        }
     };
 
     // Receipt A: oldest by started_at, no explicit `path` (should default to run_dir).
@@ -686,26 +691,38 @@ fn work_verify_runs_empty_sorting_limit_malformed_and_errors() {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o644));
-
-        // Unreadable verify-runs root directory must fail loudly rather than report empty history.
-        fs::set_permissions(&runs_root, fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable_runs = brigade(&["work", "verify", "runs", "--target", target]);
-        let unreadable_show = brigade(&["work", "verify", "show", "latest", "--target", target]);
-        fs::set_permissions(&runs_root, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(unreadable_runs.status.code(), Some(1));
-        assert!(
-            stderr(&unreadable_runs).contains("error: failed to read"),
-            "stderr={}",
-            stderr(&unreadable_runs)
-        );
-        assert_eq!(unreadable_show.status.code(), Some(1));
-        assert!(
-            stderr(&unreadable_show).contains("error: failed to read"),
-            "stderr={}",
-            stderr(&unreadable_show)
-        );
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        struct RestorePermissions(std::path::PathBuf, u32);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+        if let Some(path) = &unreadable_path {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        }
+        let is_root = fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0);
+        if !is_root {
+            // Unreadable verify-runs root directory must fail loudly rather than report empty history.
+            let _restore = RestorePermissions(runs_root.clone(), 0o755);
+            fs::set_permissions(&runs_root, fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable_runs = brigade(&["work", "verify", "runs", "--target", target]);
+            let unreadable_show =
+                brigade(&["work", "verify", "show", "latest", "--target", target]);
+            drop(_restore);
+            assert_eq!(unreadable_runs.status.code(), Some(1));
+            assert!(
+                stderr(&unreadable_runs).contains("error: failed to read"),
+                "stderr={}",
+                stderr(&unreadable_runs)
+            );
+            assert_eq!(unreadable_show.status.code(), Some(1));
+            assert!(
+                stderr(&unreadable_show).contains("error: failed to read"),
+                "stderr={}",
+                stderr(&unreadable_show)
+            );
+        }
     }
 }
 

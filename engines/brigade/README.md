@@ -35,6 +35,10 @@ back silently.
   the hub/replica search; it never writes the query to the local plaintext
   search log on that path. Local search accepts `--limit 0` and a missing
   target directory like Python.
+- `work verify runs` / `show` read receipts with `serde_json`: they skip receipts
+  deeper than serde_json's nesting limit or containing non-standard
+  `NaN`/`Infinity` numbers that Python's `json.loads` accepts, and an unreadable
+  run subdirectory is skipped rather than failing the metadata check.
 - `handoff lint` and `outcome doctor` exit 3: their Python implementations
   include checks not ported to the Rust libraries yet (untrusted
   prompt-injection scanning; receipt verification and status-projection drift).
