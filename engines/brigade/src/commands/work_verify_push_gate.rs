@@ -1431,16 +1431,16 @@ fn unified_diff_lines(
     let n = a.len();
     let m = b.len();
 
-    // LCS DP table
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
-                dp[i + 1][j + 1] + 1
-            } else {
-                dp[i + 1][j].max(dp[i][j + 1])
-            };
-        }
+    let mut prefix = 0;
+    while prefix < n && prefix < m && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < n - prefix
+        && suffix < m - prefix
+        && a[n - 1 - suffix] == b[m - 1 - suffix]
+    {
+        suffix += 1;
     }
 
     #[derive(Clone, Copy)]
@@ -1450,28 +1450,61 @@ fn unified_diff_lines(
         Insert(usize),
     }
 
-    let mut ops = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            ops.push(Op::Equal(i, j));
+    let mut ops = Vec::with_capacity(n.max(m));
+    for k in 0..prefix {
+        ops.push(Op::Equal(k, k));
+    }
+
+    let mid_a = &a[prefix..n - suffix];
+    let mid_b = &b[prefix..m - suffix];
+    let mid_n = mid_a.len();
+    let mid_m = mid_b.len();
+
+    const MAX_DP_CELLS: usize = 1_000_000;
+    if mid_n.saturating_mul(mid_m) <= MAX_DP_CELLS {
+        let mut dp = vec![vec![0usize; mid_m + 1]; mid_n + 1];
+        for i in (0..mid_n).rev() {
+            for j in (0..mid_m).rev() {
+                dp[i][j] = if mid_a[i] == mid_b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < mid_n && j < mid_m {
+            if mid_a[i] == mid_b[j] {
+                ops.push(Op::Equal(prefix + i, prefix + j));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.push(Op::Delete(prefix + i));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(prefix + j));
+                j += 1;
+            }
+        }
+        while i < mid_n {
+            ops.push(Op::Delete(prefix + i));
             i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            ops.push(Op::Delete(i));
-            i += 1;
-        } else {
-            ops.push(Op::Insert(j));
+        }
+        while j < mid_m {
+            ops.push(Op::Insert(prefix + j));
             j += 1;
         }
+    } else {
+        for i in 0..mid_n {
+            ops.push(Op::Delete(prefix + i));
+        }
+        for j in 0..mid_m {
+            ops.push(Op::Insert(prefix + j));
+        }
     }
-    while i < n {
-        ops.push(Op::Delete(i));
-        i += 1;
-    }
-    while j < m {
-        ops.push(Op::Insert(j));
-        j += 1;
+
+    for k in 0..suffix {
+        ops.push(Op::Equal(n - suffix + k, m - suffix + k));
     }
 
     let has_changes = ops.iter().any(|op| !matches!(op, Op::Equal(_, _)));
