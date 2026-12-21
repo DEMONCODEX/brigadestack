@@ -1,0 +1,2 @@
+- Add a tracked Proof Engineering dogfood policy for `engines/memory` with three Kani harnesses proving the public recall limit clamp contract (`clamp_limit` bounds, monotonicity, and fixed-point/idempotence) so `proof check`, `proof sanity`, `proof gate`, and `proof doctor` run on this repository.
+- Add a path-filtered `proof-lean4-acceptance` CI job that installs pinned elan/Lean 4.14.0 and runs the real Lean 4 proof-adapter acceptance suite (Phase 5).

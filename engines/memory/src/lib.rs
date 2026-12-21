@@ -19,6 +19,7 @@ pub mod frontmatter;
 pub mod fsio;
 pub mod handoff;
 pub mod identity;
+pub mod kani_proofs;
 pub mod pyjson;
 mod pytables;
 pub mod pytext;

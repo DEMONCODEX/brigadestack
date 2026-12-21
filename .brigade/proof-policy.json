@@ -1,0 +1,88 @@
+{
+  "schema": "brigade.proof_policy.v1",
+  "schema_version": 1,
+  "checker": {
+    "name": "kani",
+    "pinned_version": "0.68.0",
+    "rust_toolchain_version": "1.100.0",
+    "toolchain_file": "proof-rust-toolchain.toml",
+    "solver": "cadical",
+    "default_unwind": null,
+    "require_unwinding_assertions": true,
+    "require_assertion_reach_checks": true,
+    "required_flags": ["--exact"],
+    "forbidden_flags": [
+      "--no-unwinding-checks",
+      "--no-default-checks",
+      "--no-assertion-reach-checks",
+      "--no-overflow-checks",
+      "--no-memory-safety-checks",
+      "--no-undefined-function-checks",
+      "--cbmc-args"
+    ],
+    "allowed_unstable_flags": []
+  },
+  "trust_boundary": "bounded_code",
+  "trust_boundary_note": "Bounded Kani proof of the public memory recall limit clamp contract over arbitrary usize inputs; the checked function has no loops, stubs, or external calls.",
+  "spec_globs": ["engines/memory/src/kani_proofs.rs"],
+  "build_config_globs": [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+    "engines/memory/Cargo.toml",
+    "proof-rust-toolchain.toml"
+  ],
+  "impl_globs": ["engines/memory/src/recall.rs", "engines/memory/src/lib.rs"],
+  "required_targets": [
+    {
+      "id": "recall_limit_bounds",
+      "harness": "kani_proofs::recall_limit_bounds",
+      "package": "brigade-memory",
+      "spec_file": "engines/memory/src/kani_proofs.rs",
+      "unwind_bound": {"mode": "auto"},
+      "sanity": {"body_target": "engines/memory/src/recall.rs::clamp_limit"},
+      "allowed_stubs": [],
+      "allowed_assumptions": []
+    },
+    {
+      "id": "recall_limit_monotonic",
+      "harness": "kani_proofs::recall_limit_monotonic",
+      "package": "brigade-memory",
+      "spec_file": "engines/memory/src/kani_proofs.rs",
+      "unwind_bound": {"mode": "auto"},
+      "sanity": {"body_target": "engines/memory/src/recall.rs::clamp_limit"},
+      "allowed_stubs": [],
+      "allowed_assumptions": []
+    },
+    {
+      "id": "recall_limit_fixed_points",
+      "harness": "kani_proofs::recall_limit_fixed_points",
+      "package": "brigade-memory",
+      "spec_file": "engines/memory/src/kani_proofs.rs",
+      "unwind_bound": {"mode": "auto"},
+      "sanity": {"body_target": "engines/memory/src/recall.rs::clamp_limit"},
+      "allowed_stubs": [],
+      "allowed_assumptions": []
+    }
+  ],
+  "assumptions": {
+    "allow_cfg_kani_in_impl": false,
+    "allow_kani_assume_in_impl": false,
+    "allow_unsafe_in_impl": false,
+    "allow_should_panic": false,
+    "allowed_stubs": [],
+    "allowed_axioms": []
+  },
+  "gate": {
+    "require_clean_worktree": true,
+    "clean_build_for_gate": false,
+    "require_tracked_policy": true,
+    "require_spec_lock_against_base": true
+  },
+  "budgets": {
+    "per_target_timeout_seconds": 180,
+    "max_agent_attempts": 8,
+    "max_agent_steps": 40,
+    "max_wall_clock_seconds": 1800
+  }
+}
