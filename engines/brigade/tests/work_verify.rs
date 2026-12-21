@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use brigade_cli::EXIT_NOT_PORTED;
@@ -920,10 +920,6 @@ fn unported_work_verify_and_closeout_exit_3() {
         ),
         (&["work", "closeout", "--target", "."], "work closeout"),
         (
-            &["work", "verify", "run", "--manifest", "default"],
-            "work verify run --manifest",
-        ),
-        (
             &[
                 "work",
                 "verify",
@@ -1722,4 +1718,662 @@ fn work_verify_run_busy_marker_and_plain_exit_75() {
     assert_eq!(plain_json["status"], "failed");
     assert_eq!(plain_json["commands"][0]["status"], "failed");
     assert_eq!(plain_json["commands"][0]["exit_code"], 75);
+}
+
+fn canonical_receipt_digest_for_test(receipt: &Value) -> String {
+    let mut obj = receipt.as_object().unwrap().clone();
+    obj.remove("digests");
+    let rendered =
+        brigade_memory::pyjson::dumps(&Value::Object(obj), brigade_memory::pyjson::Style::Compact);
+    brigade_verify_engine::sha256_hex(rendered.as_bytes())
+}
+
+fn hmac_sha256_for_test(key: &[u8], msg: &[u8]) -> String {
+    let mut block = [0u8; 64];
+    block[..key.len()].copy_from_slice(key);
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend(block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(msg);
+    let inner_hex = brigade_verify_engine::sha256_hex(&inner);
+    let mut inner_bytes = Vec::with_capacity(32);
+    for pair in inner_hex.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).unwrap();
+        inner_bytes.push(u8::from_str_radix(s, 16).unwrap());
+    }
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend(block.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_bytes);
+    brigade_verify_engine::sha256_hex(&outer)
+}
+
+#[test]
+fn work_verify_run_manifest_tracked_resolution_execution_and_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    fs::write(root.join(".gitignore"), ".brigade/\n").unwrap();
+    fs::create_dir_all(root.join("skills/demo")).unwrap();
+    fs::write(root.join("skills/demo/SKILL.md"), "# demo skill\n").unwrap();
+    fs::create_dir_all(root.join("verify/manifests")).unwrap();
+    let manifest_payload = json!({
+        "schema": "brigade.verify_manifest.v1",
+        "schema_version": 1,
+        "manifest_id": "demo-verify",
+        "binding_mode": "patch_backed",
+        "verifier_id": "brigade.verify.test",
+        "patch_source": "worktree",
+        "subject": {
+            "artifact_kind": "skill",
+            "artifact_id": "demo",
+            "subject_path": "skills/demo/SKILL.md"
+        },
+        "scope_globs": ["skills/demo/**"],
+        "checks": [
+            {
+                "check_id": "eff-1",
+                "check_role": "effectiveness",
+                "command": "echo manifest-ok"
+            },
+            {
+                "check_id": "util-1",
+                "check_role": "utility_guardrail",
+                "command": ["echo", "guard-ok"],
+                "obligation_id": "ob-guard"
+            }
+        ],
+        "required_utility_check_ids": ["util-1"]
+    });
+    fs::write(
+        root.join("verify/manifests/demo-verify.json"),
+        serde_json::to_string_pretty(&manifest_payload).unwrap(),
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "track manifest"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["update-ref", "refs/remotes/origin/main", &head]);
+
+    // Modify the subject in the worktree so changes.patch and owned_delta_sha256 are populated.
+    fs::write(root.join("skills/demo/SKILL.md"), "# demo skill\nupdated\n").unwrap();
+
+    let target = root.to_str().unwrap();
+    for selector in [
+        "demo-verify",
+        "verify/manifests/demo-verify.json",
+        "./verify/manifests/demo-verify.json",
+    ] {
+        let out = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--manifest",
+            selector,
+            "--json",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "selector={selector} stderr={}",
+            stderr(&out)
+        );
+        let receipt: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(receipt["status"], "completed");
+        assert_eq!(receipt["verify_manifest_id"], "demo-verify");
+        assert_eq!(receipt["required_utility_check_ids"], json!(["util-1"]));
+        assert_eq!(receipt["commands"][0]["check_id"], "eff-1");
+        assert_eq!(receipt["commands"][0]["check_role"], "effectiveness");
+        assert_eq!(receipt["commands"][1]["check_id"], "util-1");
+        assert_eq!(receipt["commands"][1]["check_role"], "utility_guardrail");
+        assert_eq!(receipt["commands"][1]["obligation_id"], "ob-guard");
+        assert_eq!(receipt["subject_binding"]["binding_mode"], "patch_backed");
+        assert_eq!(receipt["subject_binding"]["artifact_id"], "demo");
+        assert_eq!(
+            receipt["subject_binding"]["manifest_binding"]["manifest_id"],
+            "demo-verify"
+        );
+        assert_eq!(
+            receipt["subject_binding"]["manifest_binding"]["base_source"],
+            "default_branch"
+        );
+        assert_eq!(
+            receipt["subject_binding"]["manifest_binding"]["source_path"],
+            "verify/manifests/demo-verify.json"
+        );
+        assert!(
+            receipt["subject_binding"]["patch_binding"]["subject_hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        assert!(
+            receipt["subject_binding"]["producer_binding"]["owned_delta_sha256"]
+                .as_str()
+                .is_some()
+        );
+        assert_eq!(
+            receipt["digests"]["receipt_sha256"].as_str().unwrap(),
+            canonical_receipt_digest_for_test(&receipt)
+        );
+    }
+}
+
+#[test]
+fn work_verify_run_manifest_errors_and_mutual_exclusion() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    let target = root.to_str().unwrap();
+
+    // Mutual exclusion with --command and --argv-json.
+    for extra in [
+        &["--command", "true"][..],
+        &["--argv-json", r#"["true"]"#][..],
+    ] {
+        let mut args = vec![
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--manifest",
+            "x",
+        ];
+        args.extend_from_slice(extra);
+        let out = brigade(&args);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(
+            stderr(&out),
+            "error: --command, --argv-json, and --manifest are mutually exclusive\n"
+        );
+    }
+
+    // Missing manifest -> exit 1 with Python message.
+    let missing = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--manifest",
+        "does-not-exist",
+    ]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(
+        stderr(&missing),
+        "error: verify manifest not found: does-not-exist\n"
+    );
+
+    // Untracked manifest on disk -> refused (not on default branch).
+    fs::create_dir_all(root.join("verify/manifests")).unwrap();
+    fs::write(
+        root.join("verify/manifests/untracked.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema": "brigade.verify_manifest.v1",
+            "schema_version": 1,
+            "manifest_id": "untracked",
+            "binding_mode": "patch_backed",
+            "verifier_id": "brigade.verify.test",
+            "subject": {
+                "artifact_kind": "skill",
+                "artifact_id": "demo",
+                "subject_path": "README.md"
+            },
+            "checks": [{
+                "check_id": "c1",
+                "check_role": "effectiveness",
+                "command": "true"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let untracked = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--manifest",
+        "untracked",
+    ]);
+    assert_eq!(untracked.status.code(), Some(2));
+    assert!(
+        stderr(&untracked).contains("manifest_not_on_default_branch"),
+        "stderr={}",
+        stderr(&untracked)
+    );
+
+    // Tracked invalid manifest payload -> exit 2 with validation details.
+    fs::write(
+        root.join("verify/manifests/broken.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema": "brigade.verify_manifest.v1",
+            "schema_version": 1,
+            "manifest_id": "broken",
+            "binding_mode": "patch_backed",
+            "verifier_id": "brigade.verify.test",
+            "subject": {"artifact_kind": "skill", "artifact_id": "demo"},
+            "checks": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git(&root, &["add", "verify/manifests/broken.json"]);
+    git(&root, &["commit", "-q", "-m", "add invalid manifest"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["update-ref", "refs/remotes/origin/main", &head]);
+    let invalid = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--manifest",
+        "broken",
+    ]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(
+        stderr(&invalid).contains("subject.subject_path is required")
+            && stderr(&invalid).contains("checks must be a non-empty array"),
+        "stderr={}",
+        stderr(&invalid)
+    );
+}
+
+#[test]
+fn work_verify_run_executed_and_reused_lifecycle_sidecars_and_digests() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    fs::write(root.join("src.py"), "value = 2\n# modified-for-patch\n").unwrap();
+    let target = root.to_str().unwrap();
+
+    // First run executes.
+    let first = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo hello-lifecycle",
+        "--json",
+    ]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first_receipt: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let first_dir = PathBuf::from(first_receipt["path"].as_str().unwrap());
+
+    // changes.patch and matching changes_patch_sha256.
+    let patch_bytes = fs::read(first_dir.join("changes.patch")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&patch_bytes).contains("modified-for-patch"),
+        "patch={}",
+        String::from_utf8_lossy(&patch_bytes)
+    );
+    assert_eq!(
+        first_receipt["changes_patch_sha256"].as_str().unwrap(),
+        brigade_verify_engine::sha256_hex(&patch_bytes)
+    );
+
+    // summary.md exists with expected structure.
+    let summary = fs::read_to_string(first_dir.join("summary.md")).unwrap();
+    assert!(summary.starts_with("# Brigade Work Verification\n"));
+    assert!(summary.contains("- Baseline commit: `"));
+    assert!(summary.contains("- Tree fingerprint: `"));
+    assert!(summary.contains("- Patch hash: `"));
+    assert!(summary.contains("## Commands\n"));
+    assert!(summary.contains("## Evidence\n"));
+
+    // Digests: algorithm, sorted relative log hashes, canonical receipt_sha256.
+    assert_eq!(first_receipt["digests"]["algorithm"], "sha256");
+    let logs = first_receipt["digests"]["logs"].as_object().unwrap();
+    let keys: Vec<&String> = logs.keys().collect();
+    assert_eq!(keys, vec!["command-1-stderr.log", "command-1-stdout.log"]);
+    assert_eq!(
+        logs["command-1-stdout.log"].as_str().unwrap(),
+        brigade_verify_engine::sha256_hex(
+            &fs::read(first_dir.join("command-1-stdout.log")).unwrap()
+        )
+    );
+    assert_eq!(
+        first_receipt["digests"]["receipt_sha256"].as_str().unwrap(),
+        canonical_receipt_digest_for_test(&first_receipt)
+    );
+
+    // Second run reuses the first receipt and still writes summary, patch, and digests.
+    let second = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo hello-lifecycle",
+        "--json",
+    ]);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let second_receipt: Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(second_receipt["reused_from"], first_receipt["run_id"]);
+    let second_dir = PathBuf::from(second_receipt["path"].as_str().unwrap());
+    assert!(second_dir.join("changes.patch").is_file());
+    assert!(second_dir.join("summary.md").is_file());
+    assert_eq!(second_receipt["digests"]["algorithm"], "sha256");
+    assert_eq!(second_receipt["digests"]["logs"], json!({}));
+    assert_eq!(
+        second_receipt["digests"]["receipt_sha256"]
+            .as_str()
+            .unwrap(),
+        canonical_receipt_digest_for_test(&second_receipt)
+    );
+    assert_eq!(
+        second_receipt["changes_patch_sha256"],
+        first_receipt["changes_patch_sha256"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn work_verify_run_signing_key_stamps_verifiable_signature_and_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+
+    let key_hex = "01".repeat(32);
+    let key_bytes = vec![0x01u8; 32];
+    let expected_key_id = brigade_verify_engine::sha256_hex(&key_bytes)[..8].to_string();
+    let key_path = root.join(".brigade/receipt-signing-key");
+    fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+    fs::write(&key_path, format!("{key_hex}\n")).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let target = root.to_str().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_brigade"))
+        .env_remove("BRIGADE_RECEIPT_SIGNING_KEY_FILE")
+        .args([
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--command",
+            "echo signed-ok",
+            "--no-reuse",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let receipt: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let digest = receipt["digests"]["receipt_sha256"].as_str().unwrap();
+    assert_eq!(digest, canonical_receipt_digest_for_test(&receipt));
+    assert_eq!(receipt["digests"]["key_id"], expected_key_id);
+    assert_eq!(
+        receipt["digests"]["signature"].as_str().unwrap(),
+        hmac_sha256_for_test(&key_bytes, digest.as_bytes())
+    );
+    assert_eq!(receipt["digests"]["workspace_key_id"], expected_key_id);
+    let ws_msg = format!("brigade.work-verify.v1\n{digest}");
+    assert_eq!(
+        receipt["digests"]["workspace_signature"].as_str().unwrap(),
+        hmac_sha256_for_test(&key_bytes, ws_msg.as_bytes())
+    );
+
+    // Malformed signing key -> fail closed (digests removed rather than writing wrong digests).
+    fs::write(&key_path, "not-valid-hex\n").unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_brigade"))
+        .env_remove("BRIGADE_RECEIPT_SIGNING_KEY_FILE")
+        .args([
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--command",
+            "echo bad-key",
+            "--no-reuse",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(0), "{}", stderr(&bad));
+    let bad_receipt: Value = serde_json::from_str(&stdout(&bad)).unwrap();
+    assert!(
+        bad_receipt.get("digests").is_none(),
+        "expected digests removed on signing error: {bad_receipt}"
+    );
+}
+
+#[test]
+fn work_verify_run_retention_archive_failure_symlink_and_overlap_safety() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+
+    fs::create_dir_all(root.join(".brigade")).unwrap();
+    fs::write(
+        root.join(".brigade/config.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "depth": "repo",
+            "harnesses": ["claude"],
+            "owner": "claude",
+            "includes": [],
+            "verify_runs_keep": 2,
+            "verify_archive_enabled": true,
+            "verify_archive_dir": ".brigade/work/verify-archive"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let target = root.to_str().unwrap();
+    let mut run_ids = Vec::new();
+    for idx in 0..4 {
+        let out = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--command",
+            &format!("echo run-{idx}"),
+            "--no-reuse",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let receipt: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        run_ids.push(receipt["run_id"].as_str().unwrap().to_string());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let runs_root = root.join(".brigade/work/verify-runs");
+    let archive_root = root.join(".brigade/work/verify-archive");
+    let remaining: Vec<String> = fs::read_dir(&runs_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining.len(), 2, "remaining={remaining:?}");
+
+    let index_text = fs::read_to_string(archive_root.join("index.jsonl")).unwrap();
+    let index_entries: Vec<Value> = index_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(index_entries.len(), 2);
+    for entry in &index_entries {
+        assert_eq!(entry["schema"], "brigade.verify_archive_index.v1");
+        assert_eq!(entry["schema_version"], 1);
+        assert_eq!(entry["already_archived"], false);
+        let archived_id = entry["run_id"].as_str().unwrap();
+        assert!(
+            archive_root
+                .join(archived_id)
+                .join("receipt.json")
+                .is_file()
+        );
+    }
+
+    // Archive failure safety: plant a conflicting destination for the oldest remaining run.
+    let mut sorted_remaining = remaining.clone();
+    sorted_remaining.sort();
+    let conflict_id = sorted_remaining[0].clone();
+    let conflict_dest = archive_root.join(&conflict_id);
+    fs::create_dir_all(&conflict_dest).unwrap();
+    fs::write(conflict_dest.join("receipt.json"), "{\"conflict\":true}\n").unwrap();
+
+    // Also test symlink safety on Unix: symlinked run dir must be ignored, not deleted.
+    #[cfg(unix)]
+    let symlink_target = {
+        let outside = tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, runs_root.join("00000000-000000-symlink")).unwrap();
+        outside
+    };
+
+    let extra = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo run-conflict",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(extra.status.code(), Some(0), "{}", stderr(&extra));
+    // Conflict run must NOT have been deleted when archival failed.
+    assert!(
+        runs_root.join(&conflict_id).is_dir(),
+        "stale run was deleted despite archival conflict"
+    );
+    #[cfg(unix)]
+    {
+        assert!(symlink_target.join("keep.txt").is_file());
+        assert!(fs::symlink_metadata(runs_root.join("00000000-000000-symlink")).is_ok());
+    }
+
+    // Overlap safety: overlapping archive_dir must safely skip pruning without deleting runs.
+    fs::write(
+        root.join(".brigade/config.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "depth": "repo",
+            "harnesses": ["claude"],
+            "owner": "claude",
+            "includes": [],
+            "verify_runs_keep": 1,
+            "verify_archive_enabled": true,
+            "verify_archive_dir": ".brigade/work/verify-runs/nested"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let before_overlap = fs::read_dir(&runs_root).unwrap().count();
+    let overlap = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo overlap",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(overlap.status.code(), Some(0), "{}", stderr(&overlap));
+    let after_overlap = fs::read_dir(&runs_root).unwrap().count();
+    assert_eq!(
+        after_overlap,
+        before_overlap + 1,
+        "overlapping archive root should refuse to prune"
+    );
+}
+
+#[test]
+fn work_verify_run_manifest_verifier_session_env_parity() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    fs::create_dir_all(root.join("verify/manifests")).unwrap();
+    fs::write(
+        root.join("verify/manifests/demo-verify.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema": "brigade.verify_manifest.v1",
+            "schema_version": 1,
+            "manifest_id": "demo-verify",
+            "binding_mode": "patch_backed",
+            "verifier_id": "brigade.verify.test",
+            "patch_source": "worktree",
+            "subject": {
+                "artifact_kind": "skill",
+                "artifact_id": "demo",
+                "subject_path": "src.py"
+            },
+            "checks": [{
+                "check_id": "eff-1",
+                "check_role": "effectiveness",
+                "command": "echo session-ok"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "track manifest"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["update-ref", "refs/remotes/origin/main", &head]);
+    let target = root.to_str().unwrap();
+
+    let run_with_env = |extra: &[(&str, &str)]| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_brigade"));
+        for key in [
+            "BRIGADE_CLAUDE_SESSION",
+            "BRIGADE_VERIFY_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "BRIGADE_AGENT_SESSION",
+            "BRIGADE_RUN_ID",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        let out = cmd
+            .args([
+                "work",
+                "verify",
+                "run",
+                "--target",
+                target,
+                "--manifest",
+                "demo-verify",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        serde_json::from_str(&stdout(&out)).unwrap()
+    };
+
+    let explicit = run_with_env(&[("BRIGADE_CLAUDE_SESSION", "0123456789abcdef")]);
+    assert_eq!(
+        explicit["subject_binding"]["verifier_identity"]["session_id"],
+        "0123456789abcdef"
+    );
+
+    let expected_native =
+        &brigade_verify_engine::sha256_hex(br#"{"claude_session_id":"native-session-1"}"#)[..16];
+    let native = run_with_env(&[("CLAUDE_CODE_SESSION_ID", "native-session-1")]);
+    assert_eq!(
+        native["subject_binding"]["verifier_identity"]["session_id"],
+        expected_native
+    );
 }

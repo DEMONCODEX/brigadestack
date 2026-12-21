@@ -1,9 +1,10 @@
-//! `brigade work verify run` execution core (direct `--command` / `--argv-json`).
+//! `brigade work verify run` execution core (direct `--command` / `--argv-json` and `--manifest`).
 //!
 //! Uses `brigade_verify_engine::work_run` as the execution, reuse, and gating
 //! authority, and writes durable local receipts under
-//! `.brigade/work/verify-runs/<run_id>/` consumable by `work verify runs`,
-//! `work verify show`, and `work verify push-check`.
+//! `.brigade/work/verify-runs/<run_id>/` with Python-compatible identity
+//! (`changes.patch` / `changes_patch_sha256`), `summary.md`, canonical digests
+//! and optional signing, and config-driven retention/archival.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -11,7 +12,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brigade_memory::fsio::{MAX_STATE_BYTES, ReadError, read_bounded};
@@ -28,6 +31,14 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use crate::CommandOutcome;
 use crate::commands::json_pretty;
 use crate::commands::work_verify::{py_field, resolve_existing_dir, verify_runs_root};
+use crate::commands::work_verify_lifecycle::{
+    capture_verify_identity, prune_verify_runs, stamp_receipt_digests_and_signatures,
+    write_verify_markdown,
+};
+use crate::commands::work_verify_manifest::{
+    VerifyManifest, apply_manifest_scoring_fields, resolve_manifest,
+    stamp_verify_command_failure_taxonomy, stamp_verify_receipt_failure_taxonomy,
+};
 
 const VERIFY_RECEIPT_SCHEMA_VERSION: u64 = 2;
 const MAX_ARGV_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -87,7 +98,7 @@ pub struct WorkVerifyRunArgs {
     /// Print machine-readable JSON.
     #[arg(long)]
     pub json: bool,
-    /// Registered verifier manifest id (not ported yet; exits 3).
+    /// Registered verifier manifest id or tracked workspace manifest path.
     #[arg(long = "manifest", value_name = "ID")]
     pub manifest: Option<String>,
     /// Timeout for code graph sync/diff (not ported yet; exits 3).
@@ -105,7 +116,8 @@ pub struct WorkVerifyRunArgs {
     pub capture_kind: Option<String>,
 }
 
-enum PlannedInput {
+#[derive(Debug, Clone)]
+pub(super) enum PlannedInput {
     StringCommand(String),
     Argv(Vec<String>),
 }
@@ -127,9 +139,6 @@ struct PreparedCommand {
 }
 
 pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
-    if args.manifest.is_some() {
-        return CommandOutcome::not_ported("work verify run --manifest");
-    }
     if args.code_graph_timeout.is_some() {
         return CommandOutcome::not_ported("work verify run --code-graph-timeout");
     }
@@ -142,31 +151,21 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
 
     let has_command = !args.command.is_empty();
     let has_argv_json = args.argv_json.is_some();
-    if has_command && has_argv_json {
+    let has_manifest = args.manifest.is_some();
+    let source_count =
+        usize::from(has_command) + usize::from(has_argv_json) + usize::from(has_manifest);
+    if source_count > 1 {
         return CommandOutcome::err(
             2,
             "error: --command, --argv-json, and --manifest are mutually exclusive",
         );
     }
-    if !has_command && !has_argv_json {
+    if source_count == 0 {
         return CommandOutcome::err(
             2,
             "error: no verification commands found; pass --command or --manifest",
         );
     }
-
-    let planned: Vec<PlannedInput> = if let Some(raw_json) = &args.argv_json {
-        match parse_argv_json(raw_json) {
-            Ok(argv) => vec![PlannedInput::Argv(argv)],
-            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
-        }
-    } else {
-        args.command
-            .iter()
-            .cloned()
-            .map(PlannedInput::StringCommand)
-            .collect()
-    };
 
     let resolved = match resolve_existing_dir(&args.target) {
         Ok(dir) => dir,
@@ -182,6 +181,32 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         return CommandOutcome::err(2, "error: --timeout must be a positive integer");
     }
     let timeout_s = u64::try_from(args.timeout).unwrap_or(u64::MAX);
+
+    let mut manifest: Option<VerifyManifest> = None;
+    let planned: Vec<PlannedInput> = if let Some(manifest_id) = &args.manifest {
+        match resolve_manifest(&resolved, manifest_id) {
+            Ok(found) => {
+                let cmds = found.planned_commands();
+                manifest = Some(found);
+                cmds
+            }
+            Err(err) => {
+                let code = if err.contains("not found") { 1 } else { 2 };
+                return CommandOutcome::err(code, format!("error: {err}"));
+            }
+        }
+    } else if let Some(raw_json) = &args.argv_json {
+        match parse_argv_json(raw_json) {
+            Ok(argv) => vec![PlannedInput::Argv(argv)],
+            Err(msg) => return CommandOutcome::err(2, format!("error: {msg}")),
+        }
+    } else {
+        args.command
+            .iter()
+            .cloned()
+            .map(PlannedInput::StringCommand)
+            .collect()
+    };
 
     // A blank raw command would otherwise write a rejected receipt whose
     // `planned_commands` entry is empty. `work verify push-check` treats any
@@ -212,7 +237,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     let mut stderr_notes: Vec<String> = Vec::new();
     let mut reuse_skipped: Option<String> = None;
 
-    if !args.no_reuse && all_valid {
+    if !args.no_reuse && manifest.is_none() && all_valid {
         if let Some(fingerprint) = tree_before.as_deref() {
             let (candidate_views, candidate_sources) = load_reuse_candidates(&resolved);
             let planned_argv: Vec<Vec<String>> = prepared
@@ -269,6 +294,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         timeout_s,
         &inherited_env,
         reuse_skipped,
+        manifest.as_ref(),
     ) {
         Ok((receipt, rc)) => finish_outcome(receipt, rc, args.json, stderr_notes),
         Err(err) => CommandOutcome::err(1, format!("error: failed to write receipt: {err}")),
@@ -369,14 +395,33 @@ fn parse_argv_json(raw: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn read_worktree_identity(target: &Path) -> (Option<String>, Option<String>) {
+pub(super) fn read_worktree_identity(target: &Path) -> (Option<String>, Option<String>) {
     match worktree_tree(target, &planner_env(), None) {
         Ok((tree, head)) => (Some(tree), Some(head)),
         Err(_) => (None, None),
     }
 }
 
-fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration) -> Option<Output> {
+const DEFAULT_GIT_STDOUT_LIMIT: usize = 64 * 1024 * 1024;
+const DEFAULT_GIT_STDERR_LIMIT: usize = 1024 * 1024;
+
+pub(super) fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration) -> Option<Output> {
+    run_git_bounded_limited(
+        root,
+        args,
+        timeout,
+        Some(DEFAULT_GIT_STDOUT_LIMIT),
+        Some(DEFAULT_GIT_STDERR_LIMIT),
+    )
+}
+
+pub(super) fn run_git_bounded_limited(
+    root: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    max_stdout: Option<usize>,
+    max_stderr: Option<usize>,
+) -> Option<Output> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -390,23 +435,60 @@ fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration) -> Option<
     let mut child = command.spawn().ok()?;
     let mut stdout_pipe = child.stdout.take()?;
     let mut stderr_pipe = child.stderr.take()?;
-    let stdout_reader = std::thread::spawn(move || {
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_exceeded = Arc::clone(&exceeded);
+    let stderr_exceeded = Arc::clone(&exceeded);
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>();
+    let _stdout_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if max_stdout.is_some_and(|limit| buf.len().saturating_add(n) > limit) {
+                        stdout_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_reader = std::thread::spawn(move || {
+    let _stderr_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if max_stderr.is_some_and(|limit| buf.len().saturating_add(n) > limit) {
+                        stderr_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stderr_tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if exceeded.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
-                break child.wait().ok()?;
+                let _ = child.wait();
+                return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => {
@@ -416,8 +498,11 @@ fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration) -> Option<
             }
         }
     };
-    let stdout = stdout_reader.join().ok()?;
-    let stderr = stderr_reader.join().ok()?;
+    let stdout = stdout_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    let stderr = stderr_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    if exceeded.load(Ordering::SeqCst) {
+        return None;
+    }
     Some(Output {
         status,
         stdout,
@@ -709,11 +794,16 @@ fn try_write_reused_receipt(
     let started_inst = Instant::now();
     let (run_id, run_dir) = create_run_dir(target, started_sys)?;
 
-    let (tree_now, head_now) = read_worktree_identity(target);
-    if admitted_fingerprint.is_none() || tree_now.as_deref() != admitted_fingerprint {
+    let identity = capture_verify_identity(target, &run_dir);
+    if admitted_fingerprint.is_none()
+        || identity.tree_fingerprint.as_deref() != admitted_fingerprint
+    {
+        let _ = fs::remove_file(run_dir.join("changes.patch"));
         let _ = fs::remove_dir_all(&run_dir);
         return Ok(None);
     }
+    let tree_now = identity.tree_fingerprint.clone();
+    let head_now = identity.baseline_commit.clone();
 
     let completed_sys = SystemTime::now();
     let duration_seconds = started_inst.elapsed().as_secs_f64();
@@ -786,8 +876,8 @@ fn try_write_reused_receipt(
     );
     receipt.insert(
         "tree_fingerprint_head".into(),
-        head_now
-            .clone()
+        identity
+            .tree_fingerprint_head
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
     );
@@ -796,7 +886,13 @@ fn try_write_reused_receipt(
         tree_now.map(JsonValue::String).unwrap_or(JsonValue::Null),
     );
     receipt.insert("tree_stable".into(), JsonValue::Null);
-    receipt.insert("changes_patch_sha256".into(), JsonValue::Null);
+    receipt.insert(
+        "changes_patch_sha256".into(),
+        identity
+            .changes_patch_sha256
+            .map(JsonValue::String)
+            .unwrap_or(JsonValue::Null),
+    );
     if let Some(reused_from) = source
         .get("run_id")
         .and_then(JsonValue::as_str)
@@ -809,10 +905,14 @@ fn try_write_reused_receipt(
         receipt.insert("git".into(), git);
     }
 
+    stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
+    let _ = write_verify_markdown(&run_dir, &receipt);
+    let _ = prune_verify_runs(target, None, None, Some(&run_dir));
     Ok(Some(receipt))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_and_write_receipt(
     target: &Path,
     planned: &[PlannedInput],
@@ -821,11 +921,14 @@ fn execute_and_write_receipt(
     timeout_s: u64,
     inherited_env: &JsonValue,
     reuse_skipped: Option<String>,
+    manifest: Option<&VerifyManifest>,
 ) -> Result<(JsonMap<String, JsonValue>, i32), String> {
     let started_sys = SystemTime::now();
     let started_inst = Instant::now();
     let (run_id, run_dir) = create_run_dir(target, started_sys)?;
-    let (tree_before, head_before) = read_worktree_identity(target);
+    let identity = capture_verify_identity(target, &run_dir);
+    let tree_before = identity.tree_fingerprint.clone();
+    let head_before = identity.baseline_commit.clone();
     let (argv_hashes, _) = compute_argv_file_hashes(target, planned);
     let mut command_records: Vec<JsonValue> = Vec::with_capacity(planned.len());
     let mut rc = 0i32;
@@ -979,7 +1082,7 @@ fn execute_and_write_receipt(
         tree_stable,
         tree_fingerprint: tree_before.clone(),
         reused_from: None,
-        verify_manifest_id: None,
+        verify_manifest_id: manifest.map(|m| m.manifest_id.clone()),
         inherited_test_env: Some(inherited_env.clone()),
         planned_commands: Some(planned_display.to_vec()),
         argv_file_hashes: argv_hashes.clone(),
@@ -1041,8 +1144,8 @@ fn execute_and_write_receipt(
     );
     receipt.insert(
         "tree_fingerprint_head".into(),
-        head_before
-            .clone()
+        identity
+            .tree_fingerprint_head
             .map(JsonValue::String)
             .unwrap_or(JsonValue::Null),
     );
@@ -1054,13 +1157,34 @@ fn execute_and_write_receipt(
         "tree_stable".into(),
         tree_stable.map(JsonValue::Bool).unwrap_or(JsonValue::Null),
     );
-    receipt.insert("changes_patch_sha256".into(), JsonValue::Null);
+    receipt.insert(
+        "changes_patch_sha256".into(),
+        identity
+            .changes_patch_sha256
+            .map(JsonValue::String)
+            .unwrap_or(JsonValue::Null),
+    );
     receipt.insert("gating".into(), JsonValue::Object(gating));
     if let Some(git) = read_git_snapshot(target, head_before.as_deref()) {
         receipt.insert("git".into(), git);
     }
 
+    if let Some(manifest) = manifest {
+        apply_manifest_scoring_fields(target, &mut receipt, manifest, &run_dir);
+    } else {
+        if let Some(JsonValue::Array(commands)) = receipt.get_mut("commands") {
+            for command in commands {
+                if let Some(obj) = command.as_object_mut() {
+                    stamp_verify_command_failure_taxonomy(obj);
+                }
+            }
+        }
+        stamp_verify_receipt_failure_taxonomy(&mut receipt);
+    }
+    stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
+    let _ = write_verify_markdown(&run_dir, &receipt);
+    let _ = prune_verify_runs(target, None, None, Some(&run_dir));
     Ok((receipt, rc))
 }
 
@@ -1324,7 +1448,7 @@ fn utc_components(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (year, month, day, rest / 3600, (rest % 3600) / 60, rest % 60)
 }
 
-fn format_utc_iso(t: SystemTime) -> String {
+pub(super) fn format_utc_iso(t: SystemTime) -> String {
     let (secs, nanos) = system_time_parts(t);
     let (year, month, day, hour, minute, second) = utc_components(secs);
     let micros = nanos / 1000;
