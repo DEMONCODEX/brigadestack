@@ -1,0 +1,1 @@
+- Install the generated Proof Gate GitHub Actions workflow (`.github/workflows/proof-gate.yml`) via `brigade proof ci-init`, enforcing the tracked Kani proof policy on pull requests with fresh receipts and read-only permissions.
