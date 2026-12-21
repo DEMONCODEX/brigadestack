@@ -197,6 +197,47 @@ fn memory_recall_returns_bounded_results_and_handles_missing_target() {
 }
 
 #[test]
+fn memory_recall_clamps_limit_to_one_through_five() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+    for index in 1..=6 {
+        seed_memory_card(
+            tmp.path(),
+            &format!("parity-card-{index}.md"),
+            &format!(
+                "---\n\
+                 id: parity-card-{index}\n\
+                 title: Parity recall card {index}\n\
+                 tags: [rust, parity]\n\
+                 summary: Recall clamp fixture {index}.\n\
+                 ---\n\n\
+                 Parity body {index}.\n"
+            ),
+        );
+    }
+
+    let low = brigade(&[
+        "memory", "recall", "--target", target, "--cwd", target, "--query", "parity", "--limit",
+        "0", "--json",
+    ]);
+    assert!(low.status.success(), "{}", stderr(&low));
+    let low_json: Value = serde_json::from_str(&stdout(&low)).unwrap();
+    assert_eq!(low_json["limit"], 1);
+    assert_eq!(low_json["match_count"], 1);
+    assert_eq!(low_json["matches"].as_array().unwrap().len(), 1);
+
+    let high = brigade(&[
+        "memory", "recall", "--target", target, "--cwd", target, "--query", "parity", "--limit",
+        "99", "--json",
+    ]);
+    assert!(high.status.success(), "{}", stderr(&high));
+    let high_json: Value = serde_json::from_str(&stdout(&high)).unwrap();
+    assert_eq!(high_json["limit"], 5);
+    assert_eq!(high_json["match_count"], 5);
+    assert_eq!(high_json["matches"].as_array().unwrap().len(), 5);
+}
+
+#[test]
 fn handoff_draft_list_and_show_roundtrip() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().to_str().unwrap();
