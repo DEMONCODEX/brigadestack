@@ -913,16 +913,52 @@ fn unported_work_verify_and_closeout_exit_3() {
             &["work", "verify", "plan", "--target", "."],
             "work verify plan",
         ),
-        (
-            &["work", "verify", "run", "--target", "."],
-            "work verify run",
-        ),
         (&["work", "verify", "ci", "--target", "."], "work verify ci"),
         (
             &["work", "verify", "push-gate", "status"],
             "work verify push-gate",
         ),
         (&["work", "closeout", "--target", "."], "work closeout"),
+        (
+            &["work", "verify", "run", "--manifest", "default"],
+            "work verify run --manifest",
+        ),
+        (
+            &[
+                "work",
+                "verify",
+                "run",
+                "--command",
+                "true",
+                "--code-graph-timeout",
+                "5.5",
+            ],
+            "work verify run --code-graph-timeout",
+        ),
+        (
+            &[
+                "work",
+                "verify",
+                "run",
+                "--command",
+                "true",
+                "--capture",
+                "brigade-work",
+            ],
+            "work verify run --capture",
+        ),
+        (
+            &[
+                "work",
+                "verify",
+                "run",
+                "--command",
+                "true",
+                "--capture-kind",
+                "skill",
+            ],
+            "work verify run --capture-kind",
+        ),
     ];
     for (args, expected_label) in cases {
         let out = brigade(args);
@@ -939,4 +975,397 @@ fn unported_work_verify_and_closeout_exit_3() {
             stderr(&out)
         );
     }
+}
+
+#[test]
+fn work_verify_run_usage_and_validation_errors() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+
+    // Missing command -> exit 2 with Python's exact error message.
+    let missing_cmd = brigade(&["work", "verify", "run", "--target", target]);
+    assert_eq!(missing_cmd.status.code(), Some(2));
+    assert_eq!(
+        stderr(&missing_cmd),
+        "error: no verification commands found; pass --command or --manifest\n"
+    );
+
+    // Mutually exclusive --command and --argv-json -> exit 2.
+    let both = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "true",
+        "--argv-json",
+        r#"["true"]"#,
+    ]);
+    assert_eq!(both.status.code(), Some(2));
+    assert!(
+        stderr(&both).contains("mutually exclusive"),
+        "stderr={}",
+        stderr(&both)
+    );
+
+    // Invalid --argv-json (not JSON, empty array, non-string element) -> exit 2.
+    for bad_json in ["{not-json", "[]", "[1, 2]", r#"{"a": 1}"#] {
+        let out = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--argv-json",
+            bad_json,
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "bad_json={bad_json} stderr={}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("--argv-json"),
+            "bad_json={bad_json} stderr={}",
+            stderr(&out)
+        );
+    }
+
+    // --timeout 0 and --timeout -5 -> exit 2.
+    for bad_timeout in ["0", "-5"] {
+        let out = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--command",
+            "true",
+            "--timeout",
+            bad_timeout,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "timeout={bad_timeout}");
+        assert_eq!(
+            stderr(&out),
+            "error: --timeout must be a positive integer\n"
+        );
+    }
+
+    // Invalid target -> exit 2.
+    let missing_dir = tmp.path().join("no-such-dir");
+    let bad_target = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        missing_dir.to_str().unwrap(),
+        "--command",
+        "true",
+    ]);
+    assert_eq!(bad_target.status.code(), Some(2));
+    assert!(
+        stderr(&bad_target).contains("error: --target is not a directory:"),
+        "stderr={}",
+        stderr(&bad_target)
+    );
+}
+
+#[test]
+fn work_verify_run_command_success_receipt_logs_runs_show_and_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    let target = root.to_str().unwrap();
+
+    // 1. Successful --command run with --json.
+    let first = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo hello-verify",
+        "--json",
+    ]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first_json: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let first_run_id = first_json["run_id"].as_str().unwrap().to_string();
+    let first_dir = Path::new(first_json["path"].as_str().unwrap());
+    assert_eq!(first_json["status"], "completed");
+    assert_eq!(first_json["target"], target);
+    assert_eq!(first_json["tree_stable"], true);
+    assert!(first_json["tree_fingerprint"].as_str().is_some());
+    assert_eq!(
+        first_json["tree_fingerprint"],
+        first_json["tree_fingerprint_after"]
+    );
+    assert_eq!(first_json["planned_commands"], json!(["echo hello-verify"]));
+    assert_eq!(first_json["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(first_json["commands"][0]["status"], "completed");
+    assert_eq!(first_json["commands"][0]["exit_code"], 0);
+    assert_eq!(first_json["commands"][0]["stdout_summary"], "hello-verify");
+    assert_eq!(first_json["gating"]["mode"], "audit_only");
+    assert_eq!(first_json["gating"]["eligible"], true);
+
+    // Durable receipt and log files exist on disk.
+    assert!(first_dir.join("receipt.json").is_file());
+    assert_eq!(
+        fs::read_to_string(first_dir.join("command-1-stdout.log")).unwrap(),
+        "hello-verify\n"
+    );
+    assert_eq!(
+        fs::read_to_string(first_dir.join("command-1-stderr.log")).unwrap(),
+        ""
+    );
+
+    // 2. Identical tree + same command reuses the passing receipt (text output).
+    let reused = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "-t",
+        target,
+        "--command",
+        "echo hello-verify",
+    ]);
+    assert_eq!(reused.status.code(), Some(0), "{}", stderr(&reused));
+    let reused_text = stdout(&reused);
+    assert!(
+        reused_text.contains(&format!("work verify run: {target}\n")),
+        "stdout={reused_text}"
+    );
+    assert!(
+        reused_text.contains(&format!(
+            "reused from: {first_run_id}. Use --no-reuse to execute again.\n"
+        )),
+        "stdout={reused_text}"
+    );
+    assert!(
+        reused_text.contains("status: completed\n"),
+        "stdout={reused_text}"
+    );
+    assert!(
+        reused_text.contains("- echo hello-verify [completed] exit=0\n"),
+        "stdout={reused_text}"
+    );
+    assert!(reused_text.contains("receipt: "), "stdout={reused_text}");
+
+    // 3. --no-reuse executes again and does NOT set reused_from.
+    let fresh = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "echo hello-verify",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(fresh.status.code(), Some(0), "{}", stderr(&fresh));
+    let fresh_json: Value = serde_json::from_str(&stdout(&fresh)).unwrap();
+    let fresh_run_id = fresh_json["run_id"].as_str().unwrap().to_string();
+    assert_ne!(fresh_run_id, first_run_id);
+    assert!(fresh_json.get("reused_from").is_none());
+    assert_eq!(fresh_json["status"], "completed");
+
+    // 4. `work verify runs` and `work verify show` can read the written receipts.
+    let runs_out = brigade(&["work", "verify", "runs", "--target", target, "--json"]);
+    assert_eq!(runs_out.status.code(), Some(0), "{}", stderr(&runs_out));
+    let runs_json: Value = serde_json::from_str(&stdout(&runs_out)).unwrap();
+    assert_eq!(runs_json["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(runs_json["runs"][0]["run_id"], fresh_run_id);
+
+    let show_out = brigade(&[
+        "work",
+        "verify",
+        "show",
+        &first_run_id,
+        "--target",
+        target,
+        "--json",
+    ]);
+    assert_eq!(show_out.status.code(), Some(0), "{}", stderr(&show_out));
+    let show_json: Value = serde_json::from_str(&stdout(&show_out)).unwrap();
+    assert_eq!(show_json["run_id"], first_run_id);
+    assert_eq!(show_json["status"], "completed");
+}
+
+#[test]
+fn work_verify_run_failure_timeout_rejected_and_argv_json() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    let target = root.to_str().unwrap();
+
+    // 1. Failing command -> nonzero exit code and failed status.
+    let fail = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "false",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(fail.status.code(), Some(1), "{}", stderr(&fail));
+    let fail_json: Value = serde_json::from_str(&stdout(&fail)).unwrap();
+    assert_eq!(fail_json["status"], "failed");
+    assert_eq!(fail_json["commands"][0]["status"], "failed");
+    assert_eq!(fail_json["commands"][0]["exit_code"], 1);
+    assert_eq!(fail_json["gating"]["eligible"], false);
+
+    // 2. Timeout -> exit 124 and timed_out command status.
+    let timeout = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "sleep 5",
+        "--timeout",
+        "1",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(timeout.status.code(), Some(124), "{}", stderr(&timeout));
+    let timeout_json: Value = serde_json::from_str(&stdout(&timeout)).unwrap();
+    assert_eq!(timeout_json["status"], "failed");
+    assert_eq!(timeout_json["commands"][0]["status"], "timed_out");
+    assert!(timeout_json["commands"][0]["exit_code"].is_null());
+
+    // 3. Rejected commands (shell metacharacters, blocked shell, empty, env-only) -> exit 2 + rejected receipt.
+    for rejected_cmd in [
+        "echo a; echo b",
+        "bash -c true",
+        "",
+        "FOO=bar",
+        "definitely-not-a-real-command-xyz123",
+    ] {
+        let rej = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--command",
+            rejected_cmd,
+            "--no-reuse",
+            "--json",
+        ]);
+        assert_eq!(
+            rej.status.code(),
+            Some(2),
+            "cmd={rejected_cmd:?} stderr={}",
+            stderr(&rej)
+        );
+        let rej_json: Value = serde_json::from_str(&stdout(&rej)).unwrap();
+        assert_eq!(rej_json["status"], "rejected", "cmd={rejected_cmd:?}");
+        assert_eq!(
+            rej_json["commands"][0]["status"], "rejected",
+            "cmd={rejected_cmd:?}"
+        );
+        assert_eq!(rej_json["commands"][0]["exit_code"], 2);
+    }
+
+    // 4. --argv-json bypasses shell metacharacter heuristic (safe literal punctuation).
+    let argv_ok = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--argv-json",
+        r#"["echo", "a;b|c"]"#,
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(argv_ok.status.code(), Some(0), "{}", stderr(&argv_ok));
+    let argv_json: Value = serde_json::from_str(&stdout(&argv_ok)).unwrap();
+    assert_eq!(argv_json["status"], "completed");
+    assert_eq!(argv_json["commands"][0]["stdout_summary"], "a;b|c");
+    assert_eq!(argv_json["commands"][0]["argv"], json!(["echo", "a;b|c"]));
+
+    // 5. --argv-json still blocks high-risk shells.
+    let argv_shell = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--argv-json",
+        r#"["bash", "-c", "true"]"#,
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(argv_shell.status.code(), Some(2));
+    let argv_shell_json: Value = serde_json::from_str(&stdout(&argv_shell)).unwrap();
+    assert_eq!(argv_shell_json["status"], "rejected");
+}
+
+#[cfg(unix)]
+#[test]
+fn work_verify_run_receipt_satisfies_push_check() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+
+    // Commit required-check policy + executable script on origin/main.
+    write_required_check_policy(&root);
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let script_path = root.join("scripts/verify-focused");
+    fs::write(&script_path, "#!/bin/sh\necho '1 passed in 0.01s'\n").unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "add required check and script"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["update-ref", "refs/remotes/origin/main", &base]);
+
+    // Feature commit.
+    fs::write(root.join("src.py"), "value = 2\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "feature"]);
+    let target = root.to_str().unwrap();
+
+    // Run required check via `brigade work verify run --argv-json`.
+    let run_out = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--argv-json",
+        r#"["./scripts/verify-focused", "--", "tests/test_a.py"]"#,
+        "--json",
+    ]);
+    assert_eq!(run_out.status.code(), Some(0), "{}", stderr(&run_out));
+    let run_json: Value = serde_json::from_str(&stdout(&run_out)).unwrap();
+    assert_eq!(run_json["status"], "completed");
+    assert_eq!(run_json["gating"]["mode"], "required_check");
+    assert_eq!(run_json["gating"]["eligible"], true);
+    assert_eq!(run_json["gating"]["reason"], "passed_required_check");
+    assert_eq!(run_json["commands"][0]["test_outcomes"]["passed"], 1);
+
+    // `brigade work verify push-check --ref HEAD` accepts the written receipt.
+    let push_out = brigade(&[
+        "work",
+        "verify",
+        "push-check",
+        "--target",
+        target,
+        "--ref",
+        "HEAD",
+        "--json",
+    ]);
+    assert_eq!(push_out.status.code(), Some(0), "{}", stderr(&push_out));
+    let push_json: Value = serde_json::from_str(&stdout(&push_out)).unwrap();
+    assert_eq!(push_json["refs"][0]["status"], "ok");
 }

@@ -7,6 +7,7 @@ pub mod node;
 pub mod outcome;
 pub mod work;
 pub mod work_verify;
+pub(crate) mod work_verify_run;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

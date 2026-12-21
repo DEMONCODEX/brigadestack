@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify runs`, `verify show`, `verify push-check` | All other `work verify` subcommands (`plan`, `run`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify run` (direct `--command` / `--argv-json`, reuse, receipts/logs), `verify runs`, `verify show`, `verify push-check` | `work verify run` optional flags (`--manifest`, `--code-graph-timeout`, `--capture`, `--capture-kind`), other `work verify` subcommands (`plan`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -50,13 +50,25 @@ back silently.
 - `fleet` text tables show raw timestamps for some columns, and the cached
   run-preference fallback and local event-spool warning are not ported. JSON
   payloads are preferred for programmatic use.
+- `work verify run` ports direct-command execution (`--command`, `--argv-json`),
+  preflight command/policy validation, `brigade-verify-engine::work_run`
+  execution and gating, reuse on matching stable trees (`--no-reuse` to force
+  re-execution), and durable `.brigade/work/verify-runs/<run_id>/receipt.json` +
+  `command-N-stdout.log` / `command-N-stderr.log` output compatible with
+  `work verify runs`, `show`, `push-check`, and Python reuse. Optional run
+  features (`--manifest`, `--code-graph-timeout`, `--capture`, `--capture-kind`)
+  exit 3 (`NotPorted`). Receipts omit Python-side auxiliary sections that are
+  not yet ported (`agent_identity`, `brigade_install`, `causal_receipt`,
+  `code_graph_delta`, `digests`/signing, `evidence`, `producer_work_session_id`),
+  and archive/prune, cancellation signals, and fleet completion events remain
+  unported.
 - `work verify push-check` reads `verify_archive_dir` from `.brigade/config.json`
   when present (falling back to `.brigade/work/verify-archive`) without running
   Python's full config-schema validation, and rejects non-UTF-8 pre-push stdin
   with exit 2 rather than surrogate-escaping raw bytes. Other `work verify`
-  subcommands (`plan`, `run`, `ci`, `push-gate`) and
-  `work closeout` remain `NotPorted` (exit 3) because they depend on Python
-  receipt/capture/CI/code-graph plumbing.
+  subcommands (`plan`, `ci`, `push-gate`) and `work closeout` remain
+  `NotPorted` (exit 3) because they depend on Python receipt/capture/CI/code-graph
+  plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
   client ignores `center_url` on load by design until its validation is ported.
 
