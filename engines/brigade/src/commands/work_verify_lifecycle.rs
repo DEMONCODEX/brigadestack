@@ -333,12 +333,80 @@ pub(super) fn load_key(target: &Path) -> Result<Option<(Vec<u8>, String)>, Strin
 ///
 /// Never honors `BRIGADE_RECEIPT_SIGNING_KEY_FILE` and verifies regular-file,
 /// single-link, current-owner, and private-mode (`0o077 == 0`) confinement on Unix.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const KEY_OPEN_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const KEY_OPEN_DIRECTORY: i32 = 0o40000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
 const KEY_OPEN_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const KEY_OPEN_DIRECTORY: i32 = 0o200000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    ))
+))]
+const KEY_OPEN_NOFOLLOW: i32 = 0;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    ))
+))]
+const KEY_OPEN_DIRECTORY: i32 = 0;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const KEY_OPEN_NONBLOCK: i32 = 0o4000;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const KEY_OPEN_DIRECTORY: i32 = 0o200000;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const KEY_OPEN_CLOEXEC: i32 = 0o2000000;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
