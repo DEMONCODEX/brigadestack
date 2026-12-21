@@ -478,6 +478,40 @@ fn work_verify_push_check_base_predates_policy_and_indeterminate() {
 }
 
 #[test]
+fn work_verify_push_check_rejects_non_utf8_and_oversized_stdin() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().to_str().unwrap();
+
+    // Invalid UTF-8 pre-push input is a usage/input error (exit 2).
+    let bad_utf8 = brigade_with_stdin(
+        &["work", "verify", "push-check", "--target", target],
+        &[b'a', 0xff, b'\n'],
+    );
+    assert_eq!(bad_utf8.status.code(), Some(2));
+    assert!(
+        stderr(&bad_utf8).contains("Pre-push input is not valid UTF-8."),
+        "stderr={}",
+        stderr(&bad_utf8)
+    );
+
+    // A valid multibyte character straddling the read cap must report
+    // too-large input, not invalid UTF-8.
+    let mut straddling = vec![b'a'; 256 * 1024];
+    straddling.push(0xc3); // first byte of a two-byte UTF-8 sequence
+    let too_large = brigade_with_stdin(
+        &["work", "verify", "push-check", "--target", target],
+        &straddling,
+    );
+    assert_eq!(too_large.status.code(), Some(2));
+    let err = stderr(&too_large);
+    assert!(
+        err.contains("Pre-push input exceeds the size limit."),
+        "stderr={err}"
+    );
+    assert!(!err.contains("not valid UTF-8"), "stderr={err}");
+}
+
+#[test]
 fn unported_work_verify_and_closeout_exit_3() {
     let cases: &[(&[&str], &str)] = &[
         (

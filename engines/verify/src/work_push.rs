@@ -313,7 +313,7 @@ impl Verdict {
 }
 
 /// Sanitize a string the same way as `push_gate_display.terminal_text`.
-pub(crate) fn terminal_text(value: &str) -> String {
+pub fn terminal_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if is_python_printable(ch) {

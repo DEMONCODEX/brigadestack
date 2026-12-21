@@ -5,7 +5,6 @@
 //! the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,7 @@ use brigade_verify_engine::work_plan::PLANNER_TIMEOUT_SECS;
 use brigade_verify_engine::work_push::{DEFAULT_BUDGET_MS, INPUT_BYTES};
 use brigade_verify_engine::{
     PYTEST_OPTION_GUIDANCE, PushCheckRequest, PushRefResult, RequiredPlanOptions,
-    RequiredPlanPayload, evaluate_push_check, plan_required,
+    RequiredPlanPayload, evaluate_push_check, plan_required, terminal_text,
 };
 use brigade_work::json::shlex_quote;
 use clap::{Args, Subcommand};
@@ -194,9 +193,19 @@ fn run_required(args: &WorkVerifyRequiredArgs) -> CommandOutcome {
 }
 
 fn resolve_verify_archive_path(target: &Path) -> PathBuf {
-    let cfg_path = target.join(".brigade").join("config.json");
+    let canonical = target.join(".brigade").join("config.json");
+    let legacy = target.join(".solo-mise").join("config.json");
+    let cfg_path = if canonical.is_file() {
+        canonical
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return target.join(DEFAULT_VERIFY_ARCHIVE_DIR);
+    };
     if let Ok(raw) = fs::read_to_string(&cfg_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        // Match Python's utf-8-sig config read (Windows editors may add a BOM).
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
             if let Some(dir) = val.get("verify_archive_dir").and_then(|v| v.as_str()) {
                 let trimmed = dir.trim();
                 if !trimmed.is_empty() {
@@ -213,6 +222,7 @@ enum StdinReadError {
     Timeout,
     Io(String),
     InvalidUtf8,
+    TooLarge,
 }
 
 fn read_bounded_stdin(deadline: Instant) -> Result<String, StdinReadError> {
@@ -229,38 +239,20 @@ fn read_bounded_stdin(deadline: Instant) -> Result<String, StdinReadError> {
         let _ = tx.send(res.map(|_| buf));
     });
     match rx.recv_timeout(remaining) {
-        Ok(Ok(bytes)) => String::from_utf8(bytes).map_err(|_| StdinReadError::InvalidUtf8),
+        Ok(Ok(bytes)) => {
+            // Check the byte limit before UTF-8 validation so a multibyte
+            // character straddling the read cap reports too-large, not invalid UTF-8.
+            if bytes.len() > INPUT_BYTES {
+                return Err(StdinReadError::TooLarge);
+            }
+            String::from_utf8(bytes).map_err(|_| StdinReadError::InvalidUtf8)
+        }
         Ok(Err(err)) => Err(StdinReadError::Io(err.to_string())),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(StdinReadError::Timeout),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(StdinReadError::Io(
             "stdin reader terminated unexpectedly".to_string(),
         )),
     }
-}
-
-fn terminal_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if !ch.is_control() {
-            out.push(ch);
-        } else {
-            match ch {
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x100 => {
-                    let _ = write!(out, "\\x{:02x}", c as u32);
-                }
-                c if (c as u32) < 0x10000 => {
-                    let _ = write!(out, "\\u{:04x}", c as u32);
-                }
-                c => {
-                    let _ = write!(out, "\\U{:08x}", c as u32);
-                }
-            }
-        }
-    }
-    out
 }
 
 fn push_check_exit_code(results: &[PushRefResult]) -> u8 {
@@ -318,6 +310,12 @@ fn run_push_check(args: &WorkVerifyPushCheckArgs) -> CommandOutcome {
     let stdin_text = if args.ref_name.is_none() {
         match read_bounded_stdin(deadline) {
             Ok(text) => Some(text),
+            Err(StdinReadError::TooLarge) => {
+                return CommandOutcome::err(
+                    2,
+                    terminal_text("push-check: Pre-push input exceeds the size limit."),
+                );
+            }
             Err(StdinReadError::InvalidUtf8) => {
                 return CommandOutcome::err(
                     2,
@@ -404,13 +402,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_text_escapes_control_characters() {
+    fn terminal_text_escapes_control_and_format_characters() {
         assert_eq!(terminal_text("ok: clean"), "ok: clean");
         assert_eq!(
             terminal_text("line1\nline2\x1b[31m"),
             "line1\\nline2\\x1b[31m"
         );
         assert_eq!(terminal_text("a\tb\rc"), "a\\tb\\rc");
+        assert_eq!(terminal_text("\u{202e}"), "\\u202e");
+        assert_eq!(terminal_text("\u{2066}"), "\\u2066");
+        assert_eq!(terminal_text("\u{200b}"), "\\u200b");
+        assert_eq!(terminal_text("\u{2028}"), "\\u2028");
+        assert_eq!(terminal_text("\u{e000}"), "\\ue000");
+    }
+
+    #[test]
+    fn verify_archive_path_handles_bom_and_legacy_workspace_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(
+            resolve_verify_archive_path(root),
+            root.join(DEFAULT_VERIFY_ARCHIVE_DIR)
+        );
+
+        fs::create_dir_all(root.join(".brigade")).unwrap();
+        fs::write(
+            root.join(".brigade/config.json"),
+            "\u{feff}{\"verify_archive_dir\":\"archives/bom\"}",
+        )
+        .unwrap();
+        assert_eq!(resolve_verify_archive_path(root), root.join("archives/bom"));
+        fs::remove_dir_all(root.join(".brigade")).unwrap();
+
+        fs::create_dir_all(root.join(".solo-mise")).unwrap();
+        fs::write(
+            root.join(".solo-mise/config.json"),
+            r#"{"verify_archive_dir": "archives/legacy"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_verify_archive_path(root),
+            root.join("archives/legacy")
+        );
     }
 
     #[test]
