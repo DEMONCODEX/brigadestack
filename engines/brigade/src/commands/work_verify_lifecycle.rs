@@ -1140,6 +1140,7 @@ pub(super) fn prune_verify_runs(
     target: &Path,
     keep_override: Option<usize>,
     archive_root_override: Option<&Path>,
+    preserve_run_dir: Option<&Path>,
 ) -> usize {
     let keep = keep_override.unwrap_or_else(|| resolve_verify_runs_keep(target));
     let root = verify_runs_root(target);
@@ -1165,12 +1166,21 @@ pub(super) fn prune_verify_runs(
         })
         .collect();
     run_dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    if let Some(preserve) = preserve_run_dir {
+        if let Some(pos) = run_dirs.iter().position(|p| p == preserve) {
+            let current = run_dirs.remove(pos);
+            run_dirs.insert(0, current);
+        }
+    }
     if run_dirs.len() <= keep {
         return 0;
     }
 
     let mut removed = 0usize;
     for stale in run_dirs[keep..].iter().rev() {
+        if preserve_run_dir.is_some_and(|p| p == stale) {
+            continue;
+        }
         if !stale.join("receipt.json").is_file() {
             continue;
         }

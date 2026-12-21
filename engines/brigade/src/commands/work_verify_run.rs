@@ -847,7 +847,7 @@ fn try_write_reused_receipt(
     stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
     let _ = write_verify_markdown(&run_dir, &receipt);
-    let _ = prune_verify_runs(target, None, None);
+    let _ = prune_verify_runs(target, None, None, Some(&run_dir));
     Ok(Some(receipt))
 }
 
@@ -1123,7 +1123,7 @@ fn execute_and_write_receipt(
     stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
     let _ = write_verify_markdown(&run_dir, &receipt);
-    let _ = prune_verify_runs(target, None, None);
+    let _ = prune_verify_runs(target, None, None, Some(&run_dir));
     Ok((receipt, rc))
 }
 
