@@ -67,10 +67,30 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
+fn parse_ascii_i64(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// Validate an ISO 8601 `YYYY-MM-DD` date string.
 pub fn is_valid_iso_date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
         return false;
     }
     let Ok(year) = s[0..4].parse::<i64>() else {
@@ -90,7 +110,7 @@ pub fn is_valid_iso_date(s: &str) -> bool {
 
 /// Parse a timezone-aware ISO 8601 timestamp into `(utc_secs, utc_nanos)`.
 pub fn parse_aware_iso_timestamp(s: &str) -> Option<(i64, u32)> {
-    if s.len() < 20 {
+    if s.len() < 20 || !s.is_ascii() {
         return None;
     }
     if !is_valid_iso_date(&s[0..10]) {
@@ -100,16 +120,16 @@ pub fn parse_aware_iso_timestamp(s: &str) -> Option<(i64, u32)> {
     if !matches!(sep, b'T' | b't' | b' ') {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
+    let year = parse_ascii_i64(&s[0..4])?;
+    let month = parse_ascii_u32(&s[5..7])?;
+    let day = parse_ascii_u32(&s[8..10])?;
     let rest = &s[11..];
     if rest.len() < 8 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
         return None;
     }
-    let hour: u32 = rest[0..2].parse().ok()?;
-    let minute: u32 = rest[3..5].parse().ok()?;
-    let second: u32 = rest[6..8].parse().ok()?;
+    let hour = parse_ascii_u32(&rest[0..2])?;
+    let minute = parse_ascii_u32(&rest[3..5])?;
+    let second = parse_ascii_u32(&rest[6..8])?;
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
@@ -121,9 +141,9 @@ pub fn parse_aware_iso_timestamp(s: &str) -> Option<(i64, u32)> {
             return None;
         }
         let frac_str = &frac_rest[..digits_len.min(9)];
-        let mut val: u32 = frac_str.parse().ok()?;
+        let mut val: u32 = parse_ascii_u32(frac_str)?;
         for _ in frac_str.len()..9 {
-            val *= 10;
+            val = val.checked_mul(10)?;
         }
         nanos = val;
         after = &frac_rest[digits_len..];
@@ -135,9 +155,9 @@ pub fn parse_aware_iso_timestamp(s: &str) -> Option<(i64, u32)> {
         let sign: i64 = if after.starts_with('+') { 1 } else { -1 };
         let tz = &after[1..];
         let (tz_h, tz_m) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
-            (tz[0..2].parse::<u32>().ok()?, tz[3..5].parse::<u32>().ok()?)
+            (parse_ascii_u32(&tz[0..2])?, parse_ascii_u32(&tz[3..5])?)
         } else if tz.len() == 4 {
-            (tz[0..2].parse::<u32>().ok()?, tz[2..4].parse::<u32>().ok()?)
+            (parse_ascii_u32(&tz[0..2])?, parse_ascii_u32(&tz[2..4])?)
         } else {
             return None;
         };
@@ -262,11 +282,14 @@ fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let seq = LOG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
         if let Err(err) = f.write_all(data).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp);
             return Err(err.to_string());
@@ -391,12 +414,8 @@ fn summarize_rows(rows: &[&JsonMap<String, JsonValue>]) -> JsonValue {
         if n % 2 == 1 {
             json!(durations[n / 2])
         } else {
-            let sum = durations[n / 2 - 1] + durations[n / 2];
-            if sum % 2 == 0 {
-                json!(sum / 2)
-            } else {
-                json!(sum as f64 / 2.0)
-            }
+            let sum = u128::from(durations[n / 2 - 1]) + u128::from(durations[n / 2]);
+            json!(sum as f64 / 2.0)
         }
     };
     let p95_ms = if durations.is_empty() {
@@ -430,10 +449,10 @@ pub fn build_report(rows: &[JsonMap<String, JsonValue>], since: Option<&str>) ->
         let Some(time) = row.get("time").and_then(JsonValue::as_str) else {
             continue;
         };
-        if time.len() < 10 {
-            continue;
-        }
-        let day = &time[..10];
+        let day = match time.get(..10) {
+            Some(day) if is_valid_iso_date(day) => day,
+            _ => continue,
+        };
         if since.is_none_or(|s| day >= s) {
             filtered.push(row);
             days.entry(day.to_string()).or_default().push(row);
@@ -479,6 +498,50 @@ mod tests {
         assert!(!is_valid_iso_date("2025-02-29"));
         assert!(!is_valid_iso_date("2026-13-01"));
         assert!(!is_valid_iso_date("not-a-date"));
+    }
+
+    #[test]
+    fn malformed_and_non_ascii_timestamps_are_rejected_without_panics() {
+        for bad in [
+            "012345678\u{e9}0123456789",
+            "+026-+1-+1T+0:+0:+0++0:+0",
+            "2026-01-01T00:00:00+a\u{e9}a",
+            "2026-01-01T00:00:00+00:00extra",
+            "\u{0}26-01-01T00:00:00+00:00",
+        ] {
+            assert!(parse_aware_iso_timestamp(bad).is_none(), "bad={bad:?}");
+        }
+        assert!(!is_valid_iso_date("+026-+1-+1"));
+        assert_eq!(
+            parse_aware_iso_timestamp("2026-01-01T00:00:00.123456789123+00:00"),
+            parse_aware_iso_timestamp("2026-01-01T00:00:00.123456789+00:00")
+        );
+        let mut row = JsonMap::new();
+        row.insert("schema".into(), json!(SCHEMA));
+        row.insert("time".into(), json!("012345678\u{e9}0123456789"));
+        row.insert("result".into(), json!("ok"));
+        row.insert("would_block".into(), json!(false));
+        row.insert("duration_ms".into(), json!(1));
+        let report = build_report(&[row], None);
+        assert_eq!(report["total"], json!(0));
+    }
+
+    #[test]
+    fn report_handles_even_medians_and_large_durations() {
+        let mk = |res: &str, ms: u64| {
+            let mut m = JsonMap::new();
+            m.insert("schema".into(), json!(SCHEMA));
+            m.insert("time".into(), json!("2026-12-20T12:00:00+00:00"));
+            m.insert("result".into(), json!(res));
+            m.insert("would_block".into(), json!(false));
+            m.insert("duration_ms".into(), json!(ms));
+            m
+        };
+        let rep = build_report(&[mk("ok", 20), mk("ok", 30)], None);
+        assert_eq!(rep["median_ms"].as_f64(), Some(25.0));
+        assert!(rep["median_ms"].is_f64());
+        let rep = build_report(&[mk("ok", u64::MAX), mk("ok", 1)], None);
+        assert!(rep["median_ms"].as_f64().is_some());
     }
 
     #[test]

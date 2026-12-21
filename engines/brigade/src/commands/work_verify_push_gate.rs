@@ -254,10 +254,10 @@ pub(crate) fn git_with_timeout(
     };
     let stdout = stdout_rx
         .recv_timeout(Duration::from_secs(1))
-        .unwrap_or_default();
+        .map_err(|_| "git command timed out".to_string())?;
     let stderr = stderr_rx
         .recv_timeout(Duration::from_secs(1))
-        .unwrap_or_default();
+        .map_err(|_| "git command timed out".to_string())?;
     if exceeded.load(Ordering::SeqCst) {
         return Err("git command output exceeded limit".to_string());
     }
@@ -289,12 +289,13 @@ pub fn read_mode(target: &Path, local: bool) -> Result<Option<String>, String> {
         return Err(msg);
     }
     if res.status == 0 {
-        Ok(Some(
-            res.stdout
-                .strip_suffix('\n')
-                .unwrap_or(&res.stdout)
-                .to_string(),
-        ))
+        let stdout = res.stdout.as_str();
+        let trimmed = stdout
+            .strip_suffix("\r\n")
+            .or_else(|| stdout.strip_suffix('\n'))
+            .or_else(|| stdout.strip_suffix('\r'))
+            .unwrap_or(stdout);
+        Ok(Some(trimmed.to_string()))
     } else {
         Ok(None)
     }
@@ -1655,14 +1656,18 @@ fn install_block(
     let pid = std::process::id();
     let seq = HOOK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{hook_name}.{pid}.{seq}.tmp"));
+    let backup_tmp = parent.join(format!(".{hook_name}.{pid}.{seq}.bak.tmp"));
 
     let write_res = (|| -> Result<(), String> {
         {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .map_err(|e| e.to_string())?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
             f.write_all(&updated)
                 .and_then(|()| f.sync_all())
                 .map_err(|e| e.to_string())?;
@@ -1673,23 +1678,32 @@ fn install_block(
             fs::set_permissions(&tmp, fs::Permissions::from_mode(orig_mode))
                 .map_err(|e| e.to_string())?;
         }
-        {
-            let mut bf = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&backup)
-                .map_err(|e| e.to_string())?;
-            bf.write_all(&raw)
-                .and_then(|()| bf.sync_all())
-                .map_err(|e| e.to_string())?;
-        }
-        let finish_res = (|| -> Result<(), String> {
+        let backup_res = (|| -> Result<(), String> {
+            {
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut bf = options.open(&backup_tmp).map_err(|e| e.to_string())?;
+                bf.write_all(&raw)
+                    .and_then(|()| bf.sync_all())
+                    .map_err(|e| e.to_string())?;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&backup, fs::Permissions::from_mode(orig_mode))
+                fs::set_permissions(&backup_tmp, fs::Permissions::from_mode(orig_mode))
                     .map_err(|e| e.to_string())?;
             }
+            fs::hard_link(&backup_tmp, &backup).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&backup_tmp);
+        backup_res?;
+        let finish_res = (|| -> Result<(), String> {
             let current = fs::metadata(&path).map_err(|e| e.to_string())?;
             let re_resolved = fs::canonicalize(&repo.hook).map_err(|e| e.to_string())?;
             let mut changed = re_resolved != path;
@@ -1730,6 +1744,7 @@ fn install_block(
         finish_res
     })();
     let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&backup_tmp);
     write_res?;
 
     let backup_arg = shell_arg(&backup.to_string_lossy());

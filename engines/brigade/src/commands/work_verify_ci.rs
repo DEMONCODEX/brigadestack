@@ -22,7 +22,7 @@ use clap::Args;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::CommandOutcome;
-use crate::commands::work_verify_run::{format_utc_iso, run_git_bounded};
+use crate::commands::work_verify_run::{format_utc_iso, run_git_bounded_limited_with_env};
 use crate::commands::{expand_user, json_pretty};
 
 pub const DEFAULT_CHECK_NAME: &str = "ci-gate";
@@ -104,14 +104,43 @@ fn is_git_sha(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn ci_git_env() -> BTreeMap<String, String> {
+    let mut env_map = planner_env();
+    for (key, value) in std::env::vars() {
+        let keep = matches!(
+            key.as_str(),
+            "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_SYSTEM"
+                | "GIT_CONFIG_NOSYSTEM"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_CONFIG_PARAMETERS"
+                | "XDG_CONFIG_HOME"
+        ) || key.starts_with("GIT_CONFIG_KEY_")
+            || key.starts_with("GIT_CONFIG_VALUE_");
+        if keep {
+            env_map.insert(key, value);
+        }
+    }
+    env_map
+}
+
 fn git_value(target: &Path, args: &[&str]) -> Option<String> {
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let out = run_git_bounded(target, &os_args, GIT_TIMEOUT)?;
+    let env = ci_git_env();
+    let out = run_git_bounded_limited_with_env(
+        target,
+        &os_args,
+        GIT_TIMEOUT,
+        Some(64 * 1024 * 1024),
+        Some(1024 * 1024),
+        Some(&env),
+    )?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8(out.stdout).ok()?;
-    Some(text.trim().to_string())
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn head_identity(target: &Path) -> Option<(String, String)> {
@@ -626,7 +655,7 @@ fn tree_fingerprint_with_head(
 ) -> Option<(String, String)> {
     let temp = TempDirGuard::create("brigade-verify-ci-idx").ok()?;
     let index_file = temp.path().join("index");
-    let mut env = planner_env();
+    let mut env = ci_git_env();
     env.insert(
         "GIT_INDEX_FILE".to_string(),
         index_file.to_string_lossy().into_owned(),
@@ -760,7 +789,15 @@ fn tree_state(target: &Path, head: &str, tree: &str) -> &'static str {
         OsString::from(rel_target_str),
         OsString::from(exclude_spec),
     ];
-    let Some(scoped) = run_git_bounded(&root, &os_args, GIT_TIMEOUT) else {
+    let env = ci_git_env();
+    let Some(scoped) = run_git_bounded_limited_with_env(
+        &root,
+        &os_args,
+        GIT_TIMEOUT,
+        Some(64 * 1024 * 1024),
+        Some(1024 * 1024),
+        Some(&env),
+    ) else {
         return "unreadable";
     };
     if !scoped.status.success() {
@@ -1010,7 +1047,7 @@ pub fn closeout_summary(evidence: &JsonMap<String, JsonValue>) -> String {
             .get("head_sha")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        let short_head = &head[..head.len().min(12)];
+        let short_head: String = head.chars().take(12).collect();
         summary.push_str(&format!(" ({check_name}, {short_head}"));
         if let Some(fetched) = evidence
             .get("fetched_at")

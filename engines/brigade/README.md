@@ -107,8 +107,9 @@ back silently.
   `uninstall`, `report` (`--since`, text/JSON aggregation), and `prune`
   (60-second grace period + verify archival). Known differences from Python:
   - Telemetry log rows (`brigade.push_gate.v1`) stamp
-    `brigade_install_source: "rust_cli"` and `brigade_source_commit: null`
-    rather than Python wheel/editable provenance.
+    `brigade_install_source: "rust_cli"`, `brigade_source_commit: null`, and
+    `brigade_version` from the crate version (`0.1.0`) rather than Python
+    wheel/editable provenance/version (`0.37.0`).
   - The `timeout -k` probe checks `timeout` on `PATH` directly (Python
     additionally probes Git for Windows's bundled `bin/bash.exe` `/usr/bin`).
 - `work verify plan` and `work closeout` remain `NotPorted` (exit 3) because

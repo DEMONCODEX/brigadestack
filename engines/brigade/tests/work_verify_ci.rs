@@ -11,6 +11,8 @@ use brigade_cli::commands::work_verify_ci::{
 use serde_json::Value;
 use tempfile::TempDir;
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_brigade")
 }
@@ -81,6 +83,7 @@ fn run_brigade_with_env(args: &[&str], path_env: &str, home: &Path) -> Output {
 
 #[test]
 fn verify_ci_rejects_dirty_tree_and_ignores_brigade_work_runtime() {
+    let _env_guard = ENV_LOCK.lock().unwrap();
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir(&home).unwrap();
@@ -157,6 +160,7 @@ EOF
 #[cfg(unix)]
 #[test]
 fn verify_ci_states_filtering_custom_check_and_closeout_helpers() {
+    let _env_guard = ENV_LOCK.lock().unwrap();
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir(&home).unwrap();
@@ -313,6 +317,7 @@ EOF
 #[cfg(unix)]
 #[test]
 fn verify_ci_handles_missing_gh_malformed_json_missing_origin_and_timeout() {
+    let _env_guard = ENV_LOCK.lock().unwrap();
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir(&home).unwrap();
