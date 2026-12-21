@@ -282,6 +282,9 @@ BrigadeStack (`pipx install brigadestack` or `npm install -g brigadestack`, form
   <a href="https://github.com/AbhiDream"><img src="https://github.com/AbhiDream.png?size=128" width="64" height="64" alt="AbhiDream"></a>
   <a href="https://github.com/Furox-Art"><img src="https://github.com/Furox-Art.png?size=128" width="64" height="64" alt="Furox-Art"></a>
   <a href="https://github.com/shivamsingh58919-ctrl"><img src="https://github.com/shivamsingh58919-ctrl.png?size=128" width="64" height="64" alt="shivamsingh58919-ctrl"></a>
+  <a href="https://github.com/IZALskn"><img src="https://github.com/IZALskn.png?size=128" width="64" height="64" alt="IZALskn"></a>
+  <a href="https://github.com/zxokam"><img src="https://github.com/zxokam.png?size=128" width="64" height="64" alt="zxokam"></a>
+  <a href="https://github.com/DEMONCODEX"><img src="https://github.com/DEMONCODEX.png?size=128" width="64" height="64" alt="DEMONCODEX"></a>
 </p>
 
 <p align="center">
