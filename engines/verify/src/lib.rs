@@ -129,4 +129,5 @@ pub use work_plan::{
 pub use work_push::{
     InventoryRun, InventoryStray, PushCheckReport, PushCheckRequest, PushInventoryReport,
     PushRefResult, PushUpdate, evaluate_push_check, parse_branch_updates, push_inventory,
+    terminal_text,
 };

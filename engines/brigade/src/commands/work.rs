@@ -1,8 +1,8 @@
-//! `brigade work` CLI wiring over `brigade-work`.
+//! `brigade work` CLI wiring over `brigade-work` and `brigade-verify-engine`.
 //!
 //! Implemented subcommands: `tasks`, `ready`, `next`, `claim`, `release`,
-//! `reassign`, `brief`. Every other subcommand stays on the explicit
-//! `NotPorted` path (exit 3).
+//! `reassign`, `brief`, and `verify` (`required`, `push-check`). Every other
+//! subcommand stays on the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use brigade_work::workspace::Workspace;
 use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
+use crate::commands::work_verify::{self, WorkVerifyArgs};
 use crate::commands::{expand_user, not_ported_subcommand, short_text};
 
 #[derive(Debug, Args)]
@@ -42,6 +43,8 @@ pub enum WorkCommand {
     Reassign(WorkReassignArgs),
     /// Show the daily work brief and suggested next command.
     Brief(WorkBriefArgs),
+    /// Plan local checks and verify local receipts (`required`, `push-check`).
+    Verify(WorkVerifyArgs),
     /// Unported `work` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -193,6 +196,7 @@ pub fn dispatch(args: &WorkArgs) -> CommandOutcome {
         WorkCommand::Release(a) => run_release(a),
         WorkCommand::Reassign(a) => run_reassign(a),
         WorkCommand::Brief(a) => run_brief(a),
+        WorkCommand::Verify(a) => work_verify::dispatch(a),
         WorkCommand::Unported(rest) => not_ported_subcommand("work", rest),
     }
 }

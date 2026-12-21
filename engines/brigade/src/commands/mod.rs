@@ -6,6 +6,7 @@ pub mod memory;
 pub mod node;
 pub mod outcome;
 pub mod work;
+pub mod work_verify;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
