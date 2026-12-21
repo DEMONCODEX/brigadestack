@@ -346,11 +346,11 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
         };
     }
 
-    // One or more commands failed preflight: record rejected entries and execute any valid
-    // commands individually through `brigade_verify_engine::work_run`.
+    // One or more commands failed upfront preflight: run per-command so earlier commands
+    // (such as a build step creating a binary) can make later commands resolvable.
     match write_mixed_or_rejected_receipt(
         &resolved,
-        &prepared,
+        &planned,
         &planned_display,
         args.timeout,
         timeout_s,
@@ -853,7 +853,7 @@ fn write_executed_receipt_from_report(
 #[allow(clippy::too_many_arguments)]
 fn write_mixed_or_rejected_receipt(
     target: &Path,
-    prepared: &[PreparedCommand],
+    planned: &[PlannedInput],
     planned_display: &[String],
     timeout: i64,
     timeout_s: u64,
@@ -866,16 +866,21 @@ fn write_mixed_or_rejected_receipt(
     let started_inst = Instant::now();
     let (run_id, run_dir) = create_run_dir(target, started_sys)?;
 
-    let mut command_records = Vec::with_capacity(prepared.len());
+    let mut command_records = Vec::with_capacity(planned.len());
     let mut rc = 0i32;
 
-    for (idx, item) in prepared.iter().enumerate() {
+    for (idx, item) in planned.iter().enumerate() {
         let index = idx + 1;
+        let display = item.display();
+        let parsed = match item {
+            PlannedInput::StringCommand(cmd) => verify_parse_command(cmd, target),
+            PlannedInput::Argv(argv) => verify_parse_argv(argv, target),
+        };
         let stdout_path = run_dir.join(format!("command-{index}-stdout.log"));
         let stderr_path = run_dir.join(format!("command-{index}-stderr.log"));
         let cmd_started_sys = SystemTime::now();
 
-        match &item.parsed {
+        match parsed {
             Err((env_map, error)) => {
                 fs::write(&stdout_path, "")
                     .map_err(|err| format!("writing {}: {err}", stdout_path.display()))?;
@@ -884,7 +889,7 @@ fn write_mixed_or_rejected_receipt(
                 let env_names: Vec<JsonValue> =
                     env_map.keys().cloned().map(JsonValue::String).collect();
                 let mut map = JsonMap::new();
-                map.insert("command".into(), JsonValue::String(item.display.clone()));
+                map.insert("command".into(), JsonValue::String(display));
                 map.insert("env".into(), JsonValue::Array(env_names));
                 map.insert(
                     "started_at".into(),
@@ -893,7 +898,7 @@ fn write_mixed_or_rejected_receipt(
                 map.insert("status".into(), JsonValue::String("rejected".into()));
                 map.insert("exit_code".into(), JsonValue::from(2));
                 map.insert("stdout_summary".into(), JsonValue::String(String::new()));
-                map.insert("stderr_summary".into(), JsonValue::String(error.clone()));
+                map.insert("stderr_summary".into(), JsonValue::String(error));
                 map.insert(
                     "stdout_log_path".into(),
                     JsonValue::String(stdout_path.display().to_string()),
@@ -912,7 +917,7 @@ fn write_mixed_or_rejected_receipt(
                 let req = WorkRunRequest {
                     root: target.to_path_buf(),
                     commands: vec![WorkCommand {
-                        display: item.display.clone(),
+                        display: display.clone(),
                         argv: argv.clone(),
                         env: env_map.clone(),
                         nodeids: Vec::new(),
@@ -932,8 +937,8 @@ fn write_mixed_or_rejected_receipt(
                     env_map.keys().cloned().map(JsonValue::String).collect();
                 if let Some(cmd_report) = report.gate.as_ref().and_then(|g| g.commands.first()) {
                     let record = build_executed_command_record(
-                        &item.display,
-                        argv,
+                        &display,
+                        &argv,
                         env_names,
                         cmd_report,
                         cmd_started_sys,
