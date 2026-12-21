@@ -126,11 +126,11 @@ fn absolutize_path(target: &Path) -> PathBuf {
 }
 
 fn resolve_existing_dir(target: &Path) -> Result<PathBuf, PathBuf> {
-    let abs = absolutize_path(target);
-    if !abs.is_dir() {
-        return Err(abs);
+    let resolved = brigade_memory::fsio::resolve(&expand_user(target));
+    if !resolved.is_dir() {
+        return Err(resolved);
     }
-    Ok(fs::canonicalize(&abs).unwrap_or(abs))
+    Ok(resolved)
 }
 
 fn render_required_human(payload: &RequiredPlanPayload) -> String {
@@ -326,8 +326,8 @@ fn collect_verify_receipts(target: &Path) -> Result<Vec<JsonMap<String, JsonValu
     if !root.is_dir() {
         return Ok(Vec::new());
     }
-    let entries = fs::read_dir(&root)
-        .map_err(|err| format!("failed to read {}: {err}", root.display()))?;
+    let entries =
+        fs::read_dir(&root).map_err(|err| format!("failed to read {}: {err}", root.display()))?;
     let mut valid = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();

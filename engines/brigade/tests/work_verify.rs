@@ -514,7 +514,7 @@ fn work_verify_push_check_rejects_non_utf8_and_oversized_stdin() {
 #[test]
 fn work_verify_runs_empty_sorting_limit_malformed_and_errors() {
     let tmp = TempDir::new().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
     let target = root.to_str().unwrap();
     let runs_root = root.join(".brigade").join("work").join("verify-runs");
 
@@ -712,7 +712,7 @@ fn work_verify_runs_empty_sorting_limit_malformed_and_errors() {
 #[test]
 fn work_verify_show_resolution_identity_summaries_and_errors() {
     let tmp = TempDir::new().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
     let target = root.to_str().unwrap();
     let runs_root = root.join(".brigade").join("work").join("verify-runs");
 
