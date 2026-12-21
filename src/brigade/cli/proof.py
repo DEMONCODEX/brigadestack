@@ -29,6 +29,17 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_check = proof_sub.add_parser("check", help="Run one proof target (or all required targets) and write a receipt.")
     p_check.add_argument("target_id", nargs="?", help="Required target/harness id. Omit to check all targets.")
     p_check.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
+    p_check.add_argument("--policy-base", default=None, help="Git base ref for locked spec/config comparison.")
+    p_check.add_argument(
+        "--allow-bootstrap",
+        action="store_true",
+        help="Allow first-time policy bootstrap when base ref lacks .brigade/proof-policy.json.",
+    )
+    p_check.add_argument(
+        "--allow-repin",
+        action="store_true",
+        help="Explicitly allow intentional human re-pin of locked policy/spec/config files.",
+    )
     p_check.add_argument("--timeout", type=int, default=None, help="Per-target timeout in seconds.")
     p_check.add_argument(
         "--clean", action="store_true", help="Run clean build (cargo clean / lake clean) before checking."
@@ -40,6 +51,16 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_gate = proof_sub.add_parser("gate", help="Fail closed unless every required harness has a fresh PROVED receipt.")
     p_gate.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
     p_gate.add_argument("--policy-base", default=None, help="Git base ref for locked spec/config comparison.")
+    p_gate.add_argument(
+        "--allow-bootstrap",
+        action="store_true",
+        help="Allow first-time policy bootstrap when base ref lacks .brigade/proof-policy.json.",
+    )
+    p_gate.add_argument(
+        "--allow-repin",
+        action="store_true",
+        help="Explicitly allow intentional human re-pin of locked policy/spec/config files.",
+    )
     p_gate.add_argument(
         "--verify-fresh", action="store_true", help="Run checks for all required targets before gating."
     )
@@ -82,6 +103,16 @@ def register(sub: argparse._SubParsersAction) -> None:
     p_doctor = proof_sub.add_parser("doctor", help="Check proof policy, locks, toolchain pins, and receipt freshness.")
     p_doctor.add_argument("--target", "-t", type=Path, default=Path("."), help="Repository/workspace path.")
     p_doctor.add_argument("--policy-base", default=None, help="Git base ref for locked spec/config comparison.")
+    p_doctor.add_argument(
+        "--allow-bootstrap",
+        action="store_true",
+        help="Validate first-time policy bootstrap when base ref lacks .brigade/proof-policy.json.",
+    )
+    p_doctor.add_argument(
+        "--allow-repin",
+        action="store_true",
+        help="Validate intentional human re-pin of locked policy/spec/config files.",
+    )
     p_doctor.add_argument(
         "--offline", action="store_true", help="Skip checker toolchain version probes (static toolchain check only)."
     )
@@ -169,6 +200,7 @@ def _assumption_summary(doc: dict[str, Any]) -> str:
     axioms = doc.get("observed_axioms") or []
     assumptions = doc.get("observed_assumptions") or []
     flags = [item for item in doc.get("disallowed_flags") or []]
+    applied_allowances = doc.get("applied_audit_allowances") or []
     if checker.get("name") == "lean4":
         kr = checker.get("kernel_recheck")
         kr_status = kr.get("status") if isinstance(kr, dict) else "unknown"
@@ -180,6 +212,8 @@ def _assumption_summary(doc: dict[str, Any]) -> str:
             f"disallowed_axioms={disallowed_ax or 'none'}",
             f"violations={flags or 'none'}",
         ]
+        if applied_allowances:
+            parts.append(f"audit_allowances={applied_allowances}")
         return "; ".join(parts)
     bounds = doc.get("observed_bounds") or []
     stubs = doc.get("observed_stubs") or []
@@ -197,6 +231,8 @@ def _assumption_summary(doc: dict[str, Any]) -> str:
         f"reach_checks={reach}",
         f"violations={flags or 'none'}",
     ]
+    if applied_allowances:
+        parts.append(f"audit_allowances={applied_allowances}")
     return "; ".join(parts)
 
 
@@ -204,15 +240,26 @@ def _resolve_policy_base(target: Path, explicit: str | None) -> str:
     return proof_doctor.resolve_policy_base(target, explicit)
 
 
-def _lock_violations_for_check(
-    target: Path, policy: proof_policy.ProofPolicy
-) -> tuple[list[str], list[str], list[str]]:
+def _lock_check_for_target(
+    target: Path,
+    policy: proof_policy.ProofPolicy,
+    *,
+    policy_base: str | None = None,
+    allow_bootstrap: bool = False,
+    allow_repin: bool = False,
+) -> tuple[proof_policy.LockCheckResult | None, list[str]]:
     try:
-        base = _resolve_policy_base(target, None)
-        lock = proof_policy.lock_violations(target, policy, base_ref=base)
+        base = _resolve_policy_base(target, policy_base)
+        lock = proof_policy.lock_violations(
+            target,
+            policy,
+            base_ref=base,
+            allow_bootstrap=allow_bootstrap,
+            allow_repin=allow_repin,
+        )
     except proof_policy.ProofPolicyError as exc:
-        return [], [], [f"lock_check_failed: {exc}"]
-    return list(lock.spec_violations), list(lock.build_config_violations), list(lock.policy_violations)
+        return None, [f"lock_check_failed: {exc}"]
+    return lock, []
 
 
 def _run_target_check(
@@ -222,6 +269,9 @@ def _run_target_check(
     *,
     timeout: int | None = None,
     clean: bool = False,
+    policy_base: str | None = None,
+    allow_bootstrap: bool = False,
+    allow_repin: bool = False,
 ) -> tuple[dict[str, Any], Path, int]:
     started_at = _now_iso()
     run_id = f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-proof-{policy.checker.name}-{uuid4().hex[:6]}"
@@ -238,8 +288,17 @@ def _run_target_check(
         clean=clean,
         log_dir=run_dir,
     )
-    spec_violations, build_violations, policy_violations = _lock_violations_for_check(target, policy)
-    policy_violations = list(policy_violations) + proof_policy.build_config_coverage_violations(target, policy)
+    lock, lock_errors = _lock_check_for_target(
+        target,
+        policy,
+        policy_base=policy_base,
+        allow_bootstrap=allow_bootstrap,
+        allow_repin=allow_repin,
+    )
+    spec_violations = list(lock.spec_violations) if lock is not None else []
+    build_violations = list(lock.build_config_violations) if lock is not None else []
+    policy_violations = (list(lock.policy_violations) if lock is not None else []) + lock_errors
+    policy_violations.extend(proof_policy.build_config_coverage_violations(target, policy))
     payload = result.to_receipt_fields()
     payload["started_at"] = started_at
     payload["completed_at"] = _now_iso()
@@ -251,7 +310,24 @@ def _run_target_check(
     payload["package"] = spec.package
     payload["trust_boundary"] = policy.trust_boundary
     payload["trust_boundary_note"] = policy.trust_boundary_note
-    payload["repro_cmd"] = ["brigade", "proof", "check", spec.id, "--target", "."]
+    repro_cmd = ["brigade", "proof", "check", spec.id, "--target", "."]
+    if policy_base:
+        repro_cmd.extend(["--policy-base", policy_base])
+    if allow_bootstrap:
+        repro_cmd.append("--allow-bootstrap")
+    elif allow_repin:
+        repro_cmd.append("--allow-repin")
+    payload["repro_cmd"] = repro_cmd
+    if lock is not None and lock.bootstrap:
+        payload["bootstrap"] = True
+        payload["lock_mode"] = "bootstrap"
+        if lock.changed_locked_files:
+            payload["changed_locked_files"] = list(lock.changed_locked_files)
+    elif lock is not None and lock.repin:
+        payload["repin"] = True
+        payload["lock_mode"] = "repin"
+        if lock.changed_locked_files:
+            payload["changed_locked_files"] = list(lock.changed_locked_files)
     spec_violations = list(payload.get("spec_lock_violations") or []) + spec_violations
     build_violations = list(payload.get("build_config_violations") or []) + build_violations
     policy_violations = list(payload.get("policy_violations") or []) + policy_violations
@@ -312,6 +388,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
     target = _resolve_target(args.target)
     if target is None:
         return 2
+    if args.allow_bootstrap and args.allow_repin:
+        print("error: --allow-bootstrap and --allow-repin are mutually exclusive", file=sys.stderr)
+        return 2
     policy = _load_policy_or_error(target)
     if policy is None:
         return 2
@@ -333,7 +412,16 @@ def _cmd_check(args: argparse.Namespace) -> int:
     exit_code = 0
     for spec in targets:
         try:
-            doc, path, code = _run_target_check(target, policy, spec, timeout=args.timeout, clean=args.clean)
+            doc, path, code = _run_target_check(
+                target,
+                policy,
+                spec,
+                timeout=args.timeout,
+                clean=args.clean,
+                policy_base=args.policy_base,
+                allow_bootstrap=args.allow_bootstrap,
+                allow_repin=args.allow_repin,
+            )
         except proof_adapters.CheckerUnavailableError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -343,7 +431,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         exit_code = max(exit_code, code)
         if args.capture:
             _capture_outcome(target, args.capture, doc, path)
-        result_view = {
+        result_view: dict[str, Any] = {
             "run_id": doc.get("run_id"),
             "target_id": doc.get("target_id"),
             "status": doc.get("status"),
@@ -354,11 +442,22 @@ def _cmd_check(args: argparse.Namespace) -> int:
             "observed_stubs": doc.get("observed_stubs"),
             "observed_assumptions": doc.get("observed_assumptions"),
             "observed_axioms": doc.get("observed_axioms"),
+            "applied_audit_allowances": doc.get("applied_audit_allowances") or [],
             "policy_violations": doc.get("policy_violations"),
         }
+        if doc.get("bootstrap"):
+            result_view["bootstrap"] = True
+            result_view["lock_mode"] = "bootstrap"
+        elif doc.get("repin"):
+            result_view["repin"] = True
+            result_view["lock_mode"] = "repin"
         results.append(result_view)
         if not args.json:
             _print_banner(doc)
+            if doc.get("bootstrap"):
+                print("lock_mode: bootstrap")
+            elif doc.get("repin"):
+                print("lock_mode: repin (human review required)")
             print(f"proof run: {doc.get('run_id')}")
             target_label = doc.get("harness") or doc.get("module")
             print(f"target: {doc.get('target_id')} ({target_label})")
@@ -377,6 +476,15 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     target = _resolve_target(args.target)
     if target is None:
         return 2
+    if args.allow_bootstrap and args.allow_repin:
+        print("error: --allow-bootstrap and --allow-repin are mutually exclusive", file=sys.stderr)
+        return 2
+    if args.allow_bootstrap and args.allow_dirty:
+        print(
+            "error: --allow-bootstrap requires a clean committed worktree (cannot combine with --allow-dirty)",
+            file=sys.stderr,
+        )
+        return 2
     policy = _load_policy_or_error(target)
     if policy is None:
         return 2
@@ -387,8 +495,22 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     except proof_policy.ProofPolicyError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    lock_mode = "strict"
+    is_bootstrap = False
+    is_repin = False
+    changed_locked_files: list[dict[str, str]] = []
     try:
-        lock = proof_policy.lock_violations(target, policy, base_ref=base_ref)
+        lock = proof_policy.lock_violations(
+            target,
+            policy,
+            base_ref=base_ref,
+            allow_bootstrap=args.allow_bootstrap,
+            allow_repin=args.allow_repin,
+        )
+        lock_mode = lock.mode
+        is_bootstrap = lock.bootstrap
+        is_repin = lock.repin
+        changed_locked_files = list(lock.changed_locked_files)
         failures.extend(lock.violations())
     except proof_policy.ProofPolicyError as exc:
         failures.append(f"lock_check_failed: {exc}")
@@ -396,7 +518,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     git = proof_policy.git_identity(target)
     dirty = [path for path in (git.get("dirty_paths") or []) if not path.startswith(".brigade/")]
     dry_run_dirty = bool(args.allow_dirty and policy.gate.require_clean_worktree and dirty)
-    if policy.gate.require_clean_worktree and not args.allow_dirty and dirty:
+    if (policy.gate.require_clean_worktree or args.allow_bootstrap) and not args.allow_dirty and dirty:
         failures.append("dirty_worktree: " + ", ".join(dirty))
     if args.verify_fresh:
         if dirty and not args.allow_dirty:
@@ -404,7 +526,15 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         else:
             for spec in policy.required_targets:
                 try:
-                    _doc, _path, code = _run_target_check(target, policy, spec, clean=policy.gate.clean_build_for_gate)
+                    _doc, _path, code = _run_target_check(
+                        target,
+                        policy,
+                        spec,
+                        clean=policy.gate.clean_build_for_gate,
+                        policy_base=base_ref,
+                        allow_bootstrap=args.allow_bootstrap,
+                        allow_repin=args.allow_repin,
+                    )
                 except proof_adapters.CheckerUnavailableError as exc:
                     print(f"error: {exc}", file=sys.stderr)
                     return 2
@@ -464,6 +594,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                 "observed_stubs": payload.get("observed_stubs") or [],
                 "observed_assumptions": payload.get("observed_assumptions") or [],
                 "observed_axioms": payload.get("observed_axioms") or [],
+                "applied_audit_allowances": payload.get("applied_audit_allowances") or [],
                 "unwinding_assertions_enabled": checker.get("unwinding_assertions_enabled"),
                 "assertion_reach_checks_enabled": checker.get("assertion_reach_checks_enabled"),
                 "kernel_recheck": kernel_recheck if isinstance(kernel_recheck, dict) else None,
@@ -490,6 +621,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             "rust_toolchain_version": policy.checker.rust_toolchain_version,
             "solver": policy.checker.solver,
         }
+    configured_allowances = proof_policy.serialize_audit_allowances(policy)
     report = {
         "target": str(target),
         "trust_boundary": policy.trust_boundary,
@@ -499,6 +631,11 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         "failures": failures,
         "targets": target_reports,
         "policy_base": base_ref,
+        "lock_mode": lock_mode,
+        "bootstrap": is_bootstrap,
+        "repin": is_repin,
+        "changed_locked_files": changed_locked_files,
+        "configured_audit_allowances": configured_allowances,
     }
     if args.summary_out is not None:
         try:
@@ -514,6 +651,20 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         return 0 if gate_status == "PASS" else 1
     print(f"TRUST BOUNDARY: {policy.trust_boundary}")
     print(f"ASSUMPTIONS: policy={policy.trust_boundary_note}")
+    if is_bootstrap:
+        print(
+            f"LOCK MODE: bootstrap (base ref {base_ref} lacks {proof_policy.POLICY_PATH_REL}; "
+            f"{len(changed_locked_files)} newly added locked file(s))"
+        )
+    elif is_repin:
+        print(f"LOCK MODE: repin (intentional re-pin against {base_ref}; human review required)")
+        for item in changed_locked_files:
+            print(f"  locked {item['change']} ({item['kind']}): {item['path']}")
+    if configured_allowances:
+        rendered_allowances = "; ".join(
+            f"{entry['rule']} -> {', '.join(entry['paths'])}" for entry in configured_allowances
+        )
+        print(f"AUDIT ALLOWANCES: {rendered_allowances}")
     for item in target_reports:
         print(f"- {item['target_id']}: {item.get('status')} fresh={item.get('fresh')}")
         print(
@@ -524,6 +675,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                     "observed_stubs": item.get("observed_stubs") or [],
                     "observed_assumptions": item.get("observed_assumptions") or [],
                     "observed_axioms": item.get("observed_axioms") or [],
+                    "applied_audit_allowances": item.get("applied_audit_allowances") or [],
                     "checker": {
                         "name": policy.checker.name,
                         "unwinding_assertions_enabled": item.get("unwinding_assertions_enabled"),
@@ -699,10 +851,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     target = _resolve_target(args.target)
     if target is None:
         return 2
+    if args.allow_bootstrap and args.allow_repin:
+        print("error: --allow-bootstrap and --allow-repin are mutually exclusive", file=sys.stderr)
+        return 2
     checks = proof_doctor.doctor_checks(
         target,
         policy_base=args.policy_base,
         probe_toolchain=not args.offline,
+        allow_bootstrap=args.allow_bootstrap,
+        allow_repin=args.allow_repin,
     )
     counts = {"OK": 0, "WARN": 0, "MANUAL": 0, "FAIL": 0}
     for status, _name, _detail in checks:

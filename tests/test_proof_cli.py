@@ -9,6 +9,7 @@ from typing import Any
 
 from brigade import cli, localio
 from brigade.proof import challenge as proof_challenge
+from brigade.proof import policy as proof_policy
 from brigade.proof import receipt as proof_receipt
 from brigade.proof.adapters import kani
 
@@ -450,3 +451,189 @@ def test_handoff_lint_rejects_incomplete_proof_stall(tmp_path):
     bad = path.read_text(encoding="utf-8").replace("- next_hypothesis: try y", "- next_hypothesis:")
     path.write_text(bad, encoding="utf-8")
     assert cli.main(["handoff", "lint", str(path), "--target", str(root)]) == 1
+
+
+def _bootstrap_cli_repo(tmp_path: Path) -> Path:
+    root = tmp_path / "boot_cli"
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+    (root / "src/lib.rs").write_text("pub fn f(x: u32) -> u32 { x }\n", encoding="utf-8")
+    (root / ".gitignore").write_text(".brigade/proof/\n", encoding="utf-8")
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.email", "tester@example.invalid")
+    _git(root, "config", "user.name", "Tester")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-m", "base without policy")
+    _git(root, "checkout", "-b", "feat")
+    (root / "proofs").mkdir()
+    (root / "proofs/balance.rs").write_text("#[kani::proof]\n#[kani::unwind(6)]\nfn h() {}\n", encoding="utf-8")
+    (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.86.0"\n', encoding="utf-8")
+    (root / ".brigade").mkdir()
+    (root / ".brigade/proof-policy.json").write_text(json.dumps(_policy_payload(), indent=2) + "\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-m", "bootstrap proof policy")
+    return root
+
+
+def test_cli_gate_bootstrap_success_and_failure_modes(tmp_path, monkeypatch, capsys):
+    root = _bootstrap_cli_repo(tmp_path)
+    monkeypatch.setattr(kani, "check_target", _fake_check())
+
+    # 1. Check with --allow-bootstrap produces a PROVED receipt marked bootstrap=True
+    code = cli.main(["proof", "check", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--json"])
+    assert code == 0
+    check_out = json.loads(capsys.readouterr().out)
+    assert check_out["results"][0]["status"] == "PROVED"
+    assert check_out["results"][0]["bootstrap"] is True
+    assert check_out["results"][0]["lock_mode"] == "bootstrap"
+    doc = proof_receipt.load_receipt(root, check_out["results"][0]["run_id"])
+    assert doc["bootstrap"] is True
+    assert doc["lock_mode"] == "bootstrap"
+    assert doc["changed_locked_files"]
+    assert "--allow-bootstrap" in doc["repro_cmd"]
+    assert "--policy-base" in doc["repro_cmd"]
+
+    # 2. Gate with --allow-bootstrap passes in JSON, text, and markdown
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--json"])
+    assert code == 0
+    gate_json = json.loads(capsys.readouterr().out)
+    assert gate_json["status"] == "PASS"
+    assert gate_json["bootstrap"] is True
+    assert gate_json["lock_mode"] == "bootstrap"
+    assert gate_json["changed_locked_files"]
+
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap"])
+    assert code == 0
+    gate_text = capsys.readouterr().out
+    assert "LOCK MODE: bootstrap" in gate_text
+    assert "GATE: PASS" in gate_text
+
+    code = cli.main(
+        ["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--format", "markdown"]
+    )
+    assert code == 0
+    gate_md = capsys.readouterr().out
+    assert "**Lock Mode:** `bootstrap`" in gate_md
+    assert "### Changed Locked Files" in gate_md
+
+    # 3. Combining --allow-bootstrap with --allow-dirty or --allow-repin fails with exit 2
+    assert (
+        cli.main(
+            ["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--allow-dirty"]
+        )
+        == 2
+    )
+    capsys.readouterr()
+    assert (
+        cli.main(
+            ["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--allow-repin"]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # 4. Dirty worktree fails bootstrap
+    (root / "src/lib.rs").write_text("pub fn f(x: u32) -> u32 { x + 1 }\n", encoding="utf-8")
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--json"])
+    assert code == 1
+    assert any("dirty_worktree" in f for f in json.loads(capsys.readouterr().out)["failures"])
+    (root / "src/lib.rs").write_text("pub fn f(x: u32) -> u32 { x }\n", encoding="utf-8")
+
+    # 5. Malformed policy fails closed
+    policy_file = root / ".brigade/proof-policy.json"
+    saved = policy_file.read_text(encoding="utf-8")
+    policy_file.write_text("{not valid json", encoding="utf-8")
+    assert cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap"]) == 2
+    capsys.readouterr()
+
+    # 6. Symlinked policy fails closed
+    outside = tmp_path / "external-policy.json"
+    outside.write_text(saved, encoding="utf-8")
+    policy_file.unlink()
+    policy_file.symlink_to(outside)
+    assert cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap"]) == 2
+    capsys.readouterr()
+    policy_file.unlink()
+    policy_file.write_text(saved, encoding="utf-8")
+
+    # 7. Untracked policy fails closed
+    _git(root, "rm", "--cached", ".brigade/proof-policy.json")
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--json"])
+    assert code == 1
+    untracked_failures = json.loads(capsys.readouterr().out)["failures"]
+    assert any("untracked" in f or "not tracked" in f for f in untracked_failures)
+
+
+def test_cli_gate_repin_flow_and_fail_closed_on_tampered_receipt(tmp_path, monkeypatch, capsys):
+    root = _repo(tmp_path)
+    monkeypatch.setattr(kani, "check_target", _fake_check())
+
+    # Edit locked harness on feature branch
+    (root / "proofs/balance.rs").write_text(
+        "#[kani::proof]\n#[kani::unwind(6)]\nfn h() { /* repinned */ }\n", encoding="utf-8"
+    )
+    _git(root, "add", "proofs/balance.rs")
+    _git(root, "commit", "-m", "repin harness")
+
+    # Existing-policy branch CANNOT use --allow-bootstrap
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--json"])
+    assert code == 1
+    boot_report = json.loads(capsys.readouterr().out)
+    assert boot_report["bootstrap"] is False
+    assert any("bootstrap_not_allowed" in f for f in boot_report["failures"])
+
+    # Intentional --allow-repin fails closed when receipts are missing
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-repin", "--json"])
+    assert code == 1
+    missing_report = json.loads(capsys.readouterr().out)
+    assert any("missing_receipt" in f for f in missing_report["failures"])
+
+    # Run fresh check under --allow-repin -> gate --allow-repin passes and surfaces changed locked files
+    code = cli.main(["proof", "check", "--target", str(root), "--policy-base", "main", "--allow-repin", "--json"])
+    assert code == 0
+    check_data = json.loads(capsys.readouterr().out)
+    run_id = check_data["results"][0]["run_id"]
+    assert check_data["results"][0]["repin"] is True
+    repin_doc = proof_receipt.load_receipt(root, run_id)
+    assert "--allow-repin" in repin_doc["repro_cmd"]
+    assert "--policy-base" in repin_doc["repro_cmd"]
+
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-repin", "--json"])
+    assert code == 0
+    repin_json = json.loads(capsys.readouterr().out)
+    assert repin_json["status"] == "PASS"
+    assert repin_json["repin"] is True
+    assert repin_json["lock_mode"] == "repin"
+    assert {"kind": "spec", "path": "proofs/balance.rs", "change": "modified"} in repin_json["changed_locked_files"]
+
+    # Tampered receipt STILL fails closed under --allow-repin
+    receipt_file = proof_receipt.receipt_path(root, run_id)
+    tampered = json.loads(receipt_file.read_text(encoding="utf-8"))
+    tampered["trust_boundary_note"] = "tampered"
+    receipt_file.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+    code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-repin", "--json"])
+    assert code == 1
+    tampered_report = json.loads(capsys.readouterr().out)
+    assert any("receipt_invalid" in f for f in tampered_report["failures"])
+
+
+def test_root_repo_proof_policy_contract():
+    repo_root = Path(__file__).resolve().parents[1]
+    policy = proof_policy.load_policy(repo_root)
+    assert policy.checker.name == "kani"
+    assert policy.impl_globs == ("engines/memory/src/**/*.rs",)
+    assert policy.assumptions.allow_unsafe_in_impl is False
+    assert len(policy.assumptions.audit_allowances) == 1
+    allowance = policy.assumptions.audit_allowances[0]
+    assert allowance.rule == "unsafe_in_impl"
+    assert set(allowance.paths) == {"engines/memory/src/fsio.rs", "engines/memory/src/search_log.rs"}
+    target_ids = {t.id for t in policy.required_targets}
+    assert {
+        "recall_limit_bounds",
+        "recall_limit_monotonic",
+        "recall_limit_fixed_points",
+        "pytime_civil_days_roundtrip",
+        "pytime_days_civil_roundtrip",
+        "pytime_civil_days_next_day_step",
+    } <= target_ids

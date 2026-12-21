@@ -2162,6 +2162,10 @@ tracked authority (see the Proof Engineering epic).
 | `cache_mode` | string | no | `incremental` or `clean` |
 | `checks_summary` | object | no | `{total, succeeded, failed, unreachable, undetermined}` |
 | `observed_bounds`, `observed_stubs`, `observed_assumptions`, `observed_axioms` | array | no | Loud trust-boundary evidence |
+| `applied_audit_allowances` | array of object | no | Scoped `assumptions.audit_allowances` entries that matched findings during the check (`rule`, `path`, `location`, `matched_paths`, `reason`); omitted when none applied |
+| `lock_mode` | string | no | Lock enforcement mode used for the run (`strict`, `bootstrap`, or `repin`); omitted on legacy receipts (defaults to `strict`) |
+| `bootstrap`, `repin` | boolean | no | Explicit markers set when the run used `--allow-bootstrap` or `--allow-repin` (additive; omitted on strict runs) |
+| `changed_locked_files` | array of object | no | Locked files differing from `--policy-base` (`kind`, `path`, `change`) recorded on bootstrap/repin runs so lock changes remain auditable in sealed receipts |
 | `failed_checks`, `counterexamples` | array | no | Checker-native failures; must be empty when `status` is `PROVED` |
 | `disallowed_bounds`, `disallowed_stubs`, `disallowed_assumptions`, `disallowed_axioms`, `disallowed_flags` | array | no | Policy enforcement findings; must be empty when `status` is `PROVED` |
 | `impl_backdoor_findings`, `missing_targets`, `spec_lock_violations`, `build_config_violations`, `policy_violations` | array | no | Any non-empty entry forces `POLICY_VIOLATION`; must be empty when `status` is `PROVED` |

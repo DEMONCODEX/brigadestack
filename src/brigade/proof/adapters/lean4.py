@@ -23,7 +23,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..policy import LEAN_DECLARATION_RE, LEAN_MODULE_RE, ProofPolicy, TargetSpec, impl_files
+from ..policy import (
+    LEAN_DECLARATION_RE,
+    LEAN_MODULE_RE,
+    ProofPolicy,
+    TargetSpec,
+    impl_files,
+    matching_audit_allowance,
+)
 from .base import CheckerUnavailableError, ChecksSummary, CheckTargetResult
 
 name = "lean4"
@@ -62,6 +69,7 @@ __all__ = [
     "LeanVersionInfo",
     "NATIVE_DECIDE_AXIOMS",
     "audit_lean_sources",
+    "audit_lean_sources_detailed",
     "check_target",
     "name",
     "normalize_type_signature",
@@ -495,9 +503,10 @@ def _strip_lean_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
-def audit_lean_sources(target_root: Path, policy: ProofPolicy) -> list[str]:
-    """Secondary source audit over editable impl Lean files for ``@[implemented_by]`` / ``@[extern]``."""
+def audit_lean_sources_detailed(target_root: Path, policy: ProofPolicy) -> tuple[list[str], list[dict[str, Any]]]:
+    """Secondary source audit over editable impl Lean files, returning ``(findings, applied_allowances)``."""
     findings: list[str] = []
+    applied: list[dict[str, Any]] = []
     for path in impl_files(target_root, policy):
         if path.suffix != ".lean":
             continue
@@ -514,7 +523,26 @@ def audit_lean_sources(target_root: Path, policy: ProofPolicy) -> list[str]:
         ):
             match = regex.search(cleaned)
             if match:
-                findings.append(f"{label}: {rel}:{_line_of(cleaned, match.start())}")
+                line = _line_of(cleaned, match.start())
+                allowance = matching_audit_allowance(policy, label, rel)
+                if allowance is not None:
+                    entry: dict[str, Any] = {
+                        "rule": label,
+                        "path": rel,
+                        "location": f"{rel}:{line}",
+                        "matched_paths": list(allowance.paths),
+                    }
+                    if allowance.reason:
+                        entry["reason"] = allowance.reason
+                    applied.append(entry)
+                else:
+                    findings.append(f"{label}: {rel}:{line}")
+    return findings, applied
+
+
+def audit_lean_sources(target_root: Path, policy: ProofPolicy) -> list[str]:
+    """Secondary source audit over editable impl Lean files for ``@[implemented_by]`` / ``@[extern]``."""
+    findings, _applied = audit_lean_sources_detailed(target_root, policy)
     return findings
 
 
@@ -612,7 +640,7 @@ def check_target(
     elif not (target_root / spec_path).is_file():
         policy_violations.append(f"spec_file_missing: {target_spec.spec_file}")
 
-    impl_findings = audit_lean_sources(target_root, policy)
+    impl_findings, applied_allowances = audit_lean_sources_detailed(target_root, policy)
     for finding in impl_findings:
         policy_violations.append(f"impl_backdoor_finding: {finding}")
 
@@ -1018,5 +1046,6 @@ def check_target(
         duration_seconds=round(time.perf_counter() - started, 3),
         cache_mode="clean" if clean else "incremental",
         checker_info=checker_info,
+        applied_audit_allowances=applied_allowances,
         extra_fields=extra_fields,
     )

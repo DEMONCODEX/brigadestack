@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import tempfile
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -136,8 +137,26 @@ ASSUMPTIONS_FIELDS = (
     "allowed_stubs",
     "allowed_axioms",
 )
+ASSUMPTIONS_OPTIONAL_FIELDS = ("audit_allowances",)
 LEAN4_ASSUMPTIONS_REQUIRED_FIELDS = ("allowed_axioms",)
-LEAN4_ASSUMPTIONS_OPTIONAL_FIELDS = ("allow_native_decide",)
+LEAN4_ASSUMPTIONS_OPTIONAL_FIELDS = ("allow_native_decide", "audit_allowances")
+AUDIT_ALLOWANCE_REQUIRED_FIELDS = ("rule", "paths")
+AUDIT_ALLOWANCE_OPTIONAL_FIELDS = ("reason",)
+KANI_AUDIT_ALLOWANCE_RULES = frozenset(
+    {
+        "unsafe_in_impl",
+        "cfg_kani_in_impl",
+        "kani_assume_in_impl",
+        "path_or_include_in_impl",
+    }
+)
+LEAN4_AUDIT_ALLOWANCE_RULES = frozenset(
+    {
+        "implemented_by_in_impl",
+        "extern_in_impl",
+    }
+)
+LOCK_MODES = frozenset({"strict", "bootstrap", "repin"})
 GATE_FIELDS = (
     "require_clean_worktree",
     "clean_build_for_gate",
@@ -224,6 +243,13 @@ class CheckerSpec:
 
 
 @dataclass(frozen=True)
+class AuditAllowanceSpec:
+    rule: str
+    paths: tuple[str, ...]
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class AssumptionsSpec:
     allow_cfg_kani_in_impl: bool = False
     allow_kani_assume_in_impl: bool = False
@@ -232,6 +258,7 @@ class AssumptionsSpec:
     allowed_stubs: tuple[str, ...] = ()
     allowed_axioms: tuple[str, ...] = ()
     allow_native_decide: bool = False
+    audit_allowances: tuple[AuditAllowanceSpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -273,6 +300,11 @@ class LockCheckResult:
     spec_violations: list[str]
     build_config_violations: list[str]
     policy_violations: list[str]
+    mode: str = "strict"
+    bootstrap: bool = False
+    repin: bool = False
+    base_has_policy: bool = True
+    changed_locked_files: list[dict[str, str]] = field(default_factory=list)
 
     def violations(self) -> list[str]:
         return [*self.spec_violations, *self.build_config_violations, *self.policy_violations]
@@ -673,6 +705,45 @@ def _validate_targets(targets: list[Any], spec_globs: tuple[str, ...], checker_n
     return errors
 
 
+def _validate_audit_allowances(raw: Any, *, checker_name: str) -> list[str]:
+    if not isinstance(raw, list):
+        return ["assumptions.audit_allowances must be an array"]
+    allowed_rules = LEAN4_AUDIT_ALLOWANCE_RULES if checker_name == "lean4" else KANI_AUDIT_ALLOWANCE_RULES
+    allowed_keys = set(AUDIT_ALLOWANCE_REQUIRED_FIELDS) | set(AUDIT_ALLOWANCE_OPTIONAL_FIELDS)
+    errors: list[str] = []
+    for index, entry in enumerate(raw):
+        label = f"assumptions.audit_allowances[{index}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        for key in AUDIT_ALLOWANCE_REQUIRED_FIELDS:
+            if key not in entry:
+                errors.append(f"{label}.{key} is required")
+        for key in sorted(set(entry) - allowed_keys):
+            errors.append(f"unknown {label} field: {key}")
+        rule = entry.get("rule")
+        if "rule" in entry and (not isinstance(rule, str) or rule not in allowed_rules):
+            errors.append(f"{label}.rule must be one of {sorted(allowed_rules)}")
+        if "paths" in entry:
+            paths = entry["paths"]
+            if not isinstance(paths, list) or not paths:
+                errors.append(f"{label}.paths must be a non-empty array")
+            else:
+                for p_index, item in enumerate(paths):
+                    if not isinstance(item, str) or not item.strip():
+                        errors.append(f"{label}.paths[{p_index}] must be a non-empty string")
+                        continue
+                    normalized = _normalize_glob(item)
+                    if verify_manifest.validate_scope_globs([normalized]) is not None:
+                        errors.append(f"{label}.paths[{p_index}] must be a relative, non-traversing glob")
+                        continue
+                    if _is_whole_repo_glob(normalized):
+                        errors.append(f"{label}.paths[{p_index}] must not match the whole repository")
+        if "reason" in entry and (not isinstance(entry["reason"], str) or not entry["reason"].strip()):
+            errors.append(f"{label}.reason must be a non-empty string")
+    return errors
+
+
 def _validate_assumptions_lean4(assumptions: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     allowed = set(LEAN4_ASSUMPTIONS_REQUIRED_FIELDS) | set(LEAN4_ASSUMPTIONS_OPTIONAL_FIELDS)
@@ -685,6 +756,8 @@ def _validate_assumptions_lean4(assumptions: dict[str, Any]) -> list[str]:
         _validate_str_list_field(assumptions["allowed_axioms"], "assumptions.allowed_axioms", errors)
     if "allow_native_decide" in assumptions and not isinstance(assumptions["allow_native_decide"], bool):
         errors.append("assumptions.allow_native_decide must be a boolean")
+    if "audit_allowances" in assumptions:
+        errors.extend(_validate_audit_allowances(assumptions["audit_allowances"], checker_name="lean4"))
     return errors
 
 
@@ -692,10 +765,11 @@ def _validate_assumptions(assumptions: dict[str, Any], checker_name: str = "kani
     if checker_name == "lean4":
         return _validate_assumptions_lean4(assumptions)
     errors: list[str] = []
+    allowed = set(ASSUMPTIONS_FIELDS) | set(ASSUMPTIONS_OPTIONAL_FIELDS)
     for key in ASSUMPTIONS_FIELDS:
         if key not in assumptions:
             errors.append(f"assumptions.{key} is required")
-    for key in sorted(set(assumptions) - set(ASSUMPTIONS_FIELDS)):
+    for key in sorted(set(assumptions) - allowed):
         errors.append(f"unknown assumptions field: {key}")
     for key in ("allow_cfg_kani_in_impl", "allow_kani_assume_in_impl", "allow_unsafe_in_impl", "allow_should_panic"):
         if key in assumptions and not isinstance(assumptions[key], bool):
@@ -703,6 +777,8 @@ def _validate_assumptions(assumptions: dict[str, Any], checker_name: str = "kani
     for key in ("allowed_stubs", "allowed_axioms"):
         if key in assumptions:
             _validate_str_list_field(assumptions[key], f"assumptions.{key}", errors)
+    if "audit_allowances" in assumptions:
+        errors.extend(_validate_audit_allowances(assumptions["audit_allowances"], checker_name=checker_name))
     return errors
 
 
@@ -902,10 +978,19 @@ def _build_policy(payload: dict[str, Any], path: Path | None) -> ProofPolicy:
         )
     targets = tuple(_build_target(item, checker_name=checker_name) for item in payload["required_targets"])
     assumptions_raw = payload["assumptions"]
+    audit_allowances = tuple(
+        AuditAllowanceSpec(
+            rule=_req_str(entry, "rule"),
+            paths=tuple(_normalize_glob(path_glob) for path_glob in entry["paths"]),
+            reason=str(entry.get("reason", "")).strip(),
+        )
+        for entry in (assumptions_raw.get("audit_allowances") or ())
+    )
     if checker_name == "lean4":
         assumptions = AssumptionsSpec(
             allowed_axioms=tuple(assumptions_raw["allowed_axioms"]),
             allow_native_decide=bool(assumptions_raw.get("allow_native_decide", False)),
+            audit_allowances=audit_allowances,
         )
     else:
         assumptions = AssumptionsSpec(
@@ -915,6 +1000,7 @@ def _build_policy(payload: dict[str, Any], path: Path | None) -> ProofPolicy:
             allow_should_panic=_req_bool(assumptions_raw, "allow_should_panic"),
             allowed_stubs=tuple(assumptions_raw["allowed_stubs"]),
             allowed_axioms=tuple(assumptions_raw["allowed_axioms"]),
+            audit_allowances=audit_allowances,
         )
     gate_raw = payload["gate"]
     gate = GateSpec(
@@ -1027,6 +1113,8 @@ def policy_path(target: Path) -> Path:
 def load_policy(target: Path) -> ProofPolicy:
     """Load and validate the policy at target/.brigade/proof-policy.json."""
     path = policy_path(target)
+    if (target / POLICY_DIR_REL).is_symlink() or path.is_symlink():
+        raise ProofPolicyError(f"policy file must not be a symlink: {path}")
     if not path.is_file():
         raise ProofPolicyError(f"policy file not found: {path}")
     payload = localio.read_json_dict(path)
@@ -1320,16 +1408,226 @@ def policy_lock_violations(target: Path, policy: ProofPolicy, base_ref: str | No
     return _lock_path_violations(target, policy, base_ref, "policy", "the policy file")
 
 
-def lock_violations(target: Path, policy: ProofPolicy, base_ref: str | None = None) -> LockCheckResult:
+def matching_audit_allowance(policy: ProofPolicy, rule: str, rel_path: str) -> AuditAllowanceSpec | None:
+    """Return the first configured audit allowance matching ``rule`` and ``rel_path``."""
+    normalized = _normalize_glob(rel_path)
+    for entry in policy.assumptions.audit_allowances:
+        if entry.rule != rule:
+            continue
+        if any(glob_matches(path_glob, normalized) for path_glob in entry.paths):
+            return entry
+    return None
+
+
+def serialize_audit_allowances(policy: ProofPolicy) -> list[dict[str, Any]]:
+    """Serialize configured audit allowances for reports and doctor output."""
+    items: list[dict[str, Any]] = []
+    for entry in policy.assumptions.audit_allowances:
+        item: dict[str, Any] = {"rule": entry.rule, "paths": list(entry.paths)}
+        if entry.reason:
+            item["reason"] = entry.reason
+        items.append(item)
+    return items
+
+
+def _path_is_tracked(target: Path, rel_path: str) -> bool:
+    result = runguard._git(target, "ls-files", "--error-unmatch", "--", rel_path, timeout=30.0)
+    return result.code == 0
+
+
+def _base_has_policy(target: Path, base: str) -> bool:
+    return POLICY_PATH_REL in _base_blob_map(target, base)
+
+
+def base_has_policy(target: Path, base_ref: str | None = None) -> bool:
+    """Return True when ``base_ref`` already contains ``.brigade/proof-policy.json``."""
     base = _resolve_base_ref(base_ref)
-    spec = spec_lock_violations(target, policy, base_ref=base)
-    build_config = build_config_lock_violations(target, policy, base_ref=base)
-    policy_issues = policy_lock_violations(target, policy, base_ref=base)
+    return _base_has_policy(target, base)
+
+
+def _load_base_policy(target: Path, base: str) -> ProofPolicy | None:
+    result = runguard._git(target, "show", f"{base}:{POLICY_PATH_REL}", timeout=30.0)
+    if result.code != 0 or not result.stdout:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return parse_policy_payload(payload)
+    except (ProofPolicyError, TypeError, ValueError):
+        return None
+
+
+def _collect_lock_changes(
+    target: Path,
+    policy: ProofPolicy,
+    base_blobs: dict[str, str],
+    kind: str,
+    *,
+    base_policy: ProofPolicy | None = None,
+) -> list[dict[str, str]]:
+    locked: set[str] = set()
+    for path in base_blobs:
+        if kind in _lock_path_kinds(path, policy) or (
+            base_policy is not None and kind in _lock_path_kinds(path, base_policy)
+        ):
+            locked.add(path)
+    for path in _current_locked_rel_paths(target, policy, kind):
+        locked.add(path)
+    changes: list[dict[str, str]] = []
+    for path in sorted(locked):
+        if not (target / path).is_file():
+            changes.append({"kind": kind, "path": path, "change": "deleted"})
+            continue
+        current_hash = _worktree_blob_hash(target, path)
+        base_hash = base_blobs.get(path)
+        if base_hash is None:
+            changes.append({"kind": kind, "path": path, "change": "added"})
+        elif current_hash is None or current_hash != base_hash:
+            changes.append({"kind": kind, "path": path, "change": "modified"})
+    return changes
+
+
+def _strict_violations_from_changes(changes: list[dict[str, str]], kind: str, description: str) -> list[str]:
+    prefix = f"{kind}_lock_violation"
+    violations: list[str] = []
+    for item in changes:
+        path = item["path"]
+        if item["change"] == "deleted":
+            violations.append(f"{prefix}: {path} missing from worktree")
+        else:
+            violations.append(f"{prefix}: {path} changed in {description}")
+    return violations
+
+
+def lock_violations(
+    target: Path,
+    policy: ProofPolicy,
+    base_ref: str | None = None,
+    *,
+    allow_bootstrap: bool = False,
+    allow_repin: bool = False,
+) -> LockCheckResult:
+    if allow_bootstrap and allow_repin:
+        raise ProofPolicyError("allow_bootstrap and allow_repin are mutually exclusive")
+    base = _resolve_base_ref(base_ref)
+    base_blobs = _base_blob_map(target, base)
+    has_policy = POLICY_PATH_REL in base_blobs
+    base_policy = _load_base_policy(target, base) if has_policy else None
+
+    spec_changes = _collect_lock_changes(target, policy, base_blobs, "spec", base_policy=base_policy)
+    build_changes = _collect_lock_changes(target, policy, base_blobs, "build_config", base_policy=base_policy)
+    policy_changes = _collect_lock_changes(target, policy, base_blobs, "policy", base_policy=base_policy)
+    all_changes = [*policy_changes, *spec_changes, *build_changes]
+
+    if allow_repin:
+        policy_issues = [
+            f"policy_lock_violation: {item['path']} missing from worktree"
+            for item in policy_changes
+            if item["change"] == "deleted"
+        ]
+        return LockCheckResult(
+            ok=not policy_issues,
+            spec_violations=[],
+            build_config_violations=[],
+            policy_violations=policy_issues,
+            mode="repin",
+            bootstrap=False,
+            repin=True,
+            base_has_policy=has_policy,
+            changed_locked_files=all_changes,
+        )
+
+    if allow_bootstrap:
+        if has_policy:
+            spec = _strict_violations_from_changes(spec_changes, "spec", "spec_globs")
+            build_config = _strict_violations_from_changes(build_changes, "build_config", "build_config_globs")
+            policy_issues = [
+                f"bootstrap_not_allowed: base ref {base!r} already has {POLICY_PATH_REL}; "
+                "intentional policy updates require maintainer review",
+                *_strict_violations_from_changes(policy_changes, "policy", "the policy file"),
+            ]
+            return LockCheckResult(
+                ok=False,
+                spec_violations=spec,
+                build_config_violations=build_config,
+                policy_violations=policy_issues,
+                mode="strict",
+                bootstrap=False,
+                repin=False,
+                base_has_policy=True,
+                changed_locked_files=all_changes,
+            )
+        head_blobs = _base_blob_map(target, "HEAD")
+        by_kind: dict[str, list[str]] = {"policy": [], "spec": [], "build_config": []}
+        descriptions = {
+            "policy": "the policy file",
+            "spec": "spec_globs",
+            "build_config": "build_config_globs",
+        }
+        for kind, changes in (
+            ("policy", policy_changes),
+            ("spec", spec_changes),
+            ("build_config", build_changes),
+        ):
+            prefix = f"{kind}_lock_violation"
+            desc = descriptions[kind]
+            for item in changes:
+                path = item["path"]
+                change = item["change"]
+                if change == "deleted":
+                    by_kind[kind].append(f"{prefix}: {path} missing from worktree")
+                elif change == "modified":
+                    by_kind[kind].append(
+                        f"{prefix}: {path} modified in {desc} (bootstrap only allows newly added locked files)"
+                    )
+                else:
+                    if not _path_is_tracked(target, path):
+                        by_kind[kind].append(
+                            f"{prefix}: {path} is untracked (bootstrap requires tracked committed locked files)"
+                        )
+                    else:
+                        head_hash = head_blobs.get(path)
+                        current_hash = _worktree_blob_hash(target, path)
+                        if head_hash is None or current_hash is None or current_hash != head_hash:
+                            by_kind[kind].append(
+                                f"{prefix}: {path} is not committed cleanly in HEAD "
+                                "(bootstrap requires a clean committed worktree)"
+                            )
+        dirty_paths = git_identity(target)["dirty_paths"]
+        if dirty_paths:
+            sample = ", ".join(dirty_paths[:5])
+            by_kind["policy"].append(
+                f"policy_lock_violation: dirty_worktree ({sample}) — bootstrap requires a clean committed worktree"
+            )
+        return LockCheckResult(
+            ok=not (by_kind["spec"] or by_kind["build_config"] or by_kind["policy"]),
+            spec_violations=by_kind["spec"],
+            build_config_violations=by_kind["build_config"],
+            policy_violations=by_kind["policy"],
+            mode="bootstrap",
+            bootstrap=True,
+            repin=False,
+            base_has_policy=False,
+            changed_locked_files=all_changes,
+        )
+
+    spec = _strict_violations_from_changes(spec_changes, "spec", "spec_globs")
+    build_config = _strict_violations_from_changes(build_changes, "build_config", "build_config_globs")
+    policy_issues = _strict_violations_from_changes(policy_changes, "policy", "the policy file")
     return LockCheckResult(
         ok=not (spec or build_config or policy_issues),
         spec_violations=spec,
         build_config_violations=build_config,
         policy_violations=policy_issues,
+        mode="strict",
+        bootstrap=False,
+        repin=False,
+        base_has_policy=has_policy,
+        changed_locked_files=all_changes,
     )
 
 

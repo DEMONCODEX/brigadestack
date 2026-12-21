@@ -59,6 +59,7 @@ class CheckTargetResult:
     duration_seconds: float = 0.0
     cache_mode: str = "incremental"
     checker_info: dict[str, Any] = field(default_factory=dict)
+    applied_audit_allowances: list[dict[str, Any]] = field(default_factory=list)
     extra_fields: dict[str, Any] = field(default_factory=dict)
 
     def to_receipt_fields(self) -> dict[str, Any]:
@@ -87,6 +88,8 @@ class CheckTargetResult:
             "policy_violations": self.policy_violations,
             "commands": self.commands,
         }
+        if self.applied_audit_allowances:
+            fields["applied_audit_allowances"] = self.applied_audit_allowances
         if self.extra_fields:
             fields.update(self.extra_fields)
         return fields

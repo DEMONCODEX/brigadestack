@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..policy import ProofPolicy, StubSpec, TargetSpec, impl_files
+from ..policy import ProofPolicy, StubSpec, TargetSpec, impl_files, matching_audit_allowance
 from .base import CheckerUnavailableError, ChecksSummary, CheckTargetResult
 
 name = "kani"
@@ -30,6 +30,7 @@ __all__ = [
     "RustcVersionInfo",
     "audit_harness_for_kani_attrs",
     "audit_impl_sources",
+    "audit_impl_sources_detailed",
     "check_target",
     "name",
     "parse_kani_output",
@@ -65,6 +66,7 @@ _CFG_KANI_RE = re.compile(
 )
 _KANI_IMPORT_RE = re.compile(r"\buse\s+(?:::)?\s*kani\b")
 _KANI_CALL_RE = re.compile(r"\bkani\s*::\s*(?:assume|any|stub|stub_verified|unwind|should_panic)\b")
+_KANI_NON_ASSUME_CALL_RE = re.compile(r"\bkani\s*::\s*(?:any|stub|stub_verified|unwind|should_panic)\b")
 _KANI_ANY_RE = re.compile(r"\bkani\s*::\s*any\s*[:(]")
 _IMPL_ASSUME_RE = re.compile(r"\bkani\s*::\s*assume\s*\(")
 _IMPL_STUB_RE = re.compile(r"#\[\s*kani\s*::\s*(?:stub|stub_verified)\b")
@@ -545,9 +547,33 @@ def audit_harness_for_kani_attrs(
     return findings
 
 
-def audit_impl_sources(target_root: Path, policy: ProofPolicy) -> list[str]:
-    """Audit editable implementation files for Kani-only backdoors."""
+def _record_impl_finding(
+    policy: ProofPolicy,
+    rule: str,
+    rel: str,
+    line: int,
+    findings: list[str],
+    applied: list[dict[str, Any]],
+) -> None:
+    allowance = matching_audit_allowance(policy, rule, rel)
+    if allowance is not None:
+        entry: dict[str, Any] = {
+            "rule": rule,
+            "path": rel,
+            "location": f"{rel}:{line}",
+            "matched_paths": list(allowance.paths),
+        }
+        if allowance.reason:
+            entry["reason"] = allowance.reason
+        applied.append(entry)
+    else:
+        findings.append(f"{rule}: {rel}:{line}")
+
+
+def audit_impl_sources_detailed(target_root: Path, policy: ProofPolicy) -> tuple[list[str], list[dict[str, Any]]]:
+    """Audit editable implementation files, returning ``(findings, applied_allowances)``."""
     findings: list[str] = []
+    applied: list[dict[str, Any]] = []
     for path in impl_files(target_root, policy):
         rel = path.relative_to(target_root.resolve()).as_posix()
         try:
@@ -558,28 +584,45 @@ def audit_impl_sources(target_root: Path, policy: ProofPolicy) -> list[str]:
         cleaned = _strip_rust_comments(text)
         if not policy.assumptions.allow_cfg_kani_in_impl:
             for match in _CFG_KANI_RE.finditer(cleaned):
-                findings.append(f"cfg_kani_in_impl: {rel}:{_line_of(cleaned, match.start())}")
+                _record_impl_finding(
+                    policy, "cfg_kani_in_impl", rel, _line_of(cleaned, match.start()), findings, applied
+                )
                 break
+        assume_allowed = (
+            policy.assumptions.allow_kani_assume_in_impl
+            or matching_audit_allowance(policy, "kani_assume_in_impl", rel) is not None
+        )
         if not policy.assumptions.allow_kani_assume_in_impl:
             for match in _IMPL_ASSUME_RE.finditer(cleaned):
-                findings.append(f"kani_assume_in_impl: {rel}:{_line_of(cleaned, match.start())}")
+                _record_impl_finding(
+                    policy, "kani_assume_in_impl", rel, _line_of(cleaned, match.start()), findings, applied
+                )
                 break
+        kani_call_re = _KANI_NON_ASSUME_CALL_RE if assume_allowed else _KANI_CALL_RE
         for regex, label in (
             (_KANI_ANY_RE, "kani_any_in_impl"),
             (_IMPL_STUB_RE, "kani_stub_in_impl"),
             (_IMPL_UNWIND_RE, "kani_unwind_in_impl"),
             (_IMPL_SHOULD_PANIC_RE, "kani_should_panic_in_impl"),
             (_KANI_IMPORT_RE, "kani_import_in_impl"),
-            (_KANI_CALL_RE, "kani_api_in_impl"),
+            (kani_call_re, "kani_api_in_impl"),
             (_KANI_PATH_INCLUDE_RE, "path_or_include_in_impl"),
         ):
             found = regex.search(cleaned)
             if found:
-                findings.append(f"{label}: {rel}:{_line_of(cleaned, found.start())}")
+                _record_impl_finding(policy, label, rel, _line_of(cleaned, found.start()), findings, applied)
         if not policy.assumptions.allow_unsafe_in_impl:
             unsafe_match = _UNSAFE_RE.search(cleaned)
             if unsafe_match:
-                findings.append(f"unsafe_in_impl: {rel}:{_line_of(cleaned, unsafe_match.start())}")
+                _record_impl_finding(
+                    policy, "unsafe_in_impl", rel, _line_of(cleaned, unsafe_match.start()), findings, applied
+                )
+    return findings, applied
+
+
+def audit_impl_sources(target_root: Path, policy: ProofPolicy) -> list[str]:
+    """Audit editable implementation files for Kani-only backdoors."""
+    findings, _applied = audit_impl_sources_detailed(target_root, policy)
     return findings
 
 
@@ -849,7 +892,7 @@ def check_target(
                 policy=policy,
                 target_spec=target_spec,
             )
-    impl_findings = audit_impl_sources(target_root, policy)
+    impl_findings, applied_allowances = audit_impl_sources_detailed(target_root, policy)
 
     disallowed_bounds = list(harness_audit.disallowed_bounds) + harness_errors
     disallowed_stubs = list(harness_audit.disallowed_stubs)
@@ -1016,4 +1059,5 @@ def check_target(
         duration_seconds=round(time.perf_counter() - started, 3),
         cache_mode="clean" if clean else "incremental",
         checker_info=checker_info,
+        applied_audit_allowances=applied_allowances,
     )

@@ -604,3 +604,210 @@ def test_git_identity_reports_dirty_paths(tmp_path):
     (target / "src/impl.rs").write_text("impl impl_fn; // dirty\n", encoding="utf-8")
     identity = git_identity(target)
     assert "src/impl.rs" in identity["dirty_paths"]
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap and intentional re-pin lock modes
+# ---------------------------------------------------------------------------
+
+
+def _init_bootstrap_repo(tmp_path: Path) -> Path:
+    """Create a repo whose base branch ('main') has Cargo.toml but no proof policy,
+    and whose current feature branch ('feat') adds the policy + spec + toolchain."""
+    root = tmp_path / "bootstrap_repo"
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+    (root / "src/impl.rs").write_text("pub fn f(x: u32) -> u32 { x }\n", encoding="utf-8")
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.email", "tester@example.invalid")
+    _git(root, "config", "user.name", "Tester")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-m", "base without policy")
+    _git(root, "checkout", "-b", "feat")
+    (root / "proofs").mkdir()
+    (root / "proofs/h1.rs").write_text("// harness h1\n", encoding="utf-8")
+    (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.86.0"\n', encoding="utf-8")
+    (root / ".brigade").mkdir()
+    payload = _valid_policy()
+    payload["build_config_globs"] = ["Cargo.toml", "rust-toolchain.toml"]
+    (root / ".brigade/proof-policy.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    _git(root, "add", "-A")
+    _git(root, "commit", "-m", "bootstrap proof policy")
+    return root
+
+
+def test_bootstrap_lock_succeeds_only_for_newly_added_committed_locked_files(tmp_path):
+    root = _init_bootstrap_repo(tmp_path)
+    policy = load_policy(root)
+
+    # Strict mode still fails because locked files differ from main.
+    strict = lock_violations(root, policy, base_ref="main")
+    assert strict.ok is False
+    assert strict.bootstrap is False
+    assert strict.base_has_policy is False
+
+    # Bootstrap mode succeeds when base lacks policy and all locked files are newly added & committed.
+    boot = lock_violations(root, policy, base_ref="main", allow_bootstrap=True)
+    assert boot.ok is True
+    assert boot.mode == "bootstrap"
+    assert boot.bootstrap is True
+    assert boot.repin is False
+    assert boot.base_has_policy is False
+    changed_paths = {item["path"] for item in boot.changed_locked_files}
+    assert ".brigade/proof-policy.json" in changed_paths
+    assert "proofs/h1.rs" in changed_paths
+    assert "rust-toolchain.toml" in changed_paths
+
+
+def test_bootstrap_fails_when_preexisting_locked_file_is_modified(tmp_path):
+    root = _init_bootstrap_repo(tmp_path)
+    (root / "Cargo.toml").write_text('[package]\nname = "demo-modified"\n', encoding="utf-8")
+    _git(root, "add", "Cargo.toml")
+    _git(root, "commit", "-m", "modify preexisting Cargo.toml")
+    policy = load_policy(root)
+
+    boot = lock_violations(root, policy, base_ref="main", allow_bootstrap=True)
+    assert boot.ok is False
+    assert any("Cargo.toml" in item and "modified" in item for item in boot.build_config_violations)
+
+
+def test_bootstrap_fails_when_newly_added_locked_file_is_uncommitted_or_untracked(tmp_path):
+    root = _init_bootstrap_repo(tmp_path)
+    (root / "proofs/untracked.rs").write_text("// untracked\n", encoding="utf-8")
+    policy = load_policy(root)
+
+    boot = lock_violations(root, policy, base_ref="main", allow_bootstrap=True)
+    assert boot.ok is False
+    assert any("proofs/untracked.rs" in item and "untracked" in item for item in boot.spec_violations)
+
+
+def test_bootstrap_fails_when_impl_has_uncommitted_edits(tmp_path):
+    root = _init_bootstrap_repo(tmp_path)
+    (root / "src/impl.rs").write_text("pub fn f(x: u32) -> u32 { x + 1 }\n", encoding="utf-8")
+    policy = load_policy(root)
+
+    boot = lock_violations(root, policy, base_ref="main", allow_bootstrap=True)
+    assert boot.ok is False
+    assert any("dirty_worktree" in item and "src/impl.rs" in item for item in boot.policy_violations)
+
+
+def test_bootstrap_refused_when_base_already_has_policy(tmp_path):
+    target = _init_target(tmp_path)
+    _git(target, "init", "-b", "main")
+    _git(target, "config", "user.email", "tester@example.invalid")
+    _git(target, "config", "user.name", "Tester")
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "base with policy")
+    _git(target, "checkout", "-b", "feat")
+    (target / "proofs/h1.rs").write_text("// edited harness\n", encoding="utf-8")
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "edit harness")
+    policy = load_policy(target)
+
+    boot = lock_violations(target, policy, base_ref="main", allow_bootstrap=True)
+    assert boot.ok is False
+    assert boot.bootstrap is False
+    assert boot.base_has_policy is True
+    assert any("bootstrap_not_allowed" in item for item in boot.policy_violations)
+    assert boot.spec_violations
+
+
+def test_repin_mode_allows_intentional_locked_changes_and_lists_them(tmp_path):
+    target = _init_target(tmp_path)
+    _git(target, "init", "-b", "main")
+    _git(target, "config", "user.email", "tester@example.invalid")
+    _git(target, "config", "user.name", "Tester")
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "base with policy")
+    _git(target, "checkout", "-b", "feat")
+    (target / "proofs/h1.rs").write_text("// repinned harness\n", encoding="utf-8")
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "repin harness")
+    policy = load_policy(target)
+
+    repinned = lock_violations(target, policy, base_ref="main", allow_repin=True)
+    assert repinned.ok is True
+    assert repinned.mode == "repin"
+    assert repinned.repin is True
+    assert repinned.bootstrap is False
+    assert repinned.violations() == []
+    assert {"kind": "spec", "path": "proofs/h1.rs", "change": "modified"} in repinned.changed_locked_files
+
+    with pytest.raises(ProofPolicyError):
+        lock_violations(target, policy, base_ref="main", allow_bootstrap=True, allow_repin=True)
+
+
+def test_repin_reports_retired_locked_files_when_spec_globs_narrow(tmp_path):
+    target = _init_target(tmp_path)
+    _git(target, "init", "-b", "main")
+    _git(target, "config", "user.email", "tester@example.invalid")
+    _git(target, "config", "user.name", "Tester")
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "base with policy")
+    _git(target, "checkout", "-b", "feat")
+
+    # Rename harness and narrow spec_globs to only match the replacement
+    (target / "proofs/h1.rs").unlink()
+    (target / "proofs/h2.rs").write_text("// new harness\n", encoding="utf-8")
+    payload = _read_payload(target)
+    payload["spec_globs"] = ["proofs/h2.rs"]
+    payload["required_targets"][0]["spec_file"] = "proofs/h2.rs"
+    (target / ".brigade/proof-policy.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "rename harness and narrow spec_globs")
+
+    policy = load_policy(target)
+    repinned = lock_violations(target, policy, base_ref="main", allow_repin=True)
+    assert repinned.ok is True
+    assert {"kind": "spec", "path": "proofs/h1.rs", "change": "deleted"} in repinned.changed_locked_files
+    assert {"kind": "spec", "path": "proofs/h2.rs", "change": "added"} in repinned.changed_locked_files
+
+
+# ---------------------------------------------------------------------------
+# Scoped audit_allowances validation and matching
+# ---------------------------------------------------------------------------
+
+
+def test_audit_allowances_validation_and_matching(tmp_path):
+    from brigade.proof.policy import matching_audit_allowance
+
+    payload = _valid_policy()
+    payload["assumptions"]["audit_allowances"] = [
+        {
+            "rule": "unsafe_in_impl",
+            "paths": ["src/fsio.rs", "src/sys/*.rs"],
+            "reason": "Pre-existing POSIX wrappers outside verified target.",
+        }
+    ]
+    assert validate_policy_payload(payload) == []
+    policy = parse_policy_payload(payload)
+    assert len(policy.assumptions.audit_allowances) == 1
+    assert matching_audit_allowance(policy, "unsafe_in_impl", "src/fsio.rs") is not None
+    assert matching_audit_allowance(policy, "unsafe_in_impl", "src/sys/flock.rs") is not None
+    assert matching_audit_allowance(policy, "unsafe_in_impl", "src/recall.rs") is None
+    assert matching_audit_allowance(policy, "cfg_kani_in_impl", "src/fsio.rs") is None
+
+    # Invalid rule rejected
+    bad_rule = copy.deepcopy(payload)
+    bad_rule["assumptions"]["audit_allowances"][0]["rule"] = "kani_any_in_impl"
+    assert any("rule must be one of" in err for err in validate_policy_payload(bad_rule))
+
+    # Traversal glob rejected
+    bad_trav = copy.deepcopy(payload)
+    bad_trav["assumptions"]["audit_allowances"][0]["paths"] = ["../escape.rs"]
+    assert any("relative, non-traversing glob" in err for err in validate_policy_payload(bad_trav))
+
+    # Whole-repo glob rejected
+    bad_wide = copy.deepcopy(payload)
+    bad_wide["assumptions"]["audit_allowances"][0]["paths"] = ["**/*.rs"]
+    assert any("must not match the whole repository" in err for err in validate_policy_payload(bad_wide))
+
+    # Unknown field rejected
+    bad_key = copy.deepcopy(payload)
+    bad_key["assumptions"]["audit_allowances"][0]["extra"] = True
+    assert any("unknown assumptions.audit_allowances[0] field" in err for err in validate_policy_payload(bad_key))

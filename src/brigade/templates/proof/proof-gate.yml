@@ -1,7 +1,7 @@
 # Proof gate: run Brigade's Kani proof gate on every pull request.
 #
 # Security posture:
-# - pull_request only (never a privileged target event), with read-only contents.
+# - pull_request only (never a privileged target event), with read-only permissions.
 # - No pull-request metadata is interpolated into run: scripts; the base ref
 #   travels through an environment variable and is validated before use.
 # - The Cargo build tree is never cached; only the cargo registry/git and Kani
@@ -10,9 +10,12 @@ name: Proof Gate
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 
 concurrency:
   group: proof-gate-${{ github.ref }}
@@ -86,9 +89,152 @@ jobs:
           cargo install --locked kani-verifier --version "${KANI_VERSION}"
           cargo kani setup
 
+      - name: Check re-pin approval
+        id: repin
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          EVENT_ACTOR: ${{ github.event.sender.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.parse
+          import urllib.request
+
+          LABEL = "proof-repin-approved"
+          LOGIN = re.compile(r"[A-Za-z0-9_-]+(?:\[bot\])?")
+
+          def emit(approved: bool, reason: str) -> None:
+              print(reason)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                  handle.write(f"approved={'true' if approved else 'false'}\n")
+
+          repository = os.environ.get("REPOSITORY", "")
+          token = os.environ.get("GH_TOKEN", "")
+
+          def api_json(path: str) -> object:
+              request = urllib.request.Request(
+                  "https://api.github.com/" + path,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "brigade-proof-gate",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          def is_maintainer(login: object) -> bool:
+              if not isinstance(login, str) or not LOGIN.fullmatch(login) or login.lower().endswith("[bot]"):
+                  return False
+              try:
+                  data = api_json(
+                      f"repos/{repository}/collaborators/{urllib.parse.quote(login, safe='')}/permission"
+                  )
+              except (OSError, ValueError):
+                  return False
+              if not isinstance(data, dict):
+                  return False
+              return data.get("role_name") in ("admin", "maintain") or data.get("permission") == "admin"
+
+          action = os.environ.get("EVENT_ACTION", "")
+          label = os.environ.get("EVENT_LABEL", "")
+          event_actor = os.environ.get("EVENT_ACTOR", "")
+          number_text = os.environ.get("PR_NUMBER", "")
+          head_sha = os.environ.get("HEAD_SHA", "")
+
+          # A fresh maintainer-applied proof-repin-approved label event approves
+          # the current head. Other events must not grant approval on their own:
+          # pushes and removal of the proof-repin-approved label run the strict gate.
+          if action == "labeled" and label == LABEL:
+              if is_maintainer(event_actor):
+                  emit(True, f"{event_actor} approved proof re-pin at the current pull request head.")
+              else:
+                  emit(False, f"{event_actor or 'unknown actor'} is not a maintainer; ignoring {LABEL}.")
+              raise SystemExit(0)
+
+          if action not in ("labeled", "unlabeled") or label == LABEL:
+              emit(False, "No fresh proof-repin-approved label event; running the strict gate.")
+              raise SystemExit(0)
+
+          # Unrelated label changes on the same head must preserve a live
+          # maintainer approval. Re-derive it from the PR timeline bound to the
+          # current head: the latest proof-repin-approved transition must be a
+          # maintainer label after the most recent commit, with no removal,
+          # force-push, base change, or reopen in between.
+          if not repository or not token or not number_text.isdigit() or not head_sha:
+              emit(False, "Missing re-pin approval context; running the strict gate.")
+              raise SystemExit(0)
+          number = int(number_text)
+          approval_actor = None
+          try:
+              labels = api_json(f"repos/{repository}/issues/{number}/labels?per_page=100")
+              if not isinstance(labels, list) or not any(
+                  isinstance(item, dict) and item.get("name") == LABEL for item in labels
+              ):
+                  emit(False, f"The {LABEL} label is not present; running the strict gate.")
+                  raise SystemExit(0)
+              timeline = []
+              page = 1
+              while True:
+                  batch = api_json(f"repos/{repository}/issues/{number}/timeline?per_page=100&page={page}")
+                  if not isinstance(batch, list):
+                      raise ValueError("invalid timeline")
+                  timeline.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+                  if page > 100:
+                      raise ValueError("timeline too long")
+              last_committed = None
+              for entry in timeline:
+                  if not isinstance(entry, dict) or not isinstance(entry.get("event"), str):
+                      raise ValueError("invalid timeline event")
+                  event = entry["event"]
+                  if event == "committed":
+                      last_committed = entry.get("sha")
+                      approval_actor = None
+                  elif event in (
+                      "head_ref_force_pushed",
+                      "base_ref_changed",
+                      "automatic_base_change_succeeded",
+                      "reopened",
+                  ):
+                      approval_actor = None
+                  elif event in ("labeled", "unlabeled"):
+                      label_data = entry.get("label")
+                      name = label_data.get("name") if isinstance(label_data, dict) else None
+                      if name != LABEL:
+                          continue
+                      if event == "unlabeled":
+                          approval_actor = None
+                      else:
+                          actor = entry.get("actor")
+                          login = actor.get("login") if isinstance(actor, dict) else None
+                          approval_actor = login if isinstance(login, str) else None
+              if last_committed != head_sha or approval_actor is None:
+                  emit(False, f"No {LABEL} approval follows the current head; running the strict gate.")
+                  raise SystemExit(0)
+              if not is_maintainer(approval_actor):
+                  emit(False, f"{approval_actor} is not a maintainer; ignoring {LABEL}.")
+                  raise SystemExit(0)
+          except (OSError, ValueError):
+              emit(False, "Could not verify the current re-pin approval; running the strict gate.")
+              raise SystemExit(0)
+          emit(True, f"{approval_actor} approved proof re-pin at the current pull request head.")
+          PY
+
       - name: Proof gate
         env:
           BASE_REF: ${{ github.base_ref }}
+          REPIN_APPROVED: ${{ steps.repin.outputs.approved }}
         run: |
           case "${BASE_REF}" in
             ""|*[!A-Za-z0-9._/-]*)
@@ -96,7 +242,18 @@ jobs:
               exit 2
               ;;
           esac
-          brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
+          BOOTSTRAP_FLAG=""
+          REPIN_FLAG=""
+          # First-time bootstrap only: allow when base ref lacks a tracked policy.
+          # Once the base has .brigade/proof-policy.json, the gate stays strict;
+          # intentional human re-pins require a maintainer to apply
+          # proof-repin-approved to the current head, which enables --allow-repin.
+          if ! git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json" 2>/dev/null; then
+            BOOTSTRAP_FLAG="--allow-bootstrap"
+          elif [ "${REPIN_APPROVED}" = "true" ]; then
+            REPIN_FLAG="--allow-repin"
+          fi
+          brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh ${BOOTSTRAP_FLAG} ${REPIN_FLAG} --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
 
       - name: Verify proof receipts
         if: always()

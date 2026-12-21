@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
+import textwrap
 from typing import Any
 
 import pytest
@@ -181,7 +184,7 @@ def test_gate_workflow_template_is_safe() -> None:
     text = summary.render_gate_workflow()
 
     assert "pull_request_target" not in text
-    assert "on:\n  pull_request:\n" in text
+    assert "on:\n  pull_request:\n    types: [opened, synchronize, reopened, labeled, unlabeled]\n" in text
     assert "permissions:\n  contents: read\n" in text
     assert "contents: write" not in text
     assert "pull-requests: write" not in text
@@ -212,3 +215,295 @@ def test_gate_workflow_template_is_safe() -> None:
     assert "brigade receipts verify --target ." in text
     assert "actions/upload-artifact@v4" in text
     assert ".brigade/proof/runs/" in text
+    assert "--allow-bootstrap" in text
+    assert 'git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json"' in text
+
+    # Re-pin approval is bound to a fresh maintainer-labeled event on this head,
+    # and unrelated label changes preserve only a head-bound, live approval.
+    assert "contains(github.event.pull_request.labels" not in text
+    assert "issues: read" in text
+    assert "pull-requests: read" in text
+    assert "EVENT_ACTION: ${{ github.event.action }}" in text
+    assert "EVENT_LABEL: ${{ github.event.label.name }}" in text
+    assert "EVENT_ACTOR: ${{ github.event.sender.login }}" in text
+    assert "PR_NUMBER: ${{ github.event.pull_request.number }}" in text
+    assert "HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in text
+    assert 'if action == "labeled" and label == LABEL:' in text
+    assert 'if action not in ("labeled", "unlabeled") or label == LABEL:' in text
+    assert "last_committed != head_sha or approval_actor is None" in text
+    assert 'role_name") in ("admin", "maintain")' in text
+    assert "/collaborators/" in text
+    assert "REPIN_APPROVED: ${{ steps.repin.outputs.approved }}" in text
+    assert 'REPIN_FLAG="--allow-repin"' in text
+
+
+HEAD_SHA = "a" * 40
+APPROVAL_TIMELINE = [
+    {"event": "committed", "sha": HEAD_SHA},
+    {
+        "event": "labeled",
+        "label": {"name": "proof-repin-approved"},
+        "actor": {"login": "reviewer"},
+    },
+]
+
+
+def _run_repin_approval_check(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    action: str,
+    label: str = "",
+    actor: str = "reviewer",
+    permission: dict[str, str] | None = None,
+    labels: list[dict[str, str]] | None = None,
+    timeline: list[dict[str, Any]] | None = None,
+) -> bool:
+    workflow = summary.render_gate_workflow()
+    step = workflow.split("- name: Check re-pin approval", 1)[1]
+    body = step.split("python - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+    script = textwrap.dedent(body)
+    output = tmp_path / "github-output.txt"
+    for key, value in {
+        "EVENT_ACTION": action,
+        "EVENT_LABEL": label,
+        "EVENT_ACTOR": actor,
+        "PR_NUMBER": "3678",
+        "HEAD_SHA": HEAD_SHA,
+        "REPOSITORY": "example/project",
+        "GH_TOKEN": "token",
+        "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    labels_url = "https://api.github.com/repos/example/project/issues/3678/labels?per_page=100"
+    timeline_url = "https://api.github.com/repos/example/project/issues/3678/timeline?per_page=100&page=1"
+
+    def urlopen(request: Any, timeout: int = 30) -> io.BytesIO:
+        assert timeout == 30
+        url = request.full_url
+        if url.startswith("https://api.github.com/repos/example/project/collaborators/"):
+            assert url.endswith("/permission")
+            if permission is None:
+                raise OSError("api unavailable")
+            return io.BytesIO(json.dumps(permission).encode("utf-8"))
+        if url == labels_url:
+            if labels is None:
+                raise OSError("api unavailable")
+            return io.BytesIO(json.dumps(labels).encode("utf-8"))
+        if url == timeline_url:
+            if timeline is None:
+                raise OSError("api unavailable")
+            return io.BytesIO(json.dumps(timeline).encode("utf-8"))
+        raise AssertionError(url)
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    try:
+        exec(compile(script, "proof-gate-repin-check", "exec"), {"__name__": "__main__"})
+    except SystemExit as exc:
+        assert exc.code == 0
+    result = output.read_text(encoding="utf-8")
+    assert result in ("approved=true\n", "approved=false\n")
+    return result == "approved=true\n"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"action": "synchronize"}, False),
+        ({"action": "unlabeled", "label": "proof-repin-approved"}, False),
+        (
+            {"action": "labeled", "label": "proof-repin-approved", "permission": {"role_name": "admin"}},
+            True,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "proof-repin-approved",
+                "permission": {"role_name": "maintain", "permission": "write"},
+            },
+            True,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "proof-repin-approved",
+                "permission": {"role_name": "triage", "permission": "read"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "proof-repin-approved",
+                "permission": {"role_name": "write", "permission": "write"},
+            },
+            False,
+        ),
+        ({"action": "labeled", "label": "proof-repin-approved"}, False),
+        # Unrelated label events on the same head preserve a live maintainer approval.
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "actor": "labeler",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": APPROVAL_TIMELINE,
+                "permission": {"role_name": "admin"},
+            },
+            True,
+        ),
+        (
+            {
+                "action": "unlabeled",
+                "label": "workflow-change-approved",
+                "actor": "github-actions[bot]",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": APPROVAL_TIMELINE,
+                "permission": {"role_name": "maintain"},
+            },
+            True,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [],
+                "timeline": APPROVAL_TIMELINE,
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [APPROVAL_TIMELINE[1], {"event": "committed", "sha": HEAD_SHA}],
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [
+                    {"event": "committed", "sha": HEAD_SHA},
+                    {
+                        "event": "labeled",
+                        "label": {"name": "proof-repin-approved"},
+                        "actor": {"login": "triage-user"},
+                    },
+                ],
+                "permission": {"role_name": "triage", "permission": "read"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [
+                    *APPROVAL_TIMELINE,
+                    {"event": "unlabeled", "label": {"name": "proof-repin-approved"}},
+                ],
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": None,
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [{"event": "committed", "sha": "b" * 40}],
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+    ],
+)
+def test_repin_approval_binds_to_head_and_preserves_on_unrelated_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kwargs: dict[str, Any],
+    expected: bool,
+) -> None:
+    assert _run_repin_approval_check(monkeypatch, tmp_path, **kwargs) is expected
+
+
+def test_render_gate_markdown_surfaces_bootstrap_repin_and_audit_allowances() -> None:
+    report = {
+        "status": "PASS",
+        "trust_boundary": "bounded_code",
+        "trust_boundary_note": "Bounded Kani proof.",
+        "checker": {
+            "name": "kani",
+            "pinned_version": "0.68.0",
+            "rust_toolchain_version": "1.100.0",
+            "solver": "cadical",
+        },
+        "policy_base": "origin/main",
+        "lock_mode": "bootstrap",
+        "bootstrap": True,
+        "repin": False,
+        "changed_locked_files": [
+            {"kind": "policy", "path": ".brigade/proof-policy.json", "change": "added"},
+            {"kind": "spec", "path": "proofs/h.rs", "change": "added"},
+        ],
+        "configured_audit_allowances": [
+            {
+                "rule": "unsafe_in_impl",
+                "paths": ["src/fsio.rs"],
+                "reason": "Pre-existing POSIX wrapper.",
+            }
+        ],
+        "targets": [
+            {
+                "target_id": "t1",
+                "status": "PROVED",
+                "fresh": True,
+                "cache_mode": "incremental",
+                "harness_result": "successful",
+                "unwinding_assertions_enabled": True,
+                "assertion_reach_checks_enabled": True,
+                "observed_bounds": [],
+                "observed_stubs": [],
+                "observed_assumptions": [],
+                "observed_axioms": [],
+                "applied_audit_allowances": [
+                    {
+                        "rule": "unsafe_in_impl",
+                        "path": "src/fsio.rs",
+                        "location": "src/fsio.rs:10",
+                        "reason": "Pre-existing POSIX wrapper.",
+                    }
+                ],
+            }
+        ],
+        "failures": [],
+    }
+    md = summary.render_gate_markdown(report)
+    assert "**Lock Mode:** `bootstrap`" in md
+    assert "**Audit Allowances:** `unsafe_in_impl` on `src/fsio.rs` (Pre-existing POSIX wrapper.)" in md
+    assert "### Changed Locked Files" in md
+    assert "- `added` (`policy`): `.brigade/proof-policy.json`" in md
+    assert "audit_allowances: unsafe_in_impl at src/fsio.rs:10" in md
+
+    repin_report = dict(report, lock_mode="repin", bootstrap=False, repin=True)
+    repin_md = summary.render_gate_markdown(repin_report)
+    assert "**Lock Mode:** `repin`" in repin_md
+    assert "human review required" in repin_md

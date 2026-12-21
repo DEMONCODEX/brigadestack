@@ -638,3 +638,21 @@ def test_summary_markdown_lean4_renders_cleanly():
     assert "`lean4` · pinned `4.14.0` · kernel_recheck `lean4checker` (optional)" in md
     assert "| Target | Status | Fresh | Cache Mode | Result | Kernel Recheck | Axioms / Assumptions |" in md
     assert "axioms: propext; Quot.sound" in md
+
+
+def test_lean4_audit_allowances_allow_only_scoped_path(tmp_path):
+    repo = _copy_fixture_repo(tmp_path)
+    (repo / "Impl").mkdir(exist_ok=True)
+    (repo / "Impl/Legacy.lean").write_text('@[extern "c_fn"] opaque legacyFn : Nat -> Nat\n', encoding="utf-8")
+    (repo / "Impl/Other.lean").write_text('@[extern "c_other"] opaque otherFn : Nat -> Nat\n', encoding="utf-8")
+    raw = json.loads((repo / ".brigade/proof-policy.json").read_text(encoding="utf-8"))
+    raw["impl_globs"] = ["Impl/**/*.lean"]
+    raw["assumptions"]["audit_allowances"] = [
+        {"rule": "extern_in_impl", "paths": ["Impl/Legacy.lean"], "reason": "Audited FFI shim."}
+    ]
+    pol = policy.parse_policy_payload(raw)
+    findings, applied = lean4.audit_lean_sources_detailed(repo, pol)
+    assert any("extern_in_impl: Impl/Other.lean:" in item for item in findings)
+    assert not any("Impl/Legacy.lean" in item for item in findings)
+    assert len(applied) == 1
+    assert applied[0]["path"] == "Impl/Legacy.lean"
