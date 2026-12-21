@@ -2,7 +2,8 @@
 
 The single `brigade` binary for the BrigadeStack Rust workspace (package
 `brigade-cli`). This crate is CLI wiring only over the ported Rust library
-crates (`brigade-work`, `brigade-memory`, `brigade-fleet-client`). Unported
+crates (`brigade-work`, `brigade-verify-engine`, `brigade-memory`,
+`brigade-fleet-client`). Unported
 verbs, unported subcommands, and unported flags exit with code 3 and
 `` `brigade <verb>` is not ported yet `` on stderr. The Python `brigade`
 remains the working CLI until parity is proven and entry points switch.
@@ -16,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief` | All other `work` subcommands (e.g. `verify`, `done`, `add`, `edge`, ...) and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify push-check` | All other `work verify` subcommands (`plan`, `run`, `runs`, `show`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -45,6 +46,13 @@ back silently.
 - `fleet` text tables show raw timestamps for some columns, and the cached
   run-preference fallback and local event-spool warning are not ported. JSON
   payloads are preferred for programmatic use.
+- `work verify push-check` reads `verify_archive_dir` from `.brigade/config.json`
+  when present (falling back to `.brigade/work/verify-archive`) without running
+  Python's full config-schema validation, and rejects non-UTF-8 pre-push stdin
+  with exit 2 rather than surrogate-escaping raw bytes. Other `work verify`
+  subcommands (`plan`, `run`, `runs`, `show`, `ci`, `push-gate`) and
+  `work closeout` remain `NotPorted` (exit 3) because they depend on Python
+  receipt/capture/CI/code-graph plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
   client ignores `center_url` on load by design until its validation is ported.
 
@@ -70,8 +78,8 @@ existing on-disk formats; a single integrator owns
 | `src/main.rs` | Entry point. Calls `brigade_cli::main_from_env`. |
 | `src/cli.rs` | The clap command tree, one variant per verb. |
 | `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers. |
-| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
-| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
+| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_verify`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
+| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_verify.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
 
 ## Workspace
 

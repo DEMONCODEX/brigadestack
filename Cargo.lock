@@ -164,6 +164,7 @@ version = "0.1.0"
 dependencies = [
  "brigade-fleet-client",
  "brigade-memory",
+ "brigade-verify-engine",
  "brigade-work",
  "clap",
  "serde_json",

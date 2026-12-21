@@ -1,0 +1,1 @@
+- Wired `brigade-verify-engine` into the Rust `brigade` CLI (`engines/brigade`) for `brigade work verify required` and `brigade work verify push-check`, matching Python JSON payloads, human output, and exit codes while keeping unported `work verify` subcommands and `work closeout` on explicit `NotPorted` exit 3.
