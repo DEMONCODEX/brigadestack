@@ -63,20 +63,25 @@ pub(super) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(raw: &str) -> Result<Vec<u8>, String> {
-    let trimmed = raw.trim();
-    if trimmed.len() % 2 != 0 {
-        return Err("hex string must have even length".into());
-    }
-    let mut out = Vec::with_capacity(trimmed.len() / 2);
-    let bytes = trimmed.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char)
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            return Err("hex string must have even length".into());
+        }
+        let hi = (bytes[i] as char)
             .to_digit(16)
             .ok_or_else(|| "invalid hex character".to_string())?;
-        let lo = (pair[1] as char)
+        let lo = (bytes[i + 1] as char)
             .to_digit(16)
             .ok_or_else(|| "invalid hex character".to_string())?;
         out.push(((hi << 4) | lo) as u8);
+        i += 2;
     }
     Ok(out)
 }
@@ -1239,5 +1244,80 @@ mod tests {
         );
         assert!(verify_archive_root(root, Some(Path::new(".brigade/work"))).is_err());
         assert!(verify_archive_root(root, Some(Path::new(".brigade/work/verify-archive"))).is_ok());
+    }
+
+    #[test]
+    fn hex_decode_accepts_wrapped_keys_like_python_fromhex() {
+        let wrapped = format!(
+            "{}\n{} {}\n",
+            "01".repeat(16),
+            "02".repeat(8),
+            "03".repeat(8)
+        );
+        let decoded = hex_decode(&wrapped).unwrap();
+        assert_eq!(decoded.len(), 32);
+        assert_eq!(&decoded[..16], &[0x01; 16]);
+        assert_eq!(&decoded[16..24], &[0x02; 8]);
+        assert_eq!(&decoded[24..32], &[0x03; 8]);
+        assert!(hex_decode("0 1").is_err());
+    }
+
+    #[test]
+    fn invalid_verify_archive_dir_aborts_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".brigade/work/verify-runs/20260101-000001-a")).unwrap();
+        fs::create_dir_all(root.join(".brigade/work/verify-runs/20260101-000002-b")).unwrap();
+        fs::write(
+            root.join(".brigade/work/verify-runs/20260101-000001-a/receipt.json"),
+            "{}",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".brigade/work/verify-runs/20260101-000002-b/receipt.json"),
+            "{}",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".brigade/config.json"),
+            r#"{"verify_runs_keep":1,"verify_archive_enabled":false,"verify_archive_dir":"  "}"#,
+        )
+        .unwrap();
+        assert_eq!(prune_verify_runs(root, None, None, None), 0);
+        assert!(
+            root.join(".brigade/work/verify-runs/20260101-000001-a")
+                .is_dir()
+        );
+        assert!(
+            root.join(".brigade/work/verify-runs/20260101-000002-b")
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn prune_preserves_current_run_and_active_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let runs = root.join(".brigade/work/verify-runs");
+        let active = runs.join("20260101-000001-active");
+        let older = runs.join("20260101-000002-ffffff");
+        let current = runs.join("20260101-000002-000001");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&older).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(older.join("receipt.json"), "{}").unwrap();
+        fs::write(current.join("receipt.json"), "{}").unwrap();
+        fs::write(
+            root.join(".brigade/config.json"),
+            r#"{"verify_runs_keep":1,"verify_archive_enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(prune_verify_runs(root, None, None, Some(&current)), 1);
+        assert!(current.is_dir(), "current run must never be pruned");
+        assert!(
+            active.is_dir(),
+            "active run without receipt.json must not be pruned"
+        );
+        assert!(!older.exists(), "older completed run should be pruned");
     }
 }
