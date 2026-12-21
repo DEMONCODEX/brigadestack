@@ -1969,7 +1969,9 @@ fn compute_argv_file_hashes(
             let Ok(canonical) = fs::canonicalize(&path) else {
                 return (None, None);
             };
-            let key = canonical.to_string_lossy().into_owned();
+            let key = strip_verbatim_path(&canonical)
+                .to_string_lossy()
+                .into_owned();
             if let std::collections::btree_map::Entry::Vacant(entry) = hashes.entry(key) {
                 let Ok(data) = fs::read(&canonical) else {
                     return (None, None);
@@ -1982,6 +1984,19 @@ fn compute_argv_file_hashes(
         }
     }
     (Some(hashes), None)
+}
+
+/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) so `argv_file_hashes` keys
+/// match `brigade_verify_engine`'s `work_gate::strip_verbatim_path` and Python's `Path.resolve()`.
+fn strip_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path.to_path_buf()
 }
 
 fn git_ignored(root: &Path, path: &Path) -> Option<bool> {
