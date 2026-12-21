@@ -219,16 +219,33 @@ def test_gate_workflow_template_is_safe() -> None:
     assert 'git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json"' in text
 
     # Re-pin approval is bound to a fresh maintainer-labeled event on this head,
-    # never to lingering label presence after a push.
+    # and unrelated label changes preserve only a head-bound, live approval.
     assert "contains(github.event.pull_request.labels" not in text
+    assert "issues: read" in text
+    assert "pull-requests: read" in text
     assert "EVENT_ACTION: ${{ github.event.action }}" in text
     assert "EVENT_LABEL: ${{ github.event.label.name }}" in text
     assert "EVENT_ACTOR: ${{ github.event.sender.login }}" in text
-    assert 'if action != "labeled" or label != "proof-repin-approved":' in text
-    assert 'role in ("admin", "maintain")' in text
+    assert "PR_NUMBER: ${{ github.event.pull_request.number }}" in text
+    assert "HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in text
+    assert 'if action == "labeled" and label == LABEL:' in text
+    assert 'if action not in ("labeled", "unlabeled") or label == LABEL:' in text
+    assert "last_committed != head_sha or approval_actor is None" in text
+    assert 'role_name") in ("admin", "maintain")' in text
     assert "/collaborators/" in text
     assert "REPIN_APPROVED: ${{ steps.repin.outputs.approved }}" in text
     assert 'REPIN_FLAG="--allow-repin"' in text
+
+
+HEAD_SHA = "a" * 40
+APPROVAL_TIMELINE = [
+    {"event": "committed", "sha": HEAD_SHA},
+    {
+        "event": "labeled",
+        "label": {"name": "proof-repin-approved"},
+        "actor": {"login": "reviewer"},
+    },
+]
 
 
 def _run_repin_approval_check(
@@ -239,6 +256,8 @@ def _run_repin_approval_check(
     label: str = "",
     actor: str = "reviewer",
     permission: dict[str, str] | None = None,
+    labels: list[dict[str, str]] | None = None,
+    timeline: list[dict[str, Any]] | None = None,
 ) -> bool:
     workflow = summary.render_gate_workflow()
     step = workflow.split("- name: Check re-pin approval", 1)[1]
@@ -249,20 +268,34 @@ def _run_repin_approval_check(
         "EVENT_ACTION": action,
         "EVENT_LABEL": label,
         "EVENT_ACTOR": actor,
+        "PR_NUMBER": "3678",
+        "HEAD_SHA": HEAD_SHA,
         "REPOSITORY": "example/project",
         "GH_TOKEN": "token",
         "GITHUB_OUTPUT": str(output),
     }.items():
         monkeypatch.setenv(key, value)
 
+    labels_url = "https://api.github.com/repos/example/project/issues/3678/labels?per_page=100"
+    timeline_url = "https://api.github.com/repos/example/project/issues/3678/timeline?per_page=100&page=1"
+
     def urlopen(request: Any, timeout: int = 30) -> io.BytesIO:
-        assert request.full_url == (
-            "https://api.github.com/repos/example/project/collaborators/" + (actor or "nobody") + "/permission"
-        )
         assert timeout == 30
-        if permission is None:
-            raise OSError("api unavailable")
-        return io.BytesIO(json.dumps(permission).encode("utf-8"))
+        url = request.full_url
+        if url.startswith("https://api.github.com/repos/example/project/collaborators/"):
+            assert url.endswith("/permission")
+            if permission is None:
+                raise OSError("api unavailable")
+            return io.BytesIO(json.dumps(permission).encode("utf-8"))
+        if url == labels_url:
+            if labels is None:
+                raise OSError("api unavailable")
+            return io.BytesIO(json.dumps(labels).encode("utf-8"))
+        if url == timeline_url:
+            if timeline is None:
+                raise OSError("api unavailable")
+            return io.BytesIO(json.dumps(timeline).encode("utf-8"))
+        raise AssertionError(url)
 
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
     try:
@@ -279,7 +312,6 @@ def _run_repin_approval_check(
     [
         ({"action": "synchronize"}, False),
         ({"action": "unlabeled", "label": "proof-repin-approved"}, False),
-        ({"action": "labeled", "label": "unrelated"}, False),
         (
             {"action": "labeled", "label": "proof-repin-approved", "permission": {"role_name": "admin"}},
             True,
@@ -309,9 +341,102 @@ def _run_repin_approval_check(
             False,
         ),
         ({"action": "labeled", "label": "proof-repin-approved"}, False),
+        # Unrelated label events on the same head preserve a live maintainer approval.
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "actor": "labeler",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": APPROVAL_TIMELINE,
+                "permission": {"role_name": "admin"},
+            },
+            True,
+        ),
+        (
+            {
+                "action": "unlabeled",
+                "label": "workflow-change-approved",
+                "actor": "github-actions[bot]",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": APPROVAL_TIMELINE,
+                "permission": {"role_name": "maintain"},
+            },
+            True,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [],
+                "timeline": APPROVAL_TIMELINE,
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [APPROVAL_TIMELINE[1], {"event": "committed", "sha": HEAD_SHA}],
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [
+                    {"event": "committed", "sha": HEAD_SHA},
+                    {
+                        "event": "labeled",
+                        "label": {"name": "proof-repin-approved"},
+                        "actor": {"login": "triage-user"},
+                    },
+                ],
+                "permission": {"role_name": "triage", "permission": "read"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [
+                    *APPROVAL_TIMELINE,
+                    {"event": "unlabeled", "label": {"name": "proof-repin-approved"}},
+                ],
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": None,
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "workflow-change-approved",
+                "labels": [{"name": "proof-repin-approved"}],
+                "timeline": [{"event": "committed", "sha": "b" * 40}],
+                "permission": {"role_name": "admin"},
+            },
+            False,
+        ),
     ],
 )
-def test_repin_approval_requires_fresh_maintainer_label_event(
+def test_repin_approval_binds_to_head_and_preserves_on_unrelated_labels(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     kwargs: dict[str, Any],

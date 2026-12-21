@@ -215,8 +215,10 @@ base branch has a tracked policy, CI stays strict unless an admin or maintain
 applies the `proof-repin-approved` label to the current PR head. Approval is
 bound to that fresh `labeled` event: the workflow checks the actor's repository
 role before enabling `--allow-repin`, and any later push (`synchronize`) or
-label removal (`unlabeled`) reruns the strict gate. To re-approve a new head,
-remove and re-apply the label after review. Locally, maintainers can run
+removal of the `proof-repin-approved` label reruns the strict gate. Unrelated
+label changes on the same head preserve a live maintainer approval by
+re-deriving it from the PR timeline bound to the current commit. To re-approve
+a new head, remove and re-apply the label after review. Locally, maintainers can run
 `brigade proof check --policy-base origin/main --allow-repin` and
 `brigade proof gate --policy-base origin/main --allow-repin` during review.
 
