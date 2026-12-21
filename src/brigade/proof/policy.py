@@ -1457,7 +1457,7 @@ def _load_base_policy(target: Path, base: str) -> ProofPolicy | None:
         return None
     try:
         return parse_policy_payload(payload)
-    except ProofPolicyError:
+    except (ProofPolicyError, TypeError, ValueError):
         return None
 
 
