@@ -491,6 +491,8 @@ def test_cli_gate_bootstrap_success_and_failure_modes(tmp_path, monkeypatch, cap
     assert doc["bootstrap"] is True
     assert doc["lock_mode"] == "bootstrap"
     assert doc["changed_locked_files"]
+    assert "--allow-bootstrap" in doc["repro_cmd"]
+    assert "--policy-base" in doc["repro_cmd"]
 
     # 2. Gate with --allow-bootstrap passes in JSON, text, and markdown
     code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--json"])
@@ -593,6 +595,9 @@ def test_cli_gate_repin_flow_and_fail_closed_on_tampered_receipt(tmp_path, monke
     check_data = json.loads(capsys.readouterr().out)
     run_id = check_data["results"][0]["run_id"]
     assert check_data["results"][0]["repin"] is True
+    repin_doc = proof_receipt.load_receipt(root, run_id)
+    assert "--allow-repin" in repin_doc["repro_cmd"]
+    assert "--policy-base" in repin_doc["repro_cmd"]
 
     code = cli.main(["proof", "gate", "--target", str(root), "--policy-base", "main", "--allow-repin", "--json"])
     assert code == 0

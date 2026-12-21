@@ -310,7 +310,14 @@ def _run_target_check(
     payload["package"] = spec.package
     payload["trust_boundary"] = policy.trust_boundary
     payload["trust_boundary_note"] = policy.trust_boundary_note
-    payload["repro_cmd"] = ["brigade", "proof", "check", spec.id, "--target", "."]
+    repro_cmd = ["brigade", "proof", "check", spec.id, "--target", "."]
+    if policy_base:
+        repro_cmd.extend(["--policy-base", policy_base])
+    if allow_bootstrap:
+        repro_cmd.append("--allow-bootstrap")
+    elif allow_repin:
+        repro_cmd.append("--allow-repin")
+    payload["repro_cmd"] = repro_cmd
     if lock is not None and lock.bootstrap:
         payload["bootstrap"] = True
         payload["lock_mode"] = "bootstrap"
