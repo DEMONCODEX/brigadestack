@@ -880,7 +880,31 @@ fn write_executed_receipt_from_report(
         command_records.push(record);
     }
 
-    let (status, rc) = terminal_status(&command_records, planned_display.len(), report.rc);
+    let mut derived_rc = 0i32;
+    for rec in &command_records {
+        let Some(obj) = rec.as_object() else {
+            continue;
+        };
+        let cmd_status = obj.get("status").and_then(JsonValue::as_str).unwrap_or("");
+        let exit_code = obj
+            .get("exit_code")
+            .and_then(JsonValue::as_i64)
+            .map(|c| c as i32);
+        match cmd_status {
+            "timed_out" => derived_rc = 124,
+            "busy" if derived_rc == 0 => derived_rc = BUSY_EXIT_CODE,
+            "failed" if derived_rc == 0 => {
+                derived_rc = exit_code.filter(|&c| c != 0).unwrap_or(127);
+            }
+            _ => {}
+        }
+    }
+    let effective_rc = if derived_rc != 0 {
+        derived_rc
+    } else {
+        report.rc
+    };
+    let (status, rc) = terminal_status(&command_records, planned_display.len(), effective_rc);
 
     let mut receipt = JsonMap::new();
     receipt.insert(
