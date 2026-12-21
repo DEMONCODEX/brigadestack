@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
+import textwrap
 from typing import Any
 
 import pytest
@@ -181,7 +184,7 @@ def test_gate_workflow_template_is_safe() -> None:
     text = summary.render_gate_workflow()
 
     assert "pull_request_target" not in text
-    assert "on:\n  pull_request:\n    types: [opened, synchronize, reopened, labeled]\n" in text
+    assert "on:\n  pull_request:\n    types: [opened, synchronize, reopened, labeled, unlabeled]\n" in text
     assert "permissions:\n  contents: read\n" in text
     assert "contents: write" not in text
     assert "pull-requests: write" not in text
@@ -214,10 +217,107 @@ def test_gate_workflow_template_is_safe() -> None:
     assert ".brigade/proof/runs/" in text
     assert "--allow-bootstrap" in text
     assert 'git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json"' in text
-    assert (
-        "PROOF_REPIN_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'proof-repin-approved') }}" in text
-    )
+
+    # Re-pin approval is bound to a fresh maintainer-labeled event on this head,
+    # never to lingering label presence after a push.
+    assert "contains(github.event.pull_request.labels" not in text
+    assert "EVENT_ACTION: ${{ github.event.action }}" in text
+    assert "EVENT_LABEL: ${{ github.event.label.name }}" in text
+    assert "EVENT_ACTOR: ${{ github.event.sender.login }}" in text
+    assert 'if action != "labeled" or label != "proof-repin-approved":' in text
+    assert 'role in ("admin", "maintain")' in text
+    assert "/collaborators/" in text
+    assert "REPIN_APPROVED: ${{ steps.repin.outputs.approved }}" in text
     assert 'REPIN_FLAG="--allow-repin"' in text
+
+
+def _run_repin_approval_check(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    action: str,
+    label: str = "",
+    actor: str = "reviewer",
+    permission: dict[str, str] | None = None,
+) -> bool:
+    workflow = summary.render_gate_workflow()
+    step = workflow.split("- name: Check re-pin approval", 1)[1]
+    body = step.split("python - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+    script = textwrap.dedent(body)
+    output = tmp_path / "github-output.txt"
+    for key, value in {
+        "EVENT_ACTION": action,
+        "EVENT_LABEL": label,
+        "EVENT_ACTOR": actor,
+        "REPOSITORY": "example/project",
+        "GH_TOKEN": "token",
+        "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def urlopen(request: Any, timeout: int = 30) -> io.BytesIO:
+        assert request.full_url == (
+            "https://api.github.com/repos/example/project/collaborators/" + (actor or "nobody") + "/permission"
+        )
+        assert timeout == 30
+        if permission is None:
+            raise OSError("api unavailable")
+        return io.BytesIO(json.dumps(permission).encode("utf-8"))
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    try:
+        exec(compile(script, "proof-gate-repin-check", "exec"), {"__name__": "__main__"})
+    except SystemExit as exc:
+        assert exc.code == 0
+    result = output.read_text(encoding="utf-8")
+    assert result in ("approved=true\n", "approved=false\n")
+    return result == "approved=true\n"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"action": "synchronize"}, False),
+        ({"action": "unlabeled", "label": "proof-repin-approved"}, False),
+        ({"action": "labeled", "label": "unrelated"}, False),
+        (
+            {"action": "labeled", "label": "proof-repin-approved", "permission": {"role_name": "admin"}},
+            True,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "proof-repin-approved",
+                "permission": {"role_name": "maintain", "permission": "write"},
+            },
+            True,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "proof-repin-approved",
+                "permission": {"role_name": "triage", "permission": "read"},
+            },
+            False,
+        ),
+        (
+            {
+                "action": "labeled",
+                "label": "proof-repin-approved",
+                "permission": {"role_name": "write", "permission": "write"},
+            },
+            False,
+        ),
+        ({"action": "labeled", "label": "proof-repin-approved"}, False),
+    ],
+)
+def test_repin_approval_requires_fresh_maintainer_label_event(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    kwargs: dict[str, Any],
+    expected: bool,
+) -> None:
+    assert _run_repin_approval_check(monkeypatch, tmp_path, **kwargs) is expected
 
 
 def test_render_gate_markdown_surfaces_bootstrap_repin_and_audit_allowances() -> None:
