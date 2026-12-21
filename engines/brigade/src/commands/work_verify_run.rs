@@ -216,7 +216,7 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
                 let (argv, env) = c.parsed.as_ref().expect("all_valid checked");
                 WorkCommand {
                     display: c.display.clone(),
-                    argv: argv.clone(),
+                    argv: verify_execution_argv(argv, &resolved),
                     env: env.clone(),
                     nodeids: Vec::new(),
                 }
@@ -1039,7 +1039,7 @@ fn write_mixed_or_rejected_receipt(
                     root: target.to_path_buf(),
                     commands: vec![WorkCommand {
                         display: display.clone(),
-                        argv: argv.clone(),
+                        argv: verify_execution_argv(&argv, target),
                         env: env_map.clone(),
                         nodeids: Vec::new(),
                     }],
@@ -1486,6 +1486,94 @@ fn verify_parse_argv(argv: &[String], target: &Path) -> ParsedCommand {
     }
     validate_executable(&argv[0], target, None).map_err(|msg| (BTreeMap::new(), msg))?;
     Ok((argv.to_vec(), BTreeMap::new()))
+}
+
+fn verify_execution_argv(argv: &[String], target: &Path) -> Vec<String> {
+    let mut execution_argv = argv.to_vec();
+    let Some(first) = execution_argv.first() else {
+        return execution_argv;
+    };
+    if !token_is_path(first) {
+        return execution_argv;
+    }
+    let mut executable_path = expand_user(Path::new(first));
+    if !executable_path.is_absolute() {
+        executable_path = target.join(executable_path);
+    }
+    execution_argv[0] = executable_path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    if let Some(hosted) = windows_script_execution_argv(&executable_path, &execution_argv[1..]) {
+        return hosted;
+    }
+    execution_argv
+}
+
+#[cfg(windows)]
+fn windows_script_execution_argv(script: &Path, script_args: &[String]) -> Option<Vec<String>> {
+    let suffix = script
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{}", s.to_ascii_lowercase()));
+    if suffix.as_deref() == Some(".ps1") {
+        let host =
+            which_executable("pwsh", None).or_else(|| which_executable("powershell", None))?;
+        let mut out = vec![
+            host.to_string_lossy().into_owned(),
+            "-NoProfile".to_string(),
+            "-File".to_string(),
+            script.to_string_lossy().into_owned(),
+        ];
+        out.extend(script_args.iter().cloned());
+        return Some(out);
+    }
+    if matches!(suffix.as_deref(), Some(".cmd") | Some(".bat")) {
+        let comspec = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .or_else(|| which_executable("cmd", None))?;
+        let mut out = vec![
+            comspec.to_string_lossy().into_owned(),
+            "/c".to_string(),
+            script.to_string_lossy().into_owned(),
+        ];
+        out.extend(script_args.iter().cloned());
+        return Some(out);
+    }
+    let token = read_script_shebang_token(script)?;
+    let interpreter = which_executable(&token, None)?;
+    let mut out = vec![
+        interpreter.to_string_lossy().into_owned(),
+        script.to_string_lossy().into_owned(),
+    ];
+    out.extend(script_args.iter().cloned());
+    Some(out)
+}
+
+#[cfg(windows)]
+fn read_script_shebang_token(script: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(script).ok()?;
+    let mut buf = [0u8; 512];
+    let n = file.read(&mut buf).ok()?;
+    let line = buf[..n].split(|&b| b == b'\n').next()?;
+    if !line.starts_with(b"#!") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&line[2..]).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let parts = shlex_split_posix(&text)
+        .unwrap_or_else(|_| text.split_whitespace().map(str::to_string).collect());
+    let first = parts.first()?;
+    let name = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    if name == "env" {
+        parts.iter().skip(1).find(|p| !p.starts_with('-')).cloned()
+    } else {
+        Some(first.clone())
+    }
 }
 
 fn validate_executable(
