@@ -9,11 +9,13 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use brigade_cli::hooks::compaction::marker_key;
 use brigade_cli::hooks::envelope::{
     DOCTOR_POINTER, MAX_HOOK_STDIN_BYTES, render_additional_context,
 };
-use brigade_cli::hooks::package::PACKAGE_REF;
+use brigade_cli::hooks::package::{MANAGED_EVENTS, PACKAGE_REF};
 use brigade_cli::hooks::state::{session_fingerprint, state_filename};
+use brigade_cli::hooks::write_detect::is_confident_bash_write;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -25,10 +27,23 @@ fn brigade_hook_bin() -> &'static str {
     env!("CARGO_BIN_EXE_brigade-hook")
 }
 
+fn test_cache_root(home: &Path) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library/Caches")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".cache")
+    }
+}
+
 fn isolated_cmd(bin: &str, home: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
+        .env("XDG_CACHE_HOME", test_cache_root(home))
+        .env("LOCALAPPDATA", test_cache_root(home))
         .env("BRIGADE_HOME", home.join(".brigade"))
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env_remove("BRIGADE_RECALL_AUDIENCE")
@@ -160,7 +175,7 @@ fn package_mismatch_exits_zero_with_no_stdout() {
         (brigade_hook_bin(), vec![]),
         (brigade_bin(), vec!["work", "hook-run"]),
     ] {
-        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        for event in MANAGED_EVENTS {
             let mut args = prefix.clone();
             args.extend_from_slice(&["--event", event, "--package", "other-pkg@0.1.0"]);
             let out = run_hook_with_stdin(bin, &home, &args, b"{}", &[]);
@@ -175,37 +190,28 @@ fn package_mismatch_exits_zero_with_no_stdout() {
 }
 
 #[test]
-fn unported_events_remain_explicit_not_ported_exit_three() {
+fn all_managed_events_exit_zero_with_single_json_envelope_and_never_exit_three() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
 
-    let residual = [
-        "PostModelSwitch",
-        "PreToolUse",
-        "PostToolUse",
-        "PostToolUseFailure",
-        "PreCompact",
-        "SessionEnd",
-    ];
     for (bin, prefix) in [
         (brigade_hook_bin(), vec![]),
         (brigade_bin(), vec!["work", "hook-run"]),
     ] {
-        for event in residual {
+        for event in MANAGED_EVENTS {
             let mut args = prefix.clone();
             args.extend_from_slice(&["--event", event, "--package", PACKAGE_REF]);
             let out = run_hook_with_stdin(bin, &home, &args, b"{}", &[]);
-            assert_eq!(
+            assert_ne!(
                 out.status.code(),
                 Some(3),
-                "{bin} {event} expected exit 3, got {:?}",
-                out.status.code()
+                "{bin} {event} must not return NotPorted (exit 3)"
             );
+            let parsed = parse_single_json_stdout(&out);
             assert!(
-                String::from_utf8_lossy(&out.stderr).contains("is not ported yet"),
-                "{bin} {event} stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
+                parsed.is_object(),
+                "{bin} {event} must emit a JSON object, got {parsed}"
             );
         }
     }
@@ -1432,4 +1438,1088 @@ fn rust_verify_run_stamps_harness_session_and_covers_stop() {
         ambient_receipt.get("harness_session").is_none(),
         "bare BRIGADE_AGENT_SESSION must not stamp Claude harness_session: {ambient_receipt}"
     );
+}
+
+fn read_state(target: &Path, session_id: &str) -> Option<Value> {
+    let path = target
+        .join(".brigade/work/claude-hooks/sessions")
+        .join(state_filename(session_id).unwrap());
+    fs::read_to_string(path)
+        .ok()
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+}
+
+fn run_event(home: &Path, event: &str, payload: &Value) -> Value {
+    let out = run_hook_with_stdin(
+        brigade_hook_bin(),
+        home,
+        &["--event", event, "--package", PACKAGE_REF],
+        payload.to_string().as_bytes(),
+        &[],
+    );
+    parse_single_json_stdout(&out)
+}
+
+fn compaction_key_dir(home: &Path, session_id: &str, target: &Path) -> std::path::PathBuf {
+    test_cache_root(home)
+        .join("brigade/claude-hooks/compaction")
+        .join(marker_key(session_id, target))
+}
+
+fn wired_repo(tmp: &TempDir, name: &str, mode: &str) -> std::path::PathBuf {
+    let repo = tmp.path().join(name);
+    write_workspace_config(&repo, "repo", &["claude"], mode);
+    fs::canonicalize(&repo).unwrap()
+}
+
+#[test]
+fn pre_and_post_tool_use_write_tools_record_pending_and_observed_write() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "write-repo", "strict");
+
+    for tool in ["Edit", "Write", "NotebookEdit"] {
+        let sid = format!("sess-write-{tool}");
+        let file = repo.join("src.txt");
+        let payload = json!({
+            "session_id": sid,
+            "cwd": repo,
+            "tool_name": tool,
+            "tool_input": {"file_path": file, "notebook_path": file}
+        });
+        assert_eq!(run_event(&home, "PreToolUse", &payload), json!({}));
+        let state = read_state(&repo, &sid).expect("state after PreToolUse");
+        assert!(state["pending_write_at"].is_string(), "{tool}: {state}");
+        assert_eq!(state["write_observed"], json!(false));
+
+        assert_eq!(run_event(&home, "PostToolUse", &payload), json!({}));
+        let state = read_state(&repo, &sid).expect("state after PostToolUse");
+        assert_eq!(state["write_observed"], json!(true), "{tool}: {state}");
+        assert!(state["last_write_at"].is_string());
+        assert!(state["last_verification_write_at"].is_string());
+        assert!(state.get("pending_write_at").is_none(), "{tool}: {state}");
+    }
+
+    // Non-write tools return the empty envelope and create no state.
+    let read_payload = json!({
+        "session_id": "sess-read",
+        "cwd": repo,
+        "tool_name": "Read",
+        "tool_input": {"file_path": repo.join("src.txt")}
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &read_payload), json!({}));
+    assert_eq!(run_event(&home, "PostToolUse", &read_payload), json!({}));
+    assert!(read_state(&repo, "sess-read").is_none());
+}
+
+#[test]
+fn bash_confident_write_detection_matrix() {
+    let tmp = TempDir::new().unwrap();
+    let repo = wired_repo(&tmp, "bash-matrix", "strict");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside = fs::canonicalize(&outside).unwrap();
+    let o = outside.to_string_lossy();
+
+    let writes = [
+        "echo hi > out.txt".to_string(),
+        "echo hi >> out.txt".to_string(),
+        "printf x 2>/dev/null >out.txt".to_string(),
+        "echo hi | tee notes.md".to_string(),
+        "cp a.txt b.txt".to_string(),
+        format!("cp {o}/a.txt ."),
+        "mv a.txt b.txt".to_string(),
+        "rm -rf build".to_string(),
+        "touch new.txt".to_string(),
+        "mkdir -p a/b".to_string(),
+        "install -m 0644 a.txt dest.txt".to_string(),
+        "patch -p1 < fix.diff".to_string(),
+        "apply_patch".to_string(),
+        "git add -A".to_string(),
+        "git commit -m 'msg'".to_string(),
+        "git checkout main".to_string(),
+        "git merge feature".to_string(),
+        "git rebase main".to_string(),
+        "git reset --hard HEAD".to_string(),
+        "git restore file.txt".to_string(),
+        "git revert HEAD".to_string(),
+        "git rm file.txt".to_string(),
+        "FOO=1 env BAR=2 touch x".to_string(),
+        "cd sub && touch x".to_string(),
+        format!("git -C {} add .", repo.display()),
+    ];
+    for cmd in &writes {
+        assert!(
+            is_confident_bash_write(cmd, &repo, &repo),
+            "expected confident write: {cmd}"
+        );
+    }
+
+    let non_writes = [
+        "ls -la".to_string(),
+        "cat file.txt".to_string(),
+        "echo hi > /dev/null".to_string(),
+        "grep -r foo . 2>&1".to_string(),
+        "git status".to_string(),
+        "git log --oneline".to_string(),
+        "git diff".to_string(),
+        "git commit --dry-run".to_string(),
+        "cargo test".to_string(),
+        format!("echo hi > {o}/out.txt"),
+        format!("touch {o}/x"),
+        format!("rm {o}/x"),
+        format!("cp a.txt {o}/b.txt"),
+        format!("git -C {o} commit -m x"),
+        format!("cd {o} && touch x"),
+        "echo 'a > b'".to_string(),
+        "command -v touch".to_string(),
+    ];
+    for cmd in &non_writes {
+        assert!(
+            !is_confident_bash_write(cmd, &repo, &repo),
+            "expected non-write: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn bash_pre_and_post_tool_use_tracks_confident_writes_only() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "bash-repo", "strict");
+
+    let sid = "sess-bash";
+    let write_payload = json!({
+        "session_id": sid,
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_1",
+        "tool_input": {"command": "echo hi > out.txt"}
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &write_payload), json!({}));
+    let state = read_state(&repo, sid).unwrap();
+    assert!(state["pending_write_at"].is_string(), "{state}");
+    assert!(
+        state["pending_bash_commands"]["toolu_1"].is_array(),
+        "{state}"
+    );
+    assert_eq!(state["write_observed"], json!(false));
+
+    assert_eq!(run_event(&home, "PostToolUse", &write_payload), json!({}));
+    let state = read_state(&repo, sid).unwrap();
+    assert_eq!(state["write_observed"], json!(true), "{state}");
+    assert!(state["last_write_at"].is_string());
+    assert!(state.get("pending_write_at").is_none(), "{state}");
+    assert!(state.get("pending_bash_commands").is_none(), "{state}");
+
+    // A read-only Bash command never creates or marks state.
+    let ro_sid = "sess-bash-ro";
+    let ro_payload = json!({
+        "session_id": ro_sid,
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_2",
+        "tool_input": {"command": "git status && ls"}
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &ro_payload), json!({}));
+    assert_eq!(run_event(&home, "PostToolUse", &ro_payload), json!({}));
+    assert!(read_state(&repo, ro_sid).is_none());
+
+    // Monotonic: a later observed write never moves last_write_at backwards.
+    let mono_sid = "sess-bash-mono";
+    let future_free = "2999-01-01T00:00:00+00:00";
+    write_session_state_file(
+        &repo,
+        mono_sid,
+        &json!({"session_id": mono_sid, "last_write_at": future_free}),
+    );
+    let mono_payload = json!({
+        "session_id": mono_sid,
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_input": {"command": "touch y"}
+    });
+    assert_eq!(run_event(&home, "PostToolUse", &mono_payload), json!({}));
+    let state = read_state(&repo, mono_sid).unwrap();
+    // Future timestamps are normalized away, then replaced with a valid "now".
+    let last = state["last_write_at"].as_str().unwrap();
+    assert!(last < future_free, "{state}");
+    assert_eq!(state["write_observed"], json!(true));
+}
+
+#[test]
+fn post_tool_use_failure_bash_clears_pending_conservatively() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "failure-repo", "strict");
+
+    let sid = "sess-fail";
+    let payload = json!({
+        "session_id": sid,
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_f",
+        "tool_input": {"command": "rm -rf build"},
+        "error": "Exit code 1"
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &payload), json!({}));
+    assert!(read_state(&repo, sid).unwrap()["pending_write_at"].is_string());
+    assert_eq!(run_event(&home, "PostToolUseFailure", &payload), json!({}));
+    let state = read_state(&repo, sid).unwrap();
+    assert!(state.get("pending_write_at").is_none(), "{state}");
+    assert!(state.get("pending_bash_commands").is_none(), "{state}");
+    // A failed confident write may have partially written; keep it observed.
+    assert_eq!(state["write_observed"], json!(true), "{state}");
+
+    // Non-write failures with no pending state are a no-op.
+    let noop = json!({
+        "session_id": "sess-fail-noop",
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_input": {"command": "false"},
+        "error": "Exit code 1"
+    });
+    assert_eq!(run_event(&home, "PostToolUseFailure", &noop), json!({}));
+    assert!(read_state(&repo, "sess-fail-noop").is_none());
+}
+
+#[test]
+fn write_then_stop_blocks_until_rust_verify_run_covers_session() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "e2e-repo", "strict");
+    let sid = "sess-e2e";
+    let fp = session_fingerprint(sid);
+
+    let write = json!({
+        "session_id": sid,
+        "cwd": repo,
+        "tool_name": "Write",
+        "tool_input": {"file_path": repo.join("main.rs"), "content": "fn main() {}"}
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &write), json!({}));
+    fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+    assert_eq!(run_event(&home, "PostToolUse", &write), json!({}));
+
+    let stop = json!({"session_id": sid, "cwd": repo});
+    let blocked = run_event(&home, "Stop", &stop);
+    assert_eq!(blocked["decision"], json!("block"), "{blocked}");
+    assert!(
+        blocked["reason"]
+            .as_str()
+            .unwrap()
+            .contains("brigade work verify run"),
+        "{blocked}"
+    );
+
+    let out = isolated_cmd(brigade_bin(), &home)
+        .args([
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo.to_str().unwrap(),
+            "--command",
+            "true",
+            "--json",
+        ])
+        .env("BRIGADE_CLAUDE_SESSION", &fp)
+        .env_remove("BRIGADE_RUN_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("BRIGADE_AGENT_SESSION")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "verify run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(run_event(&home, "Stop", &stop), json!({}));
+    let state = read_state(&repo, sid).unwrap();
+    assert!(
+        state.get("ended_unverified").is_none(),
+        "covered Stop must not record unverified end: {state}"
+    );
+}
+
+#[test]
+fn pending_bash_write_without_post_event_still_gates_stop() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "pending-repo", "strict");
+    let sid = "sess-pending";
+    let pre = json!({
+        "session_id": sid,
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_p",
+        "tool_input": {"command": "git commit -am wip"}
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &pre), json!({}));
+    let blocked = run_event(&home, "Stop", &json!({"session_id": sid, "cwd": repo}));
+    assert_eq!(blocked["decision"], json!("block"), "{blocked}");
+}
+
+#[test]
+fn observe_and_off_never_block_after_observed_writes() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    for mode in ["observe", "off"] {
+        let repo = wired_repo(&tmp, &format!("mode-{mode}"), mode);
+        let sid = format!("sess-mode-{mode}");
+        let write = json!({
+            "session_id": sid,
+            "cwd": repo,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": repo.join("a.txt")}
+        });
+        assert_eq!(run_event(&home, "PreToolUse", &write), json!({}));
+        assert_eq!(run_event(&home, "PostToolUse", &write), json!({}));
+        let bash = json!({
+            "session_id": sid,
+            "cwd": repo,
+            "tool_name": "Bash",
+            "tool_input": {"command": "touch b.txt"}
+        });
+        assert_eq!(run_event(&home, "PreToolUse", &bash), json!({}));
+        assert_eq!(
+            run_event(&home, "Stop", &json!({"session_id": sid, "cwd": repo})),
+            json!({}),
+            "{mode} must never block Stop"
+        );
+    }
+}
+
+#[test]
+fn pre_compact_writes_private_marker_and_user_prompt_submit_restores_once() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "compact-repo", "strict");
+    let sid = "sess-compact";
+
+    let pre = json!({"session_id": sid, "cwd": repo, "trigger": "auto"});
+    assert_eq!(run_event(&home, "PreCompact", &pre), json!({}));
+
+    let key_dir = compaction_key_dir(&home, sid, &repo);
+    let pending = key_dir.join("pending.json");
+    let record: Value = serde_json::from_str(&fs::read_to_string(&pending).unwrap()).unwrap();
+    assert_eq!(
+        record["schema"],
+        json!("brigade.claude-hooks.compaction-marker.v1")
+    );
+    assert_eq!(record["schema_version"], json!(1));
+    assert_eq!(record["session_id"], json!(sid));
+    assert_eq!(record["workspace"], json!(repo.to_string_lossy()));
+    assert_eq!(record["trigger"], json!("PreCompact"));
+    assert_eq!(record["trigger_detail"], json!("auto"));
+    assert!(record["created_at"].is_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&pending), 0o600);
+        assert_eq!(mode(&key_dir), 0o700);
+        assert_eq!(mode(key_dir.parent().unwrap()), 0o700);
+    }
+    // Markers never land inside the repository.
+    assert!(!repo.join(".brigade/work/claude-hooks/compaction").exists());
+
+    let prompt = json!({"session_id": sid, "cwd": repo, "prompt": "continue"});
+    let restored = run_event(&home, "UserPromptSubmit", &prompt);
+    let ctx = restored["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected restored brief: {restored}"));
+    assert!(
+        ctx.contains("[Brigade] Context was compacted; the workflow rules below are restored."),
+        "{ctx}"
+    );
+    assert!(ctx.contains("work brief:"), "{ctx}");
+    assert!(!pending.exists(), "claim must consume pending marker");
+
+    // One-shot: the next prompt does not restore again.
+    assert_eq!(run_event(&home, "UserPromptSubmit", &prompt), json!({}));
+}
+
+#[test]
+fn session_start_clears_pending_compaction_marker() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "clear-repo", "strict");
+    let sid = "sess-clear";
+
+    assert_eq!(
+        run_event(
+            &home,
+            "PreCompact",
+            &json!({"session_id": sid, "cwd": repo})
+        ),
+        json!({})
+    );
+    let pending = compaction_key_dir(&home, sid, &repo).join("pending.json");
+    assert!(pending.is_file());
+
+    let start = run_event(
+        &home,
+        "SessionStart",
+        &json!({"session_id": sid, "cwd": repo, "source": "compact"}),
+    );
+    assert!(
+        start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("Context was compacted"),
+        "{start}"
+    );
+    assert!(!pending.exists(), "SessionStart must clear markers");
+    assert_eq!(
+        run_event(
+            &home,
+            "UserPromptSubmit",
+            &json!({"session_id": sid, "cwd": repo, "prompt": "go"})
+        ),
+        json!({})
+    );
+}
+
+#[test]
+fn pre_compact_refuses_unwired_operator_home_and_symlinked_cache() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Operator home wired as a workspace is never a hook target.
+    write_workspace_config(&home, "workspace", &["claude"], "strict");
+    assert_eq!(
+        run_event(
+            &home,
+            "PreCompact",
+            &json!({"session_id": "s-home", "cwd": home})
+        ),
+        json!({})
+    );
+    assert!(!test_cache_root(&home).join("brigade").exists());
+    fs::remove_dir_all(home.join(".brigade")).unwrap();
+
+    // Unwired directory: no marker.
+    let unwired = tmp.path().join("unwired");
+    fs::create_dir_all(&unwired).unwrap();
+    assert_eq!(
+        run_event(
+            &home,
+            "PreCompact",
+            &json!({"session_id": "s-un", "cwd": unwired})
+        ),
+        json!({})
+    );
+    assert!(!test_cache_root(&home).join("brigade").exists());
+
+    #[cfg(unix)]
+    {
+        let repo = wired_repo(&tmp, "symlink-cache-repo", "strict");
+        let evil = tmp.path().join("evil");
+        fs::create_dir_all(&evil).unwrap();
+        fs::create_dir_all(test_cache_root(&home).join("brigade")).unwrap();
+        std::os::unix::fs::symlink(&evil, test_cache_root(&home).join("brigade/claude-hooks"))
+            .unwrap();
+        let out = run_event(
+            &home,
+            "PreCompact",
+            &json!({"session_id": "s-sym", "cwd": repo}),
+        );
+        assert_eq!(out["continue"], json!(false), "{out}");
+        assert!(
+            out["stopReason"]
+                .as_str()
+                .unwrap()
+                .contains("integrity check failed")
+        );
+        assert_eq!(fs::read_dir(&evil).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn post_model_switch_and_session_end_are_safe_local_noops() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "model-repo", "strict");
+    let sid = "sess-model";
+
+    assert_eq!(
+        run_event(
+            &home,
+            "PostModelSwitch",
+            &json!({"session_id": sid, "cwd": repo, "to_model": "claude-opus-4"})
+        ),
+        json!({})
+    );
+    let state = read_state(&repo, sid).unwrap();
+    assert_eq!(state["model"], json!("claude-opus-4"));
+    assert_eq!(state["model_source"], json!("hook-model-switch"));
+
+    assert_eq!(
+        run_event(
+            &home,
+            "SessionEnd",
+            &json!({"session_id": sid, "cwd": repo})
+        ),
+        json!({})
+    );
+    assert!(read_state(&repo, sid).is_some(), "SessionEnd keeps state");
+
+    let off_repo = wired_repo(&tmp, "model-off", "off");
+    assert_eq!(
+        run_event(
+            &home,
+            "PostModelSwitch",
+            &json!({"session_id": "s-off", "cwd": off_repo, "to_model": "x"})
+        ),
+        json!({})
+    );
+    assert!(read_state(&off_repo, "s-off").is_none());
+
+    assert_eq!(
+        run_event(
+            &home,
+            "SessionEnd",
+            &json!({"session_id": "s-none", "cwd": repo})
+        ),
+        json!({})
+    );
+    assert!(read_state(&repo, "s-none").is_none());
+}
+
+#[test]
+fn new_events_fail_open_on_malformed_stdin() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "malformed-repo", "strict");
+    let repo_str = repo.to_string_lossy().into_owned();
+    for event in [
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PreCompact",
+        "PostModelSwitch",
+        "SessionEnd",
+    ] {
+        let out = run_hook_with_stdin(
+            brigade_hook_bin(),
+            &home,
+            &[
+                "--event",
+                event,
+                "--package",
+                PACKAGE_REF,
+                "--target",
+                &repo_str,
+            ],
+            b"{broken",
+            &[],
+        );
+        let parsed = parse_single_json_stdout(&out);
+        assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], json!(event));
+        assert_eq!(
+            parsed["hookSpecificOutput"]["additionalContext"],
+            DOCTOR_POINTER
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tool_use_events_refuse_symlinked_sessions_dir() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "symlink-sessions", "strict");
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let hooks = repo.join(".brigade/work/claude-hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, hooks.join("sessions")).unwrap();
+
+    let payload = json!({
+        "session_id": "sess-sym",
+        "cwd": repo,
+        "tool_name": "Write",
+        "tool_input": {"file_path": repo.join("x")}
+    });
+    let pre = run_event(&home, "PreToolUse", &payload);
+    assert_eq!(
+        pre["hookSpecificOutput"]["permissionDecision"],
+        json!("deny"),
+        "{pre}"
+    );
+    let post = run_event(&home, "PostToolUse", &payload);
+    assert_eq!(post["continue"], json!(false), "{post}");
+    let end = run_event(
+        &home,
+        "SessionEnd",
+        &json!({"session_id": "sess-sym", "cwd": repo}),
+    );
+    assert_eq!(end["continue"], json!(false), "{end}");
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn review_regression_cross_workspace_rearm_failed_edit_and_bash_edge_cases() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo_a = wired_repo(&tmp, "repo-a", "strict");
+    let repo_b = wired_repo(&tmp, "repo-b", "strict");
+
+    // 1. Editing a file in another wired workspace still records against session cwd so Stop blocks.
+    let sid_cross = "sess-cross";
+    let cross_edit = json!({
+        "session_id": sid_cross,
+        "cwd": repo_a,
+        "tool_name": "Edit",
+        "tool_input": {"file_path": repo_b.join("file.rs")}
+    });
+    assert_eq!(run_event(&home, "PostToolUse", &cross_edit), json!({}));
+    let blocked = run_event(
+        &home,
+        "Stop",
+        &json!({"session_id": sid_cross, "cwd": repo_a}),
+    );
+    assert_eq!(blocked["decision"], json!("block"), "{blocked}");
+
+    // 2. After verifying a previously blocked turn, a new write re-arms Stop.
+    let sid_rearm = "sess-rearm";
+    let fp = session_fingerprint(sid_rearm);
+    let edit1 = json!({
+        "session_id": sid_rearm,
+        "cwd": repo_a,
+        "tool_name": "Write",
+        "tool_input": {"file_path": repo_a.join("a.txt")}
+    });
+    assert_eq!(run_event(&home, "PostToolUse", &edit1), json!({}));
+    let block1 = run_event(
+        &home,
+        "Stop",
+        &json!({"session_id": sid_rearm, "cwd": repo_a}),
+    );
+    assert_eq!(block1["decision"], json!("block"), "{block1}");
+    let verify_out = isolated_cmd(brigade_bin(), &home)
+        .args([
+            "work",
+            "verify",
+            "run",
+            "--target",
+            repo_a.to_str().unwrap(),
+            "--command",
+            "true",
+            "--json",
+        ])
+        .env("BRIGADE_CLAUDE_SESSION", &fp)
+        .env_remove("BRIGADE_RUN_ID")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("BRIGADE_AGENT_SESSION")
+        .output()
+        .unwrap();
+    assert!(verify_out.status.success());
+    assert_eq!(
+        run_event(
+            &home,
+            "Stop",
+            &json!({"session_id": sid_rearm, "cwd": repo_a})
+        ),
+        json!({})
+    );
+    // Second turn writes again -> must block again!
+    assert_eq!(run_event(&home, "PostToolUse", &edit1), json!({}));
+    let block2 = run_event(
+        &home,
+        "Stop",
+        &json!({"session_id": sid_rearm, "cwd": repo_a}),
+    );
+    assert_eq!(block2["decision"], json!("block"), "{block2}");
+
+    // 3. A failed Edit (PreToolUse without PostToolUse) must NOT block Stop.
+    let sid_failed_edit = "sess-failed-edit";
+    assert_eq!(
+        run_event(
+            &home,
+            "PreToolUse",
+            &json!({
+                "session_id": sid_failed_edit,
+                "cwd": repo_a,
+                "tool_name": "Edit",
+                "tool_input": {"file_path": repo_a.join("missing.rs")}
+            })
+        ),
+        json!({})
+    );
+    assert_eq!(
+        run_event(
+            &home,
+            "Stop",
+            &json!({"session_id": sid_failed_edit, "cwd": repo_a})
+        ),
+        json!({})
+    );
+
+    // 4. git apply --check and git clean -nd are read-only checks; --apply and -e/-- override.
+    assert!(!is_confident_bash_write(
+        "git apply --check fix.patch",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(!is_confident_bash_write("git clean -nd", &repo_a, &repo_a));
+    assert!(!is_confident_bash_write("git clean -fdn", &repo_a, &repo_a));
+    assert!(is_confident_bash_write(
+        "git apply fix.patch",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write(
+        "git apply --stat --apply fix.patch",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write("git clean -fd", &repo_a, &repo_a));
+    assert!(is_confident_bash_write(
+        "git clean -f -enotes.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write(
+        "git clean -f -- -n",
+        &repo_a,
+        &repo_a
+    ));
+
+    // 5. Bare --backup in cp / install does not consume the source operand.
+    assert!(is_confident_bash_write(
+        "cp --backup src.txt dst.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write(
+        "install --backup src.txt dst.txt",
+        &repo_a,
+        &repo_a
+    ));
+
+    // 6. Bash combined stdout+stderr redirect (`>&file`) is tracked; fd dups are not.
+    assert!(is_confident_bash_write(
+        "echo hi >&out.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(is_confident_bash_write(
+        "echo hi >& out.txt",
+        &repo_a,
+        &repo_a
+    ));
+    assert!(!is_confident_bash_write("echo hi 2>&1", &repo_a, &repo_a));
+    assert!(!is_confident_bash_write("echo hi >&2", &repo_a, &repo_a));
+    assert!(!is_confident_bash_write("echo hi >&-", &repo_a, &repo_a));
+}
+
+#[test]
+fn turn2_pending_bash_rearms_stop_after_covering_receipt_cleared_markers() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "rearm-repo", "strict");
+    let sid = "sess-rearm-stop";
+    let fp = session_fingerprint(sid);
+    write_session_state_file(
+        &repo,
+        sid,
+        &json!({
+            "session_id": sid,
+            "session_fingerprint": fp,
+            "started_at": "2020-01-01T00:00:00Z",
+            "write_observed": true,
+            "last_write_at": "2020-01-01T00:01:00Z",
+            "briefed": true,
+            "stop_blocked_at": "2020-01-01T00:02:00Z",
+            "ended_unverified": "2020-01-01T00:02:00Z"
+        }),
+    );
+    let run_dir = repo.join(".brigade/work/verify-runs/run-turn1");
+    fs::create_dir_all(&run_dir).unwrap();
+    let receipt = json!({
+        "run_id": "run-turn1",
+        "target": repo.to_string_lossy(),
+        "status": "completed",
+        "returncode": 0,
+        "started_at": "2020-01-01T00:03:00Z",
+        "completed_at": "2020-01-01T00:03:05Z",
+        "harness_session": {"harness": "claude", "fingerprint": fp}
+    });
+    fs::write(
+        run_dir.join("receipt.json"),
+        serde_json::to_string_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    // Turn 1: covering receipt clears block/unverified markers.
+    assert_eq!(
+        run_event(&home, "Stop", &json!({"session_id": sid, "cwd": repo})),
+        json!({})
+    );
+    let after_turn1: Value = read_state(&repo, sid).expect("state after turn1");
+    assert!(after_turn1.get("stop_blocked_at").is_none());
+    assert!(after_turn1.get("ended_unverified").is_none());
+
+    // Turn 2: PreToolUse Bash write with no matching PostToolUse must re-arm Stop.
+    let pre = json!({
+        "session_id": sid,
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_use_id": "tool-turn2",
+        "tool_input": {"command": "touch turn2.txt"}
+    });
+    assert_eq!(run_event(&home, "PreToolUse", &pre), json!({}));
+    let blocked = run_event(&home, "Stop", &json!({"session_id": sid, "cwd": repo}));
+    assert_eq!(blocked["decision"], json!("block"), "{blocked}");
+}
+
+#[test]
+fn post_model_switch_sanitizes_model_identity() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "model-repo", "strict");
+    let sid = "sess-model-switch";
+
+    assert_eq!(
+        run_event(
+            &home,
+            "PostModelSwitch",
+            &json!({"session_id": sid, "cwd": repo, "to_model": "Claude-Opus-4[1m]"})
+        ),
+        json!({})
+    );
+    let state: Value = read_state(&repo, sid).expect("state after model switch");
+    assert_eq!(state["model"], json!("claude-opus-4"));
+    assert_eq!(state["model_source"], json!("hook-model-switch"));
+
+    let huge = "x".repeat(250_000);
+    assert_eq!(
+        run_event(
+            &home,
+            "PostModelSwitch",
+            &json!({"session_id": sid, "cwd": repo, "to_model": huge})
+        ),
+        json!({})
+    );
+    let state: Value = read_state(&repo, sid).expect("state after model switch");
+    assert_eq!(state["model"], json!("unknown"));
+    let state_path = repo
+        .join(".brigade/work/claude-hooks/sessions")
+        .join(state_filename("sess-model-switch").unwrap());
+    assert!(fs::metadata(state_path).unwrap().len() < 10_000);
+}
+
+#[test]
+fn confident_write_detector_handles_review_cases() {
+    use brigade_cli::hooks::write_detect::is_confident_bash_write;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("detect-repo");
+    let outside = tmp.path().join("detect-outside");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let repo = fs::canonicalize(&repo).unwrap();
+    let outside = fs::canonicalize(&outside).unwrap();
+    let r = repo.to_string_lossy();
+    let o = outside.to_string_lossy();
+
+    let positives: Vec<(String, String)> = vec![
+        (format!("sed -i 's/a/b/' {r}/file.txt"), r.to_string()),
+        (format!("truncate -s 0 {r}/file.txt"), r.to_string()),
+        (format!("rmdir {r}/dir"), r.to_string()),
+        (format!("mktemp {r}/tmp.XXXX"), r.to_string()),
+        (format!("ruff format {r}"), r.to_string()),
+        (format!("cp -t{r} {o}/src"), r.to_string()),
+        (format!("cp -rt {r} {o}/src"), r.to_string()),
+        (format!("install -dm 0755 {r}/dir"), r.to_string()),
+        (format!("git -C {r} --work-tree=. add ."), o.to_string()),
+        ("git commit -m --dry-run".to_string(), r.to_string()),
+        ("git add -- --help".to_string(), r.to_string()),
+        ("git apply --stat --apply".to_string(), r.to_string()),
+        (format!("env -C {r} touch created.txt"), o.to_string()),
+        (format!("env -S 'touch {r}/via-s'"), o.to_string()),
+        (format!("if true; then touch {r}/kw; fi"), o.to_string()),
+        (format!("! rm {r}/bang"), o.to_string()),
+        (format!("(touch {r}/paren)"), o.to_string()),
+        (format!("cd -- {r} && touch cd-ok"), o.to_string()),
+    ];
+    for (cmd, cwd) in &positives {
+        assert!(
+            is_confident_bash_write(cmd, Path::new(cwd), &repo),
+            "expected confident write: {cmd} (cwd {cwd})"
+        );
+    }
+    let negatives: Vec<(String, String)> = vec![
+        (format!("sed -n p {r}/file.txt"), r.to_string()),
+        ("git commit --dry-run".to_string(), r.to_string()),
+        ("git apply --stat".to_string(), r.to_string()),
+        ("git clean -n".to_string(), r.to_string()),
+        (format!("ruff format --check {r}"), r.to_string()),
+        ("mktemp".to_string(), o.to_string()),
+        (format!("cd -- {o} && touch outside-ok"), r.to_string()),
+        (format!("cd {r} | touch pipe-leak"), o.to_string()),
+    ];
+    for (cmd, cwd) in &negatives {
+        assert!(
+            !is_confident_bash_write(cmd, Path::new(cwd), &repo),
+            "expected non-write: {cmd} (cwd {cwd})"
+        );
+    }
+}
+
+#[test]
+fn compaction_stale_claim_recovers_and_releases_markers() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = wired_repo(&tmp, "stale-claim-repo", "strict");
+    let sid = "sess-stale-claim";
+    let key_dir = compaction_key_dir(&home, sid, &repo);
+    fs::create_dir_all(&key_dir).unwrap();
+    let record = json!({
+        "schema": "brigade.claude-hooks.compaction-marker.v1",
+        "schema_version": 1,
+        "session_id": sid,
+        "workspace": repo.to_string_lossy(),
+        "created_at": "2020-01-01T00:00:00Z",
+        "trigger": "PreCompact",
+        "claimed_at": "2020-01-01T00:00:01Z",
+        "claimer_pid": 12345
+    });
+    let stale_claim = key_dir.join("claimed-12345-deadbeef.json");
+    fs::write(&stale_claim, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+
+    let prompt = json!({"session_id": sid, "cwd": repo, "prompt": "continue"});
+    let restored = run_event(&home, "UserPromptSubmit", &prompt);
+    let ctx = restored["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| panic!("stale claim should restore brief: {restored}"));
+    assert!(ctx.contains("Context was compacted"));
+    assert!(!stale_claim.exists());
+    assert!(!key_dir.join("pending.json").exists());
+}
+
+#[test]
+fn review_regression_write_detect_env_subshell_flags_mktemp_sed_ruff() {
+    let tmp = TempDir::new().unwrap();
+    let repo = wired_repo(&tmp, "wd-regress", "strict");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside = fs::canonicalize(&outside).unwrap();
+    let o = outside.to_string_lossy();
+
+    // 1. Shell output redirects open in current_cwd before `env -C` changes directories.
+    assert!(is_confident_bash_write(
+        &format!("env -C {o} echo hi > out.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        &format!("env -C {o} echo hi > {o}/out.txt"),
+        &repo,
+        &repo
+    ));
+
+    // 2. Subshell `cd` does not leak into subsequent commands.
+    assert!(is_confident_bash_write(
+        &format!("(cd {o}) && touch local.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        &format!("(cd {o} && touch external.txt)"),
+        &repo,
+        &repo
+    ));
+
+    // 3. Attached short value option `-S.tmp` is not misread as `-t mp`.
+    assert!(!is_confident_bash_write(
+        &format!("cp -b -S.tmp src.txt {o}/out.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        &format!("cp -b -S.tmp {o}/src.txt dst.txt"),
+        &repo,
+        &repo
+    ));
+
+    // 4. Bare `mktemp -d` writes to $TMPDIR or /tmp, not the workspace.
+    // Grouped `-dp .`, dry-run `-u`/`--dry-run`, and templates escaping `-p .` are handled accurately.
+    assert!(!is_confident_bash_write("mktemp -d", &repo, &repo));
+    assert!(!is_confident_bash_write("mktemp", &repo, &repo));
+    assert!(is_confident_bash_write(
+        &format!("mktemp -d -p {}", repo.display()),
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write("mktemp -dp .", &repo, &repo));
+    assert!(!is_confident_bash_write(
+        "mktemp --dry-run -p .",
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write("mktemp -du -p .", &repo, &repo));
+    assert!(!is_confident_bash_write(
+        &format!("mktemp -p . {o}/tmp.XXXXXX"),
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        "mktemp -p . ../outside/tmp.XXXXXX",
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        "mktemp -p . sub.XXXXXX",
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write("mktemp ./tmp.XXXXXX", &repo, &repo));
+
+    // 5. `sed -i -e` and grouped `sed -i -ne` check input file operands rather than blindly assuming cwd.
+    assert!(!is_confident_bash_write(
+        &format!("sed -i -e 's/a/b/' {o}/file.txt"),
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        "sed -i -e 's/a/b/' local.txt",
+        &repo,
+        &repo
+    ));
+    assert!(is_confident_bash_write(
+        "sed -i -ne 's/a/b/' local.txt",
+        &repo,
+        &repo
+    ));
+    assert!(!is_confident_bash_write(
+        &format!("sed -i -ne 's/a/b/' {o}/file.txt"),
+        &repo,
+        &repo
+    ));
+
+    // 6. `ruff format -` formats stdin to stdout (non-write).
+    assert!(!is_confident_bash_write("ruff format -", &repo, &repo));
+    assert!(is_confident_bash_write("ruff format", &repo, &repo));
+    assert!(is_confident_bash_write("ruff format src.py", &repo, &repo));
 }

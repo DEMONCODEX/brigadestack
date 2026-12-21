@@ -694,7 +694,7 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
             );
         }
 
-        // Negative-number / single-dash target values are accepted like Python argparse (exit 3 NotPorted on unported event)
+        // Negative-number / single-dash target values are accepted like Python argparse (exit 0)
         for target_val in ["-1", "-"] {
             let valid_dash_target = isolated_cmd(bin, &home)
                 .args(&prefix)
@@ -710,24 +710,27 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
                 .unwrap();
             assert_eq!(
                 valid_dash_target.status.code(),
-                Some(3),
+                Some(0),
                 "{label} --target {target_val} stderr: {}",
                 String::from_utf8_lossy(&valid_dash_target.stderr)
             );
+            let parsed: Value =
+                serde_json::from_slice(&valid_dash_target.stdout).expect("single JSON object");
+            assert!(
+                parsed.is_object(),
+                "{label} --target {target_val}: {parsed}"
+            );
         }
 
-        // Valid unported event -> explicit NotPorted exit 3
+        // Valid managed event -> exit 0 with a single JSON object on stdout
         let valid = isolated_cmd(bin, &home)
             .args(&prefix)
             .args(["--event", "PreToolUse", "--package", PACKAGE_REF])
             .output()
             .unwrap();
-        assert_eq!(valid.status.code(), Some(3), "{label} valid unported event");
-        assert!(
-            String::from_utf8_lossy(&valid.stderr).contains("is not ported yet"),
-            "{label} stderr: {}",
-            String::from_utf8_lossy(&valid.stderr)
-        );
+        assert_eq!(valid.status.code(), Some(0), "{label} valid managed event");
+        let parsed: Value = serde_json::from_slice(&valid.stdout).expect("single JSON object");
+        assert!(parsed.is_object(), "{label} valid managed event: {parsed}");
     }
 
     // Top-level `brigade doctor` remains NotPorted exit 3

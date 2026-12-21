@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (`SessionStart`, `UserPromptSubmit`, `Stop`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work hook-run` / `brigade-hook` residual events (`PostModelSwitch`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `SessionEnd` exit 3 `NotPorted`), `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (all 9 managed Claude hook events: `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -119,30 +119,56 @@ back silently.
   - `brigade-hook` and `brigade work hook-run` implement Python `entry.py`'s
     lightweight flag contract (`--event`, `--package`, `--target/-t`, argparse
     exit-2 errors, and fast-path dispatch without building the full clap tree),
-    then route the three hot work-loop events through `hooks::runtime::hook_run`:
+    then route all 9 managed Claude work-loop events through
+    `hooks::runtime::hook_run` (no valid managed event returns `NotPorted`
+    exit 3):
     - `SessionStart`: bounded 1 MiB stdin parsing, wired target discovery
       (`--target` pin + payload `cwd` + Claude-wired `.brigade/config.json`),
       unwired real-git-checkout init hint (skipping operator home and `.git`
       files such as worktrees/submodules), `brigade_work` brief injection,
       audience-aware `brigade_memory` recall, atomic no-follow session state
       under `.brigade/work/claude-hooks/sessions/` with idempotent `briefed`
-      tracking and compaction restore (`source == "compact"`), and bounded
-      `hookSpecificOutput` envelope + private `hook.log` fail-open diagnostics.
-    - `UserPromptSubmit`: wired target check and audience-aware prompt recall
-      via `brigade_memory`, emitting `hookSpecificOutput` when records match
-      and `{}` otherwise.
+      tracking, compaction marker clearing and compaction restore
+      (`source == "compact"`), and bounded `hookSpecificOutput` envelope +
+      private `hook.log` fail-open diagnostics.
+    - `UserPromptSubmit`: wired target check, one-shot pending compaction
+      marker claim and work-brief restore (`[Brigade] Context was compacted;
+      the workflow rules below are restored.`), and audience-aware prompt
+      recall via `brigade_memory`, emitting `hookSpecificOutput` when context
+      applies and `{}` otherwise.
+    - `PreToolUse`: records monotonic `pending_write_at` (and `pending_bash_*`
+      for Bash) under the held session-state lock for direct write tools
+      (`Edit`, `Write`, `NotebookEdit`) and confident Bash write commands
+      targeting the wired workspace (redirections `>`/`>>`, `tee`, `cp`, `mv`,
+      `rm`, `touch`, `mkdir`, `install`, `patch`, `apply_patch`, and common
+      mutating `git` subcommands). Non-write tools return `{}`; integrity
+      refusals deny with `permissionDecision: "deny"`.
+    - `PostToolUse`: sets `write_observed: true` and monotonic
+      `last_write_at` / `last_verification_write_at` /
+      `last_attributed_write_at`, and clears `pending_write_at` /
+      `pending_bash_*` for direct write tools and confident Bash writes
+      (including pending Bash entries recorded on `PreToolUse`).
+    - `PostToolUseFailure`: conservatively clears pending Bash/write state;
+      if a failed Bash command was a confident or pending write, records
+      `write_observed: true` so Stop still gates on partial mutations.
+    - `PreCompact`: writes a versioned `pending.json` marker under user cache
+      (`brigade/claude-hooks/compaction/<stable_hash(session_id, workspace)>/`,
+      mode `0600` inside `0700` dirs, rejecting symlinks, operator home, and
+      unwired targets) and returns `{}`.
+    - `PostModelSwitch`: records switched `model` / `model_source` in local
+      session state when `work.mode != "off"` and returns `{}`.
     - `Stop`: honors `stop_hook_active`, respects `work.mode` (`strict` gates,
-      `observe`/`off` do not block), evaluates covering verify receipts via
-      `brigade_verify_engine::work_gate::evaluate_stop`, emits
+      `observe`/`off` do not block), treats `write_observed` or active
+      `pending_write_at` as requiring verification, evaluates covering verify
+      receipts via `brigade_verify_engine::work_gate::evaluate_stop`, emits
       `{"decision":"block","reason":...}` at most once when verification is
       unconfirmed, leaves session state intact on covering receipts and
       `observe`/`off`, and records `ended_unverified` on an already-blocked
       unverified Stop retry (active `stop_hook_active` stops return silently).
+    - `SessionEnd`: validates session-state directory integrity without
+      creating state or making network calls, and returns `{}`.
     - Package mismatch (`--package != brigade-claude-work-loop@1.5.0`) exits 0
       silently (no stdout) like Python.
-    - Residual events (`PostModelSwitch`, `PreToolUse`, `PostToolUse`,
-      `PostToolUseFailure`, `PreCompact`, `SessionEnd`) remain explicit
-      `NotPorted` (exit 3).
     - Known runtime residuals not ported in this slice:
       - Full `memory_content_scan` / `brigade-guard` egress scanner is not
         linked into `brigade-cli` under the lockfile rule, so `connector`
@@ -153,14 +179,19 @@ back silently.
         Rust `work verify run --capture` is ported; the generated guidance uses
         only flags the Rust CLI accepts today.
       - Session-state integrity refusals fail closed (`decision: block` for Stop
-        unless `stop_hook_active`, otherwise `continue: false`), and Stop no
-        longer deletes session state files.
-      - Advanced Stop/loop features remain unported: full shell
-        write-attribution parser (`PreToolUse`/`PostToolUse` Bash tracking),
-        concurrent-session foreign-write waiver, manifest loop stop checks,
-        hub recall / fleet inbox / presence heartbeat, `PreCompact`
-        compaction-marker claim/restore, timeout latch worker process, and
-        handoff close-note edge cases.
+        unless `stop_hook_active`, `permissionDecision: "deny"` for
+        `PreToolUse`, otherwise `continue: false`), and Stop no longer deletes
+        session state files.
+      - Advanced write-attribution and hook features remain unported: full
+        recursive shell/heredoc/subshell/script write analysis, git-status
+        workspace-tree diff fallback and multi-session foreign-write waiver,
+        `PostToolUse` `Skill`/`Read` and dependency-warning checks, manifest
+        loop stop checks, hub recall / fleet inbox / presence / local
+        heartbeat files, timeout latch worker process, and handoff close-note
+        edge cases.
+      - Cross-workspace `session_repos` linking is not ported; tool events
+        prefer the session `cwd` workspace over `tool_input` paths when `cwd`
+        is wired.
   - `work hooks install|update|status|uninstall` port project and user layouts,
     home/user-settings collision refusal, user-scope target pin validation,
     foreign/legacy/duplicate settings reconciliation, sidecar and user-script

@@ -1,19 +1,23 @@
 //! Rust runtime for Claude Code work-loop hook events.
 //!
-//! Implemented events:
+//! All 9 managed events route through `hook_run`:
 //! - `SessionStart`: wired target discovery, unwired real-git-checkout init hint,
-//!   `brigade_work` brief injection, audience-aware `brigade_memory` recall, and
-//!   idempotent `briefed` session state persistence.
-//! - `UserPromptSubmit`: wired target check and audience-aware prompt recall via
-//!   `brigade_memory`.
+//!   compaction marker clear, `brigade_work` brief injection, audience-aware
+//!   `brigade_memory` recall, and idempotent `briefed` session state persistence.
+//! - `UserPromptSubmit`: wired target check, one-shot compaction marker claim &
+//!   brief restore, and audience-aware prompt recall via `brigade_memory`.
+//! - `PreToolUse` / `PostToolUse` / `PostToolUseFailure`: write-tool
+//!   (`Edit`, `Write`, `NotebookEdit`) and confident Bash write observation with
+//!   monotonic session-state updates under the held session lock.
+//! - `PreCompact`: versioned `pending.json` compaction marker under user cache
+//!   with mode `0600` / `0700` dirs and symlink rejection.
+//! - `PostModelSwitch`: local model identity update when work mode is active.
 //! - `Stop`: `stop_hook_active` handling, work-mode gating (`strict` blocks once,
 //!   `observe`/`off` do not block), covering verify-receipt evaluation via
-//!   `brigade_verify_engine::work_gate::evaluate_stop`, and session state cleanup /
-//!   unverified-end recording.
-//!
-//! Residual events (`PostModelSwitch`, `PreToolUse`, `PostToolUse`,
-//! `PostToolUseFailure`, `PreCompact`, `SessionEnd`) remain explicit `NotPorted`
-//! (exit 3) so valid unported invocations never fake success.
+//!   `brigade_verify_engine::work_gate::evaluate_stop`, and unverified-end
+//!   recording.
+//! - `SessionEnd`: local integrity validation and empty-envelope no-op (no
+//!   network presence/heartbeat calls).
 
 use std::io;
 #[cfg(not(unix))]
@@ -38,6 +42,7 @@ use serde_json::{Map, Value};
 
 use crate::CommandOutcome;
 use crate::commands::short_text;
+use crate::hooks::compaction::{self, CompactionError};
 use crate::hooks::envelope::{
     append_log, block_envelope, degraded_envelope, empty_envelope, integrity_envelope,
     parse_hook_stdin, read_bounded_stdin, render_additional_context, serialize_envelope,
@@ -47,12 +52,17 @@ use crate::hooks::package::{PACKAGE_REF, is_managed_event};
 use crate::hooks::paths::{is_operator_home, resolved_path};
 use crate::hooks::recall_audience;
 use crate::hooks::state::{
-    SessionStateError, effective_hook_target, is_unwired_real_git_checkout,
-    patch_session_state_fields, payload_session_id, resolve_memory_recall_target,
-    resolve_wired_target, session_fingerprint,
+    SessionStateError, clear_pending_bash, effective_hook_target, has_pending_write,
+    is_unwired_real_git_checkout, mutate_session_state, newest_pending_timestamp,
+    patch_session_state_fields, payload_session_id, read_session_state, record_pending_bash,
+    resolve_memory_recall_target, resolve_wired_target, session_fingerprint, stamp_pending_write,
+    stamp_write_observed,
 };
 #[cfg(unix)]
 use crate::hooks::unix_io::AnchoredDir;
+use crate::hooks::write_detect::{
+    bash_command, is_confident_bash_write, is_write_tool, payload_tool_use_id,
+};
 
 const COMPACT_RESTORE_PREFIX: &str =
     "[Brigade] Context was compacted; the workflow rules below are restored.";
@@ -95,11 +105,22 @@ impl HookDegraded {
             }
         }
     }
+
+    fn from_compaction_error(err: CompactionError, context: &str, target: &Path) -> Self {
+        match err {
+            CompactionError::Integrity(msg) => {
+                Self::integrity(format!("{context}: {msg}"), Some(target.to_path_buf()))
+            }
+            CompactionError::Io(msg) => {
+                Self::new(format!("{context}: {msg}"), Some(target.to_path_buf()))
+            }
+        }
+    }
 }
 
-/// True for the three hot work-loop events ported to Rust in this slice.
+/// True for all managed Claude work-loop events ported to Rust.
 pub fn is_ported_event(event: &str) -> bool {
-    matches!(event, "SessionStart" | "UserPromptSubmit" | "Stop")
+    is_managed_event(event)
 }
 
 /// Dispatch `brigade-hook` / `brigade work hook-run`.
@@ -145,8 +166,14 @@ pub fn hook_run_with_reader<R: io::Read>(
 
     let result = match event {
         "SessionStart" => handle_session_start(&payload, target),
+        "PostModelSwitch" => handle_post_model_switch(&payload, target),
         "UserPromptSubmit" => handle_user_prompt_submit(&payload, target),
+        "PreToolUse" => handle_pre_tool_use(&payload, target),
+        "PostToolUse" => handle_post_tool_use(&payload, target),
+        "PostToolUseFailure" => handle_post_tool_use_failure(&payload, target),
+        "PreCompact" => handle_pre_compact(&payload, target),
         "Stop" => handle_stop(&payload, target),
+        "SessionEnd" => handle_session_end(&payload, target),
         _ => return CommandOutcome::not_ported("work hook-run"),
     };
 
@@ -326,6 +353,9 @@ fn handle_session_start(
     let state = patch_session_state_fields(&target, session_id, &[]).map_err(|err| {
         HookDegraded::from_state_error(err, "session state normalization failed", &target)
     })?;
+    // True starts and compact restarts both clear any leftover marker so
+    // UserPromptSubmit does not double-inject.
+    compaction::clear_markers(session_id, &target);
     let source = payload.get("source").and_then(Value::as_str);
 
     if source != Some("compact") && state.get("briefed") == Some(&Value::Bool(true)) {
@@ -366,6 +396,30 @@ fn handle_user_prompt_submit(
     let Some(target) = effective_hook_target(payload, pin) else {
         return Ok(None);
     };
+
+    if let Some(claim) = compaction::try_claim(session_id, &target).map_err(|err| {
+        HookDegraded::from_compaction_error(err, "compaction marker claim failed", &target)
+    })? {
+        let restore_result = (|| -> Result<Value, HookDegraded> {
+            let brief_text = render_work_brief(&target)
+                .map_err(|msg| HookDegraded::new(msg, Some(target.clone())))?;
+            let mut records = vec![COMPACT_RESTORE_PREFIX.to_string()];
+            records.extend(split_nonempty_lines(&brief_text));
+            render_additional_context("UserPromptSubmit", &records, Some(&target), session_id)
+                .map_err(|msg| HookDegraded::new(msg, Some(target.clone())))
+        })();
+        match restore_result {
+            Ok(env) => {
+                compaction::complete_claim(&claim);
+                return Ok(Some(env));
+            }
+            Err(err) => {
+                compaction::release_claim(&claim);
+                return Err(err);
+            }
+        }
+    }
+
     let Some(prompt) = payload
         .get("prompt")
         .and_then(Value::as_str)
@@ -384,6 +438,285 @@ fn handle_user_prompt_submit(
     let env = render_additional_context("UserPromptSubmit", &records, Some(&target), session_id)
         .map_err(|msg| HookDegraded::new(msg, Some(target.clone())))?;
     Ok(Some(env))
+}
+
+fn handle_pre_tool_use(
+    payload: &Map<String, Value>,
+    pin: Option<&Path>,
+) -> Result<Option<Value>, HookDegraded> {
+    let Some(target) = effective_hook_target(payload, pin) else {
+        return Ok(None);
+    };
+    let Some(session_id) = payload_session_id(payload) else {
+        return Ok(None);
+    };
+    let Some(tool_name) = payload.get("tool_name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+
+    if is_write_tool(tool_name) {
+        let now = Timestamp::now();
+        mutate_session_state(&target, session_id, |state| {
+            stamp_pending_write(state, now);
+        })
+        .map_err(|err| {
+            HookDegraded::from_state_error(err, "session state write failed", &target)
+        })?;
+        return Ok(None);
+    }
+
+    if tool_name == "Bash" {
+        if let Some(cmd) = bash_command(payload) {
+            let cwd = payload_cwd(payload, &target);
+            if is_confident_bash_write(cmd, &cwd, &target) {
+                let now = Timestamp::now();
+                let tool_use_id = payload_tool_use_id(payload);
+                mutate_session_state(&target, session_id, |state| {
+                    record_pending_bash(state, tool_use_id, now);
+                })
+                .map_err(|err| {
+                    HookDegraded::from_state_error(err, "session state write failed", &target)
+                })?;
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn handle_post_tool_use(
+    payload: &Map<String, Value>,
+    pin: Option<&Path>,
+) -> Result<Option<Value>, HookDegraded> {
+    let Some(target) = effective_hook_target(payload, pin) else {
+        return Ok(None);
+    };
+    let Some(session_id) = payload_session_id(payload) else {
+        return Ok(None);
+    };
+    let Some(tool_name) = payload.get("tool_name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+
+    if is_write_tool(tool_name) {
+        let now = Timestamp::now();
+        mutate_session_state(&target, session_id, |state| {
+            stamp_write_observed(state, now);
+            if !has_pending_write(state) {
+                state.remove("pending_write_at");
+            }
+        })
+        .map_err(|err| {
+            HookDegraded::from_state_error(err, "session state write failed", &target)
+        })?;
+        return Ok(None);
+    }
+
+    if tool_name == "Bash" {
+        let cwd = payload_cwd(payload, &target);
+        let confident =
+            bash_command(payload).is_some_and(|cmd| is_confident_bash_write(cmd, &cwd, &target));
+        let tool_use_id = payload_tool_use_id(payload);
+        if confident {
+            let now = Timestamp::now();
+            mutate_session_state(&target, session_id, |state| {
+                clear_pending_bash(state, tool_use_id);
+                stamp_write_observed(state, now);
+            })
+            .map_err(|err| {
+                HookDegraded::from_state_error(err, "session state write failed", &target)
+            })?;
+        } else {
+            let existing = read_session_state(&target, session_id).map_err(|err| {
+                HookDegraded::from_state_error(err, "session state read failed", &target)
+            })?;
+            if existing.as_ref().is_some_and(has_pending_write) {
+                let now = Timestamp::now();
+                mutate_session_state(&target, session_id, |state| {
+                    if clear_pending_bash(state, tool_use_id) {
+                        stamp_write_observed(state, now);
+                    }
+                })
+                .map_err(|err| {
+                    HookDegraded::from_state_error(err, "session state write failed", &target)
+                })?;
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn handle_post_tool_use_failure(
+    payload: &Map<String, Value>,
+    pin: Option<&Path>,
+) -> Result<Option<Value>, HookDegraded> {
+    let Some(target) = effective_hook_target(payload, pin) else {
+        return Ok(None);
+    };
+    let Some(session_id) = payload_session_id(payload) else {
+        return Ok(None);
+    };
+    let Some(tool_name) = payload.get("tool_name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+
+    if tool_name == "Bash" {
+        let cwd = payload_cwd(payload, &target);
+        let confident =
+            bash_command(payload).is_some_and(|cmd| is_confident_bash_write(cmd, &cwd, &target));
+        let tool_use_id = payload_tool_use_id(payload);
+        if confident {
+            let now = Timestamp::now();
+            mutate_session_state(&target, session_id, |state| {
+                clear_pending_bash(state, tool_use_id);
+                stamp_write_observed(state, now);
+            })
+            .map_err(|err| {
+                HookDegraded::from_state_error(err, "session state write failed", &target)
+            })?;
+        } else {
+            let existing = read_session_state(&target, session_id).map_err(|err| {
+                HookDegraded::from_state_error(err, "session state read failed", &target)
+            })?;
+            if existing.as_ref().is_some_and(has_pending_write) {
+                let now = Timestamp::now();
+                mutate_session_state(&target, session_id, |state| {
+                    if clear_pending_bash(state, tool_use_id) {
+                        stamp_write_observed(state, now);
+                    }
+                })
+                .map_err(|err| {
+                    HookDegraded::from_state_error(err, "session state write failed", &target)
+                })?;
+            }
+        }
+        return Ok(None);
+    }
+
+    if is_write_tool(tool_name) {
+        let existing = read_session_state(&target, session_id).map_err(|err| {
+            HookDegraded::from_state_error(err, "session state read failed", &target)
+        })?;
+        if existing
+            .as_ref()
+            .is_some_and(|state| state.contains_key("pending_write_at"))
+        {
+            mutate_session_state(&target, session_id, |state| {
+                if !has_pending_write(state) {
+                    state.remove("pending_write_at");
+                }
+            })
+            .map_err(|err| {
+                HookDegraded::from_state_error(err, "session state write failed", &target)
+            })?;
+        }
+    }
+
+    Ok(None)
+}
+
+fn handle_pre_compact(
+    payload: &Map<String, Value>,
+    pin: Option<&Path>,
+) -> Result<Option<Value>, HookDegraded> {
+    let Some(session_id) = payload_session_id(payload) else {
+        return Ok(None);
+    };
+    let Some(target) = effective_hook_target(payload, pin) else {
+        return Ok(None);
+    };
+    let detail = payload
+        .get("trigger")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    compaction::write_pending(session_id, &target, "PreCompact", detail).map_err(|err| {
+        HookDegraded::from_compaction_error(err, "compaction marker write failed", &target)
+    })?;
+    Ok(None)
+}
+
+fn map_model_identity(raw: &str) -> String {
+    let mut model = raw.to_ascii_lowercase();
+    if let Some(open) = model.rfind('[') {
+        if model.ends_with(']') {
+            let inner = &model[open + 1..model.len() - 1];
+            if !inner.is_empty()
+                && inner.len() <= 8
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                model.truncate(open);
+            }
+        }
+    }
+    let families = [
+        "claude-",
+        "gpt-",
+        "gemini-",
+        "kimi-",
+        "glm-",
+        "composer-",
+        "muse-",
+    ];
+    let valid = (3..=48).contains(&model.len())
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && families.iter().any(|prefix| model.starts_with(prefix));
+    if valid { model } else { "unknown".to_string() }
+}
+
+fn handle_post_model_switch(
+    payload: &Map<String, Value>,
+    pin: Option<&Path>,
+) -> Result<Option<Value>, HookDegraded> {
+    let Some(target) = effective_hook_target(payload, pin) else {
+        return Ok(None);
+    };
+    let Some(session_id) = payload_session_id(payload) else {
+        return Ok(None);
+    };
+    if resolve_work_mode(&target) == "off" {
+        return Ok(None);
+    }
+    if let Some(raw_model) = payload.get("to_model").and_then(Value::as_str) {
+        let model = map_model_identity(raw_model);
+        patch_session_state_fields(
+            &target,
+            session_id,
+            &[
+                ("model", Value::String(model)),
+                (
+                    "model_source",
+                    Value::String("hook-model-switch".to_string()),
+                ),
+            ],
+        )
+        .map_err(|err| {
+            HookDegraded::from_state_error(err, "session state write failed", &target)
+        })?;
+    }
+    Ok(None)
+}
+
+fn handle_session_end(
+    payload: &Map<String, Value>,
+    pin: Option<&Path>,
+) -> Result<Option<Value>, HookDegraded> {
+    let Some(target) = effective_hook_target(payload, pin) else {
+        return Ok(None);
+    };
+    let Some(session_id) = payload_session_id(payload) else {
+        return Ok(None);
+    };
+    // Validate session-state directory integrity without creating new state or
+    // making network presence/heartbeat calls.
+    read_session_state(&target, session_id).map_err(|err| {
+        HookDegraded::from_state_error(err, "session state integrity check failed", &target)
+    })?;
+    Ok(None)
 }
 
 fn receipt_target_matches(value: &Value, target: &Path) -> bool {
@@ -608,8 +941,8 @@ fn handle_stop(
         HookDegraded::from_state_error(err, "session state normalization failed", &target)
     })?;
 
-    let write_observed = state.get("write_observed") == Some(&Value::Bool(true))
-        || has_nonempty_str(&state, "pending_write_at");
+    let write_observed =
+        state.get("write_observed") == Some(&Value::Bool(true)) || has_pending_write(&state);
     if !write_observed {
         return Ok(None);
     }
@@ -621,15 +954,21 @@ fn handle_stop(
         .map(str::to_string)
         .unwrap_or_else(|| session_fingerprint(session_id));
 
-    let receipt_threshold = ["last_verification_write_at", "last_write_at", "started_at"]
+    let base_threshold = ["last_verification_write_at", "last_write_at", "started_at"]
         .iter()
         .find_map(|key| {
             state
                 .get(*key)
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && Timestamp::parse_iso(s).is_some())
-                .map(str::to_string)
+                .and_then(Timestamp::parse_iso)
         });
+    let pending_threshold = newest_pending_timestamp(&state);
+    let receipt_threshold = match (base_threshold, pending_threshold) {
+        (Some(a), Some(b)) => Some(if b > a { b } else { a }.isoformat()),
+        (Some(a), None) => Some(a.isoformat()),
+        (None, Some(b)) => Some(b.isoformat()),
+        (None, None) => None,
+    };
 
     let audited_tree = live_tree_fingerprint(&target);
     let mut receipts = load_verify_receipts(&target);
@@ -659,6 +998,13 @@ fn handle_stop(
     }
 
     if report.matched_index.is_some() {
+        mutate_session_state(&target, session_id, |state| {
+            state.remove("stop_blocked_at");
+            state.remove("ended_unverified");
+        })
+        .map_err(|err| {
+            HookDegraded::from_state_error(err, "session state write failed", &target)
+        })?;
         return Ok(None);
     }
 

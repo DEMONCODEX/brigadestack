@@ -157,8 +157,27 @@ const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const EAGAIN: i32 = 35;
+#[cfg(target_os = "linux")]
+const EEXIST: i32 = 17;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const EEXIST: i32 = 17;
+#[cfg(target_os = "linux")]
+const AT_REMOVEDIR: i32 = 0x200;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const AT_REMOVEDIR: i32 = 0x80;
 
 static REPLACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn renameat2(
+        olddirfd: i32,
+        oldpath: *const c_char,
+        newdirfd: i32,
+        newpath: *const c_char,
+        flags: u32,
+    ) -> i32;
+}
 
 unsafe extern "C" {
     fn openat(dirfd: i32, pathname: *const c_char, flags: i32, ...) -> i32;
@@ -343,6 +362,43 @@ impl AnchoredDir {
             chain,
         };
         anchored.validate()?;
+        Ok(Some(anchored))
+    }
+
+    /// Typed variant of [`Self::open_chain`] distinguishing integrity from I/O errors.
+    pub fn open_chain_typed(
+        root_path: &Path,
+        components: &[&str],
+    ) -> Result<Option<Self>, AnchoredError> {
+        let root_path = strip_trailing_slashes(root_path);
+        let root = match open_directory_nofollow(&root_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(classify_os_error("could not open target directory", err)),
+        };
+        let mut chain = Vec::with_capacity(components.len());
+        let mut parent = &root;
+        for name in components {
+            let child = match open_child(
+                parent,
+                name,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                0,
+            ) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(classify_os_error(&format!("could not open {name}"), err)),
+            };
+            chain.push(child);
+            parent = chain.last().expect("just pushed");
+        }
+        let anchored = Self {
+            root_path,
+            root,
+            components: components.iter().map(|name| (*name).to_string()).collect(),
+            chain,
+        };
+        anchored.validate().map_err(AnchoredError::Integrity)?;
         Ok(Some(anchored))
     }
 
@@ -791,6 +847,108 @@ impl AnchoredDir {
             }
         }
         self.validate()?;
+        Ok(())
+    }
+
+    /// Atomically rename a contained file within the held leaf directory.
+    pub fn rename_file(&self, old_name: &str, new_name: &str) -> Result<bool, String> {
+        validate_child_name(old_name)?;
+        validate_child_name(new_name)?;
+        self.validate()?;
+        let leaf = self.leaf();
+        let cold =
+            CString::new(old_name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        let cnew =
+            CString::new(new_name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        let rc = unsafe {
+            renameat(
+                leaf.as_raw_fd(),
+                cold.as_ptr(),
+                leaf.as_raw_fd(),
+                cnew.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(format!("rename failed: {err}"));
+        }
+        self.validate()?;
+        Ok(true)
+    }
+
+    /// Rename inside the held leaf without overwriting an existing destination when supported.
+    pub fn rename_file_noreplace(&self, old_name: &str, new_name: &str) -> Result<bool, String> {
+        validate_child_name(old_name)?;
+        validate_child_name(new_name)?;
+        self.validate()?;
+        let leaf = self.leaf();
+        let cold =
+            CString::new(old_name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        let cnew =
+            CString::new(new_name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            // RENAME_NOREPLACE = 1
+            renameat2(
+                leaf.as_raw_fd(),
+                cold.as_ptr(),
+                leaf.as_raw_fd(),
+                cnew.as_ptr(),
+                1,
+            )
+        };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let rc = {
+            match open_child(
+                leaf,
+                new_name,
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0,
+            ) {
+                Ok(_) => return Ok(false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("destination check failed: {err}")),
+            }
+            unsafe {
+                renameat(
+                    leaf.as_raw_fd(),
+                    cold.as_ptr(),
+                    leaf.as_raw_fd(),
+                    cnew.as_ptr(),
+                )
+            }
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            let code = err.raw_os_error();
+            if err.kind() == io::ErrorKind::NotFound || code == Some(EEXIST) {
+                return Ok(false);
+            }
+            return Err(format!("rename failed: {err}"));
+        }
+        self.validate()?;
+        Ok(true)
+    }
+
+    /// Remove an empty child directory of the held leaf directory, ignoring missing/non-empty.
+    pub fn remove_empty_dir(&self, name: &str) -> Result<(), String> {
+        validate_child_name(name)?;
+        self.validate()?;
+        let leaf = self.leaf();
+        let cname = CString::new(name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        let rc = unsafe { unlinkat(leaf.as_raw_fd(), cname.as_ptr(), AT_REMOVEDIR) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(code) if code == 2 || code == 39 || code == 66 || code == 20
+            ) {
+                return Err(format!("rmdir failed: {err}"));
+            }
+        }
         Ok(())
     }
 
