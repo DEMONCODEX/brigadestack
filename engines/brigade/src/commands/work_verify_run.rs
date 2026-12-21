@@ -24,9 +24,7 @@ use clap::Args;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::CommandOutcome;
-use crate::commands::work_verify::{
-    collect_verify_receipts, py_field, resolve_existing_dir, verify_runs_root,
-};
+use crate::commands::work_verify::{py_field, resolve_existing_dir, verify_runs_root};
 use crate::commands::{expand_user, json_pretty};
 
 const VERIFY_RECEIPT_SCHEMA_VERSION: u64 = 2;
@@ -516,24 +514,147 @@ fn read_git_snapshot(target: &Path, head_hint: Option<&str>) -> Option<JsonValue
     }))
 }
 
+fn is_standard_run_name(name: &str) -> bool {
+    // Matches `[0-9]{8}-[0-9]{6}-work-verify-[0-9a-f]{6}` (34 ASCII bytes).
+    let b = name.as_bytes();
+    if b.len() != 34 {
+        return false;
+    }
+    b[0..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'-'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && &b[15..28] == b"-work-verify-"
+        && b[28..34]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+fn has_complete_planned_commands_identity(map: &JsonMap<String, JsonValue>) -> bool {
+    let Some(planned) = map.get("planned_commands").and_then(JsonValue::as_array) else {
+        return false;
+    };
+    !planned.is_empty() && planned.iter().all(|item| item.is_string())
+}
+
+fn read_receipt_map(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
+    let raw = fs::read_to_string(run_dir.join("receipt.json")).ok()?;
+    let JsonValue::Object(map) = serde_json::from_str(&raw).ok()? else {
+        return None;
+    };
+    Some(map)
+}
+
+/// Fail-closed bounded receipt scan mirroring Python's `verify_argv_files._recent_receipts`.
+///
+/// Stops scanning as soon as any newer run directory has a missing/unreadable receipt or
+/// incomplete `planned_commands` identity so an older pass can never hide behind an
+/// unreadable or ambiguous newer run.
 fn load_reuse_candidates(
     target: &Path,
 ) -> (
     Vec<ReceiptView>,
     HashMap<String, JsonMap<String, JsonValue>>,
 ) {
-    let Ok(receipts) = collect_verify_receipts(target) else {
+    let root = verify_runs_root(target);
+    let Ok(entries) = fs::read_dir(&root) else {
         return (Vec::new(), HashMap::new());
     };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return (Vec::new(), HashMap::new());
+        };
+        let Ok(ft) = entry.file_type() else {
+            return (Vec::new(), HashMap::new());
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            return (Vec::new(), HashMap::new());
+        };
+        names.push(name);
+    }
+    if names.is_empty() {
+        return (Vec::new(), HashMap::new());
+    }
+
+    // Sort newest-first, putting legacy (non-standard) names first like Python's
+    // `key=lambda name: (_RUN_NAME.fullmatch(name) is None, name)` descending.
+    names.sort_by(|a, b| {
+        let key_a = (!is_standard_run_name(a), a.as_str());
+        let key_b = (!is_standard_run_name(b), b.as_str());
+        key_b.cmp(&key_a)
+    });
+
+    let legacy = !is_standard_run_name(&names[0]);
+    if names.len() > MAX_REUSE_RECEIPTS {
+        if legacy {
+            return (Vec::new(), HashMap::new());
+        }
+        names.truncate(MAX_REUSE_RECEIPTS + 1);
+        let boundary = names.pop().unwrap_or_default();
+        let boundary_second = &boundary[..15.min(boundary.len())];
+        names.retain(|n| &n[..15.min(n.len())] != boundary_second);
+    }
+
     let mut views = Vec::new();
     let mut by_id = HashMap::new();
-    for map in receipts.into_iter().take(MAX_REUSE_RECEIPTS) {
-        if let Ok(view) = serde_json::from_value::<ReceiptView>(JsonValue::Object(map.clone())) {
+    let mut idx = 0;
+    while idx < names.len() {
+        let group_key = if legacy {
+            ""
+        } else {
+            &names[idx][..15.min(names[idx].len())]
+        };
+        let mut group_end = idx + 1;
+        while group_end < names.len() {
+            let next_key = if legacy {
+                ""
+            } else {
+                &names[group_end][..15.min(names[group_end].len())]
+            };
+            if next_key != group_key {
+                break;
+            }
+            group_end += 1;
+        }
+
+        let mut group_receipts: Vec<JsonMap<String, JsonValue>> =
+            Vec::with_capacity(group_end - idx);
+        for name in &names[idx..group_end] {
+            let Some(map) = read_receipt_map(&root.join(name)) else {
+                return (views, by_id);
+            };
+            if !has_complete_planned_commands_identity(&map) {
+                return (views, by_id);
+            }
+            group_receipts.push(map);
+        }
+        group_receipts.sort_by(|a, b| {
+            let ka = a
+                .get("started_at")
+                .or_else(|| a.get("run_id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let kb = b
+                .get("started_at")
+                .or_else(|| b.get("run_id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            kb.cmp(ka)
+        });
+        for map in group_receipts {
+            let Ok(view) = serde_json::from_value::<ReceiptView>(JsonValue::Object(map.clone()))
+            else {
+                return (views, by_id);
+            };
             if let Some(id) = view.run_id.clone() {
                 by_id.insert(id, map);
             }
             views.push(view);
         }
+        idx = group_end;
     }
     (views, by_id)
 }
