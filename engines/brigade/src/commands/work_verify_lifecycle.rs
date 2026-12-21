@@ -974,12 +974,13 @@ fn load_verify_config(target: &Path) -> Result<Option<JsonMap<String, JsonValue>
         let Some(run_obj) = run.as_object() else {
             return Err("run must be an object".into());
         };
-        let record = run_obj
-            .get("record")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("metadata-only");
-        if !matches!(record, "auto" | "metadata-only" | "off") {
-            return Err("run.record must be auto, metadata-only, or off".into());
+        if let Some(record_value) = run_obj.get("record") {
+            let valid = record_value
+                .as_str()
+                .is_some_and(|record| matches!(record, "auto" | "metadata-only" | "off"));
+            if !valid {
+                return Err("run.record must be auto, metadata-only, or off".into());
+            }
         }
     }
     Ok(Some(data))
