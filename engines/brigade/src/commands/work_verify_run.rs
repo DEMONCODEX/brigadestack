@@ -431,9 +431,12 @@ pub(super) fn run_git_bounded_limited_with_env(
     timeout: Duration,
     max_stdout: Option<usize>,
     max_stderr: Option<usize>,
-    extra_env: Option<&BTreeMap<String, String>>,
+    extra_env: Option<&BTreeMap<OsString, OsString>>,
 ) -> Option<Output> {
-    let mut git_env = planner_env();
+    let mut git_env: BTreeMap<OsString, OsString> = planner_env()
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
     if let Some(extra) = extra_env {
         for (key, value) in extra {
             git_env.insert(key.clone(), value.clone());

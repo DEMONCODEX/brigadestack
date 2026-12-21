@@ -104,19 +104,25 @@ fn is_git_sha(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn ci_git_env() -> BTreeMap<String, String> {
-    let mut env_map = planner_env();
-    for (key, value) in std::env::vars() {
+fn ci_git_env() -> BTreeMap<OsString, OsString> {
+    let mut env_map: BTreeMap<OsString, OsString> = planner_env()
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    for (key, value) in std::env::vars_os() {
+        let Some(name) = key.to_str() else {
+            continue;
+        };
         let keep = matches!(
-            key.as_str(),
+            name,
             "GIT_CONFIG_GLOBAL"
                 | "GIT_CONFIG_SYSTEM"
                 | "GIT_CONFIG_NOSYSTEM"
                 | "GIT_CONFIG_COUNT"
                 | "GIT_CONFIG_PARAMETERS"
                 | "XDG_CONFIG_HOME"
-        ) || key.starts_with("GIT_CONFIG_KEY_")
-            || key.starts_with("GIT_CONFIG_VALUE_");
+        ) || name.starts_with("GIT_CONFIG_KEY_")
+            || name.starts_with("GIT_CONFIG_VALUE_");
         if keep {
             env_map.insert(key, value);
         }
@@ -262,11 +268,11 @@ fn missing_origin_reason(target: &Path) -> String {
     }
 }
 
-fn gh_env() -> BTreeMap<String, String> {
+fn gh_env() -> BTreeMap<OsString, OsString> {
     let mut env = BTreeMap::new();
     for key in GH_ENV_ALLOWLIST {
-        if let Ok(val) = std::env::var(key) {
-            env.insert((*key).to_string(), val);
+        if let Some(val) = std::env::var_os(key) {
+            env.insert(OsString::from(*key), val);
         }
     }
     env
@@ -282,7 +288,7 @@ fn run_command_bounded(
     program: &str,
     args: &[String],
     cwd: &Path,
-    env: &BTreeMap<String, String>,
+    env: &BTreeMap<OsString, OsString>,
     timeout: Duration,
     max_stdout: usize,
     max_stderr: usize,
@@ -628,7 +634,7 @@ impl Drop for TempDirGuard {
 fn run_git_with_env(
     target: &Path,
     args: &[&str],
-    env: &BTreeMap<String, String>,
+    env: &BTreeMap<OsString, OsString>,
     timeout: Duration,
 ) -> Option<Output> {
     let mut full_args = Vec::with_capacity(args.len() + 2);
@@ -657,8 +663,8 @@ fn tree_fingerprint_with_head(
     let index_file = temp.path().join("index");
     let mut env = ci_git_env();
     env.insert(
-        "GIT_INDEX_FILE".to_string(),
-        index_file.to_string_lossy().into_owned(),
+        OsString::from("GIT_INDEX_FILE"),
+        index_file.into_os_string(),
     );
 
     let head_out = run_git_with_env(target, &["rev-parse", "HEAD"], &env, GIT_TIMEOUT)?;
