@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -1444,15 +1445,35 @@ def base_has_policy(target: Path, base_ref: str | None = None) -> bool:
     return _base_has_policy(target, base)
 
 
+def _load_base_policy(target: Path, base: str) -> ProofPolicy | None:
+    result = runguard._git(target, "show", f"{base}:{POLICY_PATH_REL}", timeout=30.0)
+    if result.code != 0 or not result.stdout:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return parse_policy_payload(payload)
+    except ProofPolicyError:
+        return None
+
+
 def _collect_lock_changes(
     target: Path,
     policy: ProofPolicy,
     base_blobs: dict[str, str],
     kind: str,
+    *,
+    base_policy: ProofPolicy | None = None,
 ) -> list[dict[str, str]]:
     locked: set[str] = set()
     for path in base_blobs:
-        if kind in _lock_path_kinds(path, policy):
+        if kind in _lock_path_kinds(path, policy) or (
+            base_policy is not None and kind in _lock_path_kinds(path, base_policy)
+        ):
             locked.add(path)
     for path in _current_locked_rel_paths(target, policy, kind):
         locked.add(path)
@@ -1495,10 +1516,11 @@ def lock_violations(
     base = _resolve_base_ref(base_ref)
     base_blobs = _base_blob_map(target, base)
     has_policy = POLICY_PATH_REL in base_blobs
+    base_policy = _load_base_policy(target, base) if has_policy else None
 
-    spec_changes = _collect_lock_changes(target, policy, base_blobs, "spec")
-    build_changes = _collect_lock_changes(target, policy, base_blobs, "build_config")
-    policy_changes = _collect_lock_changes(target, policy, base_blobs, "policy")
+    spec_changes = _collect_lock_changes(target, policy, base_blobs, "spec", base_policy=base_policy)
+    build_changes = _collect_lock_changes(target, policy, base_blobs, "build_config", base_policy=base_policy)
+    policy_changes = _collect_lock_changes(target, policy, base_blobs, "policy", base_policy=base_policy)
     all_changes = [*policy_changes, *spec_changes, *build_changes]
 
     if allow_repin:

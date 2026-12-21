@@ -740,6 +740,34 @@ def test_repin_mode_allows_intentional_locked_changes_and_lists_them(tmp_path):
         lock_violations(target, policy, base_ref="main", allow_bootstrap=True, allow_repin=True)
 
 
+def test_repin_reports_retired_locked_files_when_spec_globs_narrow(tmp_path):
+    target = _init_target(tmp_path)
+    _git(target, "init", "-b", "main")
+    _git(target, "config", "user.email", "tester@example.invalid")
+    _git(target, "config", "user.name", "Tester")
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "base with policy")
+    _git(target, "checkout", "-b", "feat")
+
+    # Rename harness and narrow spec_globs to only match the replacement
+    (target / "proofs/h1.rs").unlink()
+    (target / "proofs/h2.rs").write_text("// new harness\n", encoding="utf-8")
+    payload = _read_payload(target)
+    payload["spec_globs"] = ["proofs/h2.rs"]
+    payload["required_targets"][0]["spec_file"] = "proofs/h2.rs"
+    (target / ".brigade/proof-policy.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    _git(target, "add", "-A")
+    _git(target, "commit", "-m", "rename harness and narrow spec_globs")
+
+    policy = load_policy(target)
+    repinned = lock_violations(target, policy, base_ref="main", allow_repin=True)
+    assert repinned.ok is True
+    assert {"kind": "spec", "path": "proofs/h1.rs", "change": "deleted"} in repinned.changed_locked_files
+    assert {"kind": "spec", "path": "proofs/h2.rs", "change": "added"} in repinned.changed_locked_files
+
+
 # ---------------------------------------------------------------------------
 # Scoped audit_allowances validation and matching
 # ---------------------------------------------------------------------------
