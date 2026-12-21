@@ -78,10 +78,13 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOu
             return Ok(None);
         }
         if raw == "--event" {
-            if i + 1 >= args.len() {
+            let Some(next) = args.get(i + 1) else {
+                return Err(argparse_err("argument --event: expected one argument"));
+            };
+            let val = next.to_string_lossy().into_owned();
+            if val.starts_with('-') {
                 return Err(argparse_err("argument --event: expected one argument"));
             }
-            let val = args[i + 1].to_string_lossy().into_owned();
             if !is_managed_event(&val) {
                 return Err(argparse_err(&format!(
                     "argument --event: invalid choice: '{val}' (choose from {})",
@@ -104,10 +107,14 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOu
             continue;
         }
         if raw == "--package" {
-            if i + 1 >= args.len() {
+            let Some(next) = args.get(i + 1) else {
+                return Err(argparse_err("argument --package: expected one argument"));
+            };
+            let val = next.to_string_lossy().into_owned();
+            if val.starts_with('-') {
                 return Err(argparse_err("argument --package: expected one argument"));
             }
-            package = Some(args[i + 1].to_string_lossy().into_owned());
+            package = Some(val);
             i += 2;
             continue;
         }
@@ -117,10 +124,13 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOu
             continue;
         }
         if raw == "--target" || raw == "-t" {
-            if i + 1 >= args.len() {
+            let Some(next) = args.get(i + 1) else {
+                return Err(argparse_err("argument --target/-t: expected one argument"));
+            };
+            if next.to_string_lossy().starts_with('-') {
                 return Err(argparse_err("argument --target/-t: expected one argument"));
             }
-            target = Some(PathBuf::from(&args[i + 1]));
+            target = Some(PathBuf::from(next));
             i += 2;
             continue;
         }

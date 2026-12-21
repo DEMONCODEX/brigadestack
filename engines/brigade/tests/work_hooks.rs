@@ -646,6 +646,39 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
         assert!(extra_err.contains("usage: brigade [-h] [--version] <command> ..."));
         assert!(extra_err.contains("brigade: error: unrecognized arguments: --bad"));
 
+        // Missing option value before another flag -> exit 2 (must not swallow next flag)
+        for (missing_args, expected_flag) in [
+            (
+                vec!["--event", "Stop", "--target", "--package", PACKAGE_REF],
+                "argument --target/-t: expected one argument",
+            ),
+            (
+                vec!["--event", "Stop", "--package", "--target", "/tmp"],
+                "argument --package: expected one argument",
+            ),
+            (
+                vec!["--event", "--package", PACKAGE_REF],
+                "argument --event: expected one argument",
+            ),
+        ] {
+            let missing_val = isolated_cmd(bin, &home)
+                .args(&prefix)
+                .args(&missing_args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                missing_val.status.code(),
+                Some(2),
+                "{label} missing value {:?}",
+                missing_args
+            );
+            assert!(
+                String::from_utf8_lossy(&missing_val.stderr).contains(expected_flag),
+                "{label} stderr: {}",
+                String::from_utf8_lossy(&missing_val.stderr)
+            );
+        }
+
         // Valid invocation -> explicit NotPorted exit 3
         let valid = isolated_cmd(bin, &home)
             .args(&prefix)
