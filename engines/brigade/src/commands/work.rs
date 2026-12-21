@@ -18,8 +18,10 @@ use brigade_work::workspace::Workspace;
 use clap::{Args, Subcommand};
 
 use crate::CommandOutcome;
+use crate::commands::work_hooks::{self, WorkHooksArgs};
 use crate::commands::work_verify::{self, WorkVerifyArgs};
 use crate::commands::{expand_user, not_ported_subcommand, short_text};
+use crate::hooks::entry as hooks_entry;
 
 #[derive(Debug, Args)]
 pub struct WorkArgs {
@@ -45,9 +47,20 @@ pub enum WorkCommand {
     Brief(WorkBriefArgs),
     /// Plan local checks and verify local receipts (`required`, `runs`, `show`, `push-check`).
     Verify(WorkVerifyArgs),
+    /// Install, update, inspect, or uninstall managed Claude work-loop hooks.
+    Hooks(WorkHooksArgs),
+    /// Run a managed Claude hook event (runtime handlers currently NotPorted, exit 3).
+    #[command(name = "hook-run", disable_help_flag = true)]
+    HookRun(WorkHookRunArgs),
     /// Unported `work` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkHookRunArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<OsString>,
 }
 
 #[derive(Debug, Args)]
@@ -197,6 +210,8 @@ pub fn dispatch(args: &WorkArgs) -> CommandOutcome {
         WorkCommand::Reassign(a) => run_reassign(a),
         WorkCommand::Brief(a) => run_brief(a),
         WorkCommand::Verify(a) => work_verify::dispatch(a),
+        WorkCommand::Hooks(a) => work_hooks::dispatch(a),
+        WorkCommand::HookRun(raw) => hooks_entry::run_argv(&raw.args),
         WorkCommand::Unported(rest) => not_ported_subcommand("work", rest),
     }
 }

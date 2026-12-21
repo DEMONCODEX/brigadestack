@@ -7,6 +7,7 @@
 
 pub mod cli;
 pub mod commands;
+pub mod hooks;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -124,10 +125,23 @@ pub fn push_gate_fast_path(argv: &[std::ffi::OsString]) -> Option<CommandOutcome
     None
 }
 
+/// Direct fast path for Claude hook invocations (`work hook-run ...`),
+/// bypassing full clap parser construction on the hot hook path
+/// (mirrors `src/brigade/cli/__init__.py` fast-path / no-update-notice semantics).
+pub fn hook_run_fast_path(argv: &[std::ffi::OsString]) -> Option<CommandOutcome> {
+    let args = argv.get(1..)?;
+    if args.len() >= 2 && args[0] == "work" && args[1] == "hook-run" {
+        return Some(hooks::entry::run_argv(&args[2..]));
+    }
+    None
+}
+
 /// Parse the process arguments, run the command and map the result to an exit code.
 pub fn main_from_env() -> ExitCode {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let outcome = push_gate_fast_path(&argv).unwrap_or_else(|| run(&Cli::parse_from(&argv)));
+    let outcome = push_gate_fast_path(&argv)
+        .or_else(|| hook_run_fast_path(&argv))
+        .unwrap_or_else(|| run(&Cli::parse_from(&argv)));
     if let Some(out) = outcome.stdout {
         println!("{out}");
     }

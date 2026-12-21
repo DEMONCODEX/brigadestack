@@ -1,0 +1,194 @@
+//! Direct entry point (`brigade-hook`) and fast-path parser for `brigade work hook-run`.
+//!
+//! Mirrors `src/brigade/claude_hooks/entry.py` without building the full clap command tree.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use crate::CommandOutcome;
+use crate::hooks::package::{MANAGED_EVENTS, is_managed_event};
+use crate::hooks::runtime;
+
+const USAGE: &str = "usage: brigade work hook-run [-h] --event\n                             {SessionStart,PostModelSwitch,UserPromptSubmit,PreToolUse,PostToolUse,PostToolUseFailure,PreCompact,Stop,SessionEnd}\n                             --package PACKAGE [--target TARGET]";
+
+const ROOT_USAGE: &str = "usage: brigade [-h] [--version] <command> ...";
+
+const HELP_TEXT: &str = "\
+usage: brigade work hook-run [-h] --event
+                             {SessionStart,PostModelSwitch,UserPromptSubmit,PreToolUse,PostToolUse,PostToolUseFailure,PreCompact,Stop,SessionEnd}
+                             --package PACKAGE [--target TARGET]
+
+options:
+  -h, --help            show this help message and exit
+  --event {SessionStart,PostModelSwitch,UserPromptSubmit,PreToolUse,PostToolUse,PostToolUseFailure,PreCompact,Stop,SessionEnd}
+                        Claude hook event to handle.
+  --package PACKAGE     Managed hook package id and version.
+  --target TARGET, -t TARGET
+                        Pin hook work to this wired workspace. Sessions
+                        outside it no-op.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHookArgs {
+    pub event: String,
+    pub package: String,
+    pub target: Option<PathBuf>,
+}
+
+fn argparse_err(message: &str) -> CommandOutcome {
+    CommandOutcome::err(
+        2,
+        format!("{USAGE}\nbrigade work hook-run: error: {message}"),
+    )
+}
+
+fn invalid_event_choices() -> String {
+    MANAGED_EVENTS
+        .iter()
+        .map(|ev| format!("'{ev}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parse `brigade-hook` / `brigade work hook-run` arguments (excluding the program name).
+///
+/// Returns `Ok(None)` when `-h`/`--help` was requested, `Ok(Some(args))` on valid flags,
+/// or `Err(CommandOutcome)` with exit code 2 and argparse-compatible stderr on usage errors.
+pub fn parse_args(args: &[OsString]) -> Result<Option<ParsedHookArgs>, CommandOutcome> {
+    let mut event: Option<String> = None;
+    let mut package: Option<String> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut extra: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw = args[i].to_string_lossy();
+        if after_double_dash {
+            extra.push(raw.into_owned());
+            i += 1;
+            continue;
+        }
+        if raw == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if raw == "-h" || raw == "--help" {
+            return Ok(None);
+        }
+        if raw == "--event" {
+            if i + 1 >= args.len() {
+                return Err(argparse_err("argument --event: expected one argument"));
+            }
+            let val = args[i + 1].to_string_lossy().into_owned();
+            if !is_managed_event(&val) {
+                return Err(argparse_err(&format!(
+                    "argument --event: invalid choice: '{val}' (choose from {})",
+                    invalid_event_choices()
+                )));
+            }
+            event = Some(val);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = raw.strip_prefix("--event=") {
+            if !is_managed_event(val) {
+                return Err(argparse_err(&format!(
+                    "argument --event: invalid choice: '{val}' (choose from {})",
+                    invalid_event_choices()
+                )));
+            }
+            event = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if raw == "--package" {
+            if i + 1 >= args.len() {
+                return Err(argparse_err("argument --package: expected one argument"));
+            }
+            package = Some(args[i + 1].to_string_lossy().into_owned());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = raw.strip_prefix("--package=") {
+            package = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if raw == "--target" || raw == "-t" {
+            if i + 1 >= args.len() {
+                return Err(argparse_err("argument --target/-t: expected one argument"));
+            }
+            target = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = raw.strip_prefix("--target=") {
+            target = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if raw.starts_with("-t") && raw.len() > 2 {
+            target = Some(PathBuf::from(&raw[2..]));
+            i += 1;
+            continue;
+        }
+        extra.push(raw.into_owned());
+        i += 1;
+    }
+
+    let mut missing = Vec::new();
+    if event.is_none() {
+        missing.push("--event");
+    }
+    if package.is_none() {
+        missing.push("--package");
+    }
+    if !missing.is_empty() {
+        return Err(argparse_err(&format!(
+            "the following arguments are required: {}",
+            missing.join(", ")
+        )));
+    }
+
+    if !extra.is_empty() {
+        return Err(CommandOutcome::err(
+            2,
+            format!(
+                "{ROOT_USAGE}\nbrigade: error: unrecognized arguments: {}",
+                extra.join(" ")
+            ),
+        ));
+    }
+
+    Ok(Some(ParsedHookArgs {
+        event: event.expect("checked above"),
+        package: package.expect("checked above"),
+        target,
+    }))
+}
+
+/// Run `brigade-hook` / `brigade work hook-run` from argument slice (excluding program name).
+pub fn run_argv(args: &[OsString]) -> CommandOutcome {
+    match parse_args(args) {
+        Ok(None) => CommandOutcome::ok(HELP_TEXT),
+        Ok(Some(parsed)) => {
+            runtime::hook_run(&parsed.event, &parsed.package, parsed.target.as_deref())
+        }
+        Err(outcome) => outcome,
+    }
+}
+
+/// Entry point for the `brigade-hook` binary.
+pub fn main_from_env() -> ExitCode {
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let outcome = run_argv(&argv);
+    if let Some(out) = outcome.stdout {
+        println!("{out}");
+    }
+    if let Some(err) = outcome.stderr {
+        eprintln!("{err}");
+    }
+    ExitCode::from(outcome.exit_code)
+}

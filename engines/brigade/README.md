@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `hooks` (`install`, `update`, `status`, `uninstall`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work hook-run` / `brigade-hook` runtime handlers (flag parsing & validation ported, valid events exit 3 `NotPorted`), `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -112,6 +112,24 @@ back silently.
     wheel/editable provenance/version (`0.37.0`).
   - The `timeout -k` probe checks `timeout` on `PATH` directly (Python
     additionally probes Git for Windows's bundled `bin/bash.exe` `/usr/bin`).
+- `work hooks` (`install`, `update`, `status`, `uninstall`) and the `brigade-hook`
+  binary / `work hook-run` entry boundary live under `engines/brigade/src/hooks/`
+  (dedicated `engines/hooks` crate extraction is deferred until a human
+  proof-policy re-pin permits a workspace / `Cargo.lock` change).
+  - `brigade-hook` and `brigade work hook-run` implement Python `entry.py`'s
+    lightweight flag contract (`--event`, `--package`, `--target/-t`, argparse
+    exit-2 errors, and fast-path dispatch without building the full clap tree),
+    then route valid events through `hooks::runtime::hook_run`, which returns
+    explicit `NotPorted` (exit 3) until the runtime handler slice lands.
+  - `work hooks install|update|status|uninstall` port project and user layouts,
+    home/user-settings collision refusal, user-scope target pin validation,
+    foreign/legacy/duplicate settings reconciliation, sidecar and user-script
+    generation (`brigade-claude-work-loop@1.5.0`), `--recall-audience local|connector`
+    host-bound markers, and Codex observe-hook cleanup on uninstall.
+  - `hooks::doctor` provides library helpers (`latch_doctor_check`,
+    `recall_audience_doctor_check`, `hooks_installation_doctor_check`) ready for
+    a future `brigade doctor` port; top-level `brigade doctor` remains
+    `NotPorted` (exit 3).
 - `work verify plan` and `work closeout` remain `NotPorted` (exit 3) because
   they depend on Python graph/session plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
@@ -137,10 +155,12 @@ existing on-disk formats; a single integrator owns
 | File | Contents |
 |---|---|
 | `src/main.rs` | Entry point. Calls `brigade_cli::main_from_env`. |
+| `src/bin/brigade-hook.rs` | Direct hook entry binary (`brigade-hook`). Calls `brigade_cli::hooks::entry::main_from_env`. |
 | `src/cli.rs` | The clap command tree, one variant per verb. |
-| `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers. |
-| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
-| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
+| `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers, fast-path dispatch. |
+| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_hooks`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
+| `src/hooks/` | Claude hook package identity, paths, install/status/uninstall, recall audience, doctor foundations, and `brigade-hook` / `work hook-run` entry/runtime boundary. |
+| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_hooks.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
 
 ## Workspace
 

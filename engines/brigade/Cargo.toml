@@ -18,6 +18,10 @@ name = "brigade_cli"
 name = "brigade"
 path = "src/main.rs"
 
+[[bin]]
+name = "brigade-hook"
+path = "src/bin/brigade-hook.rs"
+
 [dependencies]
 brigade-fleet-client = { path = "../fleet-client" }
 brigade-memory = { path = "../memory" }
