@@ -422,13 +422,33 @@ pub(super) fn run_git_bounded_limited(
     max_stdout: Option<usize>,
     max_stderr: Option<usize>,
 ) -> Option<Output> {
+    run_git_bounded_limited_with_env(root, args, timeout, max_stdout, max_stderr, None)
+}
+
+pub(super) fn run_git_bounded_limited_with_env(
+    root: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    max_stdout: Option<usize>,
+    max_stderr: Option<usize>,
+    extra_env: Option<&BTreeMap<OsString, OsString>>,
+) -> Option<Output> {
+    let mut git_env: BTreeMap<OsString, OsString> = planner_env()
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    if let Some(extra) = extra_env {
+        for (key, value) in extra {
+            git_env.insert(key.clone(), value.clone());
+        }
+    }
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(root)
         .args(args)
         .env_clear()
-        .envs(planner_env())
+        .envs(git_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

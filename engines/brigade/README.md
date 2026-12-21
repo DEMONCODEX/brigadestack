@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify push-check` | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), other `work verify` subcommands (`plan`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -90,13 +90,30 @@ back silently.
   - Blank raw `--command` entries are refused up front (exit 2) instead of
     writing a rejected receipt with an empty `planned_commands` entry that
     `work verify push-check` treats as malformed.
+- `work verify ci` ports `verify_ci.py` (clean/dirty worktree check ignoring
+  `.brigade/work`, GitHub `origin` remote parsing, bounded/scrubbed `gh api`
+  check-run lookup with trusted `github-actions` filtering for `ci-gate`,
+  `brigade.verify_ci.v1` record persistence under `.brigade/work/verify-ci/`,
+  exit-code mapping `0`/`1`/`2`, text/JSON output, and module-level
+  `closeout_evidence`/`closeout_summary` helpers).
 - `work verify push-check` reads `verify_archive_dir` from `.brigade/config.json`
   when present (falling back to `.brigade/work/verify-archive`) without running
   Python's full config-schema validation, and rejects non-UTF-8 pre-push stdin
-  with exit 2 rather than surrogate-escaping raw bytes. Other `work verify`
-  subcommands (`plan`, `ci`, `push-gate`) and `work closeout` remain
-  `NotPorted` (exit 3) because they depend on Python receipt/capture/CI/code-graph
-  plumbing.
+  with exit 2 rather than surrogate-escaping raw bytes.
+- `work verify push-gate` ports `run [--hook-v2]` (including the direct
+  `main_from_env` fast path bypassing clap parsing), `install` (`--mode`,
+  `--block-only`, `--dry-run`, `--confirm-insert`, minimal hook creation,
+  atomic block replacement with `.bak` backup and race check), `status`,
+  `uninstall`, `report` (`--since`, text/JSON aggregation), and `prune`
+  (60-second grace period + verify archival). Known differences from Python:
+  - Telemetry log rows (`brigade.push_gate.v1`) stamp
+    `brigade_install_source: "rust_cli"`, `brigade_source_commit: null`, and
+    `brigade_version` from the crate version (`0.1.0`) rather than Python
+    wheel/editable provenance/version (`0.37.0`).
+  - The `timeout -k` probe checks `timeout` on `PATH` directly (Python
+    additionally probes Git for Windows's bundled `bin/bash.exe` `/usr/bin`).
+- `work verify plan` and `work closeout` remain `NotPorted` (exit 3) because
+  they depend on Python graph/session plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
   client ignores `center_url` on load by design until its validation is ported.
 
@@ -122,8 +139,8 @@ existing on-disk formats; a single integrator owns
 | `src/main.rs` | Entry point. Calls `brigade_cli::main_from_env`. |
 | `src/cli.rs` | The clap command tree, one variant per verb. |
 | `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers. |
-| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_verify`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
-| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_verify.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
+| `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
+| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
 
 ## Workspace
 

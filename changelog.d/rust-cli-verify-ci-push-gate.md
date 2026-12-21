@@ -1,0 +1,1 @@
+- Port `brigade work verify ci` and `brigade work verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`, plus the direct hook `run` fast path) into the Rust `brigade` CLI (`brigade-cli`).

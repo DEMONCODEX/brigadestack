@@ -25,13 +25,17 @@ use clap::{Args, Subcommand};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::CommandOutcome;
+use crate::commands::work_verify_ci::{WorkVerifyCiArgs, run_verify_ci};
+use crate::commands::work_verify_push_gate::{
+    WorkVerifyPushGateArgs, dispatch as dispatch_push_gate,
+};
 use crate::commands::work_verify_run::{WorkVerifyRunArgs, run_verify_run};
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand, short_text};
 
 const MAX_HINT_CHARS: usize = 4000;
 const VERIFY_SHOW_SUMMARY_LIMIT: usize = 140;
 const DEFAULT_VERIFY_ARCHIVE_DIR: &str = ".brigade/work/verify-archive";
-const TIMEOUT_MESSAGE: &str = "The push check reached its two-second time limit.";
+pub(super) const TIMEOUT_MESSAGE: &str = "The push check reached its two-second time limit.";
 
 #[derive(Debug, Args)]
 pub struct WorkVerifyArgs {
@@ -49,9 +53,14 @@ pub enum WorkVerifyCommand {
     Runs(WorkVerifyRunsArgs),
     /// Show one local work verification receipt.
     Show(WorkVerifyShowArgs),
+    /// Record a GitHub CI check for the current HEAD.
+    Ci(WorkVerifyCiArgs),
     /// Check local verification receipts for pushed branch tips.
     #[command(name = "push-check")]
     PushCheck(WorkVerifyPushCheckArgs),
+    /// Manage the pre-push verification gate.
+    #[command(name = "push-gate")]
+    PushGate(WorkVerifyPushGateArgs),
     /// Unported `work verify` subcommands (explicit exit 3).
     #[command(external_subcommand)]
     Unported(Vec<OsString>),
@@ -114,7 +123,9 @@ pub fn dispatch(args: &WorkVerifyArgs) -> CommandOutcome {
         WorkVerifyCommand::Run(a) => run_verify_run(a),
         WorkVerifyCommand::Runs(a) => run_runs(a),
         WorkVerifyCommand::Show(a) => run_show(a),
+        WorkVerifyCommand::Ci(a) => run_verify_ci(a),
         WorkVerifyCommand::PushCheck(a) => run_push_check(a),
+        WorkVerifyCommand::PushGate(a) => dispatch_push_gate(a),
         WorkVerifyCommand::Unported(rest) => not_ported_subcommand("work verify", rest),
     }
 }
@@ -499,7 +510,7 @@ fn run_show(args: &WorkVerifyShowArgs) -> CommandOutcome {
     CommandOutcome::ok(lines.join("\n"))
 }
 
-fn resolve_verify_archive_path(target: &Path) -> PathBuf {
+pub(super) fn resolve_verify_archive_path(target: &Path) -> PathBuf {
     let canonical = target.join(".brigade").join("config.json");
     let legacy = target.join(".solo-mise").join("config.json");
     let cfg_path = if canonical.is_file() {
@@ -525,14 +536,14 @@ fn resolve_verify_archive_path(target: &Path) -> PathBuf {
     target.join(DEFAULT_VERIFY_ARCHIVE_DIR)
 }
 
-enum StdinReadError {
+pub(super) enum StdinReadError {
     Timeout,
     Io(String),
     InvalidUtf8,
     TooLarge,
 }
 
-fn read_bounded_stdin(deadline: Instant) -> Result<String, StdinReadError> {
+pub(super) fn read_bounded_stdin(deadline: Instant) -> Result<String, StdinReadError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(StdinReadError::Timeout);
