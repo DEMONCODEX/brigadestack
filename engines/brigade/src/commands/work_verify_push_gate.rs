@@ -3,13 +3,17 @@
 //! Mirrors `src/brigade/work_cmd/push_gate.py`.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brigade_verify_engine::work_plan::planner_env;
 use brigade_verify_engine::work_push::{RECEIPT_LIMIT, push_inventory, terminal_text};
 use clap::{Args, Subcommand};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -24,7 +28,6 @@ use crate::commands::work_verify_push_gate_log::{
     build_report, format_utc_iso_py, is_valid_iso_date, log_path, now_utc_parts,
     parse_aware_iso_timestamp, read_rows,
 };
-use crate::commands::work_verify_run::run_git_bounded;
 
 const MODE_KEY: &str = "brigade.pushGate";
 pub const ENFORCE_V1_NOTICE: &str = "enforce is configured but this hook block is version 1 and will not block pushes; replace the block";
@@ -128,21 +131,140 @@ pub(crate) struct GitOutput {
     pub stderr: String,
 }
 
+fn push_gate_git_env() -> std::collections::BTreeMap<OsString, OsString> {
+    let mut env_map: std::collections::BTreeMap<OsString, OsString> = planner_env()
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    for (k, v) in env::vars_os() {
+        let Some(name) = k.to_str() else {
+            continue;
+        };
+        let keep = matches!(
+            name,
+            "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_SYSTEM"
+                | "GIT_CONFIG_NOSYSTEM"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_CONFIG_PARAMETERS"
+                | "XDG_CONFIG_HOME"
+        ) || name.starts_with("GIT_CONFIG_KEY_")
+            || name.starts_with("GIT_CONFIG_VALUE_");
+        if keep {
+            env_map.entry(k).or_insert(v);
+        }
+    }
+    env_map
+}
+
 pub(crate) fn git_with_timeout(
     target: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<GitOutput, String> {
+    const MAX_OUTPUT: usize = 1024 * 1024;
     if timeout.is_zero() {
         return Err("git command timed out".to_string());
     }
-    let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
-    let out = run_git_bounded(target, &os_args, timeout)
-        .ok_or_else(|| "git command timed out or failed to launch".to_string())?;
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(target)
+        .args(args)
+        .env_clear()
+        .envs(push_gate_git_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|_| "git command timed out or failed to launch".to_string())?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git command failed to capture stdout".to_string())?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git command failed to capture stderr".to_string())?;
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_exceeded = Arc::clone(&exceeded);
+    let stderr_exceeded = Arc::clone(&exceeded);
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>();
+    let _stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stdout_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_OUTPUT {
+                        stdout_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stdout_tx.send(buf);
+    });
+    let _stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_OUTPUT {
+                        stderr_exceeded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stderr_tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if exceeded.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("git command output exceeded limit".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("git command timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git command timed out or failed to launch".to_string());
+            }
+        }
+    };
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
+    if exceeded.load(Ordering::SeqCst) {
+        return Err("git command output exceeded limit".to_string());
+    }
     Ok(GitOutput {
-        status: out.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        status: status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
 }
 

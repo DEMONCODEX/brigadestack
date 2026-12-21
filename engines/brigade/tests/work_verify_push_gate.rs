@@ -779,3 +779,44 @@ fn push_gate_prune_empty_and_config_limit() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("at most 128"));
 }
+
+#[test]
+fn push_gate_respects_git_config_global_hooks_path() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let custom_hooks = dir.path().join("custom-hooks");
+    fs::create_dir_all(&custom_hooks).unwrap();
+    let global_cfg = dir.path().join("gitconfig");
+    fs::write(
+        &global_cfg,
+        format!("[core]\n\thooksPath = {}\n", custom_hooks.display()),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(bin());
+    cmd.args([
+        "work",
+        "verify",
+        "push-gate",
+        "status",
+        "--target",
+        repo.to_str().unwrap(),
+        "--json",
+    ])
+    .env("GIT_CONFIG_GLOBAL", &global_cfg)
+    .env("GIT_CONFIG_NOSYSTEM", "1");
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        payload["hook_path"].as_str().unwrap(),
+        custom_hooks.join("pre-push").to_str().unwrap()
+    );
+}
