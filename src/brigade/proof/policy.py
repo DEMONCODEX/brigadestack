@@ -1575,6 +1575,12 @@ def lock_violations(
                                 f"{prefix}: {path} is not committed cleanly in HEAD "
                                 "(bootstrap requires a clean committed worktree)"
                             )
+        dirty_paths = git_identity(target)["dirty_paths"]
+        if dirty_paths:
+            sample = ", ".join(dirty_paths[:5])
+            by_kind["policy"].append(
+                f"policy_lock_violation: dirty_worktree ({sample}) — bootstrap requires a clean committed worktree"
+            )
         return LockCheckResult(
             ok=not (by_kind["spec"] or by_kind["build_config"] or by_kind["policy"]),
             spec_violations=by_kind["spec"],

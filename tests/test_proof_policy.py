@@ -684,6 +684,16 @@ def test_bootstrap_fails_when_newly_added_locked_file_is_uncommitted_or_untracke
     assert any("proofs/untracked.rs" in item and "untracked" in item for item in boot.spec_violations)
 
 
+def test_bootstrap_fails_when_impl_has_uncommitted_edits(tmp_path):
+    root = _init_bootstrap_repo(tmp_path)
+    (root / "src/impl.rs").write_text("pub fn f(x: u32) -> u32 { x + 1 }\n", encoding="utf-8")
+    policy = load_policy(root)
+
+    boot = lock_violations(root, policy, base_ref="main", allow_bootstrap=True)
+    assert boot.ok is False
+    assert any("dirty_worktree" in item and "src/impl.rs" in item for item in boot.policy_violations)
+
+
 def test_bootstrap_refused_when_base_already_has_policy(tmp_path):
     target = _init_target(tmp_path)
     _git(target, "init", "-b", "main")
