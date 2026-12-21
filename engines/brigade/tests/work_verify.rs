@@ -913,11 +913,6 @@ fn unported_work_verify_and_closeout_exit_3() {
             &["work", "verify", "plan", "--target", "."],
             "work verify plan",
         ),
-        (&["work", "verify", "ci", "--target", "."], "work verify ci"),
-        (
-            &["work", "verify", "push-gate", "status"],
-            "work verify push-gate",
-        ),
         (&["work", "closeout", "--target", "."], "work closeout"),
         (
             &[

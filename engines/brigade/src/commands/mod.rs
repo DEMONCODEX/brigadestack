@@ -7,8 +7,12 @@ pub mod node;
 pub mod outcome;
 pub mod work;
 pub mod work_verify;
+pub mod work_verify_ci;
 pub(crate) mod work_verify_lifecycle;
 pub(crate) mod work_verify_manifest;
+pub mod work_verify_push_gate;
+pub mod work_verify_push_gate_hook;
+pub mod work_verify_push_gate_log;
 pub(crate) mod work_verify_run;
 
 use std::ffi::OsString;

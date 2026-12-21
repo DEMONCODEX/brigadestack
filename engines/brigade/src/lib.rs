@@ -100,9 +100,34 @@ pub fn run(cli: &Cli) -> CommandOutcome {
     }
 }
 
+/// Direct fast path for Git pre-push hook invocations (`work verify push-gate run [--hook-v2]`),
+/// bypassing full clap parser construction on the hot hook path (mirrors `src/brigade/cli/__init__.py`).
+pub fn push_gate_fast_path(argv: &[std::ffi::OsString]) -> Option<CommandOutcome> {
+    let args = argv.get(1..)?;
+    if args.len() == 4
+        && args[0] == "work"
+        && args[1] == "verify"
+        && args[2] == "push-gate"
+        && args[3] == "run"
+    {
+        return Some(commands::work_verify_push_gate_hook::run_hook(false));
+    }
+    if args.len() == 5
+        && args[0] == "work"
+        && args[1] == "verify"
+        && args[2] == "push-gate"
+        && args[3] == "run"
+        && args[4] == "--hook-v2"
+    {
+        return Some(commands::work_verify_push_gate_hook::run_hook(true));
+    }
+    None
+}
+
 /// Parse the process arguments, run the command and map the result to an exit code.
 pub fn main_from_env() -> ExitCode {
-    let outcome = run(&Cli::parse());
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let outcome = push_gate_fast_path(&argv).unwrap_or_else(|| run(&Cli::parse_from(&argv)));
     if let Some(out) = outcome.stdout {
         println!("{out}");
     }
