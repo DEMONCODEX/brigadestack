@@ -498,11 +498,11 @@ pub(super) fn run_git_bounded_limited(
             }
         }
     };
+    let stdout = stdout_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    let stderr = stderr_rx.recv_timeout(Duration::from_secs(2)).ok()?;
     if exceeded.load(Ordering::SeqCst) {
         return None;
     }
-    let stdout = stdout_rx.recv_timeout(Duration::from_secs(2)).ok()?;
-    let stderr = stderr_rx.recv_timeout(Duration::from_secs(2)).ok()?;
     Some(Output {
         status,
         stdout,
