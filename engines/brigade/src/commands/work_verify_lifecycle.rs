@@ -466,7 +466,7 @@ pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
 
     unsafe extern "C" {
         fn getuid() -> u32;
-        fn openat(dirfd: i32, pathname: *const c_char, flags: i32) -> i32;
+        fn openat(dirfd: i32, pathname: *const c_char, flags: i32, ...) -> i32;
     }
 
     let resolved_target = fs::canonicalize(target).ok()?;
