@@ -1431,11 +1431,16 @@ fn expand_verify_user(raw: &str) -> Option<PathBuf> {
         return verify_home_dir();
     }
     if let Some(rest) = raw.strip_prefix("~/") {
-        return Some(verify_home_dir()?.join(rest));
+        let trimmed = if cfg!(windows) {
+            rest.trim_start_matches(['/', '\\'])
+        } else {
+            rest.trim_start_matches('/')
+        };
+        return Some(verify_home_dir()?.join(trimmed));
     }
     #[cfg(windows)]
     if let Some(rest) = raw.strip_prefix("~\\") {
-        return Some(verify_home_dir()?.join(rest));
+        return Some(verify_home_dir()?.join(rest.trim_start_matches(['/', '\\'])));
     }
     Some(PathBuf::from(raw))
 }
@@ -2271,5 +2276,17 @@ mod tests {
             shlex_split_windows("echo\u{a0}x").unwrap(),
             vec!["echo\u{a0}x".to_string()]
         );
+    }
+
+    #[test]
+    fn expand_verify_user_strips_repeated_slashes() {
+        let Some(home) = verify_home_dir() else {
+            return;
+        };
+        assert_eq!(
+            expand_verify_user("~//bin/check"),
+            Some(home.join("bin/check"))
+        );
+        assert_eq!(expand_verify_user("~///"), Some(home));
     }
 }
