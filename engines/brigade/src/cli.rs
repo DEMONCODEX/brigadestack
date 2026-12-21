@@ -194,7 +194,7 @@ mod tests {
         use crate::commands::work_verify::WorkVerifyCommand;
 
         let cli =
-            Cli::try_parse_from(["brigade", "work", "verify", "run", "--target", "."]).unwrap();
+            Cli::try_parse_from(["brigade", "work", "verify", "plan", "--target", "."]).unwrap();
         let Command::Work(work_args) = cli.command else {
             panic!("expected work");
         };
@@ -204,7 +204,7 @@ mod tests {
         let WorkVerifyCommand::Unported(rest) = verify_args.command else {
             panic!("expected unported work verify subcommand");
         };
-        assert_eq!(rest, ["run", "--target", "."]);
+        assert_eq!(rest, ["plan", "--target", "."]);
 
         let cli = Cli::try_parse_from(["brigade", "work", "closeout", "--target", "."]).unwrap();
         let Command::Work(work_args) = cli.command else {

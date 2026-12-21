@@ -1,8 +1,9 @@
 //! `brigade work verify` CLI wiring over `brigade-verify-engine`.
 //!
-//! Implemented subcommands: `required`, `runs`, `show`, and `push-check`. All other `work verify`
-//! subcommands (`plan`, `run`, `ci`, `push-gate`, ...) stay on
-//! the explicit `NotPorted` path (exit 3).
+//! Implemented subcommands: `required`, `run` (direct `--command` / `--argv-json`),
+//! `runs`, `show`, and `push-check`. All other `work verify` subcommands (`plan`,
+//! `ci`, `push-gate`, ...) and unported `run` flags stay on the explicit
+//! `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
 use std::fs;
@@ -24,6 +25,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::CommandOutcome;
+use crate::commands::work_verify_run::{WorkVerifyRunArgs, run_verify_run};
 use crate::commands::{expand_user, json_pretty, not_ported_subcommand, short_text};
 
 const MAX_HINT_CHARS: usize = 4000;
@@ -41,6 +43,8 @@ pub struct WorkVerifyArgs {
 pub enum WorkVerifyCommand {
     /// Plan the tests required by the current diff.
     Required(WorkVerifyRequiredArgs),
+    /// Run local verification commands and write a receipt.
+    Run(WorkVerifyRunArgs),
     /// List local work verification receipts.
     Runs(WorkVerifyRunsArgs),
     /// Show one local work verification receipt.
@@ -107,6 +111,7 @@ pub struct WorkVerifyPushCheckArgs {
 pub fn dispatch(args: &WorkVerifyArgs) -> CommandOutcome {
     match &args.command {
         WorkVerifyCommand::Required(a) => run_required(a),
+        WorkVerifyCommand::Run(a) => run_verify_run(a),
         WorkVerifyCommand::Runs(a) => run_runs(a),
         WorkVerifyCommand::Show(a) => run_show(a),
         WorkVerifyCommand::PushCheck(a) => run_push_check(a),
@@ -125,7 +130,7 @@ fn absolutize_path(target: &Path) -> PathBuf {
     }
 }
 
-fn resolve_existing_dir(target: &Path) -> Result<PathBuf, PathBuf> {
+pub(super) fn resolve_existing_dir(target: &Path) -> Result<PathBuf, PathBuf> {
     let resolved = brigade_memory::fsio::resolve(&expand_user(target));
     if !resolved.is_dir() {
         return Err(resolved);
@@ -226,7 +231,7 @@ fn run_required(args: &WorkVerifyRequiredArgs) -> CommandOutcome {
     }
 }
 
-fn verify_runs_root(target: &Path) -> PathBuf {
+pub(super) fn verify_runs_root(target: &Path) -> PathBuf {
     target.join(".brigade").join("work").join("verify-runs")
 }
 
@@ -270,7 +275,7 @@ fn py_str(value: &JsonValue) -> String {
     }
 }
 
-fn py_field(map: &JsonMap<String, JsonValue>, key: &str) -> String {
+pub(super) fn py_field(map: &JsonMap<String, JsonValue>, key: &str) -> String {
     map.get(key).map_or_else(|| "None".to_string(), py_str)
 }
 
@@ -329,7 +334,9 @@ fn read_verify_receipt(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
     Some(data)
 }
 
-fn collect_verify_receipts(target: &Path) -> Result<Vec<JsonMap<String, JsonValue>>, String> {
+pub(super) fn collect_verify_receipts(
+    target: &Path,
+) -> Result<Vec<JsonMap<String, JsonValue>>, String> {
     let root = verify_runs_root(target);
     if !root.is_dir() {
         return Ok(Vec::new());
