@@ -1468,7 +1468,7 @@ fn utc_components(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (year, month, day, rest / 3600, (rest % 3600) / 60, rest % 60)
 }
 
-pub(super) fn format_utc_iso(t: SystemTime) -> String {
+pub(crate) fn format_utc_iso(t: SystemTime) -> String {
     let (secs, nanos) = system_time_parts(t);
     let (year, month, day, hour, minute, second) = utc_components(secs);
     let micros = nanos / 1000;

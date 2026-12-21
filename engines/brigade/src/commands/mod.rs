@@ -6,6 +6,7 @@ pub mod memory;
 pub mod node;
 pub mod outcome;
 pub mod work;
+pub mod work_hooks;
 pub mod work_verify;
 pub mod work_verify_ci;
 pub(crate) mod work_verify_lifecycle;
