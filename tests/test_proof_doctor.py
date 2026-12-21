@@ -383,3 +383,77 @@ def test_work_closeout_blocks_until_fresh_proved_receipt(tmp_path, capsys):
     closeout_path = Path(payload["path"])
     assert "proof:" in closeout_path.with_name("closeout.md").read_text()
     assert json.loads(closeout_path.read_text())["proof"]["status"] == "PASS"
+
+
+def test_proof_doctor_bootstrap_repin_and_audit_allowances(tmp_path, capsys):
+    # 1. Bootstrap repo: base 'main' lacks .brigade/proof-policy.json
+    root = tmp_path / "boot_doc"
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src/mod.rs").write_text("pub fn add(a: u32, b: u32) -> u32 { a + b }\n", encoding="utf-8")
+    (root / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    (root / ".gitignore").write_text(".brigade/proof/\n", encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "dev@example.invalid")
+    _git(root, "config", "user.name", "Dev")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base without policy")
+    _git(root, "branch", "-M", "main")
+    _git(root, "checkout", "-q", "-b", "feature")
+    (root / "proofs").mkdir()
+    (root / "proofs/h.rs").write_text("#[kani::proof]\nfn h() {}\n", encoding="utf-8")
+    (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.86.0"\n', encoding="utf-8")
+    payload_dict = _policy_payload()
+    payload_dict["assumptions"]["audit_allowances"] = [
+        {
+            "rule": "unsafe_in_impl",
+            "paths": ["src/fsio.rs"],
+            "reason": "Audited POSIX wrapper.",
+        }
+    ]
+    (root / ".brigade").mkdir()
+    (root / ".brigade/proof-policy.json").write_text(json.dumps(payload_dict, indent=2) + "\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "add policy")
+    _write_receipt(root)
+
+    # Strict doctor fails on lock because main lacks policy
+    code, strict_out, _ = _run(
+        capsys, ["proof", "doctor", "--target", str(root), "--policy-base", "main", "--offline", "--json"]
+    )
+    assert code == 1
+    assert _by_name(json.loads(strict_out))["proof: lock"]["status"] == "FAIL"
+
+    # Bootstrap doctor succeeds and surfaces audit-allowances
+    code, boot_out, _ = _run(
+        capsys,
+        ["proof", "doctor", "--target", str(root), "--policy-base", "main", "--allow-bootstrap", "--offline", "--json"],
+    )
+    assert code == 0
+    boot_payload = json.loads(boot_out)
+    assert boot_payload["ready"] is True
+    names = _by_name(boot_payload)
+    assert names["proof: lock"]["status"] == "OK"
+    assert "bootstrap against main" in names["proof: lock"]["detail"]
+    assert names["proof: audit-allowances"]["status"] == "OK"
+    assert "unsafe_in_impl" in names["proof: audit-allowances"]["detail"]
+    assert "src/fsio.rs" in names["proof: audit-allowances"]["detail"]
+
+    # Re-pin doctor marks proof: lock as MANUAL (human review required) and stays ready
+    code, repin_out, _ = _run(
+        capsys,
+        ["proof", "doctor", "--target", str(root), "--policy-base", "main", "--allow-repin", "--offline", "--json"],
+    )
+    assert code == 0
+    repin_payload = json.loads(repin_out)
+    assert repin_payload["ready"] is True
+    assert _by_name(repin_payload)["proof: lock"]["status"] == "MANUAL"
+    assert "human review required" in _by_name(repin_payload)["proof: lock"]["detail"]
+
+    # Mutually exclusive flags return exit 2
+    code, _, err = _run(
+        capsys,
+        ["proof", "doctor", "--target", str(root), "--allow-bootstrap", "--allow-repin", "--offline"],
+    )
+    assert code == 2
+    assert "mutually exclusive" in err

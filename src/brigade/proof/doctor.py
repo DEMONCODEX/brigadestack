@@ -114,16 +114,65 @@ def _gitignore_check(target: Path) -> Check:
     )
 
 
-def _lock_check(target: Path, policy: proof_policy.ProofPolicy, policy_base: str | None) -> Check:
+def _lock_check(
+    target: Path,
+    policy: proof_policy.ProofPolicy,
+    policy_base: str | None,
+    *,
+    allow_bootstrap: bool = False,
+    allow_repin: bool = False,
+) -> Check:
     try:
         base = resolve_policy_base(target, policy_base)
-        lock = proof_policy.lock_violations(target, policy, base_ref=base)
+        lock = proof_policy.lock_violations(
+            target,
+            policy,
+            base_ref=base,
+            allow_bootstrap=allow_bootstrap,
+            allow_repin=allow_repin,
+        )
     except proof_policy.ProofPolicyError as exc:
         return (FAIL, "proof: lock", f"lock check failed: {exc}")
     violations = lock.violations()
     if violations:
         return (FAIL, "proof: lock", "; ".join(violations))
+    if lock.bootstrap:
+        try:
+            dirty = runguard.dirty_paths(target)
+        except runguard.RunGuardError as exc:
+            return (FAIL, "proof: lock", f"bootstrap clean-worktree check failed: {exc}")
+        if dirty:
+            return (
+                FAIL,
+                "proof: lock",
+                f"bootstrap requires a clean committed worktree ({len(dirty)} dirty path(s))",
+            )
+        return (
+            OK,
+            "proof: lock",
+            f"bootstrap against {base} ({len(lock.changed_locked_files)} newly added locked file(s))",
+        )
+    if lock.repin:
+        if lock.changed_locked_files:
+            changed = ", ".join(f"{item['change']}:{item['path']}" for item in lock.changed_locked_files)
+            return (
+                MANUAL,
+                "proof: lock",
+                f"intentional re-pin against {base} (human review required): {changed}",
+            )
+        return (OK, "proof: lock", f"re-pin mode against {base} (no locked files changed)")
     return (OK, "proof: lock", f"locked spec/config/policy unchanged against {base}")
+
+
+def _audit_allowances_check(policy: proof_policy.ProofPolicy) -> Check:
+    parts: list[str] = []
+    for entry in policy.assumptions.audit_allowances:
+        paths = ", ".join(entry.paths)
+        desc = f"{entry.rule} -> [{paths}]"
+        if entry.reason:
+            desc += f" ({entry.reason})"
+        parts.append(desc)
+    return (OK, "proof: audit-allowances", "; ".join(parts))
 
 
 def _toolchain_check_lean4(target: Path, policy: proof_policy.ProofPolicy, *, probe: bool) -> Check:
@@ -303,6 +352,8 @@ def doctor_checks(
     *,
     policy_base: str | None = None,
     probe_toolchain: bool = True,
+    allow_bootstrap: bool = False,
+    allow_repin: bool = False,
 ) -> list[Check]:
     """Return proof-engineering checks as (status, name, detail) tuples.
 
@@ -324,10 +375,20 @@ def doctor_checks(
     ]
     checks.append(_tracked_check(target, policy))
     checks.append(_gitignore_check(target))
-    checks.append(_lock_check(target, policy, policy_base))
+    checks.append(
+        _lock_check(
+            target,
+            policy,
+            policy_base,
+            allow_bootstrap=allow_bootstrap,
+            allow_repin=allow_repin,
+        )
+    )
     checks.append(_toolchain_check(target, policy, probe=probe_toolchain))
     if policy.checker.name == "lean4":
         checks.append(_kernel_recheck_check(target, policy, probe=probe_toolchain))
+    if policy.assumptions.audit_allowances:
+        checks.append(_audit_allowances_check(policy))
     checks.append(_receipts_check(target, policy))
     return checks
 

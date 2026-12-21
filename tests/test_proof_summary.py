@@ -212,3 +212,69 @@ def test_gate_workflow_template_is_safe() -> None:
     assert "brigade receipts verify --target ." in text
     assert "actions/upload-artifact@v4" in text
     assert ".brigade/proof/runs/" in text
+    assert "--allow-bootstrap" in text
+    assert 'git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json"' in text
+
+
+def test_render_gate_markdown_surfaces_bootstrap_repin_and_audit_allowances() -> None:
+    report = {
+        "status": "PASS",
+        "trust_boundary": "bounded_code",
+        "trust_boundary_note": "Bounded Kani proof.",
+        "checker": {
+            "name": "kani",
+            "pinned_version": "0.68.0",
+            "rust_toolchain_version": "1.100.0",
+            "solver": "cadical",
+        },
+        "policy_base": "origin/main",
+        "lock_mode": "bootstrap",
+        "bootstrap": True,
+        "repin": False,
+        "changed_locked_files": [
+            {"kind": "policy", "path": ".brigade/proof-policy.json", "change": "added"},
+            {"kind": "spec", "path": "proofs/h.rs", "change": "added"},
+        ],
+        "configured_audit_allowances": [
+            {
+                "rule": "unsafe_in_impl",
+                "paths": ["src/fsio.rs"],
+                "reason": "Pre-existing POSIX wrapper.",
+            }
+        ],
+        "targets": [
+            {
+                "target_id": "t1",
+                "status": "PROVED",
+                "fresh": True,
+                "cache_mode": "incremental",
+                "harness_result": "successful",
+                "unwinding_assertions_enabled": True,
+                "assertion_reach_checks_enabled": True,
+                "observed_bounds": [],
+                "observed_stubs": [],
+                "observed_assumptions": [],
+                "observed_axioms": [],
+                "applied_audit_allowances": [
+                    {
+                        "rule": "unsafe_in_impl",
+                        "path": "src/fsio.rs",
+                        "location": "src/fsio.rs:10",
+                        "reason": "Pre-existing POSIX wrapper.",
+                    }
+                ],
+            }
+        ],
+        "failures": [],
+    }
+    md = summary.render_gate_markdown(report)
+    assert "**Lock Mode:** `bootstrap`" in md
+    assert "**Audit Allowances:** `unsafe_in_impl` on `src/fsio.rs` (Pre-existing POSIX wrapper.)" in md
+    assert "### Changed Locked Files" in md
+    assert "- `added` (`policy`): `.brigade/proof-policy.json`" in md
+    assert "audit_allowances: unsafe_in_impl at src/fsio.rs:10" in md
+
+    repin_report = dict(report, lock_mode="repin", bootstrap=False, repin=True)
+    repin_md = summary.render_gate_markdown(repin_report)
+    assert "**Lock Mode:** `repin`" in repin_md
+    assert "human review required" in repin_md

@@ -85,6 +85,12 @@ def _format_evidence_entry(kind: str, entry: Any) -> str:
     if kind == "assumptions":
         label = _format_scalar(entry.get("kind")) if entry.get("kind") else "assume"
         return f"{label}({_format_scalar(entry.get('expression'))}){suffix}"
+    if kind == "audit_allowances":
+        rule = _format_scalar(entry.get("rule"))
+        loc = entry.get("location") or entry.get("path")
+        base_text = f"{rule} at {loc}" if loc else rule
+        reason = entry.get("reason")
+        return f"{base_text} ({reason})" if isinstance(reason, str) and reason else base_text
     return _format_mapping(entry)
 
 
@@ -101,14 +107,16 @@ def _format_evidence(label: str, entries: Any, kind: str) -> str:
 
 
 def _target_evidence(item: Mapping[str, Any]) -> str:
-    return "<br>".join(
-        (
-            _format_evidence("bounds", item.get("observed_bounds"), "bounds"),
-            _format_evidence("stubs", item.get("observed_stubs"), "stubs"),
-            _format_evidence("assumptions", item.get("observed_assumptions"), "assumptions"),
-            _format_evidence("axioms", item.get("observed_axioms"), "axioms"),
-        )
-    )
+    parts = [
+        _format_evidence("bounds", item.get("observed_bounds"), "bounds"),
+        _format_evidence("stubs", item.get("observed_stubs"), "stubs"),
+        _format_evidence("assumptions", item.get("observed_assumptions"), "assumptions"),
+        _format_evidence("axioms", item.get("observed_axioms"), "axioms"),
+    ]
+    applied = item.get("applied_audit_allowances")
+    if isinstance(applied, (list, tuple)) and applied:
+        parts.append(_format_evidence("audit_allowances", applied, "audit_allowances"))
+    return "<br>".join(parts)
 
 
 def _cell(value: Any) -> str:
@@ -143,12 +151,14 @@ def _solver_name(solver: Any) -> str:
 
 
 def _target_evidence_lean4(item: Mapping[str, Any]) -> str:
-    return "<br>".join(
-        (
-            _format_evidence("axioms", item.get("observed_axioms"), "axioms"),
-            _format_evidence("assumptions", item.get("observed_assumptions"), "assumptions"),
-        )
-    )
+    parts = [
+        _format_evidence("axioms", item.get("observed_axioms"), "axioms"),
+        _format_evidence("assumptions", item.get("observed_assumptions"), "assumptions"),
+    ]
+    applied = item.get("applied_audit_allowances")
+    if isinstance(applied, (list, tuple)) and applied:
+        parts.append(_format_evidence("audit_allowances", applied, "audit_allowances"))
+    return "<br>".join(parts)
 
 
 def _kernel_recheck_cell(item: Mapping[str, Any]) -> str:
@@ -191,6 +201,61 @@ def _repro_for_failure(failure: str, target_ids: Sequence[str]) -> str | None:
         if target_id and target_id in failure:
             return f"brigade proof check {target_id} --target ."
     return None
+
+
+def _lock_mode_lines(report: Mapping[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if report.get("bootstrap"):
+        lines.extend(
+            [
+                "**Lock Mode:** `bootstrap` (base ref lacks `.brigade/proof-policy.json`; "
+                "all locked files newly added and verified)",
+                "",
+            ]
+        )
+    elif report.get("repin"):
+        lines.extend(
+            [
+                "**Lock Mode:** `repin` (intentional re-pin; human review required for changed locked files)",
+                "",
+            ]
+        )
+    return lines
+
+
+def _audit_allowance_lines(report: Mapping[str, Any]) -> list[str]:
+    allowances = report.get("configured_audit_allowances")
+    if not isinstance(allowances, (list, tuple)) or not allowances:
+        return []
+    rendered: list[str] = []
+    for entry in allowances:
+        if not isinstance(entry, Mapping):
+            continue
+        rule = _format_scalar(entry.get("rule"))
+        paths = _format_scalar(entry.get("paths"))
+        reason = entry.get("reason")
+        text = f"`{rule}` on `{paths}`"
+        if isinstance(reason, str) and reason:
+            text += f" ({reason})"
+        rendered.append(text)
+    if not rendered:
+        return []
+    return [f"**Audit Allowances:** {'; '.join(rendered)}", ""]
+
+
+def _changed_locked_lines(report: Mapping[str, Any]) -> list[str]:
+    changed = report.get("changed_locked_files")
+    if not isinstance(changed, (list, tuple)) or not changed:
+        return []
+    lines = ["", "### Changed Locked Files", ""]
+    for item in changed:
+        if not isinstance(item, Mapping):
+            continue
+        change = _format_scalar(item.get("change"))
+        kind = _format_scalar(item.get("kind"))
+        path = _format_scalar(item.get("path"))
+        lines.append(f"- `{change}` (`{kind}`): `{path}`")
+    return lines
 
 
 def _failure_lines(report: Mapping[str, Any]) -> list[str]:
@@ -246,6 +311,8 @@ def render_gate_markdown(report: Mapping[str, Any]) -> str:
         "",
         f"**Policy Base:** {_policy_base_line(report.get('policy_base'))}",
         "",
+        *_lock_mode_lines(report),
+        *_audit_allowance_lines(report),
         header,
         sep,
     ]
@@ -279,6 +346,7 @@ def render_gate_markdown(report: Mapping[str, Any]) -> str:
         lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     if not rendered_targets:
         lines.append(empty_row)
+    lines.extend(_changed_locked_lines(report))
     lines.extend(_failure_lines(report))
     return "\n".join(lines) + "\n"
 

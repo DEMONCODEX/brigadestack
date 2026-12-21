@@ -96,7 +96,15 @@ jobs:
               exit 2
               ;;
           esac
-          brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
+          BOOTSTRAP_FLAG=""
+          # First-time bootstrap only: allow when base ref lacks a tracked policy.
+          # Once the base has .brigade/proof-policy.json, the gate stays strict;
+          # intentional human re-pins use `brigade proof gate --allow-repin` locally
+          # and require maintainer review before merging.
+          if ! git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json" 2>/dev/null; then
+            BOOTSTRAP_FLAG="--allow-bootstrap"
+          fi
+          brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh ${BOOTSTRAP_FLAG} --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
 
       - name: Verify proof receipts
         if: always()

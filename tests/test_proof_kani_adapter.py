@@ -436,3 +436,42 @@ fn balance_never_underflows() {}
     result = kani.check_target(root, policy, policy.required_targets[0], runner=FakeRunner())
     assert result.status == "POLICY_VIOLATION"
     assert any("missing_unwind_bound" in item for item in result.disallowed_bounds)
+
+
+def test_audit_impl_sources_scoped_allowance_allows_only_listed_paths(tmp_path):
+    root, _base_policy = _target(tmp_path, impl="pub fn clean(x: u32) -> u32 { x }\n")
+    (root / "src/fsio.rs").write_text("pub fn lock() { unsafe { let _ = 1; } }\n", encoding="utf-8")
+    (root / "src/other.rs").write_text("pub fn other() { unsafe { let _ = 2; } }\n", encoding="utf-8")
+
+    # Policy allowing unsafe ONLY in src/fsio.rs
+    raw = _payload()
+    raw["assumptions"]["audit_allowances"] = [
+        {
+            "rule": "unsafe_in_impl",
+            "paths": ["src/fsio.rs"],
+            "reason": "Audited POSIX flock wrapper.",
+        }
+    ]
+    scoped_policy = parse_policy_payload(raw)
+
+    # Disallowed path (src/other.rs) STILL fails!
+    findings, applied = kani.audit_impl_sources_detailed(root, scoped_policy)
+    assert any("unsafe_in_impl: src/other.rs:" in item for item in findings)
+    assert not any("src/fsio.rs" in item for item in findings)
+    assert len(applied) == 1
+    assert applied[0]["rule"] == "unsafe_in_impl"
+    assert applied[0]["path"] == "src/fsio.rs"
+    assert applied[0]["reason"] == "Audited POSIX flock wrapper."
+
+    # Remove disallowed unsafe -> check_target PROVED and records applied_audit_allowances on receipt
+    (root / "src/other.rs").write_text("pub fn other() -> u32 { 2 }\n", encoding="utf-8")
+    result = kani.check_target(root, scoped_policy, scoped_policy.required_targets[0], runner=FakeRunner())
+    assert result.status == "PROVED"
+    assert len(result.applied_audit_allowances) == 1
+    fields = result.to_receipt_fields()
+    assert fields["applied_audit_allowances"][0]["path"] == "src/fsio.rs"
+
+    # Legacy policy without audit_allowances still flags src/fsio.rs
+    legacy_policy = parse_policy_payload(_payload())
+    legacy_findings = kani.audit_impl_sources(root, legacy_policy)
+    assert any("unsafe_in_impl: src/fsio.rs:" in item for item in legacy_findings)

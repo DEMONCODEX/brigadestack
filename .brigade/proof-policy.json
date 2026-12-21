@@ -23,7 +23,7 @@
     "allowed_unstable_flags": []
   },
   "trust_boundary": "bounded_code",
-  "trust_boundary_note": "Bounded Kani proof of the public memory recall limit clamp contract over arbitrary usize inputs; the checked function has no loops, stubs, or external calls.",
+  "trust_boundary_note": "Bounded Kani proofs of brigade-memory's recall::clamp_limit contract (arbitrary usize) and pytime proleptic Gregorian calendar conversion math (days_from_civil, civil_from_days, days_in_month) across negative and positive eras (-4000-01-01..=9999-12-31, including full ISO-8601 range); checked functions are pure with no loops, stubs, or external calls.",
   "spec_globs": ["engines/memory/src/kani_proofs.rs"],
   "build_config_globs": [
     "Cargo.toml",
@@ -32,7 +32,7 @@
     "engines/memory/Cargo.toml",
     "proof-rust-toolchain.toml"
   ],
-  "impl_globs": ["engines/memory/src/recall.rs", "engines/memory/src/lib.rs"],
+  "impl_globs": ["engines/memory/src/**/*.rs"],
   "required_targets": [
     {
       "id": "recall_limit_bounds",
@@ -63,6 +63,47 @@
       "sanity": {"body_target": "engines/memory/src/recall.rs::clamp_limit"},
       "allowed_stubs": [],
       "allowed_assumptions": []
+    },
+    {
+      "id": "pytime_civil_days_roundtrip",
+      "harness": "kani_proofs::pytime_civil_days_roundtrip",
+      "package": "brigade-memory",
+      "spec_file": "engines/memory/src/kani_proofs.rs",
+      "unwind_bound": {"mode": "auto"},
+      "sanity": {"body_target": "engines/memory/src/pytime.rs::days_from_civil"},
+      "allowed_stubs": [],
+      "allowed_assumptions": [
+        "(MIN_YEAR..=MAX_YEAR).contains(&y)",
+        "(1..=12).contains(&m)",
+        "(1..=days_in_month(y, m)).contains(&d)"
+      ]
+    },
+    {
+      "id": "pytime_days_civil_roundtrip",
+      "harness": "kani_proofs::pytime_days_civil_roundtrip",
+      "package": "brigade-memory",
+      "spec_file": "engines/memory/src/kani_proofs.rs",
+      "unwind_bound": {"mode": "auto"},
+      "sanity": {"body_target": "engines/memory/src/pytime.rs::civil_from_days"},
+      "allowed_stubs": [],
+      "allowed_assumptions": [
+        "(MIN_DAYS..=MAX_DAYS).contains(&z)"
+      ]
+    },
+    {
+      "id": "pytime_civil_days_next_day_step",
+      "harness": "kani_proofs::pytime_civil_days_next_day_step",
+      "package": "brigade-memory",
+      "spec_file": "engines/memory/src/kani_proofs.rs",
+      "unwind_bound": {"mode": "auto"},
+      "sanity": {"body_target": "engines/memory/src/pytime.rs::days_in_month"},
+      "allowed_stubs": [],
+      "allowed_assumptions": [
+        "(MIN_YEAR..=MAX_YEAR).contains(&y)",
+        "(1..=12).contains(&m)",
+        "(1..=dim).contains(&d)",
+        "!(y == MAX_YEAR && m == 12 && d == 31)"
+      ]
     }
   ],
   "assumptions": {
@@ -71,7 +112,17 @@
     "allow_unsafe_in_impl": false,
     "allow_should_panic": false,
     "allowed_stubs": [],
-    "allowed_axioms": []
+    "allowed_axioms": [],
+    "audit_allowances": [
+      {
+        "rule": "unsafe_in_impl",
+        "paths": [
+          "engines/memory/src/fsio.rs",
+          "engines/memory/src/search_log.rs"
+        ],
+        "reason": "Pre-existing POSIX libc::flock and libc::getuid wrappers outside verified recall/pytime functions."
+      }
+    ]
   },
   "gate": {
     "require_clean_worktree": true,
