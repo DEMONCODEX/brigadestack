@@ -1,7 +1,7 @@
 //! `brigade work verify` CLI wiring over `brigade-verify-engine`.
 //!
-//! Implemented subcommands: `required` and `push-check`. All other `work verify`
-//! subcommands (`plan`, `run`, `runs`, `show`, `ci`, `push-gate`, ...) stay on
+//! Implemented subcommands: `required`, `runs`, `show`, and `push-check`. All other `work verify`
+//! subcommands (`plan`, `run`, `ci`, `push-gate`, ...) stay on
 //! the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
@@ -21,10 +21,13 @@ use brigade_verify_engine::{
 use brigade_work::json::shlex_quote;
 use clap::{Args, Subcommand};
 
+use serde_json::{Map as JsonMap, Value as JsonValue};
+
 use crate::CommandOutcome;
-use crate::commands::{expand_user, json_pretty, not_ported_subcommand};
+use crate::commands::{expand_user, json_pretty, not_ported_subcommand, short_text};
 
 const MAX_HINT_CHARS: usize = 4000;
+const VERIFY_SHOW_SUMMARY_LIMIT: usize = 140;
 const DEFAULT_VERIFY_ARCHIVE_DIR: &str = ".brigade/work/verify-archive";
 const TIMEOUT_MESSAGE: &str = "The push check reached its two-second time limit.";
 
@@ -38,6 +41,10 @@ pub struct WorkVerifyArgs {
 pub enum WorkVerifyCommand {
     /// Plan the tests required by the current diff.
     Required(WorkVerifyRequiredArgs),
+    /// List local work verification receipts.
+    Runs(WorkVerifyRunsArgs),
+    /// Show one local work verification receipt.
+    Show(WorkVerifyShowArgs),
     /// Check local verification receipts for pushed branch tips.
     #[command(name = "push-check")]
     PushCheck(WorkVerifyPushCheckArgs),
@@ -60,6 +67,31 @@ pub struct WorkVerifyRequiredArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct WorkVerifyRunsArgs {
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Maximum runs to list.
+    #[arg(long, default_value_t = 20, allow_hyphen_values = true)]
+    pub limit: i64,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkVerifyShowArgs {
+    /// Run id, unique prefix, or latest.
+    pub run_id: String,
+    /// Repo or workspace to inspect.
+    #[arg(short = 't', long, default_value = ".")]
+    pub target: PathBuf,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct WorkVerifyPushCheckArgs {
     /// Repository to inspect.
     #[arg(short = 't', long, default_value = ".")]
@@ -75,6 +107,8 @@ pub struct WorkVerifyPushCheckArgs {
 pub fn dispatch(args: &WorkVerifyArgs) -> CommandOutcome {
     match &args.command {
         WorkVerifyCommand::Required(a) => run_required(a),
+        WorkVerifyCommand::Runs(a) => run_runs(a),
+        WorkVerifyCommand::Show(a) => run_show(a),
         WorkVerifyCommand::PushCheck(a) => run_push_check(a),
         WorkVerifyCommand::Unported(rest) => not_ported_subcommand("work verify", rest),
     }
@@ -190,6 +224,263 @@ fn run_required(args: &WorkVerifyRequiredArgs) -> CommandOutcome {
         stdout: Some(stdout),
         stderr: None,
     }
+}
+
+fn verify_runs_root(target: &Path) -> PathBuf {
+    target.join(".brigade").join("work").join("verify-runs")
+}
+
+fn py_is_truthy(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Null => false,
+        JsonValue::Bool(b) => *b,
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i != 0
+            } else if let Some(u) = n.as_u64() {
+                u != 0
+            } else if let Some(f) = n.as_f64() {
+                f != 0.0
+            } else {
+                true
+            }
+        }
+        JsonValue::String(s) => !s.is_empty(),
+        JsonValue::Array(items) => !items.is_empty(),
+        JsonValue::Object(map) => !map.is_empty(),
+    }
+}
+
+fn py_str(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Null => "None".to_string(),
+        JsonValue::Bool(true) => "True".to_string(),
+        JsonValue::Bool(false) => "False".to_string(),
+        JsonValue::Number(n) => n.to_string(),
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Array(_) | JsonValue::Object(_) => value.to_string(),
+    }
+}
+
+fn py_field(map: &JsonMap<String, JsonValue>, key: &str) -> String {
+    map.get(key).map_or_else(|| "None".to_string(), py_str)
+}
+
+fn receipt_sort_key(map: &JsonMap<String, JsonValue>) -> String {
+    if let Some(v) = map.get("started_at").filter(|v| py_is_truthy(v)) {
+        return py_str(v);
+    }
+    if let Some(v) = map.get("run_id").filter(|v| py_is_truthy(v)) {
+        return py_str(v);
+    }
+    String::new()
+}
+
+fn receipt_run_id_str(map: &JsonMap<String, JsonValue>) -> String {
+    map.get("run_id")
+        .filter(|v| py_is_truthy(v))
+        .map_or_else(String::new, py_str)
+}
+
+fn receipt_commands_len(map: &JsonMap<String, JsonValue>) -> usize {
+    match map.get("commands") {
+        Some(JsonValue::Array(items)) => items.len(),
+        Some(JsonValue::Object(items)) => items.len(),
+        Some(JsonValue::String(s)) => s.chars().count(),
+        _ => 0,
+    }
+}
+
+fn verify_identity_fields(map: &JsonMap<String, JsonValue>) -> Option<(&str, &str, &str)> {
+    let baseline = map
+        .get("baseline_commit")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let fingerprint = map
+        .get("tree_fingerprint")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let patch_hash = map
+        .get("changes_patch_sha256")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some((baseline, fingerprint, patch_hash))
+}
+
+fn read_verify_receipt(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
+    let receipt_path = run_dir.join("receipt.json");
+    if !receipt_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&receipt_path).ok()?;
+    let JsonValue::Object(mut data) = serde_json::from_str::<JsonValue>(&raw).ok()? else {
+        return None;
+    };
+    data.entry("path".to_string())
+        .or_insert_with(|| JsonValue::String(run_dir.display().to_string()));
+    Some(data)
+}
+
+fn collect_verify_receipts(target: &Path) -> Vec<JsonMap<String, JsonValue>> {
+    let root = verify_runs_root(target);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut valid = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some(receipt) = read_verify_receipt(&path) {
+            valid.push(receipt);
+        }
+    }
+    valid.sort_by_cached_key(|a| std::cmp::Reverse(receipt_sort_key(a)));
+    valid
+}
+
+fn resolve_verify_receipt(
+    target: &Path,
+    run_id: &str,
+) -> Result<JsonMap<String, JsonValue>, (u8, String)> {
+    if run_id.is_empty() {
+        return Err((2, "verification run id cannot be empty".to_string()));
+    }
+    let mut receipts = collect_verify_receipts(target);
+    if run_id == "latest" {
+        return if receipts.is_empty() {
+            Err((1, "verification run not found: latest".to_string()))
+        } else {
+            Ok(receipts.remove(0))
+        };
+    }
+    let mut matches: Vec<JsonMap<String, JsonValue>> = receipts
+        .into_iter()
+        .filter(|run| receipt_run_id_str(run).starts_with(run_id))
+        .collect();
+    match matches.len() {
+        0 => Err((1, format!("verification run not found: {run_id}"))),
+        1 => Ok(matches.remove(0)),
+        _ => Err((2, format!("verification run id is ambiguous: {run_id}"))),
+    }
+}
+
+fn run_runs(args: &WorkVerifyRunsArgs) -> CommandOutcome {
+    if args.limit < 1 {
+        return CommandOutcome::err(2, "error: --limit must be a positive integer");
+    }
+    let resolved = match resolve_existing_dir(&args.target) {
+        Ok(dir) => dir,
+        Err(bad) => {
+            return CommandOutcome::err(
+                2,
+                format!("error: --target is not a directory: {}", bad.display()),
+            );
+        }
+    };
+
+    let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
+    let runs: Vec<JsonMap<String, JsonValue>> = collect_verify_receipts(&resolved)
+        .into_iter()
+        .take(limit)
+        .collect();
+    let runs_root = verify_runs_root(&resolved);
+
+    if args.json {
+        let payload = serde_json::json!({
+            "target": resolved.display().to_string(),
+            "verify_runs_root": runs_root.display().to_string(),
+            "runs": runs.into_iter().map(JsonValue::Object).collect::<Vec<_>>(),
+        });
+        return CommandOutcome::ok(json_pretty(&payload));
+    }
+
+    let mut lines = vec![
+        format!("work verify runs: {}", resolved.display()),
+        format!("verify_runs_root: {}", runs_root.display()),
+    ];
+    if runs.is_empty() {
+        lines.push("runs: none".to_string());
+    } else {
+        for run in &runs {
+            lines.push(format!(
+                "- {} [{}] commands={} {}",
+                py_field(run, "run_id"),
+                py_field(run, "status"),
+                receipt_commands_len(run),
+                py_field(run, "started_at"),
+            ));
+        }
+    }
+    CommandOutcome::ok(lines.join("\n"))
+}
+
+fn run_show(args: &WorkVerifyShowArgs) -> CommandOutcome {
+    let resolved = match resolve_existing_dir(&args.target) {
+        Ok(dir) => dir,
+        Err(bad) => {
+            return CommandOutcome::err(
+                2,
+                format!("error: --target is not a directory: {}", bad.display()),
+            );
+        }
+    };
+
+    let run = match resolve_verify_receipt(&resolved, &args.run_id) {
+        Ok(run) => run,
+        Err((code, msg)) => return CommandOutcome::err(code, format!("error: {msg}")),
+    };
+
+    if args.json {
+        return CommandOutcome::ok(json_pretty(&JsonValue::Object(run)));
+    }
+
+    let mut lines = vec![
+        format!("work verify run: {}", py_field(&run, "run_id")),
+        format!("status: {}", py_field(&run, "status")),
+        format!("target: {}", py_field(&run, "target")),
+        format!("started: {}", py_field(&run, "started_at")),
+        format!("completed: {}", py_field(&run, "completed_at")),
+    ];
+    if let Some((baseline, fingerprint, patch_hash)) = verify_identity_fields(&run) {
+        lines.push(format!("baseline commit: {baseline}"));
+        lines.push(format!("tree fingerprint: {fingerprint}"));
+        lines.push(format!("patch hash: {patch_hash}"));
+        lines.push(format!(
+            "verified tree {fingerprint} = baseline {baseline} + patch {patch_hash}"
+        ));
+    }
+    if let Some(JsonValue::Array(commands)) = run.get("commands") {
+        for command in commands {
+            if let Some(cmd) = command.as_object() {
+                lines.push(format!(
+                    "- {} [{}] exit={}",
+                    py_field(cmd, "command"),
+                    py_field(cmd, "status"),
+                    py_field(cmd, "exit_code"),
+                ));
+                if let Some(stdout_summary) = cmd.get("stdout_summary").filter(|v| py_is_truthy(v))
+                {
+                    lines.push(format!(
+                        "  stdout: {}",
+                        short_text(&py_str(stdout_summary), VERIFY_SHOW_SUMMARY_LIMIT)
+                    ));
+                }
+                if let Some(stderr_summary) = cmd.get("stderr_summary").filter(|v| py_is_truthy(v))
+                {
+                    lines.push(format!(
+                        "  stderr: {}",
+                        short_text(&py_str(stderr_summary), VERIFY_SHOW_SUMMARY_LIMIT)
+                    ));
+                }
+            }
+        }
+    }
+    CommandOutcome::ok(lines.join("\n"))
 }
 
 fn resolve_verify_archive_path(target: &Path) -> PathBuf {

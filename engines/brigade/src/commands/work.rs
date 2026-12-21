@@ -1,7 +1,7 @@
 //! `brigade work` CLI wiring over `brigade-work` and `brigade-verify-engine`.
 //!
 //! Implemented subcommands: `tasks`, `ready`, `next`, `claim`, `release`,
-//! `reassign`, `brief`, and `verify` (`required`, `push-check`). Every other
+//! `reassign`, `brief`, and `verify` (`required`, `runs`, `show`, `push-check`). Every other
 //! subcommand stays on the explicit `NotPorted` path (exit 3).
 
 use std::ffi::OsString;
@@ -43,7 +43,7 @@ pub enum WorkCommand {
     Reassign(WorkReassignArgs),
     /// Show the daily work brief and suggested next command.
     Brief(WorkBriefArgs),
-    /// Plan local checks and verify local receipts (`required`, `push-check`).
+    /// Plan local checks and verify local receipts (`required`, `runs`, `show`, `push-check`).
     Verify(WorkVerifyArgs),
     /// Unported `work` subcommands (explicit exit 3).
     #[command(external_subcommand)]

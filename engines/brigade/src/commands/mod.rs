@@ -41,11 +41,10 @@ pub fn short_text(text: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
-        let mut out: String = collapsed
+        let prefix: String = collapsed
             .chars()
             .take(max_chars.saturating_sub(3))
             .collect();
-        out.push_str("...");
-        out
+        format!("{}...", prefix.trim_end())
     }
 }

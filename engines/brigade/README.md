@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify push-check` | All other `work verify` subcommands (`plan`, `run`, `runs`, `show`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify runs`, `verify show`, `verify push-check` | All other `work verify` subcommands (`plan`, `run`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -50,7 +50,7 @@ back silently.
   when present (falling back to `.brigade/work/verify-archive`) without running
   Python's full config-schema validation, and rejects non-UTF-8 pre-push stdin
   with exit 2 rather than surrogate-escaping raw bytes. Other `work verify`
-  subcommands (`plan`, `run`, `runs`, `show`, `ci`, `push-gate`) and
+  subcommands (`plan`, `run`, `ci`, `push-gate`) and
   `work closeout` remain `NotPorted` (exit 3) because they depend on Python
   receipt/capture/CI/code-graph plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
