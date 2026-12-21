@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify run` (direct `--command` / `--argv-json`, reuse, receipts/logs), `verify runs`, `verify show`, `verify push-check` | `work verify run` optional flags (`--manifest`, `--code-graph-timeout`, `--capture`, `--capture-kind`), other `work verify` subcommands (`plan`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify push-check` | `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), other `work verify` subcommands (`plan`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -51,21 +51,37 @@ back silently.
   run-preference fallback and local event-spool warning are not ported. JSON
   payloads are preferred for programmatic use.
 - `work verify run` ports direct-command execution (`--command`, `--argv-json`),
-  preflight command/policy validation, `brigade-verify-engine::work_run`
-  execution and gating, reuse on matching stable trees (`--no-reuse` to force
-  re-execution), and durable `.brigade/work/verify-runs/<run_id>/receipt.json` +
-  `command-N-stdout.log` / `command-N-stderr.log` output compatible with
-  `work verify runs`, `show`, `push-check`, and Python reuse. Optional run
-  features (`--manifest`, `--code-graph-timeout`, `--capture`, `--capture-kind`)
-  exit 3 (`NotPorted`). Receipts omit Python-side auxiliary sections that are
-  not yet ported (`agent_identity`, `brigade_install`, `causal_receipt`,
-  `code_graph_delta`, `digests`/signing, `evidence`, `producer_work_session_id`),
-  skip Python's `changes.patch` and `summary.md` sidecars
-  (`changes_patch_sha256` is null), and archive/prune, cancellation signals,
-  and fleet completion events remain unported. Blank raw `--command` entries
-  are refused up front (exit 2) instead of writing a rejected receipt with an
-  empty `planned_commands` entry that `work verify push-check` treats as
-  malformed.
+  tracked workspace manifest resolution and execution (`--manifest ID|PATH`
+  against the trusted Git base/default branch), preflight command/policy
+  validation, `brigade-verify-engine::work_run` execution and gating, reuse on
+  matching stable trees (`--no-reuse` to force re-execution), bounded
+  `changes.patch` capture with `changes_patch_sha256` and tree-change detection,
+  `summary.md`, canonical `digests` (sorted relative log SHA-256 hashes,
+  canonical `receipt_sha256`, optional HMAC `signature`/`key_id` and confined
+  Unix `workspace_signature`/`workspace_key_id`), failure taxonomy, and
+  best-effort config-driven retention/archival (`verify_runs_keep`,
+  `verify_archive_enabled`, `verify_archive_dir`, integrity checks, append-only
+  `index.jsonl`, symlink and overlap safety). Optional run features
+  (`--code-graph-timeout`, `--capture`, `--capture-kind`) exit 3 (`NotPorted`).
+  Remaining receipt/lifecycle differences from Python:
+  - Manifest `verification_contract` declarations are checked only for object
+    shape and consequential presence; full contract validation, `budget_use`,
+    and `model_completion`/`verification` contract outcome stamping are not
+    ported yet.
+  - Manifest `subject_binding` resolves `content_fingerprint` from explicit
+    manifest fingerprints or `subject_path` file SHA-256 (Python's skill-bundle
+    / linked-card `outcome_cmd.artifact_fingerprint` and hook-session start-git
+    ownership projection for `subject_clean_at_start` are not ported yet).
+  - Retention pruning does not yet port Python's `retained_pending_runs`
+    exemption for pending owned-verification runs or recovery-checkpoint
+    privacy-stripping during archive export.
+  - Receipts still omit Python-side auxiliary sections that are not yet ported
+    (`agent_identity`, `brigade_install`, `causal_receipt`, `code_graph_delta`,
+    `evidence`, `producer_work_session_id`), and cancellation-signal deferral
+    and fleet completion events remain unported.
+  - Blank raw `--command` entries are refused up front (exit 2) instead of
+    writing a rejected receipt with an empty `planned_commands` entry that
+    `work verify push-check` treats as malformed.
 - `work verify push-check` reads `verify_archive_dir` from `.brigade/config.json`
   when present (falling back to `.brigade/work/verify-archive`) without running
   Python's full config-schema validation, and rejects non-UTF-8 pre-push stdin
