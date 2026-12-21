@@ -321,14 +321,13 @@ fn read_verify_receipt(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
     Some(data)
 }
 
-fn collect_verify_receipts(target: &Path) -> Vec<JsonMap<String, JsonValue>> {
+fn collect_verify_receipts(target: &Path) -> Result<Vec<JsonMap<String, JsonValue>>, String> {
     let root = verify_runs_root(target);
     if !root.is_dir() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
+    let entries = fs::read_dir(&root)
+        .map_err(|err| format!("failed to read {}: {err}", root.display()))?;
     let mut valid = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -340,7 +339,7 @@ fn collect_verify_receipts(target: &Path) -> Vec<JsonMap<String, JsonValue>> {
         }
     }
     valid.sort_by_cached_key(|a| std::cmp::Reverse(receipt_sort_key(a)));
-    valid
+    Ok(valid)
 }
 
 fn resolve_verify_receipt(
@@ -350,7 +349,7 @@ fn resolve_verify_receipt(
     if run_id.is_empty() {
         return Err((2, "verification run id cannot be empty".to_string()));
     }
-    let mut receipts = collect_verify_receipts(target);
+    let mut receipts = collect_verify_receipts(target).map_err(|err| (1, err))?;
     if run_id == "latest" {
         return if receipts.is_empty() {
             Err((1, "verification run not found: latest".to_string()))
@@ -384,10 +383,11 @@ fn run_runs(args: &WorkVerifyRunsArgs) -> CommandOutcome {
     };
 
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
-    let runs: Vec<JsonMap<String, JsonValue>> = collect_verify_receipts(&resolved)
-        .into_iter()
-        .take(limit)
-        .collect();
+    let all_runs = match collect_verify_receipts(&resolved) {
+        Ok(runs) => runs,
+        Err(err) => return CommandOutcome::err(1, format!("error: {err}")),
+    };
+    let runs: Vec<JsonMap<String, JsonValue>> = all_runs.into_iter().take(limit).collect();
     let runs_root = verify_runs_root(&resolved);
 
     if args.json {

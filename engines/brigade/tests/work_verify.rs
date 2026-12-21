@@ -688,6 +688,24 @@ fn work_verify_runs_empty_sorting_limit_malformed_and_errors() {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o644));
+
+        // Unreadable verify-runs root directory must fail loudly rather than report empty history.
+        fs::set_permissions(&runs_root, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_runs = brigade(&["work", "verify", "runs", "--target", target]);
+        let unreadable_show = brigade(&["work", "verify", "show", "latest", "--target", target]);
+        fs::set_permissions(&runs_root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unreadable_runs.status.code(), Some(1));
+        assert!(
+            stderr(&unreadable_runs).contains("error: failed to read"),
+            "stderr={}",
+            stderr(&unreadable_runs)
+        );
+        assert_eq!(unreadable_show.status.code(), Some(1));
+        assert!(
+            stderr(&unreadable_show).contains("error: failed to read"),
+            "stderr={}",
+            stderr(&unreadable_show)
+        );
     }
 }
 
