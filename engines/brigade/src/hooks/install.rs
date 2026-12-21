@@ -4,7 +4,7 @@
 //! `src/brigade/codex_observe_hooks.py`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -390,6 +390,13 @@ fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    let existing_mode: Option<u32> = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -398,7 +405,18 @@ fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let write_res = (|| -> io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            if let Some(mode) = existing_mode {
+                opts.mode(mode);
+            }
+            opts.open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let mut file = fs::File::create(&tmp_path)?;
         file.write_all(data.as_bytes())?;
         file.sync_all()?;
         Ok(())
@@ -406,6 +424,14 @@ fn write_text_atomic(path: &Path, data: &str) -> io::Result<()> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);

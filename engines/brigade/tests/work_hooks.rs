@@ -161,6 +161,15 @@ fn project_scope_install_status_update_uninstall_preserves_foreign_and_cleans_co
         serde_json::to_string_pretty(&foreign_settings).unwrap(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            repo.join(".claude/settings.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
 
     // Seed Codex observe hook + foreign hook in .codex/hooks.json
     let codex_hooks = json!({
@@ -195,6 +204,16 @@ fn project_scope_install_status_update_uninstall_preserves_foreign_and_cleans_co
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&format!("claude hooks: installed {PACKAGE_REF} ->")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(repo.join(".claude/settings.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     // Sidecar exists with expected fields
     let sidecar: Value =
