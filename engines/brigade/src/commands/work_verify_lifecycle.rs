@@ -460,10 +460,13 @@ const KEY_OPEN_CLOEXEC: i32 = 0;
 
 #[cfg(unix)]
 pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
+    use std::ffi::c_char;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     unsafe extern "C" {
         fn getuid() -> u32;
+        fn openat(dirfd: i32, pathname: *const c_char, flags: i32) -> i32;
     }
 
     let resolved_target = fs::canonicalize(target).ok()?;
@@ -478,11 +481,17 @@ pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
         return None;
     }
     let path = brigade_dir_path.join(KEY_NAME);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(KEY_OPEN_NOFOLLOW | KEY_OPEN_NONBLOCK | KEY_OPEN_CLOEXEC)
-        .open(&path)
-        .ok()?;
+    let key_fd = unsafe {
+        openat(
+            brigade_dir.as_raw_fd(),
+            c"receipt-signing-key".as_ptr(),
+            KEY_OPEN_NOFOLLOW | KEY_OPEN_NONBLOCK | KEY_OPEN_CLOEXEC,
+        )
+    };
+    if key_fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(key_fd) };
     let before = file.metadata().ok()?;
     let current_uid = unsafe { getuid() };
     if !before.is_file()
