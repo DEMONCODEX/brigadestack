@@ -564,10 +564,7 @@ fn load_reuse_candidates(
         let Ok(entry) = entry else {
             return (Vec::new(), HashMap::new());
         };
-        let Ok(ft) = entry.file_type() else {
-            return (Vec::new(), HashMap::new());
-        };
-        if !ft.is_dir() {
+        if !entry.path().is_dir() {
             continue;
         }
         let Ok(name) = entry.file_name().into_string() else {
