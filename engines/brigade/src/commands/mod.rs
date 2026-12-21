@@ -37,15 +37,15 @@ pub fn not_ported_subcommand(verb: &str, args: &[OsString]) -> CommandOutcome {
 
 /// Truncate a string to a single line of at most `max_chars` characters, matching `helpers._short`.
 pub fn short_text(text: &str, max_chars: usize) -> String {
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    use brigade_memory::pytext::{py_space, py_split};
+    let collapsed = py_split(text).join(" ");
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
-        let mut out: String = collapsed
+        let prefix: String = collapsed
             .chars()
             .take(max_chars.saturating_sub(3))
             .collect();
-        out.push_str("...");
-        out
+        format!("{}...", prefix.trim_end_matches(py_space))
     }
 }

@@ -1,4 +1,4 @@
-//! Integration tests for `brigade work verify required` and `brigade work verify push-check`.
+//! Integration tests for `brigade work verify` (`required`, `runs`, `show`, `push-check`).
 
 use std::fs;
 use std::io::Write;
@@ -512,6 +512,401 @@ fn work_verify_push_check_rejects_non_utf8_and_oversized_stdin() {
 }
 
 #[test]
+fn work_verify_runs_empty_sorting_limit_malformed_and_errors() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    let target = root.to_str().unwrap();
+    let runs_root = root.join(".brigade").join("work").join("verify-runs");
+
+    // 1. Empty workspace (verify-runs does not exist yet): text + JSON.
+    let empty_text = brigade(&["work", "verify", "runs", "--target", target]);
+    assert_eq!(empty_text.status.code(), Some(0), "{}", stderr(&empty_text));
+    assert_eq!(
+        stdout(&empty_text),
+        format!(
+            "work verify runs: {}\nverify_runs_root: {}\nruns: none\n",
+            root.display(),
+            runs_root.display()
+        )
+    );
+
+    let empty_json = brigade(&["work", "verify", "runs", "-t", target, "--json"]);
+    assert_eq!(empty_json.status.code(), Some(0), "{}", stderr(&empty_json));
+    let empty_payload: Value = serde_json::from_str(&stdout(&empty_json)).unwrap();
+    assert_eq!(
+        empty_payload,
+        json!({
+            "runs": [],
+            "target": root.display().to_string(),
+            "verify_runs_root": runs_root.display().to_string(),
+        })
+    );
+
+    // 2. Populate valid receipts plus noise (non-dir file, missing receipt.json, malformed JSON, non-object JSON).
+    fs::create_dir_all(&runs_root).unwrap();
+    fs::write(runs_root.join("stray-file.txt"), "ignore me\n").unwrap();
+    fs::create_dir_all(runs_root.join("empty-dir")).unwrap();
+
+    let bad_json_dir = runs_root.join("bad-json");
+    fs::create_dir_all(&bad_json_dir).unwrap();
+    fs::write(bad_json_dir.join("receipt.json"), "{not-valid-json").unwrap();
+
+    let non_dict_dir = runs_root.join("non-dict");
+    fs::create_dir_all(&non_dict_dir).unwrap();
+    fs::write(non_dict_dir.join("receipt.json"), "[\"a\", \"b\"]").unwrap();
+
+    // Directory where receipt.json is itself a directory (not a file).
+    let dir_receipt = runs_root.join("receipt-is-dir");
+    fs::create_dir_all(dir_receipt.join("receipt.json")).unwrap();
+
+    // Unreadable receipt file (on Unix when not running as root).
+    #[cfg(unix)]
+    let unreadable_path: Option<std::path::PathBuf> = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let is_root = fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0);
+        if is_root {
+            None
+        } else {
+            let unreadable_dir = runs_root.join("unreadable");
+            fs::create_dir_all(&unreadable_dir).unwrap();
+            let p = unreadable_dir.join("receipt.json");
+            fs::write(&p, r#"{"run_id": "should-be-skipped"}"#).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+            Some(p)
+        }
+    };
+
+    // Receipt A: oldest by started_at, no explicit `path` (should default to run_dir).
+    let dir_a = runs_root.join("run-a");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::write(
+        dir_a.join("receipt.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": "20260101-100000-work-verify-aaaa",
+            "status": "completed",
+            "started_at": "2026-01-01T10:00:00+00:00",
+            "commands": [{"command": "pytest -q", "status": "completed", "exit_code": 0}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Receipt B: newest by started_at, explicit `path` preserved, 2 commands.
+    let dir_b = runs_root.join("run-b");
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(
+        dir_b.join("receipt.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": "20260102-120000-work-verify-bbbb",
+            "status": "failed",
+            "started_at": "2026-01-02T12:00:00+00:00",
+            "path": "/explicit/custom/path",
+            "commands": [
+                {"command": "ruff check .", "status": "completed", "exit_code": 0},
+                {"command": "pytest", "status": "failed", "exit_code": 1}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Receipt C: missing started_at, falls back to run_id for sort key ("2026-01-01T15..." sits between A and B).
+    let dir_c = runs_root.join("run-c");
+    fs::create_dir_all(&dir_c).unwrap();
+    fs::write(
+        dir_c.join("receipt.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": "2026-01-01T15:00:00-fallback",
+            "status": "completed"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Full text output: sorted B, C, A.
+    let text_out = brigade(&["work", "verify", "runs", "--target", target]);
+    assert_eq!(text_out.status.code(), Some(0), "{}", stderr(&text_out));
+    assert_eq!(
+        stdout(&text_out),
+        format!(
+            "work verify runs: {}\nverify_runs_root: {}\n\
+- 20260102-120000-work-verify-bbbb [failed] commands=2 2026-01-02T12:00:00+00:00\n\
+- 2026-01-01T15:00:00-fallback [completed] commands=0 None\n\
+- 20260101-100000-work-verify-aaaa [completed] commands=1 2026-01-01T10:00:00+00:00\n",
+            root.display(),
+            runs_root.display()
+        )
+    );
+
+    // JSON output with --limit 2: returns B and C; verify default `path` injection and preserved explicit `path`.
+    let limited_json = brigade(&[
+        "work", "verify", "runs", "--target", target, "--limit", "2", "--json",
+    ]);
+    assert_eq!(
+        limited_json.status.code(),
+        Some(0),
+        "{}",
+        stderr(&limited_json)
+    );
+    let limited_payload: Value = serde_json::from_str(&stdout(&limited_json)).unwrap();
+    let runs = limited_payload["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["run_id"], "20260102-120000-work-verify-bbbb");
+    assert_eq!(runs[0]["path"], "/explicit/custom/path");
+    assert_eq!(runs[1]["run_id"], "2026-01-01T15:00:00-fallback");
+    assert_eq!(runs[1]["path"], dir_c.display().to_string());
+
+    // All 3 in JSON checks default `path` on A.
+    let all_json = brigade(&["work", "verify", "runs", "--target", target, "--json"]);
+    assert_eq!(all_json.status.code(), Some(0));
+    let all_payload: Value = serde_json::from_str(&stdout(&all_json)).unwrap();
+    assert_eq!(all_payload["runs"][2]["path"], dir_a.display().to_string());
+
+    // 3. Invalid --limit (0 and negative) -> exit 2.
+    for bad in ["0", "-3"] {
+        let bad_limit = brigade(&["work", "verify", "runs", "--target", target, "--limit", bad]);
+        assert_eq!(bad_limit.status.code(), Some(2), "limit={bad}");
+        assert!(stdout(&bad_limit).is_empty());
+        assert_eq!(
+            stderr(&bad_limit),
+            "error: --limit must be a positive integer\n"
+        );
+    }
+
+    // 4. Missing target -> exit 2.
+    let missing = root.join("no-such-dir");
+    let bad_target = brigade(&[
+        "work",
+        "verify",
+        "runs",
+        "--target",
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_target.status.code(), Some(2));
+    assert!(
+        stderr(&bad_target).contains("error: --target is not a directory:"),
+        "stderr={}",
+        stderr(&bad_target)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        struct RestorePermissions(std::path::PathBuf, u32);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+        if let Some(path) = &unreadable_path {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        }
+        let is_root = fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0);
+        if !is_root {
+            // Unreadable verify-runs root directory must fail loudly rather than report empty history.
+            let _restore = RestorePermissions(runs_root.clone(), 0o755);
+            fs::set_permissions(&runs_root, fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable_runs = brigade(&["work", "verify", "runs", "--target", target]);
+            let unreadable_show =
+                brigade(&["work", "verify", "show", "latest", "--target", target]);
+            drop(_restore);
+            assert_eq!(unreadable_runs.status.code(), Some(1));
+            assert!(
+                stderr(&unreadable_runs).contains("error: failed to read"),
+                "stderr={}",
+                stderr(&unreadable_runs)
+            );
+            assert_eq!(unreadable_show.status.code(), Some(1));
+            assert!(
+                stderr(&unreadable_show).contains("error: failed to read"),
+                "stderr={}",
+                stderr(&unreadable_show)
+            );
+        }
+    }
+}
+
+#[test]
+fn work_verify_show_resolution_identity_summaries_and_errors() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    let target = root.to_str().unwrap();
+    let runs_root = root.join(".brigade").join("work").join("verify-runs");
+
+    // Empty workspace: `latest` -> exit 1.
+    let missing_latest = brigade(&["work", "verify", "show", "latest", "--target", target]);
+    assert_eq!(missing_latest.status.code(), Some(1));
+    assert_eq!(
+        stderr(&missing_latest),
+        "error: verification run not found: latest\n"
+    );
+
+    // Empty run id -> exit 2.
+    let empty_id = brigade(&["work", "verify", "show", "", "--target", target]);
+    assert_eq!(empty_id.status.code(), Some(2));
+    assert_eq!(
+        stderr(&empty_id),
+        "error: verification run id cannot be empty\n"
+    );
+
+    // Missing target -> exit 2.
+    let missing_dir = root.join("does-not-exist");
+    let bad_target = brigade(&[
+        "work",
+        "verify",
+        "show",
+        "latest",
+        "--target",
+        missing_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_target.status.code(), Some(2));
+    assert!(stderr(&bad_target).contains("error: --target is not a directory:"));
+
+    // Populate malformed + two receipts sharing a prefix.
+    fs::create_dir_all(&runs_root).unwrap();
+    let bad_dir = runs_root.join("corrupt");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("receipt.json"), "not json").unwrap();
+
+    // Older receipt without identity fields and with missing optional fields.
+    let dir_old = runs_root.join("shared-prefix-old");
+    fs::create_dir_all(&dir_old).unwrap();
+    fs::write(
+        dir_old.join("receipt.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": "20260101-shared-old",
+            "status": "completed",
+            "target": target,
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "commands": [
+                "non-dict-ignored",
+                {"command": "true", "status": "completed", "exit_code": 0}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Newer receipt with identity binding and long/multiline stdout & stderr summaries.
+    // stdout has a space right at index 136 so `[:137].rstrip()` strips it before `...`.
+    let long_stdout = format!("alpha   beta\n\t{} tail", "x".repeat(125));
+    let dir_new = runs_root.join("shared-prefix-new");
+    fs::create_dir_all(&dir_new).unwrap();
+    fs::write(
+        dir_new.join("receipt.json"),
+        serde_json::to_string_pretty(&json!({
+            "run_id": "20260101-shared-new",
+            "status": "failed",
+            "target": target,
+            "started_at": "2026-01-02T00:00:00+00:00",
+            "completed_at": "2026-01-02T00:00:05+00:00",
+            "baseline_commit": "1111111111111111111111111111111111111111",
+            "tree_fingerprint": "2222222222222222222222222222222222222222",
+            "changes_patch_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "commands": [
+                {
+                    "command": "pytest -q",
+                    "status": "failed",
+                    "exit_code": 1,
+                    "stdout_summary": long_stdout,
+                    "stderr_summary": "  boom\n  line2  "
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `latest` resolves to newer receipt and renders identity binding + truncated stdout + collapsed stderr.
+    let latest_text = brigade(&["work", "verify", "show", "latest", "-t", target]);
+    assert_eq!(
+        latest_text.status.code(),
+        Some(0),
+        "{}",
+        stderr(&latest_text)
+    );
+    let expected_stdout_short = format!("alpha beta {}...", "x".repeat(125));
+    let expected_lines = [
+        "work verify run: 20260101-shared-new".to_string(),
+        "status: failed".to_string(),
+        format!("target: {target}"),
+        "started: 2026-01-02T00:00:00+00:00".to_string(),
+        "completed: 2026-01-02T00:00:05+00:00".to_string(),
+        "baseline commit: 1111111111111111111111111111111111111111".to_string(),
+        "tree fingerprint: 2222222222222222222222222222222222222222".to_string(),
+        "patch hash: 3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+        "verified tree 2222222222222222222222222222222222222222 = baseline 1111111111111111111111111111111111111111 + patch 3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+        "- pytest -q [failed] exit=1".to_string(),
+        format!("  stdout: {expected_stdout_short}"),
+        "  stderr: boom line2".to_string(),
+    ];
+    assert_eq!(
+        stdout(&latest_text),
+        format!("{}\n", expected_lines.join("\n"))
+    );
+
+    // Unique prefix resolves to older receipt; no identity lines; missing completed_at prints `None`.
+    let old_text = brigade(&[
+        "work",
+        "verify",
+        "show",
+        "20260101-shared-o",
+        "--target",
+        target,
+    ]);
+    assert_eq!(old_text.status.code(), Some(0), "{}", stderr(&old_text));
+    assert_eq!(
+        stdout(&old_text),
+        format!(
+            "work verify run: 20260101-shared-old\n\
+status: completed\n\
+target: {target}\n\
+started: 2026-01-01T00:00:00+00:00\n\
+completed: None\n\
+- true [completed] exit=0\n"
+        )
+    );
+
+    // JSON output includes injected `path` and sorted keys.
+    let old_json = brigade(&[
+        "work",
+        "verify",
+        "show",
+        "20260101-shared-o",
+        "--target",
+        target,
+        "--json",
+    ]);
+    assert_eq!(old_json.status.code(), Some(0), "{}", stderr(&old_json));
+    let old_payload: Value = serde_json::from_str(&stdout(&old_json)).unwrap();
+    assert_eq!(old_payload["run_id"], "20260101-shared-old");
+    assert_eq!(old_payload["path"], dir_old.display().to_string());
+
+    // Ambiguous prefix -> exit 2.
+    let ambiguous = brigade(&[
+        "work",
+        "verify",
+        "show",
+        "20260101-shared-",
+        "--target",
+        target,
+    ]);
+    assert_eq!(ambiguous.status.code(), Some(2));
+    assert_eq!(
+        stderr(&ambiguous),
+        "error: verification run id is ambiguous: 20260101-shared-\n"
+    );
+
+    // Unknown id -> exit 1.
+    let not_found = brigade(&["work", "verify", "show", "no-such-run", "--target", target]);
+    assert_eq!(not_found.status.code(), Some(1));
+    assert_eq!(
+        stderr(&not_found),
+        "error: verification run not found: no-such-run\n"
+    );
+}
+
+#[test]
 fn unported_work_verify_and_closeout_exit_3() {
     let cases: &[(&[&str], &str)] = &[
         (
@@ -522,11 +917,6 @@ fn unported_work_verify_and_closeout_exit_3() {
             &["work", "verify", "run", "--target", "."],
             "work verify run",
         ),
-        (
-            &["work", "verify", "runs", "--target", "."],
-            "work verify runs",
-        ),
-        (&["work", "verify", "show", "run-1"], "work verify show"),
         (&["work", "verify", "ci", "--target", "."], "work verify ci"),
         (
             &["work", "verify", "push-gate", "status"],

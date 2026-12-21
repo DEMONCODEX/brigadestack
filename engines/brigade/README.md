@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify push-check` | All other `work verify` subcommands (`plan`, `run`, `runs`, `show`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `verify required`, `verify runs`, `verify show`, `verify push-check` | All other `work verify` subcommands (`plan`, `run`, `ci`, `push-gate`), `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -35,6 +35,10 @@ back silently.
   the hub/replica search; it never writes the query to the local plaintext
   search log on that path. Local search accepts `--limit 0` and a missing
   target directory like Python.
+- `work verify runs` / `show` read receipts with `serde_json`: they skip receipts
+  deeper than serde_json's nesting limit or containing non-standard
+  `NaN`/`Infinity` numbers that Python's `json.loads` accepts, and an unreadable
+  run subdirectory is skipped rather than failing the metadata check.
 - `handoff lint` and `outcome doctor` exit 3: their Python implementations
   include checks not ported to the Rust libraries yet (untrusted
   prompt-injection scanning; receipt verification and status-projection drift).
@@ -50,7 +54,7 @@ back silently.
   when present (falling back to `.brigade/work/verify-archive`) without running
   Python's full config-schema validation, and rejects non-UTF-8 pre-push stdin
   with exit 2 rather than surrogate-escaping raw bytes. Other `work verify`
-  subcommands (`plan`, `run`, `runs`, `show`, `ci`, `push-gate`) and
+  subcommands (`plan`, `run`, `ci`, `push-gate`) and
   `work closeout` remain `NotPorted` (exit 3) because they depend on Python
   receipt/capture/CI/code-graph plumbing.
 - `node` does not read or print `center_url`/`center_url_status`; the fleet
