@@ -1053,6 +1053,30 @@ fn work_verify_run_usage_and_validation_errors() {
         );
     }
 
+    // Blank --command values are validation errors and never create a receipt.
+    for blank in ["", "   "] {
+        let out = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--command",
+            blank,
+        ]);
+        assert_eq!(out.status.code(), Some(2), "blank={blank:?}");
+        assert!(stdout(&out).is_empty(), "blank={blank:?}");
+        assert_eq!(
+            stderr(&out),
+            "error: verification command cannot be empty\n",
+            "blank={blank:?}"
+        );
+    }
+    assert!(
+        !tmp.path().join(".brigade/work/verify-runs").exists(),
+        "blank commands must not create receipt directories"
+    );
+
     // Invalid target -> exit 2.
     let missing_dir = tmp.path().join("no-such-dir");
     let bad_target = brigade(&[
@@ -1240,11 +1264,11 @@ fn work_verify_run_failure_timeout_rejected_and_argv_json() {
     assert_eq!(timeout_json["commands"][0]["status"], "timed_out");
     assert!(timeout_json["commands"][0]["exit_code"].is_null());
 
-    // 3. Rejected commands (shell metacharacters, blocked shell, empty, env-only) -> exit 2 + rejected receipt.
+    // 3. Rejected commands (shell metacharacters, blocked shell, env-only, missing binary) -> exit 2 + rejected receipt.
     for rejected_cmd in [
         "echo a; echo b",
         "bash -c true",
-        "",
+        "env -Sbash -c true",
         "FOO=bar",
         "definitely-not-a-real-command-xyz123",
     ] {
@@ -1292,21 +1316,64 @@ fn work_verify_run_failure_timeout_rejected_and_argv_json() {
     assert_eq!(argv_json["commands"][0]["stdout_summary"], "a;b|c");
     assert_eq!(argv_json["commands"][0]["argv"], json!(["echo", "a;b|c"]));
 
-    // 5. --argv-json still blocks high-risk shells.
-    let argv_shell = brigade(&[
-        "work",
-        "verify",
-        "run",
-        "--target",
-        target,
-        "--argv-json",
+    // 5. --argv-json still blocks high-risk shells, launcher short-option
+    // smuggling, and trailing-slash shell paths.
+    for blocked_argv in [
         r#"["bash", "-c", "true"]"#,
-        "--no-reuse",
-        "--json",
-    ]);
-    assert_eq!(argv_shell.status.code(), Some(2));
-    let argv_shell_json: Value = serde_json::from_str(&stdout(&argv_shell)).unwrap();
-    assert_eq!(argv_shell_json["status"], "rejected");
+        r#"["env", "-Sbash", "-c", "echo pwned"]"#,
+        r#"["env", "-S/bin/sh"]"#,
+        r#"["/bin/bash/"]"#,
+    ] {
+        let argv_shell = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--argv-json",
+            blocked_argv,
+            "--no-reuse",
+            "--json",
+        ]);
+        assert_eq!(
+            argv_shell.status.code(),
+            Some(2),
+            "argv={blocked_argv} stderr={}",
+            stderr(&argv_shell)
+        );
+        let argv_shell_json: Value = serde_json::from_str(&stdout(&argv_shell)).unwrap();
+        assert_eq!(argv_shell_json["status"], "rejected", "argv={blocked_argv}");
+        assert!(
+            argv_shell_json["commands"][0]["stderr_summary"]
+                .as_str()
+                .unwrap_or("")
+                .contains("high-risk verification command"),
+            "argv={blocked_argv} json={argv_shell_json}"
+        );
+    }
+
+    // 6. Blank raw commands are refused before a malformed receipt can be
+    // written (work verify push-check rejects blank planned_commands).
+    for blank_cmd in ["", "   "] {
+        let blank = brigade(&[
+            "work",
+            "verify",
+            "run",
+            "--target",
+            target,
+            "--command",
+            blank_cmd,
+            "--no-reuse",
+            "--json",
+        ]);
+        assert_eq!(blank.status.code(), Some(2), "blank={blank_cmd:?}");
+        assert!(stdout(&blank).is_empty(), "blank={blank_cmd:?}");
+        assert_eq!(
+            stderr(&blank),
+            "error: verification command cannot be empty\n",
+            "blank={blank_cmd:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1455,4 +1522,204 @@ fn work_verify_run_regression_edge_cases() {
         "{}",
         stderr(&rej_then_timeout)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn work_verify_run_env_prefix_timestamps_and_sequential_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    let target = root.to_str().unwrap();
+
+    // Environment assignments prefixing a raw command are applied and listed
+    // in the command record, and each command keeps its own timestamps.
+    let run = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "BRIGADE_VERIFY_ENV=visible printenv BRIGADE_VERIFY_ENV",
+        "--command",
+        "echo second",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(0), "{}", stderr(&run));
+    let run_json: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(run_json["status"], "completed");
+    assert_eq!(
+        run_json["planned_commands"],
+        json!([
+            "BRIGADE_VERIFY_ENV=visible printenv BRIGADE_VERIFY_ENV",
+            "echo second"
+        ])
+    );
+    let commands = run_json["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["env"], json!(["BRIGADE_VERIFY_ENV"]));
+    assert_eq!(commands[0]["stdout_summary"], "visible");
+    assert_eq!(commands[1]["stdout_summary"], "second");
+    let started0 = commands[0]["started_at"].as_str().unwrap();
+    let completed0 = commands[0]["completed_at"].as_str().unwrap();
+    let started1 = commands[1]["started_at"].as_str().unwrap();
+    let completed1 = commands[1]["completed_at"].as_str().unwrap();
+    assert!(started0 <= completed0, "{started0} > {completed0}");
+    assert!(completed0 <= started1, "{completed0} > {started1}");
+    assert!(started1 <= completed1, "{started1} > {completed1}");
+    assert_ne!(started0, started1);
+
+    // A command created by an earlier step is resolved before the later step runs.
+    let template = root.join("template.sh");
+    fs::write(&template, "#!/bin/sh\necho sequential-ok\n").unwrap();
+    fs::set_permissions(&template, fs::Permissions::from_mode(0o755)).unwrap();
+    let sequential = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "ln -s template.sh generated.sh",
+        "--command",
+        "./generated.sh",
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(sequential.status.code(), Some(0), "{}", stderr(&sequential));
+    let sequential_json: Value = serde_json::from_str(&stdout(&sequential)).unwrap();
+    assert_eq!(sequential_json["status"], "completed");
+    assert_eq!(
+        sequential_json["commands"][1]["stdout_summary"],
+        "sequential-ok"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn work_verify_run_argv_file_hashes_invalidate_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    fs::write(root.join(".gitignore"), ".brigade/\ninput.txt\n").unwrap();
+    git(&root, &["add", ".gitignore"]);
+    git(&root, &["commit", "-m", "ignore input"]);
+    fs::write(root.join("input.txt"), "abc").unwrap();
+    let target = root.to_str().unwrap();
+
+    let first = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "wc -c input.txt",
+        "--json",
+    ]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first_json: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let first_run_id = first_json["run_id"].as_str().unwrap().to_string();
+    let hashes = first_json["argv_file_hashes"].as_object().unwrap();
+    assert!(
+        hashes.keys().any(|key| key.ends_with("input.txt")),
+        "hashes={hashes:?}"
+    );
+
+    // Modify the ignored input file: the Git tree fingerprint is unchanged,
+    // but the argv file binding changes so reuse must execute again.
+    fs::write(root.join("input.txt"), "abcdef\n").unwrap();
+    let second = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "wc -c input.txt",
+        "--json",
+    ]);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let second_json: Value = serde_json::from_str(&stdout(&second)).unwrap();
+    let second_run_id = second_json["run_id"].as_str().unwrap().to_string();
+    assert_ne!(second_run_id, first_run_id);
+    assert!(second_json.get("reused_from").is_none());
+    assert_ne!(
+        second_json["argv_file_hashes"],
+        first_json["argv_file_hashes"]
+    );
+
+    // With the input unchanged, the new receipt is reused.
+    let third = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--command",
+        "wc -c input.txt",
+        "--json",
+    ]);
+    assert_eq!(third.status.code(), Some(0), "{}", stderr(&third));
+    let third_json: Value = serde_json::from_str(&stdout(&third)).unwrap();
+    assert_eq!(third_json["reused_from"], second_run_id);
+}
+
+#[cfg(unix)]
+#[test]
+fn work_verify_run_busy_marker_and_plain_exit_75() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = brigade_memory::fsio::resolve(tmp.path());
+    init_repo(&root);
+    let target = root.to_str().unwrap();
+    let busy = root.join("busy.sh");
+    fs::write(
+        &busy,
+        "#!/bin/sh\necho 'brigade-verify: busy' >&2\nexit 75\n",
+    )
+    .unwrap();
+    fs::set_permissions(&busy, fs::Permissions::from_mode(0o755)).unwrap();
+    let plain = root.join("plain75.sh");
+    fs::write(&plain, "#!/bin/sh\necho 'ordinary failure' >&2\nexit 75\n").unwrap();
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let busy_out = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--argv-json",
+        r#"["./busy.sh"]"#,
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(busy_out.status.code(), Some(75), "{}", stderr(&busy_out));
+    let busy_json: Value = serde_json::from_str(&stdout(&busy_out)).unwrap();
+    assert_eq!(busy_json["status"], "busy");
+    assert_eq!(busy_json["commands"][0]["status"], "busy");
+    assert_eq!(busy_json["commands"][0]["exit_code"], 75);
+
+    let plain_out = brigade(&[
+        "work",
+        "verify",
+        "run",
+        "--target",
+        target,
+        "--argv-json",
+        r#"["./plain75.sh"]"#,
+        "--no-reuse",
+        "--json",
+    ]);
+    assert_eq!(plain_out.status.code(), Some(1), "{}", stderr(&plain_out));
+    let plain_json: Value = serde_json::from_str(&stdout(&plain_out)).unwrap();
+    assert_eq!(plain_json["status"], "failed");
+    assert_eq!(plain_json["commands"][0]["status"], "failed");
+    assert_eq!(plain_json["commands"][0]["exit_code"], 75);
 }

@@ -5,27 +5,29 @@
 //! `.brigade/work/verify-runs/<run_id>/` consumable by `work verify runs`,
 //! `work verify show`, and `work verify push-check`.
 
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brigade_memory::fsio::{MAX_STATE_BYTES, ReadError, read_bounded};
 use brigade_verify_engine::gate::CommandStatus;
 use brigade_verify_engine::work_plan::{planner_env, worktree_tree};
 use brigade_verify_engine::{
-    ReceiptCommand, ReceiptView, WorkCommand, WorkRunReport, WorkRunRequest, process_env,
-    sha256_hex, stamp_gating, work_run,
+    ReceiptCommand, ReceiptView, ReuseRequest, WorkCommand, WorkRunRequest, process_env,
+    select_reuse_receipt, sha256_hex, stamp_gating, work_run,
 };
 use brigade_work::json::shlex_quote;
 use clap::Args;
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::CommandOutcome;
+use crate::commands::json_pretty;
 use crate::commands::work_verify::{py_field, resolve_existing_dir, verify_runs_root};
-use crate::commands::{expand_user, json_pretty};
 
 const VERIFY_RECEIPT_SCHEMA_VERSION: u64 = 2;
 const MAX_ARGV_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -121,7 +123,6 @@ type ParsedCommand =
     Result<(Vec<String>, BTreeMap<String, String>), (BTreeMap<String, String>, String)>;
 
 struct PreparedCommand {
-    display: String,
     parsed: ParsedCommand,
 }
 
@@ -182,80 +183,59 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
     }
     let timeout_s = u64::try_from(args.timeout).unwrap_or(u64::MAX);
 
+    // A blank raw command would otherwise write a rejected receipt whose
+    // `planned_commands` entry is empty. `work verify push-check` treats any
+    // receipt with a blank planned command as malformed, so refuse it before a
+    // run directory exists instead of poisoning the receipt store.
+    if planned
+        .iter()
+        .any(|item| matches!(item, PlannedInput::StringCommand(cmd) if cmd.trim().is_empty()))
+    {
+        return CommandOutcome::err(2, "error: verification command cannot be empty");
+    }
+
     let planned_display: Vec<String> = planned.iter().map(PlannedInput::display).collect();
     let prepared: Vec<PreparedCommand> = planned
         .iter()
         .map(|item| {
-            let display = item.display();
             let parsed = match item {
                 PlannedInput::StringCommand(cmd) => verify_parse_command(cmd, &resolved),
                 PlannedInput::Argv(argv) => verify_parse_argv(argv, &resolved),
             };
-            PreparedCommand { display, parsed }
+            PreparedCommand { parsed }
         })
         .collect();
 
     let all_valid = prepared.iter().all(|c| c.parsed.is_ok());
-    let (tree_before, head_before) = read_worktree_identity(&resolved);
+    let (tree_before, _head_before) = read_worktree_identity(&resolved);
     let inherited_env = inherited_test_env();
-    let (argv_hashes, _) = compute_argv_file_hashes(&resolved, &planned);
-
-    let (reuse_candidates_views, candidates_by_id) = if !args.no_reuse && all_valid {
-        load_reuse_candidates(&resolved)
-    } else {
-        (Vec::new(), HashMap::new())
-    };
-
     let mut stderr_notes: Vec<String> = Vec::new();
     let mut reuse_skipped: Option<String> = None;
 
-    if all_valid {
-        let work_commands: Vec<WorkCommand> = prepared
-            .iter()
-            .map(|c| {
-                let (argv, env) = c.parsed.as_ref().expect("all_valid checked");
-                WorkCommand {
-                    display: c.display.clone(),
-                    argv: verify_execution_argv(argv, &resolved),
-                    env: env.clone(),
-                    nodeids: Vec::new(),
-                }
-            })
-            .collect();
-
-        let started_sys = SystemTime::now();
-        let started_inst = Instant::now();
-        let request = WorkRunRequest {
-            root: resolved.clone(),
-            commands: work_commands.clone(),
-            timeout_s: Some(timeout_s),
-            env: Some(process_env()),
-            tree_fingerprint: tree_before.clone(),
-            inherited_test_env: Some(inherited_env.clone()),
-            verify_manifest_id: None,
-            reuse_enabled: !args.no_reuse,
-            reuse_candidates: reuse_candidates_views,
-        };
-
-        let report = match work_run(&request) {
-            Ok(report) => report,
-            Err(err) => {
-                return CommandOutcome::err(1, format!("error: verification engine failed: {err}"));
-            }
-        };
-
-        if report.mode == "reuse" {
-            if let (Some(reused_id), Some(gating)) =
-                (report.reused_run_id.as_deref(), report.gating.clone())
-            {
-                if let Some(source) = candidates_by_id.get(reused_id) {
+    if !args.no_reuse && all_valid {
+        if let Some(fingerprint) = tree_before.as_deref() {
+            let (candidate_views, candidate_sources) = load_reuse_candidates(&resolved);
+            let planned_argv: Vec<Vec<String>> = prepared
+                .iter()
+                .filter_map(|c| c.parsed.as_ref().ok().map(|(argv, _)| argv.clone()))
+                .collect();
+            let decision = select_reuse_receipt(&ReuseRequest {
+                root: resolved.clone(),
+                tree_fingerprint: Some(fingerprint.to_string()),
+                planned_display: planned_display.clone(),
+                commands: planned_argv,
+                candidates: candidate_views,
+            });
+            reuse_skipped = decision.reason.clone();
+            if let (Some(index), Some(gating)) = (decision.candidate_index, decision.gating) {
+                if let Some(source) = candidate_sources.get(index) {
                     match try_write_reused_receipt(
                         &resolved,
                         source,
                         &planned_display,
                         args.timeout,
                         gating,
-                        tree_before.as_deref(),
+                        Some(fingerprint),
                     ) {
                         Ok(Some(receipt)) => {
                             return finish_outcome(receipt, 0, args.json, stderr_notes);
@@ -270,92 +250,25 @@ pub(super) fn run_verify_run(args: &WorkVerifyRunArgs) -> CommandOutcome {
                             );
                         }
                     }
+                } else {
+                    reuse_skipped = Some("reuse_candidate_unavailable".to_string());
                 }
             }
-            // Fallback to fresh execution if reuse capture saw a tree change or source vanished.
-            if let Some(reason) = &reuse_skipped {
-                stderr_notes.push(format!("verification reuse skipped: {reason}"));
-            }
-            let retry_started_sys = SystemTime::now();
-            let retry_started_inst = Instant::now();
-            let retry_req = WorkRunRequest {
-                root: resolved.clone(),
-                commands: work_commands,
-                timeout_s: Some(timeout_s),
-                env: Some(process_env()),
-                tree_fingerprint: read_worktree_identity(&resolved).0,
-                inherited_test_env: Some(inherited_env.clone()),
-                verify_manifest_id: None,
-                reuse_enabled: false,
-                reuse_candidates: Vec::new(),
-            };
-            let retry_report = match work_run(&retry_req) {
-                Ok(r) => r,
-                Err(err) => {
-                    return CommandOutcome::err(
-                        1,
-                        format!("error: verification engine failed: {err}"),
-                    );
-                }
-            };
-            let (retry_tree, retry_head) = read_worktree_identity(&resolved);
-            return match write_executed_receipt_from_report(
-                &resolved,
-                &prepared,
-                &planned_display,
-                args.timeout,
-                retry_started_sys,
-                retry_started_inst,
-                retry_report,
-                retry_req.tree_fingerprint.or(retry_tree),
-                retry_head,
-                &inherited_env,
-                argv_hashes,
-                reuse_skipped,
-            ) {
-                Ok((receipt, rc)) => finish_outcome(receipt, rc, args.json, stderr_notes),
-                Err(err) => {
-                    CommandOutcome::err(1, format!("error: failed to write receipt: {err}"))
-                }
-            };
         }
-
-        if let Some(reason) = report.reuse_reason.clone() {
-            stderr_notes.push(format!("verification reuse skipped: {reason}"));
-            reuse_skipped = Some(reason);
-        }
-
-        return match write_executed_receipt_from_report(
-            &resolved,
-            &prepared,
-            &planned_display,
-            args.timeout,
-            started_sys,
-            started_inst,
-            report,
-            tree_before,
-            head_before,
-            &inherited_env,
-            argv_hashes,
-            reuse_skipped,
-        ) {
-            Ok((receipt, rc)) => finish_outcome(receipt, rc, args.json, stderr_notes),
-            Err(err) => CommandOutcome::err(1, format!("error: failed to write receipt: {err}")),
-        };
     }
 
-    // One or more commands failed upfront preflight: run per-command so earlier commands
-    // (such as a build step creating a binary) can make later commands resolvable.
-    match write_mixed_or_rejected_receipt(
+    if let Some(reason) = &reuse_skipped {
+        stderr_notes.push(format!("verification reuse skipped: {reason}"));
+    }
+
+    match execute_and_write_receipt(
         &resolved,
         &planned,
         &planned_display,
         args.timeout,
         timeout_s,
-        tree_before,
-        head_before,
         &inherited_env,
-        argv_hashes,
+        reuse_skipped,
     ) {
         Ok((receipt, rc)) => finish_outcome(receipt, rc, args.json, stderr_notes),
         Err(err) => CommandOutcome::err(1, format!("error: failed to write receipt: {err}")),
@@ -463,16 +376,65 @@ fn read_worktree_identity(target: &Path) -> (Option<String>, Option<String>) {
     }
 }
 
+fn run_git_bounded(root: &Path, args: &[OsString], timeout: Duration) -> Option<Output> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env_clear()
+        .envs(planner_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let mut stderr_pipe = child.stderr.take()?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break child.wait().ok()?;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let stdout = stdout_reader.join().ok()?;
+    let stderr = stderr_reader.join().ok()?;
+    Some(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn read_git_snapshot(target: &Path, head_hint: Option<&str>) -> Option<JsonValue> {
+    const GIT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
     let head = match head_hint {
         Some(h) if !h.is_empty() => h.to_string(),
         _ => {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(target)
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .ok()?;
+            let out = run_git_bounded(
+                target,
+                &[OsString::from("rev-parse"), OsString::from("HEAD")],
+                GIT_SNAPSHOT_TIMEOUT,
+            )?;
             if !out.status.success() {
                 return None;
             }
@@ -482,12 +444,15 @@ fn read_git_snapshot(target: &Path, head_hint: Option<&str>) -> Option<JsonValue
     if head.is_empty() {
         return None;
     }
-    let branch_out = Command::new("git")
-        .arg("-C")
-        .arg(target)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
+    let branch_out = run_git_bounded(
+        target,
+        &[
+            OsString::from("rev-parse"),
+            OsString::from("--abbrev-ref"),
+            OsString::from("HEAD"),
+        ],
+        GIT_SNAPSHOT_TIMEOUT,
+    )?;
     if !branch_out.status.success() {
         return None;
     }
@@ -497,12 +462,11 @@ fn read_git_snapshot(target: &Path, head_hint: Option<&str>) -> Option<JsonValue
     if branch.is_empty() {
         return None;
     }
-    let status_out = Command::new("git")
-        .arg("-C")
-        .arg(target)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
+    let status_out = run_git_bounded(
+        target,
+        &[OsString::from("status"), OsString::from("--porcelain")],
+        GIT_SNAPSHOT_TIMEOUT,
+    )?;
     if !status_out.status.success() {
         return None;
     }
@@ -512,6 +476,41 @@ fn read_git_snapshot(target: &Path, head_hint: Option<&str>) -> Option<JsonValue
         "branch": branch,
         "dirty_files": dirty_files,
     }))
+}
+
+fn same_verification_tree(target: &Path, before: &str, after: &str) -> bool {
+    if before == after {
+        return true;
+    }
+    let valid_oid = |sha: &str| {
+        (sha.len() == 40 || sha.len() == 64)
+            && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if !valid_oid(before) || !valid_oid(after) {
+        return false;
+    }
+    let args = vec![
+        OsString::from("diff-tree"),
+        OsString::from("-r"),
+        OsString::from("--name-only"),
+        OsString::from("-z"),
+        OsString::from("--no-relative"),
+        OsString::from("--no-renames"),
+        OsString::from("--ignore-submodules=none"),
+        OsString::from(format!("{before}^{{tree}}")),
+        OsString::from(format!("{after}^{{tree}}")),
+        OsString::from("--"),
+    ];
+    let Some(out) = run_git_bounded(target, &args, Duration::from_secs(30)) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .all(|path| path.starts_with(b".brigade/"))
 }
 
 fn is_standard_run_name(name: &str) -> bool {
@@ -530,14 +529,40 @@ fn is_standard_run_name(name: &str) -> bool {
 }
 
 fn has_complete_planned_commands_identity(map: &JsonMap<String, JsonValue>) -> bool {
-    let Some(planned) = map.get("planned_commands").and_then(JsonValue::as_array) else {
+    if let Some(planned) = map.get("planned_commands") {
+        if let Some(entries) = planned.as_array() {
+            if entries.iter().all(JsonValue::is_string) {
+                return !entries.is_empty()
+                    && entries
+                        .iter()
+                        .all(|entry| entry.as_str().is_some_and(|text| !text.trim().is_empty()));
+            }
+        }
+    }
+    let Some(commands) = map.get("commands").and_then(JsonValue::as_array) else {
         return false;
     };
-    !planned.is_empty() && planned.iter().all(|item| item.is_string())
+    if commands.is_empty() {
+        return false;
+    }
+    commands.iter().all(|command| {
+        command
+            .as_object()
+            .and_then(|entry| entry.get("command"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    })
 }
 
 fn read_receipt_map(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
-    let raw = fs::read_to_string(run_dir.join("receipt.json")).ok()?;
+    let receipt_path = run_dir.join("receipt.json");
+    // Match Python's `is_file()` check before opening so a FIFO or device
+    // receipt cannot block or be read as a receipt.
+    if !fs::metadata(&receipt_path).ok()?.is_file() {
+        return None;
+    }
+    let data = read_bounded(&receipt_path, MAX_STATE_BYTES).ok()?;
+    let raw = String::from_utf8(data).ok()?;
     let JsonValue::Object(map) = serde_json::from_str(&raw).ok()? else {
         return None;
     };
@@ -547,36 +572,31 @@ fn read_receipt_map(run_dir: &Path) -> Option<JsonMap<String, JsonValue>> {
 /// Fail-closed bounded receipt scan mirroring Python's `verify_argv_files._recent_receipts`.
 ///
 /// Stops scanning as soon as any newer run directory has a missing/unreadable receipt or
-/// incomplete `planned_commands` identity so an older pass can never hide behind an
-/// unreadable or ambiguous newer run.
-fn load_reuse_candidates(
-    target: &Path,
-) -> (
-    Vec<ReceiptView>,
-    HashMap<String, JsonMap<String, JsonValue>>,
-) {
+/// incomplete command identity so an older pass can never hide behind an unreadable or
+/// ambiguous newer run.
+fn load_reuse_candidates(target: &Path) -> (Vec<ReceiptView>, Vec<JsonMap<String, JsonValue>>) {
     let root = verify_runs_root(target);
     let Ok(entries) = fs::read_dir(&root) else {
-        return (Vec::new(), HashMap::new());
+        return (Vec::new(), Vec::new());
     };
     let mut names: Vec<String> = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), Vec::new());
         };
         let Ok(meta) = fs::metadata(entry.path()) else {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), Vec::new());
         };
         if !meta.is_dir() {
             continue;
         }
         let Ok(name) = entry.file_name().into_string() else {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), Vec::new());
         };
         names.push(name);
     }
     if names.is_empty() {
-        return (Vec::new(), HashMap::new());
+        return (Vec::new(), Vec::new());
     }
 
     // Sort newest-first, putting legacy (non-standard) names first like Python's
@@ -590,7 +610,7 @@ fn load_reuse_candidates(
     let legacy = !is_standard_run_name(&names[0]);
     if names.len() > MAX_REUSE_RECEIPTS {
         if legacy {
-            return (Vec::new(), HashMap::new());
+            return (Vec::new(), Vec::new());
         }
         names.truncate(MAX_REUSE_RECEIPTS + 1);
         let boundary = names.pop().unwrap_or_default();
@@ -599,7 +619,7 @@ fn load_reuse_candidates(
     }
 
     let mut views = Vec::new();
-    let mut by_id = HashMap::new();
+    let mut sources = Vec::new();
     let mut idx = 0;
     while idx < names.len() {
         let group_key = if legacy {
@@ -624,39 +644,38 @@ fn load_reuse_candidates(
             Vec::with_capacity(group_end - idx);
         for name in &names[idx..group_end] {
             let Some(map) = read_receipt_map(&root.join(name)) else {
-                return (views, by_id);
+                return (views, sources);
             };
             if !has_complete_planned_commands_identity(&map) {
-                return (views, by_id);
+                return (views, sources);
             }
             group_receipts.push(map);
         }
         group_receipts.sort_by(|a, b| {
-            let ka = a
-                .get("started_at")
-                .or_else(|| a.get("run_id"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("");
-            let kb = b
-                .get("started_at")
-                .or_else(|| b.get("run_id"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("");
-            kb.cmp(ka)
+            let key = |map: &JsonMap<String, JsonValue>| -> String {
+                let started = map
+                    .get("started_at")
+                    .and_then(JsonValue::as_str)
+                    .filter(|text| !text.is_empty());
+                let run_id = map
+                    .get("run_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|text| !text.is_empty());
+                started.or(run_id).unwrap_or("").to_string()
+            };
+            key(b).cmp(&key(a))
         });
         for map in group_receipts {
             let Ok(view) = serde_json::from_value::<ReceiptView>(JsonValue::Object(map.clone()))
             else {
-                return (views, by_id);
+                return (views, sources);
             };
-            if let Some(id) = view.run_id.clone() {
-                by_id.insert(id, map);
-            }
             views.push(view);
+            sources.push(map);
         }
         idx = group_end;
     }
-    (views, by_id)
+    (views, sources)
 }
 
 fn inherited_test_env() -> JsonValue {
@@ -794,117 +813,183 @@ fn try_write_reused_receipt(
     Ok(Some(receipt))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_executed_receipt_from_report(
+fn execute_and_write_receipt(
     target: &Path,
-    prepared: &[PreparedCommand],
+    planned: &[PlannedInput],
     planned_display: &[String],
     timeout: i64,
-    started_sys: SystemTime,
-    started_inst: Instant,
-    report: WorkRunReport,
-    tree_before: Option<String>,
-    head_before: Option<String>,
+    timeout_s: u64,
     inherited_env: &JsonValue,
-    argv_hashes: Option<BTreeMap<String, String>>,
     reuse_skipped: Option<String>,
 ) -> Result<(JsonMap<String, JsonValue>, i32), String> {
+    let started_sys = SystemTime::now();
+    let started_inst = Instant::now();
     let (run_id, run_dir) = create_run_dir(target, started_sys)?;
-    let completed_sys = SystemTime::now();
-    let duration_seconds = started_inst.elapsed().as_secs_f64();
+    let (tree_before, head_before) = read_worktree_identity(target);
+    let (argv_hashes, _) = compute_argv_file_hashes(target, planned);
+    let mut command_records: Vec<JsonValue> = Vec::with_capacity(planned.len());
+    let mut rc = 0i32;
 
-    let gate_commands = report
-        .gate
-        .as_ref()
-        .map(|g| g.commands.as_slice())
-        .unwrap_or(&[]);
-
-    let mut command_records = Vec::with_capacity(prepared.len());
-    for (idx, item) in prepared.iter().enumerate() {
+    // Parse and execute each command sequentially like Python: a build step
+    // that creates a later executable makes that later command resolvable.
+    for (idx, item) in planned.iter().enumerate() {
         let index = idx + 1;
+        let display = item.display();
         let stdout_path = run_dir.join(format!("command-{index}-stdout.log"));
         let stderr_path = run_dir.join(format!("command-{index}-stderr.log"));
-        let (argv, env_map) = item.parsed.as_ref().expect("valid prepared command");
-        let env_names: Vec<JsonValue> = env_map.keys().cloned().map(JsonValue::String).collect();
-
-        let record = if let Some(cmd_report) = gate_commands.get(idx) {
-            build_executed_command_record(
-                &item.display,
-                argv,
-                env_names,
-                cmd_report,
-                started_sys,
-                completed_sys,
-                &stdout_path,
-                &stderr_path,
-            )?
-        } else {
-            fs::write(&stdout_path, "")
-                .map_err(|err| format!("writing {}: {err}", stdout_path.display()))?;
-            fs::write(&stderr_path, "verification engine omitted command report\n")
-                .map_err(|err| format!("writing {}: {err}", stderr_path.display()))?;
-            let mut map = JsonMap::new();
-            map.insert("command".into(), JsonValue::String(item.display.clone()));
-            map.insert(
-                "argv".into(),
-                JsonValue::Array(argv.iter().cloned().map(JsonValue::String).collect()),
-            );
-            map.insert("env".into(), JsonValue::Array(env_names));
-            map.insert(
-                "started_at".into(),
-                JsonValue::String(format_utc_iso(started_sys)),
-            );
-            map.insert(
-                "completed_at".into(),
-                JsonValue::String(format_utc_iso(completed_sys)),
-            );
-            map.insert("duration_seconds".into(), json!(0.0));
-            map.insert("status".into(), JsonValue::String("failed".into()));
-            map.insert("exit_code".into(), JsonValue::from(1));
-            map.insert("stdout_summary".into(), JsonValue::String(String::new()));
-            map.insert(
-                "stderr_summary".into(),
-                JsonValue::String("verification engine omitted command report".into()),
-            );
-            map.insert(
-                "stdout_log_path".into(),
-                JsonValue::String(stdout_path.display().to_string()),
-            );
-            map.insert(
-                "stderr_log_path".into(),
-                JsonValue::String(stderr_path.display().to_string()),
-            );
-            map.insert("test_outcomes".into(), JsonValue::Null);
-            JsonValue::Object(map)
+        let recorded_started_sys = SystemTime::now();
+        let parsed = match item {
+            PlannedInput::StringCommand(cmd) => verify_parse_command(cmd, target),
+            PlannedInput::Argv(argv) => verify_parse_argv(argv, target),
         };
-        command_records.push(record);
-    }
-
-    let mut derived_rc = 0i32;
-    for rec in &command_records {
-        let Some(obj) = rec.as_object() else {
-            continue;
-        };
-        let cmd_status = obj.get("status").and_then(JsonValue::as_str).unwrap_or("");
-        let exit_code = obj
-            .get("exit_code")
-            .and_then(JsonValue::as_i64)
-            .map(|c| c as i32);
-        match cmd_status {
-            "timed_out" => derived_rc = 124,
-            "busy" if derived_rc == 0 => derived_rc = BUSY_EXIT_CODE,
-            "failed" if derived_rc == 0 => {
-                derived_rc = exit_code.filter(|&c| c != 0).unwrap_or(127);
+        match parsed {
+            Err((env_map, error)) => {
+                fs::write(&stdout_path, "")
+                    .map_err(|err| format!("writing {}: {err}", stdout_path.display()))?;
+                fs::write(&stderr_path, format!("{error}\n"))
+                    .map_err(|err| format!("writing {}: {err}", stderr_path.display()))?;
+                let env_names: Vec<JsonValue> =
+                    env_map.keys().cloned().map(JsonValue::String).collect();
+                let mut map = JsonMap::new();
+                map.insert("command".into(), JsonValue::String(display));
+                map.insert("env".into(), JsonValue::Array(env_names));
+                map.insert(
+                    "started_at".into(),
+                    JsonValue::String(format_utc_iso(recorded_started_sys)),
+                );
+                map.insert("status".into(), JsonValue::String("rejected".into()));
+                map.insert("exit_code".into(), JsonValue::from(2));
+                map.insert("stdout_summary".into(), JsonValue::String(String::new()));
+                map.insert("stderr_summary".into(), JsonValue::String(error));
+                map.insert(
+                    "stdout_log_path".into(),
+                    JsonValue::String(stdout_path.display().to_string()),
+                );
+                map.insert(
+                    "stderr_log_path".into(),
+                    JsonValue::String(stderr_path.display().to_string()),
+                );
+                map.insert("test_outcomes".into(), JsonValue::Null);
+                command_records.push(JsonValue::Object(map));
+                if rc == 0 {
+                    rc = 2;
+                }
             }
-            _ => {}
+            Ok((argv, env_map)) => {
+                let env_names: Vec<JsonValue> =
+                    env_map.keys().cloned().map(JsonValue::String).collect();
+                let req = WorkRunRequest {
+                    root: target.to_path_buf(),
+                    commands: vec![WorkCommand {
+                        display: display.clone(),
+                        argv: verify_execution_argv(&argv, target),
+                        env: env_map,
+                        nodeids: Vec::new(),
+                    }],
+                    timeout_s: Some(timeout_s),
+                    env: Some(process_env()),
+                    tree_fingerprint: None,
+                    inherited_test_env: None,
+                    verify_manifest_id: None,
+                    reuse_enabled: false,
+                    reuse_candidates: Vec::new(),
+                };
+                let report = work_run(&req);
+                let completed_sys = SystemTime::now();
+                let record = match report {
+                    Ok(report) => {
+                        if let Some(cmd_report) =
+                            report.gate.as_ref().and_then(|gate| gate.commands.first())
+                        {
+                            build_executed_command_record(
+                                &display,
+                                &argv,
+                                env_names,
+                                cmd_report,
+                                recorded_started_sys,
+                                completed_sys,
+                                &stdout_path,
+                                &stderr_path,
+                            )?
+                        } else {
+                            write_failed_placeholder_record(
+                                &display,
+                                &argv,
+                                env_names,
+                                recorded_started_sys,
+                                completed_sys,
+                                None,
+                                "",
+                                &stdout_path,
+                                &stderr_path,
+                            )?
+                        }
+                    }
+                    Err(err) => {
+                        let error = format!("verification engine failed: {err}");
+                        write_failed_placeholder_record(
+                            &display,
+                            &argv,
+                            env_names,
+                            recorded_started_sys,
+                            completed_sys,
+                            Some(127),
+                            &error,
+                            &stdout_path,
+                            &stderr_path,
+                        )?
+                    }
+                };
+                let cmd_status = record
+                    .get("status")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let exit_code = record
+                    .get("exit_code")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|code| i32::try_from(code).ok());
+                match cmd_status {
+                    "timed_out" => rc = 124,
+                    "failed" if rc == 0 => rc = exit_code.unwrap_or(127),
+                    _ => {}
+                }
+                command_records.push(record);
+            }
         }
     }
-    let effective_rc = if derived_rc != 0 {
-        derived_rc
-    } else {
-        report.rc
+
+    let completed_sys = SystemTime::now();
+    let duration_seconds = started_inst.elapsed().as_secs_f64();
+    let (tree_after, _) = read_worktree_identity(target);
+    let tree_stable = match (&tree_before, &tree_after) {
+        (Some(before), Some(after)) => Some(same_verification_tree(target, before, after)),
+        _ => None,
     };
-    let (status, rc) = terminal_status(&command_records, planned_display.len(), effective_rc);
+    let (status, rc) = terminal_status(&command_records, planned_display.len(), rc);
+
+    let parsed_commands: Vec<ReceiptCommand> = command_records
+        .iter()
+        .filter_map(|value| serde_json::from_value(value.clone()).ok())
+        .collect();
+    let started_at = format_utc_iso(started_sys);
+    let completed_at = format_utc_iso(completed_sys);
+    let mut view = ReceiptView {
+        run_id: Some(run_id.clone()),
+        status: Some(status.to_string()),
+        tree_stable,
+        tree_fingerprint: tree_before.clone(),
+        reused_from: None,
+        verify_manifest_id: None,
+        inherited_test_env: Some(inherited_env.clone()),
+        planned_commands: Some(planned_display.to_vec()),
+        argv_file_hashes: argv_hashes.clone(),
+        started_at: Some(started_at.clone()),
+        completed_at: Some(completed_at.clone()),
+        harness_session: None,
+        gating: None,
+        commands: parsed_commands,
+    };
+    let gating = stamp_gating(target, &mut view);
 
     let mut receipt = JsonMap::new();
     receipt.insert(
@@ -917,14 +1002,8 @@ fn write_executed_receipt_from_report(
         JsonValue::String(target.display().to_string()),
     );
     receipt.insert("status".into(), JsonValue::String(status.to_string()));
-    receipt.insert(
-        "started_at".into(),
-        JsonValue::String(format_utc_iso(started_sys)),
-    );
-    receipt.insert(
-        "completed_at".into(),
-        JsonValue::String(format_utc_iso(completed_sys)),
-    );
+    receipt.insert("started_at".into(), JsonValue::String(started_at));
+    receipt.insert("completed_at".into(), JsonValue::String(completed_at));
     receipt.insert("duration_seconds".into(), json!(duration_seconds));
     receipt.insert("timeout".into(), JsonValue::from(timeout));
     receipt.insert(
@@ -947,242 +1026,6 @@ fn write_executed_receipt_from_report(
     if let Some(reason) = reuse_skipped {
         receipt.insert("reuse_skipped".into(), JsonValue::String(reason));
     }
-    receipt.insert(
-        "baseline_commit".into(),
-        head_before
-            .clone()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    receipt.insert(
-        "tree_fingerprint".into(),
-        report
-            .tree_fingerprint
-            .or(tree_before)
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    receipt.insert(
-        "tree_fingerprint_head".into(),
-        head_before
-            .clone()
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    receipt.insert(
-        "tree_fingerprint_after".into(),
-        report
-            .tree_fingerprint_after
-            .map(JsonValue::String)
-            .unwrap_or(JsonValue::Null),
-    );
-    receipt.insert(
-        "tree_stable".into(),
-        report
-            .tree_stable
-            .map(JsonValue::Bool)
-            .unwrap_or(JsonValue::Null),
-    );
-    receipt.insert("changes_patch_sha256".into(), JsonValue::Null);
-    if let Some(gating) = report.gating {
-        receipt.insert("gating".into(), JsonValue::Object(gating));
-    }
-    if let Some(git) = read_git_snapshot(target, head_before.as_deref()) {
-        receipt.insert("git".into(), git);
-    }
-
-    write_receipt_json(&run_dir, &receipt)?;
-    Ok((receipt, rc))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_mixed_or_rejected_receipt(
-    target: &Path,
-    planned: &[PlannedInput],
-    planned_display: &[String],
-    timeout: i64,
-    timeout_s: u64,
-    tree_before: Option<String>,
-    head_before: Option<String>,
-    inherited_env: &JsonValue,
-    argv_hashes: Option<BTreeMap<String, String>>,
-) -> Result<(JsonMap<String, JsonValue>, i32), String> {
-    let started_sys = SystemTime::now();
-    let started_inst = Instant::now();
-    let (run_id, run_dir) = create_run_dir(target, started_sys)?;
-
-    let mut command_records = Vec::with_capacity(planned.len());
-    let mut rc = 0i32;
-
-    for (idx, item) in planned.iter().enumerate() {
-        let index = idx + 1;
-        let display = item.display();
-        let parsed = match item {
-            PlannedInput::StringCommand(cmd) => verify_parse_command(cmd, target),
-            PlannedInput::Argv(argv) => verify_parse_argv(argv, target),
-        };
-        let stdout_path = run_dir.join(format!("command-{index}-stdout.log"));
-        let stderr_path = run_dir.join(format!("command-{index}-stderr.log"));
-        let cmd_started_sys = SystemTime::now();
-
-        match parsed {
-            Err((env_map, error)) => {
-                fs::write(&stdout_path, "")
-                    .map_err(|err| format!("writing {}: {err}", stdout_path.display()))?;
-                fs::write(&stderr_path, format!("{error}\n"))
-                    .map_err(|err| format!("writing {}: {err}", stderr_path.display()))?;
-                let env_names: Vec<JsonValue> =
-                    env_map.keys().cloned().map(JsonValue::String).collect();
-                let mut map = JsonMap::new();
-                map.insert("command".into(), JsonValue::String(display));
-                map.insert("env".into(), JsonValue::Array(env_names));
-                map.insert(
-                    "started_at".into(),
-                    JsonValue::String(format_utc_iso(cmd_started_sys)),
-                );
-                map.insert("status".into(), JsonValue::String("rejected".into()));
-                map.insert("exit_code".into(), JsonValue::from(2));
-                map.insert("stdout_summary".into(), JsonValue::String(String::new()));
-                map.insert("stderr_summary".into(), JsonValue::String(error));
-                map.insert(
-                    "stdout_log_path".into(),
-                    JsonValue::String(stdout_path.display().to_string()),
-                );
-                map.insert(
-                    "stderr_log_path".into(),
-                    JsonValue::String(stderr_path.display().to_string()),
-                );
-                map.insert("test_outcomes".into(), JsonValue::Null);
-                command_records.push(JsonValue::Object(map));
-                if rc == 0 {
-                    rc = 2;
-                }
-            }
-            Ok((argv, env_map)) => {
-                let req = WorkRunRequest {
-                    root: target.to_path_buf(),
-                    commands: vec![WorkCommand {
-                        display: display.clone(),
-                        argv: verify_execution_argv(&argv, target),
-                        env: env_map.clone(),
-                        nodeids: Vec::new(),
-                    }],
-                    timeout_s: Some(timeout_s),
-                    env: Some(process_env()),
-                    tree_fingerprint: tree_before.clone(),
-                    inherited_test_env: Some(inherited_env.clone()),
-                    verify_manifest_id: None,
-                    reuse_enabled: false,
-                    reuse_candidates: Vec::new(),
-                };
-                let report =
-                    work_run(&req).map_err(|err| format!("verification engine failed: {err}"))?;
-                let cmd_completed_sys = SystemTime::now();
-                let env_names: Vec<JsonValue> =
-                    env_map.keys().cloned().map(JsonValue::String).collect();
-                if let Some(cmd_report) = report.gate.as_ref().and_then(|g| g.commands.first()) {
-                    let record = build_executed_command_record(
-                        &display,
-                        &argv,
-                        env_names,
-                        cmd_report,
-                        cmd_started_sys,
-                        cmd_completed_sys,
-                        &stdout_path,
-                        &stderr_path,
-                    )?;
-                    let cmd_status = record
-                        .get("status")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("");
-                    let exit_code = record
-                        .get("exit_code")
-                        .and_then(JsonValue::as_i64)
-                        .map(|c| c as i32);
-                    match cmd_status {
-                        "timed_out" => rc = 124,
-                        "busy" if rc == 0 => rc = BUSY_EXIT_CODE,
-                        "failed" if rc == 0 => {
-                            rc = exit_code.filter(|&c| c != 0).unwrap_or(127);
-                        }
-                        _ => {}
-                    }
-                    command_records.push(record);
-                }
-            }
-        }
-    }
-
-    let completed_sys = SystemTime::now();
-    let duration_seconds = started_inst.elapsed().as_secs_f64();
-    let (tree_after, _) = read_worktree_identity(target);
-    let tree_stable = match (&tree_before, &tree_after) {
-        (Some(before), Some(after)) => Some(before == after),
-        _ => None,
-    };
-
-    let (status, rc) = terminal_status(&command_records, planned_display.len(), rc);
-
-    let parsed_commands: Vec<ReceiptCommand> = command_records
-        .iter()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
-        .collect();
-    let mut view = ReceiptView {
-        run_id: Some(run_id.clone()),
-        status: Some(status.to_string()),
-        tree_stable,
-        tree_fingerprint: tree_before.clone(),
-        reused_from: None,
-        verify_manifest_id: None,
-        inherited_test_env: Some(inherited_env.clone()),
-        planned_commands: Some(planned_display.to_vec()),
-        argv_file_hashes: argv_hashes.clone(),
-        started_at: Some(format_utc_iso(started_sys)),
-        completed_at: Some(format_utc_iso(completed_sys)),
-        harness_session: None,
-        gating: None,
-        commands: parsed_commands,
-    };
-    let gating = stamp_gating(target, &mut view);
-
-    let mut receipt = JsonMap::new();
-    receipt.insert(
-        "schema_version".into(),
-        JsonValue::from(VERIFY_RECEIPT_SCHEMA_VERSION),
-    );
-    receipt.insert("run_id".into(), JsonValue::String(run_id));
-    receipt.insert(
-        "target".into(),
-        JsonValue::String(target.display().to_string()),
-    );
-    receipt.insert("status".into(), JsonValue::String(status.to_string()));
-    receipt.insert(
-        "started_at".into(),
-        JsonValue::String(format_utc_iso(started_sys)),
-    );
-    receipt.insert(
-        "completed_at".into(),
-        JsonValue::String(format_utc_iso(completed_sys)),
-    );
-    receipt.insert("duration_seconds".into(), json!(duration_seconds));
-    receipt.insert("timeout".into(), JsonValue::from(timeout));
-    receipt.insert(
-        "path".into(),
-        JsonValue::String(run_dir.display().to_string()),
-    );
-    receipt.insert("commands".into(), JsonValue::Array(command_records));
-    receipt.insert(
-        "planned_commands".into(),
-        JsonValue::Array(
-            planned_display
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    receipt.insert("argv_file_hashes".into(), argv_hashes_to_json(argv_hashes));
-    receipt.insert("inherited_test_env".into(), inherited_env.clone());
     receipt.insert(
         "baseline_commit".into(),
         head_before
@@ -1219,6 +1062,64 @@ fn write_mixed_or_rejected_receipt(
 
     write_receipt_json(&run_dir, &receipt)?;
     Ok((receipt, rc))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_failed_placeholder_record(
+    display: &str,
+    argv: &[String],
+    env_names: Vec<JsonValue>,
+    started_sys: SystemTime,
+    completed_sys: SystemTime,
+    exit_code: Option<i32>,
+    stderr_text: &str,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<JsonValue, String> {
+    fs::write(stdout_path, "")
+        .map_err(|err| format!("writing {}: {err}", stdout_path.display()))?;
+    fs::write(stderr_path, stderr_text)
+        .map_err(|err| format!("writing {}: {err}", stderr_path.display()))?;
+    let duration_seconds = completed_sys
+        .duration_since(started_sys)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut map = JsonMap::new();
+    map.insert("command".into(), JsonValue::String(display.to_string()));
+    map.insert(
+        "argv".into(),
+        JsonValue::Array(argv.iter().cloned().map(JsonValue::String).collect()),
+    );
+    map.insert("env".into(), JsonValue::Array(env_names));
+    map.insert(
+        "started_at".into(),
+        JsonValue::String(format_utc_iso(started_sys)),
+    );
+    map.insert(
+        "completed_at".into(),
+        JsonValue::String(format_utc_iso(completed_sys)),
+    );
+    map.insert("duration_seconds".into(), json!(duration_seconds));
+    map.insert("status".into(), JsonValue::String("failed".into()));
+    map.insert(
+        "exit_code".into(),
+        exit_code.map(JsonValue::from).unwrap_or(JsonValue::Null),
+    );
+    map.insert("stdout_summary".into(), JsonValue::String(String::new()));
+    map.insert(
+        "stderr_summary".into(),
+        JsonValue::String(scanner_run_summary(stderr_text, SUMMARY_LIMIT)),
+    );
+    map.insert(
+        "stdout_log_path".into(),
+        JsonValue::String(stdout_path.display().to_string()),
+    );
+    map.insert(
+        "stderr_log_path".into(),
+        JsonValue::String(stderr_path.display().to_string()),
+    );
+    map.insert("test_outcomes".into(), JsonValue::Null);
+    Ok(JsonValue::Object(map))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1525,6 +1426,48 @@ fn verify_parse_argv(argv: &[String], target: &Path) -> ParsedCommand {
     Ok((argv.to_vec(), BTreeMap::new()))
 }
 
+fn expand_verify_user(raw: &str) -> Option<PathBuf> {
+    if raw == "~" {
+        return verify_home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return Some(verify_home_dir()?.join(rest));
+    }
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix("~\\") {
+        return Some(verify_home_dir()?.join(rest));
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn verify_home_dir() -> Option<PathBuf> {
+    let candidate = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }?;
+    (!candidate.is_empty()).then(|| PathBuf::from(candidate))
+}
+
+fn join_target_path(target: &Path, expanded: &Path) -> PathBuf {
+    if expanded.is_absolute() {
+        return expanded.to_path_buf();
+    }
+    let joined = target.join(expanded);
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        joined
+    } else {
+        out
+    }
+}
+
 fn verify_execution_argv(argv: &[String], target: &Path) -> Vec<String> {
     let mut execution_argv = argv.to_vec();
     let Some(first) = execution_argv.first() else {
@@ -1533,24 +1476,18 @@ fn verify_execution_argv(argv: &[String], target: &Path) -> Vec<String> {
     if !token_is_path(first) {
         return execution_argv;
     }
-    let expanded = expand_user(Path::new(first));
-    if first == "~" || first.starts_with("~/") || first.starts_with("~\\") {
-        execution_argv[0] = expanded.to_string_lossy().into_owned();
-    }
+    let Some(expanded) = expand_verify_user(first) else {
+        return execution_argv;
+    };
+    let executable_path = join_target_path(target, &expanded);
+    execution_argv[0] = executable_path.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
-        let executable_path = if expanded.is_absolute() {
-            expanded
-        } else {
-            target.join(expanded)
-        };
         if let Some(hosted) = windows_script_execution_argv(&executable_path, &execution_argv[1..])
         {
             return hosted;
         }
     }
-    #[cfg(not(windows))]
-    let _ = target;
     execution_argv
 }
 
@@ -1585,18 +1522,76 @@ fn windows_script_execution_argv(script: &Path, script_args: &[String]) -> Optio
         return Some(out);
     }
     let token = read_script_shebang_token(script)?;
-    let interpreter = which_executable(&token, None)?;
-    let mut out = vec![
-        interpreter.to_string_lossy().into_owned(),
-        script.to_string_lossy().into_owned(),
-    ];
+    let interpreter = windows_resolve_interpreter(&token)?;
+    let mut out = vec![interpreter, script.to_string_lossy().into_owned()];
     out.extend(script_args.iter().cloned());
     Some(out)
 }
 
 #[cfg(windows)]
+fn windows_git_shell_candidates(name: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(value) = std::env::var_os(key) {
+            if !value.is_empty() {
+                roots.push(PathBuf::from(value).join("Git"));
+            }
+        }
+    }
+    roots.push(PathBuf::from(r"C:\Program Files\Git"));
+    roots.push(PathBuf::from(r"C:\Program Files (x86)\Git"));
+    let exe = format!("{name}.exe");
+    let mut out = Vec::new();
+    for root in roots {
+        out.push(root.join("bin").join(&exe));
+        out.push(root.join("usr").join("bin").join(&exe));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn is_wsl_bash(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.ends_with("\\system32\\bash.exe") || normalized.contains("\\windowsapps\\bash.exe")
+}
+
+#[cfg(windows)]
+fn windows_resolve_interpreter(token: &str) -> Option<String> {
+    let candidate = Path::new(token);
+    if candidate.is_file() {
+        return Some(token.to_string());
+    }
+    let spelling = token.replace('\\', "/");
+    let mut name = spelling.rsplit('/').next().unwrap_or(&spelling).to_string();
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        let cut = name.len() - 4;
+        name.truncate(cut);
+    }
+    if name == "bash" || name == "sh" {
+        for path in windows_git_shell_candidates(&name) {
+            if path.is_file() {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let found = which_executable(&name, None);
+    if let Some(executable) = &found {
+        if !((name == "bash" || name == "sh") && is_wsl_bash(executable)) {
+            return Some(executable.to_string_lossy().into_owned());
+        }
+    }
+    if name == "bash" || name == "sh" {
+        return found.map(|path| path.to_string_lossy().into_owned());
+    }
+    which_executable(token, None).map(|path| path.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
 fn read_script_shebang_token(script: &Path) -> Option<String> {
-    use std::io::Read;
     let mut file = fs::File::open(script).ok()?;
     let mut buf = [0u8; 512];
     let n = file.read(&mut buf).ok()?;
@@ -1625,17 +1620,17 @@ fn read_script_shebang_token(script: &Path) -> Option<String> {
 fn validate_executable(
     argv0: &str,
     target: &Path,
-    path_override: Option<&std::ffi::OsStr>,
+    path_override: Option<&OsStr>,
 ) -> Result<(), String> {
     if argv0.trim().is_empty() {
         return Err(format!("verification command is not resolvable: {argv0}"));
     }
     if token_is_path(argv0) {
-        let mut p = expand_user(Path::new(argv0));
-        if !p.is_absolute() {
-            p = target.join(p);
-        }
-        if !p.exists() {
+        let Some(expanded) = expand_verify_user(argv0) else {
+            return Err(format!("verification command is not resolvable: {argv0}"));
+        };
+        let executable_path = join_target_path(target, &expanded);
+        if !executable_path.exists() {
             return Err(format!("verification command is not resolvable: {argv0}"));
         }
         return Ok(());
@@ -1652,10 +1647,30 @@ fn validate_executable(
     Ok(())
 }
 
-fn which_executable(name: &str, path_override: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let path_var = path_override
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"))?;
+fn default_search_path() -> OsString {
+    #[cfg(windows)]
+    {
+        OsString::from(r".;C:\bin")
+    }
+    #[cfg(not(windows))]
+    {
+        OsString::from("/bin:/usr/bin")
+    }
+}
+
+fn which_executable(name: &str, path_override: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = match path_override {
+        Some(path) => {
+            if path.is_empty() {
+                return None;
+            }
+            path.to_os_string()
+        }
+        None => match std::env::var_os("PATH") {
+            Some(value) if !value.is_empty() => value,
+            _ => default_search_path(),
+        },
+    };
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if is_executable_file(&candidate) {
@@ -1756,7 +1771,7 @@ fn shlex_split_windows(command: &str) -> Result<Vec<String>, &'static str> {
                     quote = Some(ch);
                     current.push(ch);
                 }
-                c if c.is_whitespace() => {
+                ' ' | '\t' | '\r' | '\n' => {
                     if !current.is_empty() {
                         out.push(strip_outer_quotes(&current));
                         current.clear();
@@ -1823,7 +1838,7 @@ fn shlex_split_posix(command: &str) -> Result<Vec<String>, &'static str> {
                 }
                 any = true;
             }
-            ch if ch.is_whitespace() && !in_single && !in_double => {
+            ch if matches!(ch, ' ' | '\t' | '\r' | '\n') && !in_single && !in_double => {
                 if !current.is_empty() || any {
                     out.push(std::mem::take(&mut current));
                     any = false;
@@ -1846,9 +1861,13 @@ fn shlex_split_posix(command: &str) -> Result<Vec<String>, &'static str> {
 
 fn normalize_policy_executable(argv0: &str) -> String {
     let spelling = argv0.replace('\\', "/");
-    let raw_basename = spelling.rsplit('/').next().unwrap_or(&spelling);
-    // Strip Windows drive prefix if present (e.g. C:cmd.exe -> cmd.exe).
-    let no_drive = if raw_basename.len() >= 2 && raw_basename.as_bytes()[1] == b':' {
+    let raw_basename = spelling
+        .rsplit('/')
+        .find(|part| !part.is_empty() && *part != ".")
+        .unwrap_or("");
+    let bytes = raw_basename.as_bytes();
+    // Strip a Windows drive prefix if present (e.g. C:cmd.exe -> cmd.exe).
+    let no_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         &raw_basename[2..]
     } else {
         raw_basename
@@ -1862,6 +1881,47 @@ fn normalize_policy_executable(argv0: &str) -> String {
         }
     }
     basename.strip_prefix("./").unwrap_or(&basename).to_string()
+}
+
+fn policy_prefix_limit() -> usize {
+    HIGH_RISK_COMMANDS
+        .iter()
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+
+/// Mirror Python's `_policy_launcher_values`: the whole argument, any `=`
+/// value, and suffixes after short-option clusters (`env -Sbash`, `xargs -I{}`
+/// style embedded command payloads) so launchers cannot smuggle a blocked shell.
+fn policy_launcher_values(argument: &str) -> Vec<String> {
+    let mut values = vec![argument.to_string()];
+    if let Some((_, rhs)) = argument.split_once('=') {
+        values.push(rhs.to_string());
+    }
+    let chars: Vec<char> = argument.chars().collect();
+    if chars.first() == Some(&'-') {
+        let mut end = 1usize;
+        while end < chars.len() && chars[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        if end > 1 {
+            let prefix_limit = policy_prefix_limit();
+            let mut prefix_kinds: HashSet<bool> = HashSet::new();
+            let stop = std::cmp::min(end + 1, chars.len());
+            for index in 2..stop {
+                if index < end.saturating_sub(prefix_limit) {
+                    let starts_with_letter = chars[index].is_alphabetic();
+                    if !prefix_kinds.insert(starts_with_letter) {
+                        continue;
+                    }
+                }
+                values.push(chars[index..].iter().collect());
+            }
+        }
+    }
+    values
 }
 
 fn launcher_subcommands(launcher: &str) -> Option<&'static [&'static str]> {
@@ -1899,15 +1959,11 @@ fn policy_blocked_name(argv: &[String]) -> Option<String> {
 
 fn policy_blocked_arguments(arguments: &[String], launcher: &str, depth: usize) -> Option<String> {
     for argument in arguments {
-        if argument.len() > POLICY_MAX_ARGUMENT_LENGTH {
+        if argument.chars().count() > POLICY_MAX_ARGUMENT_LENGTH {
             return Some(launcher.to_string());
         }
-        let mut candidates = vec![argument.as_str()];
-        if let Some((_, val)) = argument.split_once('=') {
-            candidates.push(val);
-        }
-        for value in candidates {
-            if let Some(name) = policy_blocked_value(value, launcher, depth) {
+        for value in policy_launcher_values(argument) {
+            if let Some(name) = policy_blocked_value(&value, launcher, depth) {
                 return Some(name);
             }
             if launcher == "hatch" {
@@ -1922,11 +1978,38 @@ fn policy_blocked_arguments(arguments: &[String], launcher: &str, depth: usize) 
     None
 }
 
+fn policy_first_word(value: &str) -> Option<&str> {
+    let trimmed = value.trim_start_matches(|c: char| c.is_whitespace());
+    let first = trimmed.chars().next()?;
+    if first == '"' || first == '\'' {
+        if let Some(rel) = trimmed[1..].find(first) {
+            let end = 1 + rel + first.len_utf8();
+            let after = &trimmed[end..];
+            if after.is_empty() || after.chars().next().is_some_and(|c| c.is_whitespace()) {
+                return Some(&trimmed[..end]);
+            }
+        }
+    }
+    let end = trimmed
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(trimmed.len());
+    Some(&trimmed[..end])
+}
+
 fn policy_blocked_value(value: &str, launcher: &str, depth: usize) -> Option<String> {
-    let trimmed = value.trim_matches(|c| c == '"' || c == '\'');
-    let name = normalize_policy_executable(trimmed);
+    let trimmed_value = value.trim_matches(|c| c == '"' || c == '\'');
+    let name = normalize_policy_executable(trimmed_value);
     if HIGH_RISK_COMMANDS.contains(&name.as_str()) {
         return Some(name);
+    }
+    if let Some(first) = policy_first_word(value) {
+        if first != value && split_env_assignment(first).is_none() {
+            let first_trimmed = first.trim_matches(|c| c == '"' || c == '\'');
+            let first_name = normalize_policy_executable(first_trimmed);
+            if HIGH_RISK_COMMANDS.contains(&first_name.as_str()) {
+                return Some(first_name);
+            }
+        }
     }
     if !value
         .chars()
@@ -1946,10 +2029,6 @@ fn policy_blocked_value(value: &str, launcher: &str, depth: usize) -> Option<Str
         .unwrap_or(words.len());
     policy_blocked_arguments(&words[start..], launcher, depth + 1)
 }
-
-// ---------------------------------------------------------------------------
-// argv_file_hashes (parity with engines/verify/src/work_gate.rs & verify_argv_files.py)
-// ---------------------------------------------------------------------------
 
 fn compute_argv_file_hashes(
     root: &Path,
@@ -1977,11 +2056,13 @@ fn compute_argv_file_hashes(
             if index == 0 && !token_is_path(arg) {
                 continue;
             }
-            let path = expand_user(Path::new(arg));
-            let path = if path.is_absolute() {
-                path
+            let Some(expanded) = expand_verify_user(arg) else {
+                return (None, None);
+            };
+            let path = if expanded.is_absolute() {
+                expanded
             } else {
-                root.join(path)
+                root.join(expanded)
             };
             let metadata = match fs::metadata(&path) {
                 Ok(meta) => meta,
@@ -2019,12 +2100,13 @@ fn compute_argv_file_hashes(
                 .to_string_lossy()
                 .into_owned();
             if let std::collections::btree_map::Entry::Vacant(entry) = hashes.entry(key) {
-                let Ok(data) = fs::read(&canonical) else {
-                    return (None, None);
+                let data = match read_bounded(&canonical, MAX_ARGV_FILE_BYTES) {
+                    Ok(data) => data,
+                    Err(ReadError::TooLarge) => {
+                        return (None, Some("argv_file_too_large".to_string()));
+                    }
+                    Err(ReadError::Io(_)) => return (None, None),
                 };
-                if data.len() as u64 > MAX_ARGV_FILE_BYTES {
-                    return (None, Some("argv_file_too_large".to_string()));
-                }
                 entry.insert(sha256_hex(&data));
             }
         }
@@ -2046,13 +2128,14 @@ fn strip_verbatim_path(path: &Path) -> PathBuf {
 }
 
 fn git_ignored(root: &Path, path: &Path) -> Option<bool> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["check-ignore", "--quiet"])
-        .arg(path)
-        .output()
-        .ok()?;
+    let root = strip_verbatim_path(root);
+    let path = strip_verbatim_path(path);
+    let args = vec![
+        OsString::from("check-ignore"),
+        OsString::from("--quiet"),
+        path.into_os_string(),
+    ];
+    let output = run_git_bounded(&root, &args, Duration::from_secs(30))?;
     match output.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
@@ -2141,5 +2224,52 @@ mod tests {
     fn scanner_summary_truncates_cleanly() {
         assert_eq!(scanner_run_summary("  hello  \n", 10), "hello");
         assert_eq!(scanner_run_summary("abcdefghij", 8), "abcde...");
+    }
+
+    #[test]
+    fn policy_normalization_strips_trailing_slashes_and_dots() {
+        assert_eq!(normalize_policy_executable("/bin/bash/"), "bash");
+        assert_eq!(normalize_policy_executable("/bin/./bash"), "bash");
+        assert_eq!(normalize_policy_executable("C:cmd.exe"), "cmd");
+        assert_eq!(normalize_policy_executable("bash/."), "bash");
+        assert_eq!(normalize_policy_executable("/"), "");
+    }
+
+    #[test]
+    fn policy_blocks_launcher_short_option_smuggling() {
+        for argv in [
+            vec!["env", "-Sbash", "-c", "echo pwned"],
+            vec!["env", "-S/bin/sh"],
+            vec!["env", "-S\"sh -c true\""],
+            vec!["env", "bash", "-c", "true"],
+            vec!["env", "bash -c true"],
+            vec!["sudo", "-u", "root", "bash", "-c", "true"],
+            vec!["xargs", "-I{}", "sh", "-c"],
+            vec!["/bin/bash/"],
+            vec!["env", "-S\"bash -c 'echo pwned'\""],
+        ] {
+            let owned: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+            assert!(
+                policy_blocked_name(&owned).is_some(),
+                "expected blocked: {argv:?}"
+            );
+        }
+        let allowed: Vec<String> = ["env", "-S/bin/echo", "ok"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        assert_eq!(policy_blocked_name(&allowed), None);
+    }
+
+    #[test]
+    fn shlex_splits_only_ascii_whitespace_like_python() {
+        assert_eq!(
+            shlex_split_posix("echo\u{a0}x").unwrap(),
+            vec!["echo\u{a0}x".to_string()]
+        );
+        assert_eq!(
+            shlex_split_windows("echo\u{a0}x").unwrap(),
+            vec!["echo\u{a0}x".to_string()]
+        );
     }
 }

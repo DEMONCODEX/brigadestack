@@ -60,8 +60,12 @@ back silently.
   exit 3 (`NotPorted`). Receipts omit Python-side auxiliary sections that are
   not yet ported (`agent_identity`, `brigade_install`, `causal_receipt`,
   `code_graph_delta`, `digests`/signing, `evidence`, `producer_work_session_id`),
-  and archive/prune, cancellation signals, and fleet completion events remain
-  unported.
+  skip Python's `changes.patch` and `summary.md` sidecars
+  (`changes_patch_sha256` is null), and archive/prune, cancellation signals,
+  and fleet completion events remain unported. Blank raw `--command` entries
+  are refused up front (exit 2) instead of writing a rejected receipt with an
+  empty `planned_commands` entry that `work verify push-check` treats as
+  malformed.
 - `work verify push-check` reads `verify_archive_dir` from `.brigade/config.json`
   when present (falling back to `.brigade/work/verify-archive`) without running
   Python's full config-schema validation, and rejects non-UTF-8 pre-push stdin
