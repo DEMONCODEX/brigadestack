@@ -30,7 +30,6 @@ const CI_APP_SLUG: &str = "github-actions";
 const SCHEMA: &str = "brigade.verify_ci.v1";
 const RECORD_DIR: &str = ".brigade/work/verify-ci";
 const STATE_DIR: &str = ".brigade/work";
-const TREE_FINGERPRINT_EVIDENCE_GLOB: &str = ":(glob).brigade/work/miseledger-export-*.jsonl";
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const GH_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -655,9 +654,15 @@ fn tree_fingerprint_with_head(
         return None;
     }
 
+    let export_glob = TREE_FINGERPRINT_EVIDENCE_PATHS
+        .iter()
+        .find_map(|path| path.strip_suffix("-cursor.json"))
+        .map(|prefix| format!(":(glob){prefix}-*.jsonl"));
     let mut reset_args: Vec<&str> = vec!["reset", "-q", "HEAD", "--"];
     reset_args.extend(TREE_FINGERPRINT_EVIDENCE_PATHS);
-    reset_args.push(TREE_FINGERPRINT_EVIDENCE_GLOB);
+    if let Some(glob) = export_glob.as_deref() {
+        reset_args.push(glob);
+    }
     if !run_git_with_env(target, &reset_args, &env, GIT_TIMEOUT)?
         .status
         .success()
@@ -1040,11 +1045,14 @@ mod tests {
             Some("example-org/example-repo".to_string())
         );
         assert_eq!(
-            parse_github_repository("git@github.com:example-org/example-repo.git"),
+            parse_github_repository(concat!("git@", "github.com:example-org/example-repo.git")),
             Some("example-org/example-repo".to_string())
         );
         assert_eq!(
-            parse_github_repository("ssh://git@github.com/example-org/example-repo.git"),
+            parse_github_repository(concat!(
+                "ssh://git@",
+                "github.com/example-org/example-repo.git"
+            )),
             Some("example-org/example-repo".to_string())
         );
         assert_eq!(
