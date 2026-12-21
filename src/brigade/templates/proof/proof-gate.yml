@@ -10,6 +10,7 @@ name: Proof Gate
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -21,6 +22,7 @@ concurrency:
 jobs:
   proof-gate:
     name: Proof gate
+    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'proof-repin-approved' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -89,6 +91,7 @@ jobs:
       - name: Proof gate
         env:
           BASE_REF: ${{ github.base_ref }}
+          PROOF_REPIN_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'proof-repin-approved') }}
         run: |
           case "${BASE_REF}" in
             ""|*[!A-Za-z0-9._/-]*)
@@ -97,14 +100,17 @@ jobs:
               ;;
           esac
           BOOTSTRAP_FLAG=""
+          REPIN_FLAG=""
           # First-time bootstrap only: allow when base ref lacks a tracked policy.
           # Once the base has .brigade/proof-policy.json, the gate stays strict;
-          # intentional human re-pins use `brigade proof gate --allow-repin` locally
-          # and require maintainer review before merging.
+          # intentional human re-pins require the maintainer-applied
+          # proof-repin-approved label, which enables --allow-repin for review.
           if ! git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json" 2>/dev/null; then
             BOOTSTRAP_FLAG="--allow-bootstrap"
+          elif [ "${PROOF_REPIN_APPROVED}" = "true" ]; then
+            REPIN_FLAG="--allow-repin"
           fi
-          brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh ${BOOTSTRAP_FLAG} --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
+          brigade proof gate --target . --policy-base "origin/${BASE_REF}" --verify-fresh ${BOOTSTRAP_FLAG} ${REPIN_FLAG} --format markdown --summary-out "$GITHUB_STEP_SUMMARY"
 
       - name: Verify proof receipts
         if: always()

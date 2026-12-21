@@ -181,8 +181,9 @@ def test_gate_workflow_template_is_safe() -> None:
     text = summary.render_gate_workflow()
 
     assert "pull_request_target" not in text
-    assert "on:\n  pull_request:\n" in text
+    assert "on:\n  pull_request:\n    types: [opened, synchronize, reopened, labeled]\n" in text
     assert "permissions:\n  contents: read\n" in text
+    assert "github.event.label.name == 'proof-repin-approved'" in text
     assert "contents: write" not in text
     assert "pull-requests: write" not in text
 
@@ -214,6 +215,10 @@ def test_gate_workflow_template_is_safe() -> None:
     assert ".brigade/proof/runs/" in text
     assert "--allow-bootstrap" in text
     assert 'git cat-file -e "origin/${BASE_REF}:.brigade/proof-policy.json"' in text
+    assert (
+        "PROOF_REPIN_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'proof-repin-approved') }}" in text
+    )
+    assert 'REPIN_FLAG="--allow-repin"' in text
 
 
 def test_render_gate_markdown_surfaces_bootstrap_repin_and_audit_allowances() -> None:
