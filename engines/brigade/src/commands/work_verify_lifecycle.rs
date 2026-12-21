@@ -333,51 +333,90 @@ pub(super) fn load_key(target: &Path) -> Result<Option<(Vec<u8>, String)>, Strin
 ///
 /// Never honors `BRIGADE_RECEIPT_SIGNING_KEY_FILE` and verifies regular-file,
 /// single-link, current-owner, and private-mode (`0o077 == 0`) confinement on Unix.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KEY_OPEN_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KEY_OPEN_NONBLOCK: i32 = 0o4000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KEY_OPEN_DIRECTORY: i32 = 0o200000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KEY_OPEN_CLOEXEC: i32 = 0o2000000;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const KEY_OPEN_NOFOLLOW: i32 = 0x0100;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const KEY_OPEN_NONBLOCK: i32 = 0x0004;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const KEY_OPEN_DIRECTORY: i32 = 0x100000;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const KEY_OPEN_CLOEXEC: i32 = 0x1000000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+const KEY_OPEN_NOFOLLOW: i32 = 0;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+const KEY_OPEN_NONBLOCK: i32 = 0;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+const KEY_OPEN_DIRECTORY: i32 = 0;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+const KEY_OPEN_CLOEXEC: i32 = 0;
+
 #[cfg(unix)]
 pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
 
     let resolved_target = fs::canonicalize(target).ok()?;
-    let target_name = CString::new(resolved_target.as_os_str().as_bytes()).ok()?;
-    let target_fd = unsafe {
-        libc::open(
-            target_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if target_fd < 0 {
+    let brigade_dir_path = resolved_target.join(".brigade");
+    let brigade_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(KEY_OPEN_DIRECTORY | KEY_OPEN_NOFOLLOW | KEY_OPEN_CLOEXEC)
+        .open(&brigade_dir_path)
+        .ok()?;
+    let brigade_before = brigade_dir.metadata().ok()?;
+    if !brigade_before.is_dir() {
         return None;
     }
-    let target_dir = unsafe { File::from_raw_fd(target_fd) };
-    let brigade_name = CString::new(".brigade").ok()?;
-    let brigade_fd = unsafe {
-        libc::openat(
-            target_dir.as_raw_fd(),
-            brigade_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if brigade_fd < 0 {
-        return None;
-    }
-    let brigade_dir = unsafe { File::from_raw_fd(brigade_fd) };
-    let key_name = CString::new(KEY_NAME).ok()?;
-    let key_fd = unsafe {
-        libc::openat(
-            brigade_dir.as_raw_fd(),
-            key_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if key_fd < 0 {
-        return None;
-    }
-    let mut file = unsafe { File::from_raw_fd(key_fd) };
+    let path = brigade_dir_path.join(KEY_NAME);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(KEY_OPEN_NOFOLLOW | KEY_OPEN_NONBLOCK | KEY_OPEN_CLOEXEC)
+        .open(&path)
+        .ok()?;
     let before = file.metadata().ok()?;
-    let current_uid = unsafe { libc::getuid() };
+    let current_uid = unsafe { getuid() };
     if !before.is_file()
         || before.nlink() != 1
         || before.uid() != current_uid
@@ -392,22 +431,9 @@ pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
         .read_to_end(&mut data)
         .ok()?;
     let after = file.metadata().ok()?;
-    let mut live_stat: libc::stat = unsafe { std::mem::zeroed() };
-    let stat_rc = unsafe {
-        libc::fstatat(
-            brigade_dir.as_raw_fd(),
-            key_name.as_ptr(),
-            &mut live_stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if stat_rc != 0 {
-        return None;
-    }
-    let live_dev = live_stat.st_dev as u64;
-    let live_ino = live_stat.st_ino as u64;
-    let live_mode = live_stat.st_mode as u32;
-    let live_regular = (live_mode & libc::S_IFMT) == libc::S_IFREG;
+    let live = fs::symlink_metadata(&path).ok()?;
+    let brigade_after = fs::symlink_metadata(&brigade_dir_path).ok()?;
+    let brigade_handle_after = brigade_dir.metadata().ok()?;
     if before.dev() != after.dev()
         || before.ino() != after.ino()
         || before.mode() != after.mode()
@@ -417,8 +443,19 @@ pub(super) fn load_workspace_key(target: &Path) -> Option<(Vec<u8>, String)> {
         || before.size() != after.size()
         || before.mtime_nsec() != after.mtime_nsec()
         || before.ctime_nsec() != after.ctime_nsec()
-        || (live_dev, live_ino) != (before.dev(), before.ino())
-        || !live_regular
+        || !live.file_type().is_file()
+        || (live.dev(), live.ino()) != (before.dev(), before.ino())
+        || live.mode() != before.mode()
+        || live.nlink() != before.nlink()
+        || live.uid() != before.uid()
+        || live.gid() != before.gid()
+        || live.size() != before.size()
+        || live.mtime_nsec() != before.mtime_nsec()
+        || live.ctime_nsec() != before.ctime_nsec()
+        || brigade_after.file_type().is_symlink()
+        || !brigade_after.is_dir()
+        || (brigade_after.dev(), brigade_after.ino())
+            != (brigade_handle_after.dev(), brigade_handle_after.ino())
         || data.len() as u64 != before.size()
     {
         return None;
