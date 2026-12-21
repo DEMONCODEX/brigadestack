@@ -182,6 +182,26 @@ and logs in the sealed receipt.
 `brigade proof sanity` is currently Kani-only and exits `2` with an explicit
 error on Lean 4 policies.
 
+## Repository dogfood pilot
+
+This repository tracks `.brigade/proof-policy.json` for a small Rust kernel
+pilot on the `brigade-memory` crate: `engines/memory/src/recall.rs::clamp_limit`.
+Three locked Kani harnesses in `engines/memory/src/kani_proofs.rs` prove the
+recall limit bounds, monotonicity, and fixed-point/idempotence contract over
+arbitrary `usize` inputs. The policy locks `engines/memory/src/kani_proofs.rs`,
+the root/crate manifests, Cargo lock/config, and `proof-rust-toolchain.toml`.
+
+```bash
+brigade proof check --target .
+brigade proof sanity --target .
+brigade proof gate --target . --policy-base origin/main
+brigade proof doctor --target .
+```
+
+`brigade proof ci-init --target .` installs the safe PR workflow template
+(`.github/workflows/proof-gate.yml`) for repositories whose policy already
+exists on the base branch.
+
 ## Honest trust boundary
 
 - **Kani (`bounded_code`):** bounded model checking. `PROVED` means Kani found
