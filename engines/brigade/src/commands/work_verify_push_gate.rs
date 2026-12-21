@@ -1436,10 +1436,7 @@ fn unified_diff_lines(
         prefix += 1;
     }
     let mut suffix = 0;
-    while suffix < n - prefix
-        && suffix < m - prefix
-        && a[n - 1 - suffix] == b[m - 1 - suffix]
-    {
+    while suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] == b[m - 1 - suffix] {
         suffix += 1;
     }
 
@@ -1706,6 +1703,15 @@ fn install_block(
                     || original.ctime() != current.ctime()
                     || original.ctime_nsec() != current.ctime_nsec()
                     || original.mode() != current.mode()
+                {
+                    changed = true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if original.len() != current.len()
+                    || original.modified().ok() != current.modified().ok()
+                    || fs::read(&path).ok().as_deref() != Some(raw.as_slice())
                 {
                     changed = true;
                 }
