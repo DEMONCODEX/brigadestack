@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(any(
     target_os = "android",
@@ -89,11 +89,15 @@ pub const O_NONBLOCK: i32 = 0o4000;
 #[cfg(target_os = "linux")]
 pub const O_CLOEXEC: i32 = 0o2000000;
 #[cfg(target_os = "linux")]
+pub const O_RDWR: i32 = 0o2;
+#[cfg(target_os = "linux")]
 pub const O_WRONLY: i32 = 0o1;
 #[cfg(target_os = "linux")]
 pub const O_CREAT: i32 = 0o100;
 #[cfg(target_os = "linux")]
 pub const O_EXCL: i32 = 0o200;
+#[cfg(target_os = "linux")]
+pub const O_APPEND: i32 = 0o2000;
 #[cfg(target_os = "linux")]
 pub const O_TRUNC: i32 = 0o1000;
 
@@ -106,11 +110,15 @@ pub const O_DIRECTORY: i32 = 0x100000;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const O_CLOEXEC: i32 = 0x1000000;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+pub const O_RDWR: i32 = 0x0002;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const O_WRONLY: i32 = 0x0001;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const O_CREAT: i32 = 0x0200;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const O_EXCL: i32 = 0x0800;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub const O_APPEND: i32 = 0x0008;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const O_TRUNC: i32 = 0x0400;
 
@@ -141,11 +149,20 @@ const EISDIR: i32 = 21;
 const ENOTDIR: i32 = 20;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const ENOTDIR: i32 = 20;
+#[cfg(target_os = "linux")]
+const EINTR: i32 = 4;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const EINTR: i32 = 4;
+#[cfg(target_os = "linux")]
+const EAGAIN: i32 = 11;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const EAGAIN: i32 = 35;
 
 static REPLACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "C" {
     fn openat(dirfd: i32, pathname: *const c_char, flags: i32, ...) -> i32;
+    fn mkdirat(dirfd: i32, pathname: *const c_char, mode: u32) -> i32;
     fn renameat(
         olddirfd: i32,
         oldpath: *const c_char,
@@ -156,6 +173,7 @@ unsafe extern "C" {
     fn fdopendir(fd: i32) -> *mut c_void;
     fn closedir(dirp: *mut c_void) -> i32;
     fn close(fd: i32) -> i32;
+    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 #[cfg(target_os = "linux")]
@@ -256,21 +274,46 @@ fn errno_ptr() -> *mut i32 {
     }
 }
 
+/// Distinguishes containment/integrity violations (fail closed) from ordinary
+/// filesystem I/O failures such as read-only workspaces or permission denied
+/// (fail open with degraded envelope).
+#[derive(Debug, Clone)]
+pub enum AnchoredError {
+    Integrity(String),
+    Io(String),
+}
+
+impl std::fmt::Display for AnchoredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integrity(msg) | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn classify_os_error(context: &str, err: io::Error) -> AnchoredError {
+    if matches!(
+        err.raw_os_error(),
+        Some(ELOOP | ENOTDIR | EISDIR | ENXIO | EOPNOTSUPP)
+    ) {
+        AnchoredError::Integrity(format!("{context}: {err}"))
+    } else {
+        AnchoredError::Io(format!("{context}: {err}"))
+    }
+}
+
 /// A held, no-follow chain from an existing root directory down through
 /// fixed components. Missing components are reported as `Ok(None)`, matching
 /// Python's `FileNotFoundError` handling; any other failure is integrity.
 pub struct AnchoredDir {
     root_path: PathBuf,
     root: File,
-    components: &'static [&'static str],
+    components: Vec<String>,
     chain: Vec<File>,
 }
 
 impl AnchoredDir {
-    pub fn open_chain(
-        root_path: &Path,
-        components: &'static [&'static str],
-    ) -> Result<Option<Self>, String> {
+    pub fn open_chain(root_path: &Path, components: &[&str]) -> Result<Option<Self>, String> {
         let root_path = strip_trailing_slashes(root_path);
         let root = match open_directory_nofollow(&root_path) {
             Ok(file) => file,
@@ -296,11 +339,107 @@ impl AnchoredDir {
         let anchored = Self {
             root_path,
             root,
-            components,
+            components: components.iter().map(|name| (*name).to_string()).collect(),
             chain,
         };
         anchored.validate()?;
         Ok(Some(anchored))
+    }
+
+    /// Open or create a held, no-follow chain beneath an existing root directory.
+    ///
+    /// Never follows a symlink at `root_path` or any component in `components`.
+    /// When `leaf_mode` is provided, the final directory component has its mode
+    /// tightened after creation/open.
+    pub fn ensure_chain(
+        root_path: &Path,
+        components: &[&str],
+        leaf_mode: Option<u32>,
+    ) -> Result<Self, String> {
+        Self::ensure_chain_typed(root_path, components, leaf_mode).map_err(|e| e.to_string())
+    }
+
+    /// Typed variant of [`Self::ensure_chain`] distinguishing integrity violations
+    /// from ordinary filesystem I/O errors (e.g. read-only or permission-denied dirs).
+    pub fn ensure_chain_typed(
+        root_path: &Path,
+        components: &[&str],
+        leaf_mode: Option<u32>,
+    ) -> Result<Self, AnchoredError> {
+        let root_path = strip_trailing_slashes(root_path);
+        let root = open_directory_nofollow(&root_path)
+            .map_err(|err| classify_os_error("could not open target directory", err))?;
+        let mut chain = Vec::with_capacity(components.len());
+        let mut parent = &root;
+        for (idx, name) in components.iter().enumerate() {
+            validate_child_name(name).map_err(AnchoredError::Integrity)?;
+            let is_leaf = idx + 1 == components.len();
+            let dir_mode = if is_leaf {
+                leaf_mode.unwrap_or(0o755)
+            } else {
+                0o755
+            };
+            let (child, created) = match open_child(
+                parent,
+                name,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                0,
+            ) {
+                Ok(file) => (file, false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let cname = CString::new(name.as_bytes()).map_err(|_| {
+                        AnchoredError::Integrity("NUL in directory component".to_string())
+                    })?;
+                    let rc = unsafe { mkdirat(parent.as_raw_fd(), cname.as_ptr(), dir_mode) };
+                    let created_here = if rc == 0 {
+                        true
+                    } else {
+                        let mkdir_err = io::Error::last_os_error();
+                        if mkdir_err.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(classify_os_error(
+                                &format!("could not create {name}"),
+                                mkdir_err,
+                            ));
+                        }
+                        false
+                    };
+                    let opened = open_child(
+                        parent,
+                        name,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                        0,
+                    )
+                    .map_err(|err| classify_os_error(&format!("could not open {name}"), err))?;
+                    (opened, created_here)
+                }
+                Err(err) => {
+                    return Err(classify_os_error(&format!("could not open {name}"), err));
+                }
+            };
+            if is_leaf {
+                if let Some(mode) = leaf_mode {
+                    if created {
+                        let _ = child.set_permissions(fs::Permissions::from_mode(mode));
+                    } else if let Ok(meta) = child.metadata() {
+                        let current = meta.permissions().mode() & 0o7777;
+                        let tightened = current & mode;
+                        if tightened != current {
+                            let _ = child.set_permissions(fs::Permissions::from_mode(tightened));
+                        }
+                    }
+                }
+            }
+            chain.push(child);
+            parent = chain.last().expect("just pushed");
+        }
+        let anchored = Self {
+            root_path,
+            root,
+            components: components.iter().map(|name| (*name).to_string()).collect(),
+            chain,
+        };
+        anchored.validate().map_err(AnchoredError::Integrity)?;
+        Ok(anchored)
     }
 
     fn leaf(&self) -> &File {
@@ -480,6 +619,273 @@ impl AnchoredDir {
             .map(Some)
             .map_err(|err| format!("mtime failed: {err}"))
     }
+
+    /// Open (creating if needed) a single-link regular lock file under the held
+    /// leaf directory and take an exclusive advisory `flock` within a bounded wait.
+    pub fn lock_exclusive(&self, name: &str) -> Result<File, String> {
+        self.lock_exclusive_typed(name).map_err(|e| e.to_string())
+    }
+
+    /// Typed variant of [`Self::lock_exclusive`].
+    pub fn lock_exclusive_typed(&self, name: &str) -> Result<File, AnchoredError> {
+        validate_child_name(name).map_err(AnchoredError::Integrity)?;
+        self.validate().map_err(AnchoredError::Integrity)?;
+        let file = open_child(
+            self.leaf(),
+            name,
+            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+            0o600,
+        )
+        .map_err(|err| classify_os_error("lock open failed", err))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| classify_os_error("lock fstat failed", err))?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(AnchoredError::Integrity(
+                "lock file is not a single-link regular file".to_string(),
+            ));
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            // LOCK_EX | LOCK_NB
+            let rc = unsafe { flock(file.as_raw_fd(), 2 | 4) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            let code = err.raw_os_error();
+            if code == Some(EINTR) {
+                continue;
+            }
+            if code == Some(EAGAIN) {
+                if Instant::now() >= deadline {
+                    return Err(AnchoredError::Io("session state lock busy".to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            return Err(classify_os_error("lock failed", err));
+        }
+        // Revalidate the locked inode is still the named single-link regular file.
+        let named = open_child(
+            self.leaf(),
+            name,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        )
+        .map_err(|err| classify_os_error("lock revalidation failed", err))?;
+        let named_meta = named
+            .metadata()
+            .map_err(|err| classify_os_error("lock revalidation fstat failed", err))?;
+        let held_meta = file
+            .metadata()
+            .map_err(|err| classify_os_error("lock held fstat failed", err))?;
+        if !named_meta.is_file()
+            || named_meta.nlink() != 1
+            || dev_ino(&named_meta) != dev_ino(&held_meta)
+        {
+            return Err(AnchoredError::Integrity(
+                "lock file changed while acquiring".to_string(),
+            ));
+        }
+        self.validate().map_err(AnchoredError::Integrity)?;
+        Ok(file)
+    }
+
+    /// Read at most `max_bytes` from the tail of a contained single-link regular file.
+    pub fn read_tail_regular(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        validate_child_name(name)?;
+        self.validate()?;
+        let leaf = self.leaf();
+        let mut file = match open_child(
+            leaf,
+            name,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        ) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("open failed: {err}")),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("fstat failed: {err}"))?;
+        if !meta.is_file() || meta.nlink() > 1 {
+            return Err("not a single-link regular file".to_string());
+        }
+        let len = meta.len();
+        let want = (max_bytes as u64).min(len);
+        if want < len {
+            file.seek(SeekFrom::End(-(want as i64)))
+                .map_err(|err| format!("seek failed: {err}"))?;
+        }
+        let mut buf = Vec::new();
+        std::io::Read::take(&mut file, want)
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("read failed: {err}"))?;
+        self.validate()?;
+        Ok(Some(buf))
+    }
+
+    /// Atomically write a regular file inside the held leaf directory.
+    ///
+    /// Refuses symlinked, non-regular, or multi-link existing destinations and
+    /// revalidates the entire directory chain before and after replacement.
+    pub fn write_file_atomic(&self, name: &str, data: &[u8], mode: u32) -> Result<(), String> {
+        self.write_file_atomic_typed(name, data, mode)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed variant of [`Self::write_file_atomic`].
+    pub fn write_file_atomic_typed(
+        &self,
+        name: &str,
+        data: &[u8],
+        mode: u32,
+    ) -> Result<(), AnchoredError> {
+        validate_child_name(name).map_err(AnchoredError::Integrity)?;
+        self.validate().map_err(AnchoredError::Integrity)?;
+        let leaf = self.leaf();
+        match open_child(
+            leaf,
+            name,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        ) {
+            Ok(existing) => {
+                let meta = existing
+                    .metadata()
+                    .map_err(|err| classify_os_error("fstat failed", err))?;
+                if !meta.is_file() || meta.nlink() > 1 {
+                    return Err(AnchoredError::Integrity(
+                        "destination is not a single-link regular file".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(classify_os_error("destination check failed", err)),
+        }
+        replace_file_atomic(leaf, name, data, mode)
+            .map_err(|err| classify_os_error("write failed", err))?;
+        self.validate().map_err(AnchoredError::Integrity)?;
+        Ok(())
+    }
+
+    /// Remove a contained file inside the held leaf directory, ignoring missing files.
+    pub fn unlink_file(&self, name: &str) -> Result<(), String> {
+        validate_child_name(name)?;
+        self.validate()?;
+        let leaf = self.leaf();
+        let cname = CString::new(name.as_bytes()).map_err(|_| "NUL in child name".to_string())?;
+        let rc = unsafe { unlinkat(leaf.as_raw_fd(), cname.as_ptr(), 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(format!("unlink failed: {err}"));
+            }
+        }
+        self.validate()?;
+        Ok(())
+    }
+
+    /// Append one diagnostic line to a bounded private regular file inside the held leaf.
+    pub fn append_bounded_log(
+        &self,
+        name: &str,
+        line: &[u8],
+        max_bytes: usize,
+        mode: u32,
+    ) -> Result<(), String> {
+        validate_child_name(name)?;
+        if max_bytes == 0 {
+            return Ok(());
+        }
+        self.validate()?;
+        let line = if line.len() > max_bytes {
+            let text = String::from_utf8_lossy(line);
+            let mut out = Vec::with_capacity(max_bytes);
+            for ch in text.chars() {
+                let mut buf = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut buf);
+                if out.len() + encoded.len() >= max_bytes {
+                    break;
+                }
+                out.extend_from_slice(encoded.as_bytes());
+            }
+            out.push(b'\n');
+            out
+        } else {
+            line.to_vec()
+        };
+        let existing_len = match open_child(
+            self.leaf(),
+            name,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0,
+        ) {
+            Ok(file) => {
+                let meta = file
+                    .metadata()
+                    .map_err(|err| format!("fstat failed: {err}"))?;
+                if !meta.is_file() || meta.nlink() > 1 {
+                    return Err("log destination is not a single-link regular file".to_string());
+                }
+                Some(usize::try_from(meta.len()).unwrap_or(usize::MAX))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("log destination check failed: {err}")),
+        };
+        if existing_len.is_some_and(|len| len.saturating_add(line.len()) > max_bytes) {
+            let keep_existing = max_bytes.saturating_sub(line.len());
+            let existing = self
+                .read_tail_regular(name, keep_existing.saturating_add(1))?
+                .unwrap_or_default();
+            let tail = if existing.len() > keep_existing {
+                &existing[existing.len() - keep_existing..]
+            } else {
+                &existing[..]
+            };
+            let trimmed = match tail.iter().position(|&b| b == b'\n') {
+                Some(pos) => &tail[pos + 1..],
+                None => tail,
+            };
+            let mut combined = Vec::with_capacity(trimmed.len() + line.len());
+            combined.extend_from_slice(trimmed);
+            combined.extend_from_slice(&line);
+            if combined.len() > max_bytes {
+                let drop = combined.len() - max_bytes;
+                combined.drain(..drop);
+                if let Some(pos) = combined.iter().position(|&b| b == b'\n') {
+                    combined.drain(..=pos);
+                }
+            }
+            return self.write_file_atomic(name, &combined, mode);
+        }
+        let mut file = open_child(
+            self.leaf(),
+            name,
+            O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
+            mode,
+        )
+        .map_err(|err| format!("log open failed: {err}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("log fstat failed: {err}"))?;
+        if !meta.is_file() || meta.nlink() > 1 {
+            return Err("log file is not a single-link regular file".to_string());
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        file.write_all(&line)
+            .map_err(|err| format!("log write failed: {err}"))?;
+        self.validate()?;
+        Ok(())
+    }
 }
 
 fn validate_child_name(name: &str) -> Result<(), String> {
@@ -572,5 +978,29 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["a.json", "b.json"]);
+    }
+
+    #[test]
+    fn append_bounded_log_caps_single_line_and_rotates_to_tail() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let held = AnchoredDir::ensure_chain(tmp.path(), &["logs"], Some(0o700)).unwrap();
+        let huge = format!("{}\n", "z".repeat(200));
+        held.append_bounded_log("hook.log", huge.as_bytes(), 64, 0o600)
+            .unwrap();
+        let data = held.read_regular("hook.log", 128).unwrap().unwrap();
+        assert!(data.len() <= 64);
+        for i in 0..8 {
+            let line = format!("line-{i}-{}\n", "x".repeat(20));
+            held.append_bounded_log("hook.log", line.as_bytes(), 64, 0o600)
+                .unwrap();
+        }
+        let data = held.read_regular("hook.log", 128).unwrap().unwrap();
+        assert!(data.len() <= 64);
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("line-7-"), "newest line must survive: {text}");
+        assert!(
+            !text.contains("line-0-"),
+            "oldest line should rotate out: {text}"
+        );
     }
 }

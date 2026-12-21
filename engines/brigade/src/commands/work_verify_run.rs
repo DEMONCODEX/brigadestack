@@ -925,6 +925,7 @@ fn try_write_reused_receipt(
         receipt.insert("git".into(), git);
     }
 
+    stamp_harness_session(&mut receipt);
     stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
     let _ = write_verify_markdown(&run_dir, &receipt);
@@ -1201,6 +1202,7 @@ fn execute_and_write_receipt(
         }
         stamp_verify_receipt_failure_taxonomy(&mut receipt);
     }
+    stamp_harness_session(&mut receipt);
     stamp_receipt_digests_and_signatures(target, &run_dir, &mut receipt);
     write_receipt_json(&run_dir, &receipt)?;
     let _ = write_verify_markdown(&run_dir, &receipt);
@@ -1416,6 +1418,46 @@ fn argv_hashes_to_json(hashes: Option<BTreeMap<String, String>>) -> JsonValue {
                 .collect(),
         ),
         None => JsonValue::Null,
+    }
+}
+
+fn is_session_fingerprint(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Match Python `agent_identity.claude_session_fingerprint` / `outcome_attribution.session_fingerprint_from_env`.
+fn claude_session_fingerprint_from_env() -> Option<String> {
+    let explicit = std::env::var("BRIGADE_CLAUDE_SESSION").unwrap_or_default();
+    if !explicit.is_empty() {
+        return is_session_fingerprint(&explicit).then_some(explicit);
+    }
+    if !std::env::var("BRIGADE_RUN_ID")
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return None;
+    }
+    let native_id = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+    if native_id.is_empty() || native_id.chars().count() > 4096 {
+        return None;
+    }
+    let native = crate::hooks::state::session_fingerprint(&native_id);
+    let ambient_raw = std::env::var("BRIGADE_AGENT_SESSION").unwrap_or_default();
+    if is_session_fingerprint(&ambient_raw) && ambient_raw != native {
+        return None;
+    }
+    Some(native)
+}
+
+fn stamp_harness_session(receipt: &mut JsonMap<String, JsonValue>) {
+    if let Some(fingerprint) = claude_session_fingerprint_from_env() {
+        let mut session = JsonMap::new();
+        session.insert("harness".into(), JsonValue::String("claude".into()));
+        session.insert("fingerprint".into(), JsonValue::String(fingerprint));
+        receipt.insert("harness_session".into(), JsonValue::Object(session));
     }
 }
 

@@ -694,13 +694,13 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
             );
         }
 
-        // Negative-number / single-dash target values are accepted like Python argparse (exit 3 NotPorted)
+        // Negative-number / single-dash target values are accepted like Python argparse (exit 3 NotPorted on unported event)
         for target_val in ["-1", "-"] {
             let valid_dash_target = isolated_cmd(bin, &home)
                 .args(&prefix)
                 .args([
                     "--event",
-                    "Stop",
+                    "PreToolUse",
                     "--package",
                     PACKAGE_REF,
                     "--target",
@@ -716,13 +716,13 @@ fn brigade_hook_and_work_hook_run_flag_parity_and_explicit_not_ported() {
             );
         }
 
-        // Valid invocation -> explicit NotPorted exit 3
+        // Valid unported event -> explicit NotPorted exit 3
         let valid = isolated_cmd(bin, &home)
             .args(&prefix)
-            .args(["--event", "Stop", "--package", PACKAGE_REF])
+            .args(["--event", "PreToolUse", "--package", PACKAGE_REF])
             .output()
             .unwrap();
-        assert_eq!(valid.status.code(), Some(3), "{label} valid event");
+        assert_eq!(valid.status.code(), Some(3), "{label} valid unported event");
         assert!(
             String::from_utf8_lossy(&valid.stderr).contains("is not ported yet"),
             "{label} stderr: {}",

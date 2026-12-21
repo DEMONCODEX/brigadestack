@@ -59,8 +59,10 @@ pub enum RecallAudienceChoice {
 
 #[derive(Debug, Clone)]
 pub(crate) struct WorkspaceConfig {
+    pub depth: String,
     pub harnesses: Vec<String>,
     pub work_mode: String,
+    pub memory_recall_target: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +354,7 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
     if obj.contains_key("run_lock_wait_seconds") {
         validate_config_number(obj, "run_lock_wait_seconds", true)?;
     }
+    let mut memory_recall_target = None;
     if let Some(value) = obj.get("memory_recall_target") {
         if !value.is_null() {
             let valid = value.as_str().is_some_and(|s| !s.trim().is_empty());
@@ -361,11 +364,14 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
                         .to_string(),
                 );
             }
+            memory_recall_target = value.as_str().map(|s| s.trim().to_string());
         }
     }
     Ok(Some(WorkspaceConfig {
+        depth: depth.to_string(),
         harnesses,
         work_mode: config_work_mode(obj),
+        memory_recall_target,
     }))
 }
 

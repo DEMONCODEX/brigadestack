@@ -49,7 +49,7 @@ pub enum WorkCommand {
     Verify(WorkVerifyArgs),
     /// Install, update, inspect, or uninstall managed Claude work-loop hooks.
     Hooks(WorkHooksArgs),
-    /// Run a managed Claude hook event (runtime handlers currently NotPorted, exit 3).
+    /// Run a managed Claude hook event (SessionStart, UserPromptSubmit, Stop; others NotPorted exit 3).
     #[command(name = "hook-run", disable_help_flag = true)]
     HookRun(WorkHookRunArgs),
     /// Unported `work` subcommands (explicit exit 3).

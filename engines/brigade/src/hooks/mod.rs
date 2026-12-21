@@ -6,10 +6,12 @@
 
 pub mod doctor;
 pub mod entry;
+pub mod envelope;
 pub mod install;
 pub mod package;
 pub mod paths;
 pub mod recall_audience;
 pub mod runtime;
+pub mod state;
 #[cfg(unix)]
 pub mod unix_io;

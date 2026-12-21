@@ -17,7 +17,7 @@ Verbs: `init`, `doctor`, `status`, `version`, `operator`, `receipts`,
 | Verb | Implemented in Rust | Still NotPorted (exit 3) |
 |---|---|---|
 | `version` | `version`, `--version`, `-V` | — |
-| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `hooks` (`install`, `update`, `status`, `uninstall`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work hook-run` / `brigade-hook` runtime handlers (flag parsing & validation ported, valid events exit 3 `NotPorted`), `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
+| `work` | `tasks`, `ready` (without `--campaign`/`--parallel-safe`), `next`, `claim`, `release`, `reassign`, `brief`, `hooks` (`install`, `update`, `status`, `uninstall`), `hook-run` / `brigade-hook` (`SessionStart`, `UserPromptSubmit`, `Stop`), `verify required`, `verify run` (direct `--command` / `--argv-json`, `--manifest`, reuse, identity/patch, `summary.md`, `digests`/signing, prune/archive), `verify runs`, `verify show`, `verify ci`, `verify push-check`, `verify push-gate` (`run`, `install`, `status`, `uninstall`, `report`, `prune`) | `work hook-run` / `brigade-hook` residual events (`PostModelSwitch`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `SessionEnd` exit 3 `NotPorted`), `work verify run` optional flags (`--code-graph-timeout`, `--capture`, `--capture-kind`), `work verify plan`, `work closeout`, other `work` subcommands (`done`, `add`, `edge`, ...), and unported flags |
 | `outcome` | `list`, `status` (read-only ledger & hash-chain views) | `doctor` (Python also verifies receipts and status projection) and all other `outcome` subcommands (`score`, `capture`, ...) |
 | `memory` | `search` (local BM25 + search-log when `[hub] mode = "off"`, without `--include-archived`/`--repair-citations`), `recall` | Hub-mode search (`[hub]` mode `read`/`sync`), all other `memory` subcommands, and unported flags |
 | `handoff` | `list`, `show`, `draft` (without `--guard`/`--causal-parent`) | `lint` (Python runs the untrusted prompt-injection scan on every lint; not ported yet), all other `handoff` subcommands, and unported flags |
@@ -119,8 +119,48 @@ back silently.
   - `brigade-hook` and `brigade work hook-run` implement Python `entry.py`'s
     lightweight flag contract (`--event`, `--package`, `--target/-t`, argparse
     exit-2 errors, and fast-path dispatch without building the full clap tree),
-    then route valid events through `hooks::runtime::hook_run`, which returns
-    explicit `NotPorted` (exit 3) until the runtime handler slice lands.
+    then route the three hot work-loop events through `hooks::runtime::hook_run`:
+    - `SessionStart`: bounded 1 MiB stdin parsing, wired target discovery
+      (`--target` pin + payload `cwd` + Claude-wired `.brigade/config.json`),
+      unwired real-git-checkout init hint (skipping operator home and `.git`
+      files such as worktrees/submodules), `brigade_work` brief injection,
+      audience-aware `brigade_memory` recall, atomic no-follow session state
+      under `.brigade/work/claude-hooks/sessions/` with idempotent `briefed`
+      tracking and compaction restore (`source == "compact"`), and bounded
+      `hookSpecificOutput` envelope + private `hook.log` fail-open diagnostics.
+    - `UserPromptSubmit`: wired target check and audience-aware prompt recall
+      via `brigade_memory`, emitting `hookSpecificOutput` when records match
+      and `{}` otherwise.
+    - `Stop`: honors `stop_hook_active`, respects `work.mode` (`strict` gates,
+      `observe`/`off` do not block), evaluates covering verify receipts via
+      `brigade_verify_engine::work_gate::evaluate_stop`, emits
+      `{"decision":"block","reason":...}` at most once when verification is
+      unconfirmed, leaves session state intact on covering receipts and
+      `observe`/`off`, and records `ended_unverified` on an already-blocked
+      unverified Stop retry (active `stop_hook_active` stops return silently).
+    - Package mismatch (`--package != brigade-claude-work-loop@1.5.0`) exits 0
+      silently (no stdout) like Python.
+    - Residual events (`PostModelSwitch`, `PreToolUse`, `PostToolUse`,
+      `PostToolUseFailure`, `PreCompact`, `SessionEnd`) remain explicit
+      `NotPorted` (exit 3).
+    - Known runtime residuals not ported in this slice:
+      - Full `memory_content_scan` / `brigade-guard` egress scanner is not
+        linked into `brigade-cli` under the lockfile rule, so `connector`
+        audience (or any environment/marker refusing `local`) fails closed and
+        withholds recall text rather than risking private-class egress. Local
+        audience recall also does not run that content scan in this slice.
+      - Stop replacement guidance omits Python's `--capture auto` flag until
+        Rust `work verify run --capture` is ported; the generated guidance uses
+        only flags the Rust CLI accepts today.
+      - Session-state integrity refusals fail closed (`decision: block` for Stop
+        unless `stop_hook_active`, otherwise `continue: false`), and Stop no
+        longer deletes session state files.
+      - Advanced Stop/loop features remain unported: full shell
+        write-attribution parser (`PreToolUse`/`PostToolUse` Bash tracking),
+        concurrent-session foreign-write waiver, manifest loop stop checks,
+        hub recall / fleet inbox / presence heartbeat, `PreCompact`
+        compaction-marker claim/restore, timeout latch worker process, and
+        handoff close-note edge cases.
   - `work hooks install|update|status|uninstall` port project and user layouts,
     home/user-settings collision refusal, user-scope target pin validation,
     foreign/legacy/duplicate settings reconciliation, sidecar and user-script
@@ -165,7 +205,7 @@ existing on-disk formats; a single integrator owns
 | `src/lib.rs` | Dispatch, `CommandOutcome`, `NotPorted`, version helpers, fast-path dispatch. |
 | `src/commands/` | Subcommand argument definitions and dispatch (`work`, `work_hooks`, `work_verify`, `work_verify_ci`, `work_verify_push_gate*`, `outcome`, `memory`, `handoff`, `node`, `fleet`). |
 | `src/hooks/` | Claude hook package identity, paths, install/status/uninstall, recall audience, doctor foundations, and `brigade-hook` / `work hook-run` entry/runtime boundary. |
-| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_hooks.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
+| `tests/` | Binary integration tests (`cli.rs`, `work_outcome.rs`, `work_hooks.rs`, `work_hooks_runtime.rs`, `work_verify.rs`, `work_verify_ci.rs`, `work_verify_push_gate.rs`, `memory_handoff.rs`, `node_fleet.rs`). |
 
 ## Workspace
 
