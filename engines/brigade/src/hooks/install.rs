@@ -161,6 +161,10 @@ pub(crate) fn load_workspace_config(target: &Path) -> Result<Option<WorkspaceCon
             obj.get("version")
         ));
     }
+    let depth = obj.get("depth").and_then(Value::as_str).unwrap_or("");
+    if !matches!(depth, "repo" | "workspace") {
+        return Err(format!("ValueError: unknown depth: {depth:?}"));
+    }
     let harnesses = match obj.get("harnesses") {
         None => Vec::new(),
         Some(Value::Array(items)) => {

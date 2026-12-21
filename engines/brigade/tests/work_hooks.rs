@@ -42,6 +42,7 @@ fn write_claude_workspace_config(target: &Path, harnesses: &[&str]) {
     fs::create_dir_all(&cfg_dir).unwrap();
     let cfg = json!({
         "version": 1,
+        "depth": "repo",
         "harnesses": harnesses
     });
     fs::write(
@@ -342,6 +343,22 @@ fn user_scope_pin_validation_install_status_and_uninstall() {
         String::from_utf8_lossy(&bad2.stderr)
             .contains("user-scope --target must be a Claude-wired Brigade workspace")
     );
+
+    // Config missing depth refused (matching Python Selection.validate())
+    let no_depth = tmp.path().join("no-depth");
+    fs::create_dir_all(no_depth.join(".brigade")).unwrap();
+    fs::write(
+        no_depth.join(".brigade/config.json"),
+        r#"{"version": 1, "harnesses": ["claude"]}"#,
+    )
+    .unwrap();
+    let bad3 = isolated_cmd(brigade_bin(), &home)
+        .args(["work", "hooks", "install", "--scope", "user", "--target"])
+        .arg(&no_depth)
+        .output()
+        .unwrap();
+    assert_eq!(bad3.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad3.stderr).contains("unknown depth"));
 
     // Wired Claude workspace installs user-scope script + settings + sidecar with pin
     let ok = isolated_cmd(brigade_bin(), &home)
