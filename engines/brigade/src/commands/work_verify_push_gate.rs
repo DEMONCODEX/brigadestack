@@ -473,10 +473,30 @@ fn is_executable(path: &Path) -> bool {
 
 fn which_executable(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let raw = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    };
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if is_executable(&candidate) {
             return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            if Path::new(name).extension().is_none() {
+                for ext in &exts {
+                    let with_ext = dir.join(format!("{name}{ext}"));
+                    if is_executable(&with_ext) {
+                        return Some(with_ext);
+                    }
+                }
+            }
         }
     }
     None
