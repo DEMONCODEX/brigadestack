@@ -1685,7 +1685,57 @@ fn split_env_assignment(token: &str) -> Option<(&str, &str)> {
 }
 
 fn split_verify_command(command: &str) -> Result<Vec<String>, &'static str> {
-    shlex_split_posix(command)
+    if cfg!(windows) {
+        shlex_split_windows(command)
+    } else {
+        shlex_split_posix(command)
+    }
+}
+
+fn shlex_split_windows(command: &str) -> Result<Vec<String>, &'static str> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in command.chars() {
+        match quote {
+            Some(q) => {
+                current.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        out.push(strip_outer_quotes(&current));
+                        current.clear();
+                    }
+                }
+                c => current.push(c),
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("No closing quotation");
+    }
+    if !current.is_empty() {
+        out.push(strip_outer_quotes(&current));
+    }
+    Ok(out)
+}
+
+fn strip_outer_quotes(token: &str) -> String {
+    let bytes = token.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == bytes[bytes.len() - 1] && matches!(bytes[0], b'"' | b'\'') {
+        token[1..token.len() - 1].to_string()
+    } else {
+        token.to_string()
+    }
 }
 
 fn shlex_split_posix(command: &str) -> Result<Vec<String>, &'static str> {
@@ -1709,7 +1759,7 @@ fn shlex_split_posix(command: &str) -> Result<Vec<String>, &'static str> {
             '\\' if !in_single => {
                 if in_double {
                     match chars.peek().copied() {
-                        Some(next) if matches!(next, '$' | '`' | '"' | '\\' | '\n') => {
+                        Some(next) if matches!(next, '"' | '\\' | '\n') => {
                             chars.next();
                             if next != '\n' {
                                 current.push(next);
