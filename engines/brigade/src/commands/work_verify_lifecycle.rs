@@ -730,17 +730,19 @@ pub(super) fn resolve_verify_runs_keep(target: &Path) -> usize {
     }
 }
 
-pub(super) fn resolve_verify_archive_config(target: &Path) -> (bool, PathBuf) {
+pub(super) fn resolve_verify_archive_config(target: &Path) -> Result<(bool, PathBuf), String> {
     let default_dir = target.join(DEFAULT_VERIFY_ARCHIVE_DIR);
     let Some(cfg) = read_workspace_config(target) else {
-        return (true, default_dir);
+        return Ok((true, default_dir));
     };
-    let enabled = cfg
-        .get("verify_archive_enabled")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(true);
-    let archive_dir = match cfg.get("verify_archive_dir").and_then(JsonValue::as_str) {
-        Some(raw) if !raw.trim().is_empty() => {
+    let enabled = match cfg.get("verify_archive_enabled") {
+        None => true,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(_) => return Err("verify_archive_enabled must be a boolean".into()),
+    };
+    let archive_dir = match cfg.get("verify_archive_dir") {
+        None => default_dir,
+        Some(JsonValue::String(raw)) if !raw.trim().is_empty() => {
             let expanded = expand_tilde(raw.trim());
             if expanded.is_absolute() {
                 expanded
@@ -748,9 +750,9 @@ pub(super) fn resolve_verify_archive_config(target: &Path) -> (bool, PathBuf) {
                 target.join(expanded)
             }
         }
-        _ => default_dir,
+        Some(_) => return Err("verify_archive_dir must be a non-empty string".into()),
     };
-    (enabled, archive_dir)
+    Ok((enabled, archive_dir))
 }
 
 fn normalize_path_lexical(path: &Path) -> PathBuf {
@@ -796,7 +798,7 @@ pub(super) fn verify_archive_root(
 ) -> Result<Option<PathBuf>, String> {
     let resolved = match archive_root_override {
         None => {
-            let (enabled, path) = resolve_verify_archive_config(target);
+            let (enabled, path) = resolve_verify_archive_config(target)?;
             if !enabled {
                 return Ok(None);
             }
