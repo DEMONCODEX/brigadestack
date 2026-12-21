@@ -183,7 +183,6 @@ def test_gate_workflow_template_is_safe() -> None:
     assert "pull_request_target" not in text
     assert "on:\n  pull_request:\n    types: [opened, synchronize, reopened, labeled]\n" in text
     assert "permissions:\n  contents: read\n" in text
-    assert "github.event.label.name == 'proof-repin-approved'" in text
     assert "contents: write" not in text
     assert "pull-requests: write" not in text
 

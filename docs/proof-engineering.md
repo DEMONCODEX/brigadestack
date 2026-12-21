@@ -214,7 +214,7 @@ passes `--allow-bootstrap` *only* when the base branch lacks a policy. Once the
 base branch has a tracked policy, CI stays strict unless a maintainer applies
 the `proof-repin-approved` label to the PR, which enables `--allow-repin` in
 the workflow for that reviewed run (the workflow also listens for `labeled`
-events so applying the label triggers it). Locally, maintainers can run
+events so applying the label triggers the full gate). Locally, maintainers can run
 `brigade proof check --policy-base origin/main --allow-repin` and
 `brigade proof gate --policy-base origin/main --allow-repin` during review.
 

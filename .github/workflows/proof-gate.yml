@@ -22,7 +22,6 @@ concurrency:
 jobs:
   proof-gate:
     name: Proof gate
-    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'proof-repin-approved' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
